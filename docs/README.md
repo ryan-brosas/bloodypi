@@ -13,6 +13,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - [Themes and keybindings](themes-and-keybindings.md): OkHSL `dark` and `light` palettes, custom JSON themes, Omarchy `colors.toml` sync, `/theme` live preview, `keybindings.json`, and `settings.json`.
 - [Sessions and RPC](sessions-and-rpc.md): JSONL v3 sessions, `/tree` navigation, branching, compaction, HTML export, `--mode json`, and `--mode rpc`.
 - [Packages, MCP, and bloodmode](packages-mcp-codemode.md): Package manager (`install`, `remove`, `list`, `update`), skills, prompt templates, MCP servers, `bloodmode` Lua sandbox, CAS mesh, SQLite index, project trust, and containerization.
+- [Background jobs](packages-jobs.md): Native `pi_jobs` runner, 1 MiB stream spooler, built-in `jobs` tool, and `bloodypi jobs` CLI.
 
 ## Package READMEs
 
@@ -24,6 +25,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - [packages/agent/README.md](../packages/agent/README.md) (`pi_agent`)
 - [packages/tui/README.md](../packages/tui/README.md) (`pi_tui`)
 - [packages/bloodmode/README.md](../packages/bloodmode/README.md) (`pi_bloodmode`)
+- [packages/jobs/README.md](../packages/jobs/README.md) (`pi_jobs`)
 - [packages/durable/README.md](../packages/durable/README.md) (`pi_durable`)
 - [packages/chord/README.md](../packages/chord/README.md) (`pi_chord`)
 - [packages/coding-agent/README.md](../packages/coding-agent/README.md) (`pi_coding_agent`)
@@ -54,6 +56,12 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - **Recipes:** "I want to run sandboxed Lua 5.1 tool-calling scripts", "I want to update `mesh_cas`, `index_db`, `budget`, `policy`, `recall_lex`, `entropy_form`, `audit`, or `actors`".
 - **Reference code:** `packages/bloodmode/src/sandbox.blood` (`BloodmodeSandbox`, `execute_lua`, `execute_pipeline`, `SandboxLimits`, `SandboxOutput`), `packages/bloodmode/src/mesh_cas.blood`, `packages/bloodmode/src/index_db.blood`, `packages/bloodmode/src/budget.blood`, `packages/bloodmode/src/policy.blood` (`ToolPolicy`, `RepeatGuard`), `packages/bloodmode/src/recall_lex.blood` (`rank_tools`), `packages/bloodmode/src/entropy_form.blood`, `packages/bloodmode/src/audit.blood`, `packages/bloodmode/src/actors.blood`, `packages/bloodmode/src/declarations.blood`. **Don't copy:** unbounded script execution. Always enforce `SandboxLimits` and `ToolPolicy`.
 - **Skip:** `packages/tui`, `packages/chord`, `packages/durable`, `packages/evals`, `docs/benchmarks.md`.
+
+### `jobs` (`packages/jobs` (`pi_jobs`) and `jobs` tool)
+- **Docs:** core plus [packages-jobs.md](packages-jobs.md) and [slices.md](slices.md) (`pi_jobs` row).
+- **Recipes:** "I want to run or tail a background OS process", "I want to update job spooling, watchdogs, or `bloodypi jobs`".
+- **Reference code:** `packages/jobs/src/lib.blood` (`start_job`, `wait_job`, `tail_job`, `stop_job`, `list_jobs`, `close_job`), `packages/jobs/src/runner.blood`, `packages/jobs/src/spool.blood`, `packages/jobs/src/jobs.blood`, `packages/jobs/src/serve.blood`, `packages/coding-agent/src/tools/jobs.blood`.
+- **Skip:** `packages/tui`, `packages/ai`, `packages/chord`, `packages/durable`, `packages/evals`.
 
 ### `durable` (`packages/durable` — `pi_durable`)
 - **Docs:** core plus [slices.md](slices.md) (`pi_durable` row and `Carry-over`); about 5k tokens.

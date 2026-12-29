@@ -1,0 +1,393 @@
+// Job state machine, metadata serialization, event ring, follow logic, and read plans.
+namespace pi_jobs.jobs
+
+pub const META_LIMIT: u64 = 4096u64
+pub const SPOOL_LIMIT: u64 = 1048576u64
+pub const LABEL_MAX: u64 = 120u64
+pub const LABEL_ERROR: str = "label must be 1..120 printable characters on one line"
+pub const QUEUE_MAX: u64 = 1048576u64
+pub const RING_SIZE: u64 = 64u64
+pub const WORKER_ARG_MAX: u64 = 4096u64
+
+pub const SAVE_INTERVAL: u32 = 4u32
+pub const TICK_MS: u64 = 25u64
+pub const REST_MAX_MS: u64 = 100u64
+pub const QUIET_MAX: u32 = 2u32
+
+pub enum JobState {
+    Starting,
+    Running,
+    Exited,
+    Failed,
+    Stopped,
+    TimedOut,
+}
+
+pub fn state_name(s: JobState) -> str {
+    match s {
+        .Starting => "starting",
+        .Running => "running",
+        .Exited => "exited",
+        .Failed => "failed",
+        .Stopped => "stopped",
+        .TimedOut => "timed_out",
+    }
+}
+
+pub fn parse_state(s: str) -> JobState {
+    if s == "starting" {
+        .Starting
+    } else if s == "running" {
+        .Running
+    } else if s == "exited" {
+        .Exited
+    } else if s == "stopped" || s == "cancelled" {
+        .Stopped
+    } else if s == "timed_out" {
+        .TimedOut
+    } else {
+        .Failed
+    }
+}
+
+pub fn is_terminal(s: JobState) -> bool {
+    match s {
+        .Starting => false,
+        .Running => false,
+        .Exited => true,
+        .Failed => true,
+        .Stopped => true,
+        .TimedOut => true,
+    }
+}
+
+pub fn can_transition(from: JobState, to: JobState) -> bool {
+    match from {
+        .Starting => match to {
+            .Running => true,
+            .Failed => true,
+            .Stopped => true,
+            .TimedOut => true,
+            _ => false,
+        },
+        .Running => match to {
+            .Exited => true,
+            .Failed => true,
+            .Stopped => true,
+            .TimedOut => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn clone_state(s: JobState) -> JobState {
+    match s {
+        .Starting => .Starting,
+        .Running => .Running,
+        .Exited => .Exited,
+        .Failed => .Failed,
+        .Stopped => .Stopped,
+        .TimedOut => .TimedOut,
+    }
+}
+
+pub fn transition(from: JobState, to: JobState) -> pi_jobs.result.CoreResult<JobState> {
+    if can_transition(from, to) {
+        .Ok(clone_state(to))
+    } else {
+        let msg = std.text.Builder.new()
+        msg.push_str("invalid job state transition: ")
+        msg.push_str(state_name(from))
+        msg.push_str(" -> ")
+        msg.push_str(state_name(to))
+        pi_jobs.result.fail(22, msg.finish())
+    }
+}
+
+pub fn printable(code: u32) -> bool {
+    code >= 32u32
+        && code != 127u32
+        && (code < 128u32 || code > 159u32)
+        && code != 8232u32
+        && code != 8233u32
+}
+
+pub fn label_checked(text: str) -> pi_jobs.result.CoreResult<str> {
+    let count = 0u64
+    for ch in text.chars() {
+        if !printable(ch) {
+            return pi_jobs.result.fail(2, LABEL_ERROR)
+        }
+        count += 1u64
+    }
+    if count >= 1u64 && count <= LABEL_MAX {
+        .Ok(text.clone())
+    } else {
+        pi_jobs.result.fail(2, LABEL_ERROR)
+    }
+}
+
+pub fn label_field(label: str) -> str {
+    if label.is_empty() {
+        ""
+    } else {
+        let out = std.text.Builder.new()
+        out.push_str(",\"label\":")
+        out.push_str(pi_jobs.print.quote(label))
+        out.finish()
+    }
+}
+
+pub fn meta_json(label: str, started_ms: u64, lifetime: str, interactive: bool) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"schemaVersion\":1,\"startedAt\":")
+    out.push_u64(started_ms)
+    out.push_str(label_field(label))
+    out.push_str(",\"lifetime\":")
+    out.push_str(pi_jobs.print.quote(lifetime))
+    if interactive {
+        out.push_str(",\"input\":\"pipe\"")
+    }
+    out.push_byte(125u8)
+    out.finish()
+}
+
+pub fn meta_label(m: str) -> str {
+    match pi_jobs.codec.read(m) {
+        .Ok(doc) => pi_jobs.codec.text_field(doc, "label"),
+        .Err(_) => "",
+    }
+}
+
+pub fn meta_lifetime(m: str) -> str {
+    match pi_jobs.codec.read(m) {
+        .Ok(doc) => {
+            if pi_jobs.codec.text_field(doc, "lifetime") == "session" {
+                "session"
+            } else {
+                "durable"
+            }
+        },
+        .Err(_) => "durable",
+    }
+}
+
+pub fn is_session(m: str) -> bool {
+    meta_lifetime(m) == "session"
+}
+
+pub fn public_id(id: str, m: str) -> str {
+    if is_session(m) {
+        let out = std.text.Builder.new()
+        out.push_str("s-")
+        out.push_str(id)
+        out.finish()
+    } else {
+        id.clone()
+    }
+}
+
+pub fn identity(id: str, m: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("\"id\":")
+    out.push_str(pi_jobs.print.quote(public_id(id, m)))
+    out.push_str(label_field(meta_label(m)))
+    out.push_str(",\"lifetime\":")
+    out.push_str(pi_jobs.print.quote(meta_lifetime(m)))
+    out.finish()
+}
+
+pub fn running_json(id: str, m: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"schemaVersion\":1,")
+    out.push_str(identity(id, m))
+    out.push_str(",\"state\":\"running\",\"spoolLimitBytes\":1048576}")
+    out.finish()
+}
+
+pub struct Entry {
+    pub id: str,
+    pub state: JobState,
+    pub label: str,
+    pub started_ms: u64,
+    pub exit_code: Option<i32>,
+    pub session: bool,
+}
+
+pub fn entry_json(e: Entry) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"id\":")
+    out.push_str(pi_jobs.print.quote(e.id))
+    out.push_str(",\"state\":")
+    out.push_str(pi_jobs.print.quote(state_name(e.state)))
+    out.push_str(label_field(e.label))
+    if e.session {
+        out.push_str(",\"lifetime\":\"session\"")
+    }
+    if e.started_ms > 0u64 {
+        out.push_str(",\"startedAt\":")
+        out.push_u64(e.started_ms)
+    }
+    match e.exit_code {
+        .Some(code) => {
+            out.push_str(",\"exitCode\":")
+            out.push_i64(code.to_i64())
+        },
+        .None => {},
+    }
+    out.push_byte(125u8)
+    out.finish()
+}
+
+pub fn list_json(entries: Vec<Entry>, truncated: bool) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"jobs\":[")
+    let n = entries.len()
+    let i = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(entry_json(entries[i]))
+        i += 1u64
+    }
+    out.push_str("],\"truncated\":")
+    out.push_str(pi_jobs.print.boolean(truncated))
+    out.push_byte(125u8)
+    out.finish()
+}
+
+pub struct Ring {
+    pub next: u32,
+    pub newest: Vec<str>,
+}
+
+pub fn ring_empty() -> Ring {
+    let empty: Vec<str> = []
+    Ring {
+        next: 1u32,
+        newest: empty,
+    }
+}
+
+pub fn push_event(ring: Ring, kind: str, data_json: str) -> Ring {
+    let line = std.text.Builder.new()
+    line.push_str("{\"sequence\":")
+    line.push_u64(ring.next.to_u64())
+    line.push_str(",\"type\":")
+    line.push_str(pi_jobs.print.quote(kind))
+    line.push_str(",\"data\":")
+    line.push_str(data_json)
+    line.push_byte(125u8)
+    let next_list: Vec<str> = []
+    next_list.push(line.finish())
+    let limit = RING_SIZE - 1u64
+    let count = 0u64
+    for item in ring.newest {
+        if count >= limit {
+            break
+        }
+        next_list.push(item.clone())
+        count += 1u64
+    }
+    Ring {
+        next: ring.next + 1u32,
+        newest: next_list,
+    }
+}
+
+pub fn ring_lines(ring: Ring) -> str {
+    let out = std.text.Builder.new()
+    let n = ring.newest.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        out.push_str(ring.newest[i])
+        out.push_byte(10u8)
+    }
+    out.finish()
+}
+
+pub fn started_ring(id: str, m: str) -> Ring {
+    let data = std.text.Builder.new()
+    data.push_str("{\"id\":")
+    data.push_str(pi_jobs.print.quote(public_id(id, m)))
+    data.push_byte(125u8)
+    let r0 = ring_empty()
+    push_event(r0, "job.started", data.finish())
+}
+
+pub struct ReadPlan {
+    pub id: str,
+    pub stream: str,
+    pub offset: u64,
+    pub max: u64,
+    pub wait_ms: u64,
+    pub base64: bool,
+}
+
+pub fn default_read_plan(id: str, stream: str) -> pi_jobs.result.CoreResult<ReadPlan> {
+    if stream != "stdout" && stream != "stderr" {
+        return pi_jobs.result.fail(2, "stream must be stdout or stderr")
+    }
+    .Ok(ReadPlan {
+        id: id.clone(),
+        stream: stream.clone(),
+        offset: 0u64,
+        max: pi_jobs.spool.READ_MAX,
+        wait_ms: 0u64,
+        base64: false,
+    })
+}
+
+pub struct Pending {
+    pub unsaved: bool,
+    pub age: u32,
+    pub quiet: u32,
+}
+
+pub fn first_pending() -> Pending {
+    Pending {
+        unsaved: false,
+        age: SAVE_INTERVAL,
+        quiet: 0u32,
+    }
+}
+
+pub fn save_due(p: Pending, changed: bool, finished: bool) -> bool {
+    (p.unsaved || changed) && !finished && p.age >= SAVE_INTERVAL
+}
+
+pub fn after_tick(p: Pending, changed: bool, saved: bool) -> Pending {
+    let unsaved = if saved { false } else { p.unsaved || changed }
+    let age = if saved {
+        1u32
+    } else if p.age < SAVE_INTERVAL {
+        p.age + 1u32
+    } else {
+        SAVE_INTERVAL
+    }
+    let quiet = if changed {
+        0u32
+    } else if p.quiet < QUIET_MAX {
+        p.quiet + 1u32
+    } else {
+        QUIET_MAX
+    }
+    Pending {
+        unsaved: unsaved,
+        age: age,
+        quiet: quiet,
+    }
+}
+
+pub fn rest_ms(p: Pending) -> u64 {
+    if p.unsaved || p.quiet == 0u32 {
+        TICK_MS
+    } else if p.quiet == 1u32 {
+        2u64 * TICK_MS
+    } else {
+        REST_MAX_MS
+    }
+}

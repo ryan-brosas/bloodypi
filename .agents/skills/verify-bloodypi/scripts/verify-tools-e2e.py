@@ -7,12 +7,13 @@ import argparse
 import http.server
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 
 def _clean_base_env() -> dict[str, str]:
@@ -89,8 +90,11 @@ def _extract_tool_outputs(req_body: dict[str, Any]) -> dict[str, str]:
     return outputs
 
 
+TurnSpec = Union[bytes, Callable[[dict[str, Any]], bytes]]
+
+
 class _MockResponsesServer:
-    def __init__(self, turns: list[bytes]) -> None:
+    def __init__(self, turns: list[TurnSpec]) -> None:
         self.turns = turns
         self.requests: list[dict[str, Any]] = []
         self._lock = threading.Lock()
@@ -118,7 +122,8 @@ class _MockResponsesServer:
                 if idx >= len(parent.turns):
                     body = _sse_text("ERROR: unexpected extra turn")
                 else:
-                    body = parent.turns[idx]
+                    turn = parent.turns[idx]
+                    body = turn(parsed) if callable(turn) else turn
 
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -438,11 +443,111 @@ def check_bloodmode(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
     return True, "bloodmode Lua write/read, mesh CAS, decision, and self-recursion block verified", {"turns": len(turns)}
 
 
+def _extract_job_id(output: str) -> str:
+    stripped = output.strip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, dict):
+                for key in ("id", "jobId", "job_id"):
+                    val = data.get(key)
+                    if isinstance(val, str) and val:
+                        return val
+                job_obj = data.get("job")
+                if isinstance(job_obj, dict):
+                    val = job_obj.get("id")
+                    if isinstance(val, str) and val:
+                        return val
+        except Exception:
+            pass
+    for pat in (
+        r'"(?:id|jobId|job_id)"\s*:\s*"([^"]+)"',
+        r'\bid[=:]\s*([A-Za-z0-9._-]+)',
+    ):
+        m = re.search(pat, output)
+        if m:
+            return m.group(1)
+    raise AssertionError(f"could not extract job id from start output: {output!r}")
+
+
+def check_jobs(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
+    state: dict[str, str] = {"job_id": ""}
+
+    def turn_wait(req: dict[str, Any]) -> bytes:
+        outputs = _extract_tool_outputs(req)
+        start_out = outputs.get("fc_jobs_start", "")
+        _assert_no_tool_error(start_out, "fc_jobs_start")
+        job_id = _extract_job_id(start_out)
+        state["job_id"] = job_id
+        return _sse_tool_call("fc_jobs_wait", "jobs", {"action": "wait", "id": job_id, "timeout_ms": 5000})
+
+    def turn_tail(req: dict[str, Any]) -> bytes:
+        return _sse_tool_call("fc_jobs_tail", "jobs", {"action": "tail", "id": state["job_id"]})
+
+    def turn_close(req: dict[str, Any]) -> bytes:
+        return _sse_tool_call("fc_jobs_close", "jobs", {"action": "close", "id": state["job_id"]})
+
+    turns: list[TurnSpec] = [
+        _sse_tool_call("fc_jobs_start", "jobs", {"action": "start", "command": "echo jobs_e2e_ok"}),
+        turn_wait,
+        turn_tail,
+        _sse_tool_call("fc_jobs_list", "jobs", {"action": "list"}),
+        turn_close,
+        _sse_tool_call(
+            "fc_jobs_bm",
+            "bloodmode",
+            {
+                "script": "\n".join(
+                    [
+                        'local res = call_tool("jobs", [[{"action":"list"}]])',
+                        'print("BM_JOBS=" .. tostring(res))',
+                        'return "BM_JOBS_OK"',
+                    ]
+                )
+            },
+        ),
+        _sse_text("JOBS_E2E_OK"),
+    ]
+    with (
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-agent-") as agent_dir,
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-jobs-") as ws,
+        _MockResponsesServer(turns) as srv,
+    ):
+        _write_agent_config(agent_dir, srv.port)
+        proc = _run_bloodypi(bin_path, ws, agent_dir, "Exercise jobs tool and bloodmode bridge")
+        if proc.returncode != 0:
+            return False, f"exit={proc.returncode}, stderr={proc.stderr.strip()!r}", {"stdout": proc.stdout}
+        if "JOBS_E2E_OK" not in proc.stdout:
+            return False, f"missing JOBS_E2E_OK in stdout: {proc.stdout!r}", {}
+        if len(srv.requests) != len(turns):
+            return False, f"expected {len(turns)} requests, got {len(srv.requests)}", {}
+
+        outputs = _extract_tool_outputs(srv.requests[-1])
+        expected_ids = ["fc_jobs_start", "fc_jobs_wait", "fc_jobs_tail", "fc_jobs_list", "fc_jobs_close", "fc_jobs_bm"]
+        for cid in expected_ids:
+            if cid not in outputs:
+                return False, f"missing function_call_output for {cid}", {"seen": list(outputs.keys())}
+            _assert_no_tool_error(outputs[cid], cid)
+
+        job_id = state["job_id"]
+        if not job_id:
+            return False, "job_id was empty after start", {}
+        if "jobs_e2e_ok" not in outputs["fc_jobs_tail"]:
+            return False, f"jobs tail output missing jobs_e2e_ok: {outputs['fc_jobs_tail']!r}", {}
+        if job_id not in outputs["fc_jobs_list"]:
+            return False, f"jobs list output missing job id {job_id!r}: {outputs['fc_jobs_list']!r}", {}
+        if "BM_JOBS_OK" not in outputs["fc_jobs_bm"]:
+            return False, f"bloodmode calling jobs failed: {outputs['fc_jobs_bm']!r}", {}
+
+    return True, "jobs start/wait/tail/list/close and bloodmode->jobs verified", {"turns": len(turns), "job_id": state["job_id"]}
+
+
 CHECKS: list[tuple[str, Callable[[str], tuple[bool, str, dict[str, Any]]]]] = [
     ("full_default_tools", check_full_default_tools),
     ("nongit_grep_find", check_nongit_grep_find),
     ("tool_filtering", check_tool_filtering),
     ("bloodmode", check_bloodmode),
+    ("jobs", check_jobs),
 ]
 
 
