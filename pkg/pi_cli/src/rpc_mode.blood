@@ -1,0 +1,529 @@
+namespace pi_cli.rpc_mode
+
+pub struct LfLineReader {
+    pub pending: std.bytes.Bytes,
+}
+
+pub fn LfLineReader.new() -> LfLineReader {
+    LfLineReader { pending: std.bytes.Bytes.new() }
+}
+
+/// Strict LF-only (0x0A) JSONL framing. Strips optional preceding CR (0x0D).
+/// Never splits on U+2028 or U+2029.
+pub fn LfLineReader.feed_bytes(mut r: LfLineReader, chunk: [u8]) -> Vec<str> fails { std.Malformed } {
+    r.pending.push_bytes(chunk)
+    let out: Vec<str> = []
+    let view = r.pending.view_of()
+    let start = 0u64
+    let i = 0u64
+    while i < view.len {
+        if view[i] == 10u8 {
+            let end = i
+            if end > start && view[end - 1u64] == 13u8 {
+                end = end - 1u64
+            }
+            let line = std.text.from_utf8_slice(view[start..end])?
+            out.push(line)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start > 0u64 {
+        let rem_len = view.len - start
+        let rem = std.bytes.Bytes.with_capacity(rem_len)
+        if rem_len > 0u64 {
+            rem.push_bytes(view[start..view.len])
+        }
+        r.pending = move rem
+    }
+    out
+}
+
+pub fn LfLineReader.flush_remaining(mut r: LfLineReader) -> Option<str> fails { std.Malformed } {
+    if r.pending.is_empty() {
+        return .None
+    }
+    let view = r.pending.view_of()
+    let end = view.len
+    if end > 0u64 && view[end - 1u64] == 13u8 {
+        end = end - 1u64
+    }
+    let line = std.text.from_utf8_slice(view[0u64..end])?
+    r.pending.clear()
+    if line.is_empty() {
+        return .None
+    }
+    .Some(line)
+}
+
+fn write_jsonl_line(line: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_byte(10u8)
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+fn push_id_prefix(mut out: std.bytes.Bytes, id_opt: Option<str>) {
+    if id_opt is .Some(id) {
+        out.push_str("\"id\":")
+        pi_core.types.push_json_str(mut out, id)
+        out.push_byte(44u8)
+    }
+}
+
+pub fn format_response_ok(id_opt: Option<str>, command: str, data_json: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    push_id_prefix(mut out, id_opt)
+    out.push_str("\"type\":\"response\",\"command\":")
+    pi_core.types.push_json_str(mut out, command)
+    out.push_str(",\"success\":true")
+    if data_json is .Some(d) {
+        out.push_str(",\"data\":")
+        out.push_str(d)
+    }
+    out.push_byte(125u8)
+    out.to_str() catch {
+        std.Malformed { .. } => "{}",
+    }
+}
+
+pub fn format_response_err(id_opt: Option<str>, command: str, error_msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    push_id_prefix(mut out, id_opt)
+    out.push_str("\"type\":\"response\",\"command\":")
+    pi_core.types.push_json_str(mut out, command)
+    out.push_str(",\"success\":false,\"error\":")
+    pi_core.types.push_json_str(mut out, error_msg)
+    out.push_byte(125u8)
+    out.to_str() catch {
+        std.Malformed { .. } => "{}",
+    }
+}
+
+fn model_to_json(m: pi_core.models.ModelSpec) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    pi_core.types.push_json_str(mut out, m.id)
+    out.push_str(",\"name\":")
+    pi_core.types.push_json_str(mut out, m.name)
+    out.push_str(",\"api\":")
+    pi_core.types.push_json_str(mut out, m.api_raw)
+    out.push_str(",\"provider\":")
+    pi_core.types.push_json_str(mut out, m.provider)
+    out.push_str(",\"baseUrl\":")
+    pi_core.types.push_json_str(mut out, m.base_url)
+    out.push_str(",\"reasoning\":")
+    out.push_str(if m.reasoning { "true" } else { "false" })
+    out.push_str(",\"contextWindow\":")
+    out.push_u64(m.context_window)
+    out.push_str(",\"maxTokens\":")
+    out.push_u64(m.max_tokens)
+    out.push_byte(125u8)
+    out.to_str() catch {
+        std.Malformed { .. } => "{}",
+    }
+}
+
+fn next_thinking_level(cur: pi_core.types.ThinkingLevel) -> pi_core.types.ThinkingLevel {
+    match cur {
+        .Off => .Minimal,
+        .Minimal => .Low,
+        .Low => .Medium,
+        .Medium => .High,
+        .High => .Off,
+        .XHigh => .Off,
+        .Max => .Off,
+    }
+}
+
+pub struct RpcState {
+    pub session: pi_agent.session_runner.AgentSession,
+    pub model: pi_core.models.ModelSpec,
+    pub thinking: pi_core.types.ThinkingLevel = .Off,
+    pub session_id: str,
+    pub session_file: Option<str> = .None,
+    pub session_name: Option<str> = .None,
+    pub catalog: Vec<pi_core.models.ModelSpec>,
+    pub cancel: std.tasks.CancelToken,
+    pub timestamp: str = "2026-01-01T00:00:00.000Z",
+}
+
+pub fn handle_rpc_line(mut st: RpcState, line: str) -> Vec<str> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let doc = match pi_ai.parse_json_obj(trimmed) {
+        .Some(v) => v,
+        .None => return [format_response_err(.None, "parse", "Failed to parse command JSON")],
+    }
+    let id_opt = pi_ai.json_str(doc, "id")
+    let cmd = match pi_ai.json_str(doc, "type") {
+        .Some(c) => c,
+        .None => return [format_response_err(id_opt, "parse", "Missing command 'type'")],
+    }
+
+    if cmd == "prompt" {
+        let msg = match pi_ai.json_str(doc, "message") {
+            .Some(m) => m,
+            .None => return [format_response_err(id_opt, cmd, "Missing 'message'")],
+        }
+        let out: Vec<str> = []
+        out.push(format_response_ok(id_opt, "prompt", .Some("{\"disposition\":\"started\"}")))
+        let saw_settled = false
+        let _msgs = st.session.prompt(msg, st.cancel.clone(), |ev| {
+            if ev is .AgentSettled { .. } {
+                saw_settled = true
+            }
+            out.push(pi_core.events.event_to_json(ev))
+        })
+        if !saw_settled {
+            out.push("{\"type\":\"agent_settled\",\"aborted\":false}")
+        }
+        return out
+    }
+
+    if cmd == "steer" {
+        let msg = match pi_ai.json_str(doc, "message") {
+            .Some(m) => m,
+            .None => return [format_response_err(id_opt, cmd, "Missing 'message'")],
+        }
+        st.session.steer(msg)
+        return [format_response_ok(id_opt, "steer", .Some("{\"disposition\":\"queued\"}"))]
+    }
+
+    if cmd == "follow_up" {
+        let msg = match pi_ai.json_str(doc, "message") {
+            .Some(m) => m,
+            .None => return [format_response_err(id_opt, cmd, "Missing 'message'")],
+        }
+        st.session.follow_up(msg)
+        return [format_response_ok(id_opt, "follow_up", .Some("{\"disposition\":\"queued\"}"))]
+    }
+
+    if cmd == "abort" {
+        st.cancel.cancel()
+        return [format_response_ok(id_opt, "abort", .None)]
+    }
+
+    if cmd == "get_state" {
+        let msgs = st.session.messages()
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"model\":")
+        out.push_str(model_to_json(st.model.clone()))
+        out.push_str(",\"thinkingLevel\":")
+        pi_core.types.push_json_str(mut out, pi_core.types.thinking_level_to_str(st.thinking))
+        out.push_str(",\"isStreaming\":false,\"isCompacting\":false,\"steeringMode\":\"all\",\"followUpMode\":\"one-at-a-time\"")
+        if st.session_file is .Some(sf) {
+            out.push_str(",\"sessionFile\":")
+            pi_core.types.push_json_str(mut out, sf)
+        }
+        out.push_str(",\"sessionId\":")
+        pi_core.types.push_json_str(mut out, st.session_id)
+        if st.session_name is .Some(sn) {
+            out.push_str(",\"sessionName\":")
+            pi_core.types.push_json_str(mut out, sn)
+        }
+        out.push_str(",\"autoCompactionEnabled\":true,\"messageCount\":")
+        out.push_u64(msgs.len())
+        out.push_str(",\"pendingMessageCount\":0}")
+        let data = out.to_str() catch {
+            std.Malformed { .. } => "{}",
+        }
+        return [format_response_ok(id_opt, "get_state", .Some(data))]
+    }
+
+    if cmd == "get_messages" {
+        let msgs = st.session.messages()
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"messages\":[")
+        let i = 0u64
+        while i < msgs.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            pi_core.types.message_to_json_into(msgs[i], mut out)
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        let data = out.to_str() catch {
+            std.Malformed { .. } => "{\"messages\":[]}",
+        }
+        return [format_response_ok(id_opt, "get_messages", .Some(data))]
+    }
+
+    if cmd == "set_model" {
+        let prov = match pi_ai.json_str(doc, "provider") {
+            .Some(p) => p,
+            .None => return [format_response_err(id_opt, cmd, "Missing 'provider'")],
+        }
+        let mid = match pi_ai.json_str(doc, "modelId") {
+            .Some(m) => m,
+            .None => return [format_response_err(id_opt, cmd, "Missing 'modelId'")],
+        }
+        match pi_core.models.resolve_model(st.catalog.view_of(), mid.clone(), .Some(prov.clone())) {
+            .Some(res) => {
+                let mj = model_to_json(res.model.clone())
+                st.model = res.model.clone()
+                st.session.set_model(move res.model)
+                return [format_response_ok(id_opt, "set_model", .Some(mj))]
+            },
+            .None => return [format_response_err(id_opt, cmd, "Model not found: ${prov}/${mid}")],
+        }
+    }
+
+    if cmd == "cycle_model" {
+        if st.catalog.len() <= 1u64 {
+            return [format_response_ok(id_opt, "cycle_model", .Some("null"))]
+        }
+        let cur_idx = 0u64
+        let i = 0u64
+        while i < st.catalog.len() {
+            if st.catalog[i].provider == st.model.provider && st.catalog[i].id == st.model.id {
+                cur_idx = i
+                break
+            }
+            i = i + 1u64
+        }
+        let next_idx = (cur_idx + 1u64) % st.catalog.len()
+        let next_m = st.catalog[next_idx].clone()
+        let mj = model_to_json(next_m.clone())
+        st.model = next_m.clone()
+        st.session.set_model(move next_m)
+        let lvl_str = pi_core.types.thinking_level_to_str(st.thinking)
+        let data = "{\"model\":${mj},\"thinkingLevel\":\"${lvl_str}\",\"isScoped\":false}"
+        return [format_response_ok(id_opt, "cycle_model", .Some(data))]
+    }
+
+    if cmd == "get_available_models" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"models\":[")
+        let i = 0u64
+        while i < st.catalog.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str(model_to_json(st.catalog[i].clone()))
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        let data = out.to_str() catch {
+            std.Malformed { .. } => "{\"models\":[]}",
+        }
+        return [format_response_ok(id_opt, "get_available_models", .Some(data))]
+    }
+
+    if cmd == "set_thinking_level" {
+        let lvl_str = match pi_ai.json_str(doc, "level") {
+            .Some(l) => l,
+            .None => return [format_response_err(id_opt, cmd, "Missing 'level'")],
+        }
+        match pi_core.types.parse_thinking_level(lvl_str.clone()) {
+            .Some(lvl) => {
+                st.thinking = lvl
+                st.session.set_thinking(lvl)
+                return [format_response_ok(id_opt, "set_thinking_level", .None)]
+            },
+            .None => return [format_response_err(id_opt, cmd, "Invalid thinking level: ${lvl_str}")],
+        }
+    }
+
+    if cmd == "cycle_thinking_level" {
+        if !st.model.reasoning {
+            return [format_response_ok(id_opt, "cycle_thinking_level", .Some("null"))]
+        }
+        let next = next_thinking_level(st.thinking)
+        st.thinking = next
+        st.session.set_thinking(next)
+        let lvl_str = pi_core.types.thinking_level_to_str(next)
+        return [format_response_ok(id_opt, "cycle_thinking_level", .Some("{\"level\":\"${lvl_str}\"}"))]
+    }
+
+    if cmd == "new_session" {
+        let sm = pi_core.session.SessionManager.in_memory(".", st.session_id.clone(), st.timestamp.clone())
+        let tools = pi_tools.registry.ToolRegistry.all(".")
+        let mcp = pi_agent.mcp_client.McpManager.disabled()
+        let cfg = pi_agent.session_runner.AgentConfig {
+            cwd: ".",
+            model: st.model.clone(),
+            thinking: st.thinking,
+        }
+        st.session = pi_agent.session_runner.AgentSession.new(move cfg, move sm, move tools, move mcp)
+        return [format_response_ok(id_opt, "new_session", .Some("{\"cancelled\":false}"))]
+    }
+
+    if cmd == "compact" {
+        let instr = pi_ai.json_str(doc, "customInstructions")
+        let out: Vec<str> = []
+        let ok = st.session.compact(instr, st.cancel.clone(), |ev| {
+            out.push(pi_core.events.event_to_json(ev))
+        })
+        if ok {
+            out.push(format_response_ok(id_opt, "compact", .Some("{\"compacted\":true}")))
+        } else {
+            out.push(format_response_err(id_opt, "compact", "Compaction failed or nothing to compact"))
+        }
+        return out
+    }
+
+    if cmd == "get_session_stats" {
+        let msgs = st.session.messages()
+        let user_count = 0u64
+        let asst_count = 0u64
+        let total_tok = 0u64
+        for m in msgs {
+            if m.role == .User { user_count = user_count + 1u64 }
+            if m.role == .Assistant { asst_count = asst_count + 1u64 }
+            if m.usage is .Some(u) {
+                total_tok = total_tok + u.total_tokens
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"sessionId\":")
+        pi_core.types.push_json_str(mut out, st.session_id)
+        out.push_str(",\"userMessages\":")
+        out.push_u64(user_count)
+        out.push_str(",\"assistantMessages\":")
+        out.push_u64(asst_count)
+        out.push_str(",\"totalMessages\":")
+        out.push_u64(msgs.len())
+        out.push_str(",\"tokens\":{\"total\":")
+        out.push_u64(total_tok)
+        out.push_str("}}")
+        let data = out.to_str() catch {
+            std.Malformed { .. } => "{}",
+        }
+        return [format_response_ok(id_opt, "get_session_stats", .Some(data))]
+    }
+
+    if cmd == "set_session_name" {
+        let name = match pi_ai.json_str(doc, "name") {
+            .Some(n) => n,
+            .None => return [format_response_err(id_opt, cmd, "Missing 'name'")],
+        }
+        st.session_name = .Some(name)
+        return [format_response_ok(id_opt, "set_session_name", .None)]
+    }
+
+    if cmd == "export_html" {
+        let out_path = pi_ai.json_str(doc, "outputPath") ?? "session.html"
+        let sm = pi_core.session.SessionManager.in_memory(".", st.session_id.clone(), st.timestamp.clone())
+        for m in st.session.messages() {
+            let _ = sm.append_message(m.clone(), st.timestamp.clone(), 0u64)
+        }
+        let html_str = pi_cli.export_html.render_session_html(sm)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(html_str)
+        try {
+            std.sys.Fs.write(out_path.clone(), buf.into_vec())?
+            let data = std.bytes.Bytes.new()
+            data.push_str("{\"path\":")
+            pi_core.types.push_json_str(mut data, out_path)
+            data.push_byte(125u8)
+            let dstr = data.to_str() catch {
+                std.Malformed { .. } => "{}",
+            }
+            return [format_response_ok(id_opt, "export_html", .Some(dstr))]
+        } catch {
+            std.sys.IoError { .. } => return [format_response_err(id_opt, "export_html", "Failed to write HTML")],
+        }
+    }
+
+    if cmd == "bash" {
+        let command = match pi_ai.json_str(doc, "command") {
+            .Some(c) => c,
+            .None => return [format_response_err(id_opt, cmd, "Missing 'command'")],
+        }
+        let args_buf = std.bytes.Bytes.new()
+        args_buf.push_str("{\"command\":")
+        pi_core.types.push_json_str(mut args_buf, command)
+        args_buf.push_byte(125u8)
+        let args_json = args_buf.to_str() catch {
+            std.Malformed { .. } => "{}",
+        }
+        let res = pi_tools.registry.execute_tool("bash", args_json, ".")
+        let text = if res.content.len() > 0u64 {
+            match res.content[0u64] {
+                .Text { text } => text.clone(),
+                _ => "",
+            }
+        } else {
+            ""
+        }
+        let out: Vec<str> = []
+        let upd = std.bytes.Bytes.new()
+        upd.push_str("{\"type\":\"bash_execution_update\"")
+        if id_opt is .Some(id) {
+            upd.push_str(",\"id\":")
+            pi_core.types.push_json_str(mut upd, id)
+        }
+        upd.push_str(",\"delta\":")
+        pi_core.types.push_json_str(mut upd, text.clone())
+        upd.push_byte(125u8)
+        out.push(upd.to_str() catch {
+            std.Malformed { .. } => "{}",
+        })
+
+        let data = std.bytes.Bytes.new()
+        data.push_str("{\"output\":")
+        pi_core.types.push_json_str(mut data, text)
+        data.push_str(",\"exitCode\":")
+        data.push_u64(if res.is_error { 1u64 } else { 0u64 })
+        data.push_str(",\"cancelled\":false,\"truncated\":false}")
+        let dstr = data.to_str() catch {
+            std.Malformed { .. } => "{}",
+        }
+        out.push(format_response_ok(id_opt, "bash", .Some(dstr)))
+        return out
+    }
+
+    if cmd == "get_commands" {
+        return [format_response_ok(id_opt, "get_commands", .Some("{\"commands\":[]}"))]
+    }
+
+    [format_response_err(id_opt, cmd.clone(), "Unknown command: ${cmd}")]
+}
+
+pub fn run_rpc_loop(mut st: RpcState) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.sys.Stdio } {
+    let reader = LfLineReader.new()
+    let buf = std.bytes.Bytes.new()
+    while true {
+        buf.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+        if n == 0u64 {
+            break
+        }
+        let lines = try {
+            reader.feed_bytes(buf.view_of())?
+        } catch {
+            std.Malformed { .. } => {
+                write_jsonl_line(format_response_err(.None, "parse", "Invalid UTF-8 in RPC input"))
+                []
+            },
+        }
+        for line in lines {
+            let responses = handle_rpc_line(mut st, line)
+            for resp in responses {
+                write_jsonl_line(resp)
+            }
+        }
+    }
+    let rem = try {
+        reader.flush_remaining()?
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if rem is .Some(last_line) {
+        let responses = handle_rpc_line(mut st, last_line)
+        for resp in responses {
+            write_jsonl_line(resp)
+        }
+    }
+    0u8
+}
