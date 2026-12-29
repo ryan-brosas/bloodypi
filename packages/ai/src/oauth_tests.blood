@@ -1,0 +1,223 @@
+// Loopback HTTP mock tests for OAuth PKCE, device code, callback server, refresh, and auth.json persistence.
+namespace pi_ai.oauth_tests
+
+fn send_http_json(conn: std.os.Fd, status: u16, body: str) needs { std.sys.Net } {
+    let status_text = if status == 200u16 { "OK" } else { "Bad Request" }
+    let head = "HTTP/1.1 ${status} ${status_text}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let _ = try {
+        std.sys.Net.send(conn, head)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = try {
+        std.sys.Net.send(conn, body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "generate_pkce produces deterministic unpadded base64url SHA-256 challenge" {
+    let seed: [u8] = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8,
+        25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+    ]
+    let pair = pi_ai.oauth.generate_pkce(seed)
+    assert !pair.verifier.is_empty()
+    assert !pair.challenge.is_empty()
+    assert !pair.verifier.contains("=")
+    assert !pair.challenge.contains("=")
+    assert !pair.challenge.contains("+")
+    assert !pair.challenge.contains("/")
+
+    let expected_verifier = std.enc.base64_str(seed, .UrlNoPad)
+    assert pair.verifier == expected_verifier
+    let vb = std.bytes.of_str(expected_verifier)
+    let digest = std.crypto.sha256(vb.view_of())
+    let expected_challenge = std.enc.base64_str(digest[0u64..32u64], .UrlNoPad)
+    assert pair.challenge == expected_challenge
+}
+
+test "provider_config covers github-copilot, openai-codex, anthropic, and openrouter" {
+    let copilot = pi_ai.oauth.provider_config("github-copilot")
+    assert copilot is .Some(c) && c.flow == .DeviceCode && !c.client_id.is_empty()
+
+    let codex = pi_ai.oauth.provider_config("openai-codex")
+    assert codex is .Some(c) && c.flow == .PkceBrowser && c.redirect_port == 1455u16
+
+    let anthropic = pi_ai.oauth.provider_config("anthropic")
+    assert anthropic is .Some(c) && c.flow == .PkceBrowser && c.redirect_port == 53692u16
+
+    let openrouter = pi_ai.oauth.provider_config("openrouter")
+    assert openrouter is .Some(c) && c.flow == .PkceBrowser
+
+    assert pi_ai.oauth.provider_config("unknown-provider") is .None
+}
+
+test "device code start and poll over loopback HTTP mock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8, reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let server_task = fork {
+                // 1: start_device_code
+                if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let buf1 = std.bytes.Bytes.new()
+                    let _ = try { std.sys.Net.recv(c1, mut buf1)? } catch { std.sys.IoError { .. } => 0u64 }
+                    send_http_json(c1, 200u16, "{\"device_code\":\"dc-123\",\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://example.test/device\",\"interval\":0,\"expires_in\":60}")
+                }
+                // 2: first poll -> authorization_pending
+                if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let buf2 = std.bytes.Bytes.new()
+                    let _ = try { std.sys.Net.recv(c2, mut buf2)? } catch { std.sys.IoError { .. } => 0u64 }
+                    send_http_json(c2, 200u16, "{\"error\":\"authorization_pending\"}")
+                }
+                // 3: second poll -> access_token
+                if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c3) {
+                    defer std.sys.Net.close_quiet(move c3)
+                    let buf3 = std.bytes.Bytes.new()
+                    let _ = try { std.sys.Net.recv(c3, mut buf3)? } catch { std.sys.IoError { .. } => 0u64 }
+                    send_http_json(c3, 200u16, "{\"access_token\":\"ghu-mock-access\",\"refresh_token\":\"ghr-mock-refresh\",\"expires_in\":3600,\"token_type\":\"bearer\"}")
+                }
+            }
+
+            let tok_res = provide { http.Client.Reactor(reactor_cfg) } {
+                try {
+                    let dc = pi_ai.oauth.start_device_code(
+                        "client-test",
+                        "http://127.0.0.1:${port}/login/device/code",
+                        "read:user",
+                    )?
+                    assert dc.device_code == "dc-123"
+                    assert dc.user_code == "ABCD-EFGH"
+                    assert dc.verification_uri == "https://example.test/device"
+                    Result<pi_ai.oauth.OAuthToken, pi_ai.oauth.OAuthError>.Ok(
+                        pi_ai.oauth.poll_device_token_with_limits(
+                            "http://127.0.0.1:${port}/login/oauth/access_token",
+                            "client-test",
+                            dc.device_code,
+                            "urn:ietf:params:oauth:grant-type:device_code",
+                            dc.interval,
+                            10u64,
+                        )?
+                    )
+                } catch {
+                    e => Result<pi_ai.oauth.OAuthToken, pi_ai.oauth.OAuthError>.Err(e),
+                }
+            }
+            server_task.join()?
+            let tok = tok_res?
+            assert tok.access.eq_str("ghu-mock-access")
+            assert tok.refresh.eq_str("ghr-mock-refresh")
+        }
+    }
+}
+
+test "await_oauth_callback_on captures code and state over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let (listener, port) = pi_ai.oauth.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let client_task = fork {
+                provide { http.Client.Reactor(reactor_cfg) } {
+                    let req = http.ClientRequest.get("http://127.0.0.1:${port}/callback?code=code-xyz&state=st-999")
+                    let resp = try {
+                        Option<http.ClientResponse>.Some(http.Client.execute(req)?)
+                    } catch {
+                        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option<http.ClientResponse>.None,
+                    }
+                    assert resp is .Some(r) && r.status == 200u16
+                }
+            }
+
+            let cb_res = try {
+                Result<pi_ai.oauth.OAuthCallbackResult, pi_ai.oauth.OAuthError>.Ok(pi_ai.oauth.await_oauth_callback_on(listener, "st-999", 5000u64)?)
+            } catch {
+                e => Result<pi_ai.oauth.OAuthCallbackResult, pi_ai.oauth.OAuthError>.Err(e),
+            }
+            client_task.join()?
+            let res = cb_res?
+            assert res.code == "code-xyz"
+            assert res.state == "st-999"
+        }
+    }
+}
+
+test "oauth token refresh and auth.json persistence in TempDir" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodypi-oauth-test-")?
+        defer tmp.close_quiet()
+        let auth_path = tmp.join("auth.json")?
+
+        assert pi_ai.auth.is_expired(1000i64, 1000i64)
+        assert pi_ai.auth.is_expired(500i64, 1000i64)
+        assert !pi_ai.auth.is_expired(2000i64, 1000i64)
+
+        // Save an already-expired OAuth token (expires = 1000 ms epoch 1970)
+        let expired_tok = pi_ai.oauth.OAuthToken {
+            access: std.Redacted.new("old-access-token"),
+            refresh: std.Redacted.new("old-refresh-token"),
+            expires: 1000i64,
+        }
+        pi_ai.auth.save_oauth_credential(auth_path, "anthropic", expired_tok)?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4, reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let server_task = fork {
+                if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(conn) {
+                    defer std.sys.Net.close_quiet(move conn)
+                    let buf = std.bytes.Bytes.new()
+                    let _ = try { std.sys.Net.recv(conn, mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+                    send_http_json(conn, 200u16, "{\"access_token\":\"new-access-token\",\"refresh_token\":\"new-refresh-token\",\"expires_in\":7200}")
+                }
+            }
+
+            provide { http.Client.Reactor(reactor_cfg) } {
+                let resolved = pi_ai.auth.resolve_or_refresh_credential_with_url(
+                    "anthropic",
+                    .Some(auth_path.clone()),
+                    .Some("http://127.0.0.1:${port}/v1/oauth/token"),
+                )
+                assert resolved is .Some(a) && a.is_oauth && a.token.eq_str("new-access-token")
+
+                // Verify the refreshed token was persisted to auth.json and resolves without another HTTP call
+                let persisted = pi_ai.auth.resolve_or_refresh_credential_with_url(
+                    "anthropic",
+                    .Some(auth_path.clone()),
+                    .Some("http://127.0.0.1:${port}/unreachable"),
+                )
+                assert persisted is .Some(a) && a.is_oauth && a.token.eq_str("new-access-token")
+            }
+            server_task.join()?
+        }
+    }
+}

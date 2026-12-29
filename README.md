@@ -1,8 +1,8 @@
 # BloodyPi
 
-BloodyPi is a native Blood (`0.0.26`) port of [Pi](upstream-pi/README.md), a minimal, extensible coding agent harness.
+BloodyPi is a native Blood (`0.0.26`) port of [Pi](https://github.com/earendil-works/pi), a minimal, extensible coding agent harness.
 
-It compiles to a single `5.2 MiB` native ELF binary (`./bloodypi`) with no JavaScript runtime, supporting interactive TUI mode, non-interactive print mode (`-p`), JSON event streaming (`--mode json`), JSON-RPC (`--mode rpc`), session persistence and HTML export, MCP tool servers, and four built-in LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini).
+It compiles to a single `5.2 MiB` native ELF binary (`./bloodypi`) with no JavaScript runtime, supporting interactive TUI mode, non-interactive print mode (`-p`), JSON event streaming (`--mode json`), JSON-RPC (`--mode rpc`), session persistence and HTML export, MCP tool servers, sandboxed Lua 5.1 `codemode` execution (`execute_lua`), the full upstream model catalog (`catalog_generated.blood`), image & classifier APIs, OAuth PKCE/device-code login, and built-in LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, `pi-messages`, `google-interactions`, and `mistral-conversations`).
 
 ## Quickstart
 
@@ -37,7 +37,7 @@ Run interactively in a project directory, or run a single prompt non-interactive
 ./bloodypi --mode json -p "List files in src/"
 ```
 
-Set a provider API key via environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) or configure custom providers in `models.json`.
+Set a provider API key via environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`), authenticate via OAuth PKCE / device-code (`./bloodypi auth login <provider>`), or configure custom providers in `models.json`.
 
 ## Omarchy / Linux-First Alpha
 
@@ -59,11 +59,11 @@ BloodyPi mirrors the 12-package monorepo layout of `upstream-pi/packages/*`:
 | `packages/schema` | `pi_schema` | JSON Schema validation without eval | Implemented |
 | `packages/telemetry` | `pi_telemetry` | Vendor-neutral telemetry contracts and typed schemas | Implemented |
 | `packages/env` | `pi_env` | Local execution environment, file listing, and search | Implemented |
-| `packages/ai` | `pi_ai` | Unified multi-provider LLM API (OpenAI, Anthropic, Google), SSE decoders, auth, models | Implemented |
+| `packages/ai` | `pi_ai` | Unified multi-provider LLM API (OpenAI, Anthropic, Google, `pi-messages`, `google-interactions`, `mistral-conversations`, images, classifiers), SSE decoders, OAuth PKCE/device-code/token refresh, full model catalog (`catalog_generated.blood`) | Implemented |
 | `packages/mcp` | `pi_mcp` | Standalone Model Context Protocol client | Implemented |
 | `packages/agent` | `pi_agent` | Agent loop, tool dispatch, and event types | Implemented |
 | `packages/tui` | `pi_tui` | Terminal UI with differential rendering, themes, and overlays | Implemented |
-| `packages/codemode` | `pi_codemode` | Sandboxed tool-calling execution | Implemented |
+| `packages/codemode` | `pi_codemode` | Sandboxed Lua 5.1 tool-calling execution (`execute_lua`) | Implemented |
 | `packages/durable` | `pi_durable` | Durable conversation, task, and document runtime | Implemented |
 | `packages/chord` | `pi_chord` | Cross-process object runtime, contracts, stores, and links | Implemented |
 | `packages/coding-agent` | `pi_coding_agent` | Interactive CLI, built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`), sessions, RPC, HTML export | Implemented |
@@ -107,3 +107,5 @@ Like upstream Pi, BloodyPi runs with the OS permissions of the launching user an
 - [docs/process.md](docs/process.md) — Docs-with-code maintenance and API review rules.
 - [docs/slices.md](docs/slices.md) — Vertical slice map and carry-over ledger.
 - [docs/benchmarks.md](docs/benchmarks.md) — Reproducible benchmark methodology and results.
+- [LICENSE](LICENSE) — MIT License.
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Attribution for Pi and Blood.
