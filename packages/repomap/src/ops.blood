@@ -1,0 +1,399 @@
+// Primary repomap operations: sketch, focus, dwell, impact, sync, and status.
+namespace pi_repomap.ops
+
+
+/// Unified result returned by repomap operations.
+pub struct OpResult {
+    pub text: str,
+    pub tokens: u64,
+    pub shown: u64,
+    pub truncated: bool,
+    pub seed_count: u64,
+}
+
+/// Options for `focus` queries.
+pub struct FocusOptions {
+    pub fresh: bool = false,
+    pub path: Option<str> = .None,
+    pub language: Option<str> = .None,
+    pub kind: Option<pi_repomap.types.NodeKind> = .None,
+}
+
+/// `sketch`: surveys the repository using anchors, basins, or high-degree hubs.
+pub fn sketch(state: pi_repomap.state.RepoState, raw_budget: u64) -> OpResult {
+    let budget = pi_repomap.config.clamp_tool_budget(raw_budget)
+    let g = state.graph
+    let csr = pi_repomap.heat.build_csr(g.clone())
+    let groups: Vec<pi_repomap.render.GroupLine> = []
+
+    // 1. Anchors if present.
+    for a in g.anchors {
+        let marker = if a.implicit { " [implicit]" } else { "" }
+        groups.push(pi_repomap.render.GroupLine {
+            label: a.label.clone(),
+            detail: "${a.file}:${a.line}${marker}",
+            weight: if a.implicit { 0.6 } else { 1.2 },
+        })
+    }
+
+    // 2. Basins if anchor-sparse.
+    if groups.len() < 4u64 && csr.n >= 4u64 {
+        let adj = build_adj_list(g.clone(), csr.n)
+        let elig: Vec<bool> = []
+        let inc: Vec<bool> = []
+        for node in g.nodes {
+            let is_sym = node.kind != .File && node.kind != .Anchor
+            elig.push(is_sym)
+            inc.push(!pi_repomap.extract.is_test_file(node.file))
+        }
+        let basins = pi_repomap.basins.detect_basins(adj, csr.deg.clone(), csr.n, elig, inc)
+        for b in basins {
+            let seed_node = g.nodes[b.seed]
+            groups.push(pi_repomap.render.GroupLine {
+                label: "basin:${seed_node.name}",
+                detail: "${seed_node.file}:${seed_node.line} (${b.members.len()} symbols)",
+                weight: csr.deg[b.seed],
+            })
+        }
+    }
+
+    // 3. Fallback: top degree hubs.
+    if groups.is_empty() {
+        let hubs: Vec<(u64, f64)> = []
+        let i = 0u64
+        while i < csr.n {
+            if csr.deg[i] > 0.0 {
+                hubs.push((i, csr.deg[i]))
+            }
+            i += 1u64
+        }
+        hubs.sort_by { a, b =>
+            if b.1 < a.1 { .Less } else if b.1 > a.1 { .Greater } else { .Equal }
+        }
+        let h_idx = 0u64
+        while h_idx < hubs.len() && h_idx < 24u64 {
+            let node = g.nodes[hubs[h_idx].0]
+            groups.push(pi_repomap.render.GroupLine {
+                label: node.name.clone(),
+                detail: pi_repomap.render.format_node_location(node),
+                weight: hubs[h_idx].1,
+            })
+            h_idx += 1u64
+        }
+    }
+
+    groups.sort_by { a, b =>
+        if b.weight < a.weight { .Less } else if b.weight > a.weight { .Greater } else { .Equal }
+    }
+
+    let header = "sketch (${state.files.len()} files, ${g.nodes.len()} nodes, ${g.edges.len()} edges)"
+    let fit = pi_repomap.render.reveal_groups(header, groups, budget)
+    OpResult {
+        text: fit.text,
+        tokens: fit.tokens,
+        shown: fit.shown,
+        truncated: fit.truncated,
+        seed_count: fit.lit_total,
+    }
+}
+
+/// `focus`: resolves query seeds, computes Chebyshev diffusion, and renders within budget.
+pub fn focus(
+    state: pi_repomap.state.RepoState,
+    mut sess: pi_repomap.session.RepomapSession,
+    query: str,
+    raw_budget: u64,
+    opts: FocusOptions,
+) -> OpResult {
+    let budget = pi_repomap.config.clamp_tool_budget(raw_budget)
+    let g = state.graph
+    let key = "${query}|${opts.path ?? ""}|${opts.language ?? ""}"
+    let key_same = match sess.focus_key {
+        .Some(k) => k == key,
+        .None => false,
+    }
+    if pi_repomap.policy.reset_focus(opts.fresh, sess.generation == state.generation, key_same) {
+        sess.clear_focus()
+    }
+
+    let seeds = resolve_query_seeds(g.clone(), query, opts)
+    if seeds.is_empty() {
+        let msg = "focus \"${query}\"\n(no matching symbols or files; ${pi_repomap.state.explain_path_coverage(state, query)})"
+        let clipped = pi_repomap.render.clip_budget(msg, budget)
+        return OpResult {
+            text: clipped.clone(),
+            tokens: pi_repomap.render.token_estimate(clipped),
+            shown: 0u64,
+            truncated: false,
+            seed_count: 0u64,
+        }
+    }
+
+    let csr = pi_repomap.heat.build_csr(g.clone())
+    let seed_vec: Vec<f64> = Vec.filled(csr.n, 0.0)
+    for idx in seeds {
+        let d = csr.deg[idx]
+        seed_vec[idx] = if d > 0.0 { std.f64.sqrt(d) } else { 1.0 }
+    }
+    let t = 2.0
+    let vectors = pi_repomap.heat.chebyshev_vectors(csr.clone(), seed_vec, pi_repomap.heat.choose_order(t))
+    let raw_field = pi_repomap.heat.heat_field(vectors.clone(), t, csr.n)
+    let field: Vec<f64> = Vec.filled(csr.n, 0.0)
+    let i = 0u64
+    while i < csr.n {
+        let d = csr.deg[i]
+        field[i] = if d > 0.0 { raw_field[i] / std.f64.sqrt(d) } else { raw_field[i] }
+        i += 1u64
+    }
+
+    sess.retain_vectors(key, state.generation, t, csr, vectors, seeds.clone())
+    let fit = pi_repomap.render.reveal_foveated(g, field, pi_repomap.render.RevealOptions {
+        header: "focus \"${query}\" (t=${t})",
+        disclosed: sess.disclosed.clone(),
+        seeds: seeds.clone(),
+        repeat_nucleus: true,
+        budget: budget,
+    })
+    for id in fit.revealed_ids {
+        sess.disclosed.insert(id.clone(), true)
+    }
+
+    OpResult {
+        text: fit.text,
+        tokens: fit.tokens,
+        shown: fit.shown,
+        truncated: fit.truncated,
+        seed_count: seeds.len(),
+    }
+}
+
+/// `dwell`: advances diffusion time on the cached Chebyshev basis and reveals new nodes.
+pub fn dwell(
+    state: pi_repomap.state.RepoState,
+    mut sess: pi_repomap.session.RepomapSession,
+    next_t: f64,
+    raw_budget: u64,
+) -> OpResult {
+    let budget = pi_repomap.config.clamp_tool_budget(raw_budget)
+    let t = if next_t < 0.0 { 0.0 } else if next_t > 64.0 { 64.0 } else { next_t }
+    let csr = match sess.csr {
+        .Some(c) => c,
+        .None => {
+            let msg = "dwell (t=${t})\n(no active focus session; run focus first)"
+            let clipped = pi_repomap.render.clip_budget(msg, budget)
+            return OpResult {
+                text: clipped.clone(),
+                tokens: pi_repomap.render.token_estimate(clipped),
+                shown: 0u64,
+                truncated: false,
+                seed_count: 0u64,
+            }
+        }
+    }
+    let needed_k = pi_repomap.heat.choose_order(t)
+    let vecs = sess.vectors.clone()
+    let vectors = pi_repomap.heat.extend_chebyshev_vectors(csr.clone(), mut vecs, needed_k)
+    let raw_field = pi_repomap.heat.heat_field(vectors.clone(), t, csr.n)
+    let field: Vec<f64> = Vec.filled(csr.n, 0.0)
+    let i = 0u64
+    while i < csr.n {
+        let d = csr.deg[i]
+        field[i] = if d > 0.0 { raw_field[i] / std.f64.sqrt(d) } else { raw_field[i] }
+        i += 1u64
+    }
+    sess.t = t
+    sess.vectors = vectors
+
+    let fit = pi_repomap.render.reveal_foveated(state.graph, field, pi_repomap.render.RevealOptions {
+        header: "dwell (t=${t})",
+        disclosed: sess.disclosed.clone(),
+        seeds: sess.seed_indices.clone(),
+        repeat_nucleus: false,
+        budget: budget,
+    })
+    for id in fit.revealed_ids {
+        sess.disclosed.insert(id.clone(), true)
+    }
+
+    OpResult {
+        text: fit.text,
+        tokens: fit.tokens,
+        shown: fit.shown,
+        truncated: fit.truncated,
+        seed_count: sess.seed_indices.len(),
+    }
+}
+
+/// `impact`: seeds forward mass diffusion from `changed_files` and co-change residuals.
+pub fn impact(
+    state: pi_repomap.state.RepoState,
+    changed_files: Vec<str>,
+    raw_budget: u64,
+    now_ms: i64,
+) -> OpResult {
+    let budget = pi_repomap.config.clamp_tool_budget(raw_budget)
+    let g = state.graph
+    let csr = pi_repomap.heat.build_csr(g.clone())
+    let source: Vec<f64> = Vec.filled(csr.n, 0.0)
+    let exclude: Map<str, bool> = Map.new()
+    let seed_count = 0u64
+
+    for f in changed_files {
+        if g.by_file.lookup(f) is .Some(indices) {
+            for idx in indices {
+                source[idx] += 1.0
+                exclude.insert(g.nodes[idx].id.clone(), true)
+                seed_count += 1u64
+            }
+        }
+    }
+
+    let residuals = pi_repomap.cochange.expectation_residuals(changed_files.clone(), state.cochange, now_ms)
+    for pf in residuals.keys_view() {
+        let w = residuals.lookup(pf) ?? 0.0
+        if w > 0.0 {
+            if g.by_file.lookup(pf) is .Some(indices) {
+                for idx in indices {
+                    source[idx] += w
+                }
+            }
+        }
+    }
+
+    let field = pi_repomap.heat.forward_heat(csr, source, 4.0)
+    let fit = pi_repomap.render.reveal_foveated(g, field, pi_repomap.render.RevealOptions {
+        header: "impact (${changed_files.len()} changed files)",
+        exclude: exclude,
+        budget: budget,
+    })
+    OpResult {
+        text: fit.text,
+        tokens: fit.tokens,
+        shown: fit.shown,
+        truncated: fit.truncated,
+        seed_count: seed_count,
+    }
+}
+
+/// `sync`: runs turn-sync evaluation against `baseline` and returns an `OpResult`.
+pub fn sync(
+    baseline: pi_repomap.sync.SyncBaseline,
+    state: pi_repomap.state.RepoState,
+    journal: pi_repomap.provenance.ProvenanceJournal,
+    session_id: str,
+    cfg: pi_repomap.config.RepomapConfig,
+    now_ms: i64,
+) -> (pi_repomap.sync.SyncBaseline, OpResult) {
+    let (next_base, verdict) = pi_repomap.sync.evaluate_sync(baseline, state, journal, session_id, cfg, now_ms)
+    let res = OpResult {
+        text: verdict.text.clone(),
+        tokens: pi_repomap.render.token_estimate(verdict.text),
+        shown: verdict.changed_files.len(),
+        truncated: false,
+        seed_count: verdict.anchor_changes.len(),
+    }
+    (next_base, res)
+}
+
+/// `status`: reports discovery, graph size, and import resolution coverage.
+pub fn status(state: pi_repomap.state.RepoState) -> OpResult {
+    let g = state.graph
+    let cov_str = match g.import_coverage {
+        .Some(c) => "imports: ${c.resolved}/${c.sites} resolved, ${c.unresolved} unresolved",
+        .None => "imports: none",
+    }
+    let text = "status: ${state.files.len()} files, ${g.nodes.len()} nodes, ${g.edges.len()} edges, ${g.anchors.len()} anchors\n${cov_str}"
+    OpResult {
+        text: text.clone(),
+        tokens: pi_repomap.render.token_estimate(text),
+        shown: state.files.len(),
+        truncated: false,
+        seed_count: g.anchors.len(),
+    }
+}
+
+fn build_adj_list(g: pi_repomap.types.Graph, n: u64) -> Vec<Vec<pi_repomap.basins.AdjEdge>> {
+    let adj: Vec<Vec<pi_repomap.basins.AdjEdge>> = []
+    let i = 0u64
+    while i < n {
+        adj.push([])
+        i += 1u64
+    }
+    for e in g.edges {
+        if e.a < n && e.b < n && e.a != e.b {
+            adj[e.a].push(pi_repomap.basins.AdjEdge { to: e.b, w: e.w })
+            adj[e.b].push(pi_repomap.basins.AdjEdge { to: e.a, w: e.w })
+        }
+    }
+    adj
+}
+
+fn resolve_query_seeds(
+    g: pi_repomap.types.Graph,
+    query: str,
+    opts: FocusOptions,
+) -> Vec<u64> {
+    let q_low = to_lower(query.trim())
+    let seeds: Vec<u64> = []
+    let seen: Map<u64, bool> = Map.new()
+
+    if g.by_name.lookup(q_low.clone()) is .Some(exact) {
+        for idx in exact {
+            if matches_focus_filters(g.nodes[idx], opts) && !(seen.lookup(idx) ?? false) {
+                seen.insert(idx, true)
+                seeds.push(idx)
+            }
+        }
+    }
+
+    if seeds.is_empty() && !q_low.is_empty() {
+        let i = 0u64
+        while i < g.nodes.len() {
+            let node = g.nodes[i]
+            if matches_focus_filters(node, opts) {
+                let n_low = to_lower(node.name)
+                let f_low = to_lower(node.file)
+                if n_low.contains(q_low) || f_low.contains(q_low) {
+                    if !(seen.lookup(i) ?? false) {
+                        seen.insert(i, true)
+                        seeds.push(i)
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    seeds
+}
+
+fn matches_focus_filters(node: pi_repomap.types.NodeRec, opts: FocusOptions) -> bool {
+    if opts.path is .Some(p) {
+        if !node.file.contains(p) {
+            return false
+        }
+    }
+    if opts.language is .Some(l) {
+        if to_lower(node.lang) != to_lower(l) {
+            return false
+        }
+    }
+    if opts.kind is .Some(k) {
+        if node.kind != k {
+            return false
+        }
+    }
+    true
+}
+
+fn to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let raw: [u8] = s
+    for c in raw {
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    pi_ai.bytes_to_str_lossy(move out)
+}

@@ -542,12 +542,62 @@ def check_jobs(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
     return True, "jobs start/wait/tail/list/close and bloodmode->jobs verified", {"turns": len(turns), "job_id": state["job_id"]}
 
 
+def check_map(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
+    turns: list[TurnSpec] = [
+        _sse_tool_call("fc_map_sketch", "map", {"mode": "sketch"}),
+        _sse_tool_call("fc_map_focus", "map", {"mode": "focus", "query": "compute"}),
+        _sse_tool_call("fc_map_impact", "map", {"mode": "impact", "targets": ["src/lib.blood"]}),
+        _sse_text("MAP_E2E_OK"),
+    ]
+    with (
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-agent-") as agent_dir,
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-map-") as ws,
+        _MockResponsesServer(turns) as srv,
+    ):
+        _write_agent_config(agent_dir, srv.port)
+        os.makedirs(os.path.join(ws, "src"), exist_ok=True)
+        with open(os.path.join(ws, "workspace.blood"), "w", encoding="utf-8") as fh:
+            fh.write('Workspace {\n    name: "map-e2e",\n    members: ["src"],\n}\n')
+        with open(os.path.join(ws, "src", "lib.blood"), "w", encoding="utf-8") as fh:
+            fh.write("namespace lib\n\npub fn compute(x: i64) -> i64 {\n    x + 1\n}\n")
+        with open(os.path.join(ws, "src", "caller.blood"), "w", encoding="utf-8") as fh:
+            fh.write("namespace caller\n\npub fn run() -> i64 {\n    lib.compute(41)\n}\n")
+
+        proc = _run_bloodypi(bin_path, ws, agent_dir, "Exercise map tool")
+        if proc.returncode != 0:
+            return False, f"exit={proc.returncode}, stderr={proc.stderr.strip()!r}", {"stdout": proc.stdout}
+        if "MAP_E2E_OK" not in proc.stdout:
+            return False, f"missing MAP_E2E_OK in stdout: {proc.stdout!r}", {}
+        if len(srv.requests) != len(turns):
+            return False, f"expected {len(turns)} requests, got {len(srv.requests)}", {}
+
+        outputs = _extract_tool_outputs(srv.requests[-1])
+        expected_ids = ["fc_map_sketch", "fc_map_focus", "fc_map_impact"]
+        for cid in expected_ids:
+            if cid not in outputs:
+                return False, f"missing function_call_output for {cid}", {"seen": list(outputs.keys())}
+            _assert_no_tool_error(outputs[cid], cid)
+
+        sketch_out = outputs["fc_map_sketch"]
+        if ".blood" not in sketch_out and "compute" not in sketch_out and "run" not in sketch_out:
+            return False, f"map sketch output missing .blood symbols/files: {sketch_out!r}", {}
+        focus_out = outputs["fc_map_focus"]
+        if "compute" not in focus_out:
+            return False, f"map focus output missing compute: {focus_out!r}", {}
+        impact_out = outputs["fc_map_impact"]
+        if "src/caller.blood" not in impact_out:
+            return False, f"map impact output missing src/caller.blood: {impact_out!r}", {}
+
+    return True, "map sketch/focus/impact verified", {"turns": len(turns)}
+
+
 CHECKS: list[tuple[str, Callable[[str], tuple[bool, str, dict[str, Any]]]]] = [
     ("full_default_tools", check_full_default_tools),
     ("nongit_grep_find", check_nongit_grep_find),
     ("tool_filtering", check_tool_filtering),
     ("bloodmode", check_bloodmode),
     ("jobs", check_jobs),
+    ("map", check_map),
 ]
 
 

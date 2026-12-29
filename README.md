@@ -65,9 +65,10 @@ BloodyPi mirrors the 12-package monorepo layout of `upstream-pi/packages/*`:
 | `packages/tui` | `pi_tui` | Terminal UI with differential rendering, OkHSL themes, LaTeX, Mermaid, diffs, images, and overlays | [README](packages/tui/README.md) |
 | `packages/bloodmode` | `pi_bloodmode` | Sandboxed Lua 5.1 execution (`BloodmodeSandbox`), `mesh_cas`, `index_db`, `budget`, `policy`, `recall_lex`, `entropy_form`, `audit`, `actors`, built-in `bloodmode` tool, and `bloodypi bloodmode` CLI | [README](packages/bloodmode/README.md) |
 | `packages/jobs` | `pi_jobs` | Native job runner, 1 MiB stream spooler, state machine, watchdog, batch supervisor, built-in `jobs` tool, and `bloodypi jobs` CLI | [README](packages/jobs/README.md) |
+| `packages/repomap` | `pi_repomap` | Native foveated repository map, first-class `.blood` and multi-language extractor, Chebyshev heat-diffusion substrate, built-in `map` tool, and `bloodypi map` CLI | [README](packages/repomap/README.md) |
 | `packages/durable` | `pi_durable` | Durable conversation, task, and document runtime | [README](packages/durable/README.md) |
 | `packages/chord` | `pi_chord` | Cross-process object runtime, contracts, stores, and links | [README](packages/chord/README.md) |
-| `packages/coding-agent` | `pi_coding_agent` | Interactive CLI, built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `bloodmode`, `jobs`), sessions, virtual models, RPC, and HTML export | [README](packages/coding-agent/README.md) |
+| `packages/coding-agent` | `pi_coding_agent` | Interactive CLI, built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `bloodmode`, `jobs`, `map`), sessions, virtual models, RPC, and HTML export | [README](packages/coding-agent/README.md) |
 | `packages/evals` | `pi_evals` | Agent evaluation harness | [README](packages/evals/README.md) |
 
 See [docs/slices.md](docs/slices.md) for the vertical slice breakdown and carry-over ledger.
@@ -125,6 +126,7 @@ BloodyPi runs with the OS permissions of the launching user and process. Blood's
 - [docs/sessions-and-rpc.md](docs/sessions-and-rpc.md): JSONL v3 sessions, `/tree`, branching, compaction, HTML export, and `--mode rpc`.
 - [docs/packages-mcp-codemode.md](docs/packages-mcp-codemode.md): Package manager, skills, prompts, MCP servers, `bloodmode` Lua sandbox, CAS mesh, SQLite index, and project trust.
 - [docs/packages-jobs.md](docs/packages-jobs.md): Native `pi_jobs` runner, stream spooler, built-in `jobs` tool, and `bloodypi jobs` CLI.
+- [docs/packages-repomap.md](docs/packages-repomap.md): Native `pi_repomap` repository cartography, `.blood` extraction, heat-diffusion `substrate`, built-in `map` tool, and `bloodypi map` CLI.
 - [CHANGELOG.md](CHANGELOG.md): Release history and notable changes.
 - [CONTRIBUTING.md](CONTRIBUTING.md): Contributor guidelines and verification gates.
 - [SECURITY.md](SECURITY.md): Security policy, credential handling, and vulnerability reporting.
