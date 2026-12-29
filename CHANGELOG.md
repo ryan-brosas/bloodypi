@@ -5,6 +5,7 @@ All notable changes to BloodyPi are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Bloodmode runtime (`pi_bloodmode`, `pi_coding_agent`)**: Replaced `packages/codemode` (`pi_codemode`) with `packages/bloodmode` (`pi_bloodmode`), adding `mesh_cas` (CAS KV and decisions in `mesh.json`), `index_db` (SQLite `IndexDb`), `budget` (`SandboxLimits`, `BudgetTracker`, `bound_model_output`), `policy` (`ToolPolicy` self-recursion and model-only blocking, `RepeatGuard`), `recall_lex` (BM25 + fuzzy `rank_tools`), `entropy_form` (`entropy_normalize_form`, `entropy_compact`), `audit` (`AuditLog`, `ResultCache`, sidecar capture), `actors` (`ActorRegistry`, `ActorBudgetLedger`), `exec_limits`, and `shell_subset`. Wired into `pi_coding_agent` as the built-in `bloodmode` tool and `bloodypi bloodmode <eval|mesh|declarations|actors>` CLI subcommand, with `check_bloodmode` added to `verify-tools-e2e.py`.
 - **Model store and auth-only listing (`pi_ai`, `pi_coding_agent`)**: Added provider-keyed `models-store.json` loading and remote refresh, auth-only `--list-models` filtering, and `pi_coding_agent.model_defaults` (`default_model_per_provider`, `default_model_for_provider`, `pick_default_model`) for flagship model selection.
 - **OpenAI Codex parity (`pi_ai`, `pi_coding_agent`)**: Added `openai-codex` OAuth PKCE login, JWT account extraction, and ChatGPT backend Responses API parity, isolated from `OPENAI_API_KEY`.
 - **Full TUI rendering and editor parity (`pi_tui`)**:

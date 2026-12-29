@@ -2,7 +2,7 @@
 
 BloodyPi is a native Blood (`0.0.26`) port of [Pi](https://github.com/earendil-works/pi), a minimal, extensible coding agent.
 
-It compiles to a single `5.88 MiB` (`6,161,112 B`) native ELF binary (`./bloodypi`) with no JavaScript runtime. It supports interactive TUI mode with OkHSL themes, LaTeX math, Mermaid diagrams, inline word-level diffs, Kitty/iTerm2 images, Emacs kill-ring/undo editing, scrollbar drag, overlays, and full slash commands (`/login`..`/quit`), plus non-interactive print mode (`-p`), JSON event streaming (`--mode json`), JSON-RPC (`--mode rpc`), JSONL v3 sessions, dark/light HTML export (`--export`), MCP tool servers, sandboxed Lua 5.1 `codemode` execution (`execute_lua`), provider-keyed `models-store.json` catalog loading and remote refresh, auth-only `--list-models`, flagship model defaults (`model_defaults.blood`), `catalog_generated.blood`, image and classifier APIs, all 10 OAuth PKCE/device-code providers (including `openai-codex`), and built-in LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, AWS Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, and `mistral-conversations`).
+It compiles to a single `5.88 MiB` (`6,161,112 B`) native ELF binary (`./bloodypi`) with no JavaScript runtime. It supports interactive TUI mode with OkHSL themes, LaTeX math, Mermaid diagrams, inline word-level diffs, Kitty/iTerm2 images, Emacs kill-ring/undo editing, scrollbar drag, overlays, and full slash commands (`/login`..`/quit`), plus non-interactive print mode (`-p`), JSON event streaming (`--mode json`), JSON-RPC (`--mode rpc`), JSONL v3 sessions, dark/light HTML export (`--export`), MCP tool servers, sandboxed Lua 5.1 `bloodmode` execution (`pi_bloodmode`, built-in `bloodmode` tool, CAS mesh, SQLite index, and `bloodypi bloodmode` CLI), provider-keyed `models-store.json` catalog loading and remote refresh, auth-only `--list-models`, flagship model defaults (`model_defaults.blood`), `catalog_generated.blood`, image and classifier APIs, all 10 OAuth PKCE/device-code providers (including `openai-codex`), and built-in LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, AWS Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, and `mistral-conversations`).
 
 ## Quickstart
 
@@ -63,7 +63,7 @@ BloodyPi mirrors the 12-package monorepo layout of `upstream-pi/packages/*`:
 | `packages/mcp` | `pi_mcp` | Standalone Model Context Protocol client | [README](packages/mcp/README.md) |
 | `packages/agent` | `pi_agent` | Agent loop, tool dispatch, and event types | [README](packages/agent/README.md) |
 | `packages/tui` | `pi_tui` | Terminal UI with differential rendering, OkHSL themes, LaTeX, Mermaid, diffs, images, and overlays | [README](packages/tui/README.md) |
-| `packages/codemode` | `pi_codemode` | Sandboxed Lua 5.1 tool-calling execution (`execute_lua`) | [README](packages/codemode/README.md) |
+| `packages/bloodmode` | `pi_bloodmode` | Sandboxed Lua 5.1 execution (`BloodmodeSandbox`), `mesh_cas`, `index_db`, `budget`, `policy`, `recall_lex`, `entropy_form`, `audit`, `actors`, built-in `bloodmode` tool, and `bloodypi bloodmode` CLI | [README](packages/bloodmode/README.md) |
 | `packages/durable` | `pi_durable` | Durable conversation, task, and document runtime | [README](packages/durable/README.md) |
 | `packages/chord` | `pi_chord` | Cross-process object runtime, contracts, stores, and links | [README](packages/chord/README.md) |
 | `packages/coding-agent` | `pi_coding_agent` | Interactive CLI, built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`), sessions, virtual models, RPC, and HTML export | [README](packages/coding-agent/README.md) |
@@ -122,7 +122,7 @@ BloodyPi runs with the OS permissions of the launching user and process. Blood's
 - [docs/providers-and-models.md](docs/providers-and-models.md): API keys, all 10 OAuth providers, `models-store.json`, `models.json`, virtual models, and flagship defaults.
 - [docs/themes-and-keybindings.md](docs/themes-and-keybindings.md): OkHSL themes, custom JSON themes, Omarchy sync, `keybindings.json`, and `settings.json`.
 - [docs/sessions-and-rpc.md](docs/sessions-and-rpc.md): JSONL v3 sessions, `/tree`, branching, compaction, HTML export, and `--mode rpc`.
-- [docs/packages-mcp-codemode.md](docs/packages-mcp-codemode.md): Package manager, skills, prompts, MCP servers, `execute_lua` codemode, and project trust.
+- [docs/packages-mcp-codemode.md](docs/packages-mcp-codemode.md): Package manager, skills, prompts, MCP servers, `bloodmode` Lua sandbox, CAS mesh, SQLite index, and project trust.
 - [CHANGELOG.md](CHANGELOG.md): Release history and notable changes.
 - [CONTRIBUTING.md](CONTRIBUTING.md): Contributor guidelines and verification gates.
 - [SECURITY.md](SECURITY.md): Security policy, credential handling, and vulnerability reporting.

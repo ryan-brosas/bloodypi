@@ -1,0 +1,663 @@
+// Owns the built-in bloodmode tool: Lua 5.1 sandbox, multi-step pipelines, CAS mesh, decisions, recall, declarations, and actors.
+namespace pi_coding_agent.tools.bloodmode
+
+const DEFAULT_MAX_CALLS: u64 = 32u64
+const MAX_CALLS_CLAMP: u64 = 1_000_000u64
+const DEFAULT_LUA_VM_STEPS_PER_CALL: u64 = 1000u64
+const MIN_LUA_VM_STEPS: u64 = 10000u64
+const DEFAULT_RECALL_LIMIT: u64 = 10u64
+
+pub fn tool_spec() -> pi_ai.types.ToolSpec {
+    pi_ai.types.ToolSpec {
+        name: "bloodmode",
+        description: "Run sandboxed Lua 5.1 scripts or multi-step tool pipelines with call_tool(name, args_json), plus CAS mesh state, decisions, tool recall, typed declarations, and actor status.",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\",\"description\":\"Lua 5.1 script to execute in the sandbox (has call_tool, mesh_get, mesh_put, mesh_delete, decision_raise, decision_answer, decision_get, decision_cancel, recall_rank, entropy_compact, actor_spawn, actor_status, print)\"},\"steps\":{\"type\":\"array\",\"description\":\"Sequential tool pipeline steps [{tool, args}]\",\"items\":{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\"},\"args\":{}},\"required\":[\"tool\"]}},\"action\":{\"type\":\"string\",\"enum\":[\"exec\",\"mesh_get\",\"mesh_put\",\"mesh_delete\",\"decision_raise\",\"decision_answer\",\"decision_get\",\"decision_cancel\",\"recall\",\"declarations\",\"actors\"],\"description\":\"Operation to run (defaults to exec when script or steps is provided)\"},\"key\":{\"type\":\"string\",\"description\":\"Mesh key for mesh_get/mesh_put/mesh_delete\"},\"value\":{\"description\":\"JSON value or string for mesh_put\"},\"expected_version\":{\"type\":\"number\",\"description\":\"Optional CAS expected version for mesh_put/mesh_delete\"},\"query\":{\"type\":\"string\",\"description\":\"Search query for recall or actor name filter\"},\"id\":{\"type\":\"string\",\"description\":\"Decision ID or actor name\"},\"title\":{\"type\":\"string\",\"description\":\"Decision title for decision_raise\"},\"holder\":{\"type\":\"string\",\"description\":\"Actor or decision holder/responder name\"},\"text\":{\"type\":\"string\",\"description\":\"Decision answer text for decision_answer\"},\"format\":{\"type\":\"string\",\"enum\":[\"auto\",\"json\",\"text\"],\"description\":\"Output format (default: auto)\"},\"max_calls\":{\"type\":\"number\",\"description\":\"Maximum tool calls allowed in exec (default: 32)\"},\"max_output_chars\":{\"type\":\"number\",\"description\":\"Maximum output characters (default: 32768)\"},\"state_dir\":{\"type\":\"string\",\"description\":\"Runtime state directory (default: <cwd>/.bloodypi/runtime)\"}}}",
+    }
+}
+
+pub fn execute_json(args_json: str, cwd: str) -> pi_ai.types.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let specs = default_non_bloodmode_specs()
+    execute_json_with_tools(args_json, cwd, specs.view_of())
+}
+
+pub fn execute_json_with_tools(
+    args_json: str,
+    cwd: str,
+    enabled_specs: [pi_ai.types.ToolSpec],
+) -> pi_ai.types.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let doc = match pi_ai.parse_json_obj(args_json) {
+        .Some(v) => v,
+        .None => return error_result("Invalid JSON arguments for bloodmode"),
+    }
+
+    let state_dir_opt = pi_ai.json_str(doc, "state_dir")
+    let state_dir = match resolve_state_dir(cwd, state_dir_opt) {
+        .Ok(d) => d,
+        .Err(msg) => return error_result(move msg),
+    }
+    let mesh_path = std.path.join(state_dir, "mesh.json")
+    let db_path = std.path.join(state_dir, "index.sqlite")
+
+    let format = pi_ai.json_str(doc, "format") ?? "auto"
+    let max_output_chars = opt_u64(doc, "max_output_chars", pi_bloodmode.budget.MAX_OUTPUT_CHARS)
+    let action = pi_ai.json_str(doc, "action") ?? "exec"
+
+    let specs_vec = copy_non_bloodmode_specs(enabled_specs)
+
+    if action == "exec" {
+        return run_exec(doc, cwd, mesh_path, db_path, move specs_vec, format, max_output_chars)
+    }
+    if action == "mesh_get" {
+        return run_mesh_get(doc, mesh_path, format, max_output_chars)
+    }
+    if action == "mesh_put" {
+        return run_mesh_put(doc, mesh_path, format, max_output_chars)
+    }
+    if action == "mesh_delete" {
+        return run_mesh_delete(doc, mesh_path, format, max_output_chars)
+    }
+    if action == "decision_raise" {
+        return run_decision_raise(doc, mesh_path, format, max_output_chars)
+    }
+    if action == "decision_answer" {
+        return run_decision_answer(doc, mesh_path, format, max_output_chars)
+    }
+    if action == "decision_get" {
+        return run_decision_get(doc, mesh_path, format, max_output_chars)
+    }
+    if action == "decision_cancel" {
+        return run_decision_cancel(doc, mesh_path, format, max_output_chars)
+    }
+    if action == "recall" {
+        return run_recall(doc, specs_vec.view_of(), format, max_output_chars)
+    }
+    if action == "declarations" {
+        return run_declarations(specs_vec.view_of(), format, max_output_chars)
+    }
+    if action == "actors" {
+        return run_actors(doc, mesh_path, db_path, format, max_output_chars)
+    }
+    error_result("Unknown bloodmode action: ${action}")
+}
+
+fn run_exec(
+    doc: std.json.Value,
+    cwd: str,
+    mesh_path: str,
+    db_path: str,
+    move specs: Vec<pi_ai.types.ToolSpec>,
+    format: str,
+    max_output_chars: u64,
+) -> pi_ai.types.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let raw_max_calls = opt_u64(doc, "max_calls", DEFAULT_MAX_CALLS)
+    let max_calls = if raw_max_calls < 1u64 { 1u64 } else if raw_max_calls > MAX_CALLS_CLAMP { MAX_CALLS_CLAMP } else { raw_max_calls }
+    let script_opt = pi_ai.json_str(doc, "script")
+
+    let enabled_names: Vec<str> = []
+    for s in specs {
+        enabled_names.push(s.name.clone())
+    }
+
+    if script_opt is .Some(script) && !script.trim().is_empty() {
+        let vm_steps = max_calls * DEFAULT_LUA_VM_STEPS_PER_CALL
+        let effective_vm_steps = if vm_steps < MIN_LUA_VM_STEPS { MIN_LUA_VM_STEPS } else { vm_steps }
+        let limits = pi_bloodmode.budget.SandboxLimits {
+            max_steps: effective_vm_steps,
+            max_output_chars: max_output_chars,
+            max_output_items: pi_bloodmode.budget.MAX_OUTPUT_ITEMS,
+        }
+        let sb = pi_bloodmode.sandbox.BloodmodeSandbox.with_persistence(
+            move specs,
+            limits,
+            .Some(mesh_path.clone()),
+            .Some(db_path.clone()),
+            .None,
+        )
+        let wrapped = wrap_lua_max_calls(script, max_calls)
+        let out = provide { CodingAgentToolBridge(cwd, enabled_names) } {
+            sb.execute_lua_with_bridge(wrapped)
+        }
+        return format_sandbox_output(out, format, max_output_chars)
+    }
+
+    if doc.get_view("steps") is .Some(steps_val) {
+        if steps_val is .List { items } {
+            let steps: Vec<pi_bloodmode.sandbox.SandboxStep> = []
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                let tool_name = pi_ai.json_str(item, "tool") ?? ""
+                if tool_name.is_empty() {
+                    return error_result("bloodmode step at index ${i} is missing 'tool'")
+                }
+                let step_args = match item.get_view("args") {
+                    .Some(av) => match av.as_str() {
+                        .Some(s) => s.clone(),
+                        .None => std.json.Value.encode(av),
+                    },
+                    .None => "{}",
+                }
+                steps.push(pi_bloodmode.sandbox.SandboxStep {
+                    tool_name: tool_name,
+                    args_json: step_args,
+                })
+            }
+            let limits = pi_bloodmode.budget.SandboxLimits {
+                max_steps: max_calls,
+                max_output_chars: max_output_chars,
+                max_output_items: pi_bloodmode.budget.MAX_OUTPUT_ITEMS,
+            }
+            let sb = pi_bloodmode.sandbox.BloodmodeSandbox.with_persistence(
+                move specs,
+                limits,
+                .Some(mesh_path.clone()),
+                .Some(db_path.clone()),
+                .None,
+            )
+            let eff_cwd = cwd.clone()
+            let out = sb.execute_pipeline(steps.view_of(), |tool_name, step_args| {
+                if std.text.ascii_lower_str(tool_name) == "bloodmode" {
+                    return .Err("bloodmode cannot invoke itself")
+                }
+                let res = pi_coding_agent.tools.registry.execute_tool(tool_name, step_args, eff_cwd)
+                let txt = extract_result_text(res)
+                if res.is_error {
+                    .Err(txt)
+                } else {
+                    .Ok(txt)
+                }
+            })
+            return format_sandbox_output(out, format, max_output_chars)
+        }
+        return error_result("bloodmode 'steps' must be an array")
+    }
+
+    error_result("bloodmode exec requires 'script' or 'steps'")
+}
+
+fn run_mesh_get(doc: std.json.Value, mesh_path: str, format: str, max_output_chars: u64) -> pi_ai.types.ToolResult needs { std.sys.Fs } {
+    let key = match pi_ai.json_str(doc, "key") {
+        .Some(k) if !k.trim().is_empty() => k,
+        _ => return error_result("mesh_get requires 'key'"),
+    }
+    let entry_opt = try {
+        pi_bloodmode.mesh_cas.get(mesh_path, key)?
+    } catch {
+        std.sys.IoError { .. } => return error_result("mesh_get I/O error"),
+        std.Malformed { .. } => return error_result("mesh_get invalid key or state"),
+    }
+    match entry_opt {
+        .Some(entry) => {
+            if format == "text" {
+                bounded_ok_result("${entry.key} (v${entry.version}): ${entry.value}", max_output_chars)
+            } else {
+                bounded_ok_result(pi_bloodmode.mesh_cas.entry_json(entry), max_output_chars)
+            }
+        },
+        .None => {
+            if format == "text" {
+                bounded_ok_result("Not found: ${key}", max_output_chars)
+            } else {
+                bounded_ok_result("{\"found\":false,\"key\":${std.json.encode(key)}}", max_output_chars)
+            }
+        },
+    }
+}
+
+fn run_mesh_put(doc: std.json.Value, mesh_path: str, _format: str, max_output_chars: u64) -> pi_ai.types.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let key = match pi_ai.json_str(doc, "key") {
+        .Some(k) if !k.trim().is_empty() => k,
+        _ => return error_result("mesh_put requires 'key'"),
+    }
+    let value_json = match doc.get_view("value") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => std.json.Value.encode(v),
+        },
+        .None => return error_result("mesh_put requires 'value'"),
+    }
+    let expected_opt = opt_u64_opt(doc, "expected_version")
+    let any = expected_opt is .None
+    let expected = expected_opt ?? 0u64
+    let holder = pi_ai.json_str(doc, "holder") ?? "bloodmode"
+    let outcome = try {
+        pi_bloodmode.mesh_cas.put(
+            mesh_path,
+            key,
+            any,
+            expected,
+            value_json,
+            holder,
+            holder,
+            now_ms(),
+            pi_bloodmode.mesh_cas.MESH_DEFAULT_MAX_TOMBSTONES,
+        )?
+    } catch {
+        std.sys.IoError { .. } => return error_result("mesh_put I/O error"),
+        std.Malformed { .. } => return error_result("mesh_put invalid key or state"),
+        std.json.Bad { .. } => return error_result("mesh_put invalid JSON value"),
+    }
+    let json = cas_outcome_json(outcome)
+    if outcome.ok {
+        bounded_ok_result(json, max_output_chars)
+    } else {
+        error_result(move json)
+    }
+}
+
+fn run_mesh_delete(doc: std.json.Value, mesh_path: str, _format: str, max_output_chars: u64) -> pi_ai.types.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let key = match pi_ai.json_str(doc, "key") {
+        .Some(k) if !k.trim().is_empty() => k,
+        _ => return error_result("mesh_delete requires 'key'"),
+    }
+    let expected_opt = opt_u64_opt(doc, "expected_version")
+    let any = expected_opt is .None
+    let expected = expected_opt ?? 0u64
+    let outcome = try {
+        pi_bloodmode.mesh_cas.delete(
+            mesh_path,
+            key,
+            any,
+            expected,
+            pi_bloodmode.mesh_cas.MESH_DEFAULT_MAX_TOMBSTONES,
+        )?
+    } catch {
+        std.sys.IoError { .. } => return error_result("mesh_delete I/O error"),
+        std.Malformed { .. } => return error_result("mesh_delete invalid key or state"),
+    }
+    let json = cas_outcome_json(outcome)
+    if outcome.ok {
+        bounded_ok_result(json, max_output_chars)
+    } else {
+        error_result(move json)
+    }
+}
+
+fn run_decision_raise(doc: std.json.Value, mesh_path: str, _format: str, max_output_chars: u64) -> pi_ai.types.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let id = match pi_ai.json_str(doc, "id") {
+        .Some(s) if !s.trim().is_empty() => s,
+        _ => return error_result("decision_raise requires 'id'"),
+    }
+    let title = match pi_ai.json_str(doc, "title") {
+        .Some(s) if !s.trim().is_empty() => s,
+        _ => return error_result("decision_raise requires 'title'"),
+    }
+    let holder = pi_ai.json_str(doc, "holder") ?? "coordinator"
+    let outcome = try {
+        pi_bloodmode.mesh_cas.raise_decision(pi_bloodmode.mesh_cas.RaiseDecisionInput {
+            state_path: mesh_path.clone(),
+            id: id,
+            title: title,
+            holder: holder,
+            now_ms: now_ms(),
+            deadline_ms: 0u64,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return error_result("decision_raise I/O error"),
+        std.Malformed { .. } => return error_result("decision_raise malformed state"),
+        std.json.Bad { .. } => return error_result("decision_raise invalid JSON"),
+    }
+    let json = cas_outcome_json(outcome)
+    if outcome.ok {
+        bounded_ok_result(json, max_output_chars)
+    } else {
+        error_result(move json)
+    }
+}
+
+fn run_decision_answer(doc: std.json.Value, mesh_path: str, _format: str, max_output_chars: u64) -> pi_ai.types.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let id = match pi_ai.json_str(doc, "id") {
+        .Some(s) if !s.trim().is_empty() => s,
+        _ => return error_result("decision_answer requires 'id'"),
+    }
+    let responder = pi_ai.json_str(doc, "holder") ?? "user"
+    let text_opt = pi_ai.json_str(doc, "text")
+    let outcome = try {
+        pi_bloodmode.mesh_cas.answer_decision(pi_bloodmode.mesh_cas.AnswerDecisionInput {
+            state_path: mesh_path.clone(),
+            id: id,
+            answered_by: responder,
+            text: text_opt,
+            now_ms: now_ms(),
+            option_id: .None,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return error_result("decision_answer I/O error"),
+        std.Malformed { .. } => return error_result("decision_answer malformed state"),
+        std.json.Bad { .. } => return error_result("decision_answer invalid JSON"),
+    }
+    let json = cas_outcome_json(outcome)
+    if outcome.ok {
+        bounded_ok_result(json, max_output_chars)
+    } else {
+        error_result(move json)
+    }
+}
+
+fn run_decision_get(doc: std.json.Value, mesh_path: str, _format: str, max_output_chars: u64) -> pi_ai.types.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let id = match pi_ai.json_str(doc, "id") {
+        .Some(s) if !s.trim().is_empty() => s,
+        _ => return error_result("decision_get requires 'id'"),
+    }
+    let res = try {
+        pi_bloodmode.mesh_cas.get_decision_json(mesh_path, id, now_ms())?
+    } catch {
+        std.sys.IoError { .. } => return error_result("decision_get I/O error"),
+        std.Malformed { .. } => return error_result("decision_get invalid id or state"),
+        std.json.Bad { .. } => return error_result("decision_get invalid JSON"),
+    }
+    match res {
+        .Some(json) => bounded_ok_result(json, max_output_chars),
+        .None => bounded_ok_result("{\"found\":false,\"id\":${std.json.encode(id)}}", max_output_chars),
+    }
+}
+
+fn run_decision_cancel(doc: std.json.Value, mesh_path: str, _format: str, max_output_chars: u64) -> pi_ai.types.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let id = match pi_ai.json_str(doc, "id") {
+        .Some(s) if !s.trim().is_empty() => s,
+        _ => return error_result("decision_cancel requires 'id'"),
+    }
+    let outcome = try {
+        pi_bloodmode.mesh_cas.cancel_decision(mesh_path, id, now_ms())?
+    } catch {
+        std.sys.IoError { .. } => return error_result("decision_cancel I/O error"),
+        std.Malformed { .. } => return error_result("decision_cancel malformed state"),
+        std.json.Bad { .. } => return error_result("decision_cancel invalid JSON"),
+    }
+    let json = cas_outcome_json(outcome)
+    if outcome.ok {
+        bounded_ok_result(json, max_output_chars)
+    } else {
+        error_result(move json)
+    }
+}
+
+fn run_recall(doc: std.json.Value, specs: [pi_ai.types.ToolSpec], format: str, max_output_chars: u64) -> pi_ai.types.ToolResult {
+    let query = pi_ai.json_str(doc, "query") ?? ""
+    let limit = opt_u64(doc, "max_calls", DEFAULT_RECALL_LIMIT)
+    let ranked = pi_bloodmode.recall_lex.rank_tools(specs, query, limit)
+    if format == "text" {
+        let out = std.bytes.Bytes.new()
+        for r in ranked {
+            out.push_str("${r.name} (score=${r.score})\n")
+        }
+        let s = out.to_str() catch { std.Malformed { .. } => "(invalid utf8)" }
+        return bounded_ok_result(if s.is_empty() { "(no matching tools)" } else { s }, max_output_chars)
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(91u8)
+    for i in 0u64..ranked.len() {
+        if i > 0u64 { buf.push_byte(44u8) }
+        buf.push_str("{\"name\":")
+        pi_ai.types.push_json_str(mut buf, ranked[i].name)
+        buf.push_str(",\"score\":${ranked[i].score},\"index\":${ranked[i].index}}")
+    }
+    buf.push_byte(93u8)
+    let json = buf.to_str() catch { std.Malformed { .. } => "[]" }
+    bounded_ok_result(json, max_output_chars)
+}
+
+fn run_declarations(specs: [pi_ai.types.ToolSpec], format: str, max_output_chars: u64) -> pi_ai.types.ToolResult {
+    let rendered = pi_bloodmode.declarations.render_declarations(specs)
+    if format == "json" {
+        return bounded_ok_result("{\"declarations\":${std.json.encode(rendered)},\"count\":${specs.len()}}", max_output_chars)
+    }
+    bounded_ok_result(rendered, max_output_chars)
+}
+
+fn run_actors(
+    doc: std.json.Value,
+    mesh_path: str,
+    db_path: str,
+    format: str,
+    max_output_chars: u64,
+) -> pi_ai.types.ToolResult needs { std.sys.Fs } {
+    let target = pi_ai.json_str(doc, "id")
+        ?? pi_ai.json_str(doc, "holder")
+        ?? pi_ai.json_str(doc, "query")
+        ?? ""
+    if !target.trim().is_empty() {
+        let reg = pi_bloodmode.actors.ActorRegistry.new(.Some(db_path.clone()), .Some(mesh_path.clone()))
+        match reg.status(target.trim()) {
+            .Some(rec) => {
+                let json = "{\"name\":${std.json.encode(rec.name)},\"actorId\":${std.json.encode(rec.actor_id)},\"status\":${std.json.encode(rec.status)},\"stepsUsed\":${rec.ledger.steps_used},\"maxSteps\":${rec.ledger.max_steps},\"charsUsed\":${rec.ledger.chars_used},\"maxOutputChars\":${rec.ledger.max_output_chars}}"
+                return bounded_ok_result(json, max_output_chars)
+            },
+            .None => return bounded_ok_result("{\"found\":false,\"name\":${std.json.encode(target.trim())}}", max_output_chars),
+        }
+    }
+
+    let entries = list_actors_from_mesh(mesh_path)
+    if format == "text" {
+        if entries.is_empty() {
+            return bounded_ok_result("(no actors)", max_output_chars)
+        }
+        let out = std.bytes.Bytes.new()
+        for e in entries {
+            out.push_str("${e}\n")
+        }
+        let s = out.to_str() catch { std.Malformed { .. } => "(invalid utf8)" }
+        return bounded_ok_result(s, max_output_chars)
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(91u8)
+    for i in 0u64..entries.len() {
+        if i > 0u64 { buf.push_byte(44u8) }
+        buf.push_str(entries[i])
+    }
+    buf.push_byte(93u8)
+    let json = buf.to_str() catch { std.Malformed { .. } => "[]" }
+    bounded_ok_result(json, max_output_chars)
+}
+
+pub fn list_actors_from_mesh(mesh_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !(std.sys.Fs.exists(mesh_path) ?? false) {
+        return out
+    }
+    let raw = try { std.sys.Fs.read_text(mesh_path)? } catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    let parsed = match pi_ai.parse_json_obj(raw) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    if parsed.get_view("entries") is .Some(entries_obj) {
+        if entries_obj is .Object { keys, values } {
+            let i = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i].starts_with("actors/") {
+                    let v = values[i]
+                    if pi_ai.json_str(v, "value") is .Some(val_str) {
+                        out.push(val_str)
+                    } else {
+                        out.push(std.json.Value.encode(v))
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    out
+}
+
+pub fn resolve_state_dir(cwd: str, state_dir_opt: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = match state_dir_opt {
+        .Some(sd) if !sd.trim().is_empty() => pi_coding_agent.tools.path_utils.resolve_to_cwd(sd.trim(), cwd),
+        _ => std.path.join(cwd, ".bloodypi/runtime"),
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        .Ok(dir)
+    } catch {
+        std.sys.IoError { .. } => .Err("Failed to create bloodmode state_dir: ${dir}"),
+    }
+}
+
+fn default_non_bloodmode_specs() -> Vec<pi_ai.types.ToolSpec> {
+    let out: Vec<pi_ai.types.ToolSpec> = []
+    out.push(pi_coding_agent.tools.read.tool_spec())
+    out.push(pi_coding_agent.tools.bash.tool_spec())
+    out.push(pi_coding_agent.tools.edit.tool_spec())
+    out.push(pi_coding_agent.tools.write.tool_spec())
+    out.push(pi_coding_agent.tools.grep.tool_spec())
+    out.push(pi_coding_agent.tools.find.tool_spec())
+    out.push(pi_coding_agent.tools.ls.tool_spec())
+    out
+}
+
+fn copy_non_bloodmode_specs(specs: [pi_ai.types.ToolSpec]) -> Vec<pi_ai.types.ToolSpec> {
+    let out: Vec<pi_ai.types.ToolSpec> = []
+    for s in specs {
+        if std.text.ascii_lower_str(s.name) != "bloodmode" {
+            out.push(pi_ai.types.ToolSpec {
+                name: s.name.clone(),
+                description: s.description.clone(),
+                parameters_schema_json: s.parameters_schema_json.clone(),
+            })
+        }
+    }
+    out
+}
+
+// Enforce max_calls on line 1 so multi-line script line numbers stay intact.
+fn wrap_lua_max_calls(script: str, max_calls: u64) -> str {
+    let prelude = "local __bm_calls=0;local __bm_max=${max_calls};local __bm_orig=call_tool;function call_tool(n,a) __bm_calls=__bm_calls+1;if __bm_calls>__bm_max then error('max_calls exceeded') end;return __bm_orig(n,a) end; "
+    "${prelude}${script}"
+}
+
+priv fn resolve_enabled_tool(enabled_names: [str], tool_name: str) -> Option<str> {
+    let target = std.text.ascii_lower_str(tool_name)
+    for name in enabled_names {
+        if std.text.ascii_lower_str(name) == target {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv layer CodingAgentToolBridge(cwd: str, enabled_names: Vec<str>): pi_bloodmode.sandbox.ToolBridge needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn call_tool(tool_name: str, args_json: str) -> str {
+        if std.text.ascii_lower_str(tool_name) == "bloodmode" {
+            return "{\"is_error\":true,\"text\":\"bloodmode cannot invoke itself\"}"
+        }
+        let canonical = match resolve_enabled_tool(enabled_names.view_of(), tool_name) {
+            .Some(n) => n,
+            .None => return "{\"is_error\":true,\"text\":${std.json.encode("Tool is disabled: ${tool_name}")}}",
+        }
+        let res = pi_coding_agent.tools.registry.execute_tool(canonical, args_json, cwd)
+        let txt = extract_result_text(res)
+        let err_s = if res.is_error { "true" } else { "false" }
+        "{\"is_error\":${err_s},\"text\":${std.json.encode(txt)}}"
+    }
+}
+
+fn format_sandbox_output(
+    out: pi_bloodmode.sandbox.SandboxOutput,
+    format: str,
+    max_output_chars: u64,
+) -> pi_ai.types.ToolResult {
+    let text_buf = std.bytes.Bytes.new()
+    for i in 0u64..out.items.len() {
+        if i > 0u64 { text_buf.push_byte(10u8) }
+        text_buf.push_str(out.items[i].text)
+    }
+    let combined_text = text_buf.to_str() catch { std.Malformed { .. } => "(invalid utf8)" }
+
+    if format == "text" {
+        let msg = if combined_text.is_empty() {
+            out.error_message.clone() ?? "(ok)"
+        } else {
+            combined_text.clone()
+        }
+        if out.ok {
+            return bounded_ok_result(msg, max_output_chars)
+        }
+        return error_result(move msg)
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"ok\":")
+    buf.push_str(if out.ok { "true" } else { "false" })
+    buf.push_str(",\"steps_used\":${out.steps_used}")
+    buf.push_str(",\"truncated\":")
+    buf.push_str(if out.truncated { "true" } else { "false" })
+    if out.error_message is .Some(err_msg) {
+        buf.push_str(",\"error\":")
+        pi_ai.types.push_json_str(mut buf, err_msg)
+    }
+    buf.push_str(",\"output\":")
+    pi_ai.types.push_json_str(mut buf, combined_text)
+    buf.push_str(",\"calls\":[")
+    for i in 0u64..out.calls.len() {
+        if i > 0u64 { buf.push_byte(44u8) }
+        buf.push_str("{\"name\":")
+        pi_ai.types.push_json_str(mut buf, out.calls[i].name)
+        buf.push_str(",\"ok\":")
+        buf.push_str(if out.calls[i].ok { "true" } else { "false" })
+        buf.push_str(",\"result\":")
+        pi_ai.types.push_json_str(mut buf, out.calls[i].result_json)
+        buf.push_byte(125u8)
+    }
+    buf.push_str("]}")
+    let json = buf.to_str() catch { std.Malformed { .. } => "{}" }
+    if out.ok {
+        bounded_ok_result(json, max_output_chars)
+    } else {
+        error_result(move json)
+    }
+}
+
+fn cas_outcome_json(o: pi_bloodmode.mesh_cas.CasOutcome) -> str {
+    let ok_s = if o.ok { "true" } else { "false" }
+    "{\"ok\":${ok_s},\"plan\":${std.json.encode(o.plan)},\"version\":${o.version},\"highWater\":${o.high_water}}"
+}
+
+fn extract_result_text(res: pi_ai.types.ToolResult) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..res.content.len() {
+        if i > 0u64 { buf.push_byte(10u8) }
+        match res.content[i] {
+            .Text { text } => buf.push_str(text),
+            .Image { mime_type, .. } => buf.push_str("[image:${mime_type}]"),
+            _ => (),
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => "(invalid utf8)" }
+}
+
+fn bounded_ok_result(text: str, max_chars: u64) -> pi_ai.types.ToolResult {
+    let bounded = pi_bloodmode.budget.bound_model_output(text, max_chars, .None)
+    let blocks: Vec<pi_ai.types.ContentBlock> = []
+    blocks.push(.Text { text: bounded.text })
+    pi_ai.types.ToolResult { content: move blocks, is_error: false }
+}
+
+fn error_result(move msg: str) -> pi_ai.types.ToolResult {
+    let blocks: Vec<pi_ai.types.ContentBlock> = []
+    blocks.push(.Text { text: move msg })
+    pi_ai.types.ToolResult { content: move blocks, is_error: true }
+}
+
+fn opt_u64(doc: std.json.Value, key: str, default_val: u64) -> u64 {
+    match opt_u64_opt(doc, key) {
+        .Some(v) => v,
+        .None => default_val,
+    }
+}
+
+fn opt_u64_opt(doc: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = doc.get_view(key) else { return .None }
+    if v.as_i64() is .Some(i) {
+        return if i >= 0i64 { .Some(i.to_u64()) } else { .None }
+    }
+    if v.as_f64() is .Some(f) {
+        return if f >= 0.0 { .Some(f.to_u64()) } else { .None }
+    }
+    .None
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1_000_000u64 }
+}

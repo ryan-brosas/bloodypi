@@ -1,6 +1,6 @@
 # BloodyPi Docs: start here
 
-BloodyPi is a 12-package Blood `0.0.26` workspace (`workspace.blood`) layered bottom-up: `schema`, `telemetry`, and `env` provide foundational contracts; `ai` and `mcp` handle LLM wire protocols and MCP tool servers; `agent` drives the tool-calling loop; `tui` renders the terminal interface; `codemode`, `durable`, and `chord` provide sandboxed execution, durable state, and cross-process object hosting; `coding-agent` (`pi_coding_agent.main`) delivers the CLI, built-in tools, session persistence, HTML export, and RPC mode; and `evals` hosts evaluation suites. Every package declares explicit `needs` capabilities and compiles to a single native binary with no JS runtime.
+BloodyPi is a 12-package Blood `0.0.26` workspace (`workspace.blood`) layered bottom-up: `schema`, `telemetry`, and `env` provide foundational contracts; `ai` and `mcp` handle LLM wire protocols and MCP tool servers; `agent` drives the tool-calling loop; `tui` renders the terminal interface; `bloodmode`, `durable`, and `chord` provide sandboxed execution, durable state, and cross-process object hosting; `coding-agent` (`pi_coding_agent.main`) delivers the CLI, built-in tools, session persistence, HTML export, and RPC mode; and `evals` hosts evaluation suites. Every package declares explicit `needs` capabilities and compiles to a single native binary with no JS runtime.
 
 Read only your task's row in order and in full. **Never read whole:** `upstream-pi/` bulk sources, `docs/benchmarks.md` raw logs, or full test files unrelated to your change.
 **Core:** this README, [process.md](process.md), [slices.md](slices.md) (less the task's skips); about 5k tokens (bytes / 3.5).
@@ -12,7 +12,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - [Providers and models](providers-and-models.md): API keys, all 10 OAuth providers, `models-store.json` refresh, auth-only `--list-models`, `models.json`, virtual models, and flagship defaults.
 - [Themes and keybindings](themes-and-keybindings.md): OkHSL `dark` and `light` palettes, custom JSON themes, Omarchy `colors.toml` sync, `/theme` live preview, `keybindings.json`, and `settings.json`.
 - [Sessions and RPC](sessions-and-rpc.md): JSONL v3 sessions, `/tree` navigation, branching, compaction, HTML export, `--mode json`, and `--mode rpc`.
-- [Packages, MCP, and codemode](packages-mcp-codemode.md): Package manager (`install`, `remove`, `list`, `update`), skills, prompt templates, MCP servers, `execute_lua` codemode, project trust, and containerization.
+- [Packages, MCP, and bloodmode](packages-mcp-codemode.md): Package manager (`install`, `remove`, `list`, `update`), skills, prompt templates, MCP servers, `bloodmode` Lua sandbox, CAS mesh, SQLite index, project trust, and containerization.
 
 ## Package READMEs
 
@@ -23,7 +23,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - [packages/mcp/README.md](../packages/mcp/README.md) (`pi_mcp`)
 - [packages/agent/README.md](../packages/agent/README.md) (`pi_agent`)
 - [packages/tui/README.md](../packages/tui/README.md) (`pi_tui`)
-- [packages/codemode/README.md](../packages/codemode/README.md) (`pi_codemode`)
+- [packages/bloodmode/README.md](../packages/bloodmode/README.md) (`pi_bloodmode`)
 - [packages/durable/README.md](../packages/durable/README.md) (`pi_durable`)
 - [packages/chord/README.md](../packages/chord/README.md) (`pi_chord`)
 - [packages/coding-agent/README.md](../packages/coding-agent/README.md) (`pi_coding_agent`)
@@ -49,10 +49,10 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - **Reference code:** `packages/tui/src/state.blood` (`TuiState`, `OverlayKind` including `LoginPicker`/`LogoutPicker`/`SettingsMenu`/`ThemePicker`/`ThinkingPicker`/`ForkPicker`/`ScopedModelsPicker`/`TrustPicker`, `DisplayBlockKind`, `UiCommand`, `builtin_slash_commands`), `packages/tui/src/runtime.blood` (`run_interactive`, `handle_msg`, `handle_terminal_event`), `packages/tui/src/theme.blood` (`UiPalette`, `to_tui_theme`), `packages/tui/src/render.blood`, `packages/tui/src/input.blood` (`execute_slash_command`), `packages/tui/src/oklab.blood`, `packages/tui/src/logo.blood`, `packages/tui/src/latex.blood`, `packages/tui/src/mermaid.blood`, `packages/tui/src/diff.blood`, `packages/tui/src/markdown.blood`, `packages/tui/src/terminal_image.blood`, `packages/tui/src/kill_ring.blood`, `packages/tui/src/undo_stack.blood`, `packages/tui/src/word_nav.blood`, `packages/tui/src/easter_eggs.blood`. **Don't copy:** upward imports from `pi_coding_agent` into `pi_tui`—keep `pi_tui` dependent only on `pi_ai` and `pi_agent`.
 - **Skip:** `packages/ai` wire decoders, `packages/mcp`, `packages/chord`, `packages/durable`, `packages/evals`.
 
-### `codemode` (`packages/codemode` — `pi_codemode`)
-- **Docs:** core plus [slices.md](slices.md) (`pi_codemode` row); about 5k tokens.
-- **Recipes:** "I want to run sandboxed Lua 5.1 tool-calling scripts", "I want to rank or render tool declarations for codemode".
-- **Reference code:** `packages/codemode/src/sandbox.blood` (`execute_lua`, `execute_pipeline`, `CodemodeSandbox`, `SandboxLimits`, `SandboxOutput`), `packages/codemode/src/declarations.blood`, `packages/codemode/src/ranking.blood`. **Don't copy:** unbounded script execution—always enforce `SandboxLimits`.
+### `bloodmode` (`packages/bloodmode`, `pi_bloodmode`)
+- **Docs:** core plus [slices.md](slices.md) (`pi_bloodmode` row); about 5k tokens.
+- **Recipes:** "I want to run sandboxed Lua 5.1 tool-calling scripts", "I want to update `mesh_cas`, `index_db`, `budget`, `policy`, `recall_lex`, `entropy_form`, `audit`, or `actors`".
+- **Reference code:** `packages/bloodmode/src/sandbox.blood` (`BloodmodeSandbox`, `execute_lua`, `execute_pipeline`, `SandboxLimits`, `SandboxOutput`), `packages/bloodmode/src/mesh_cas.blood`, `packages/bloodmode/src/index_db.blood`, `packages/bloodmode/src/budget.blood`, `packages/bloodmode/src/policy.blood` (`ToolPolicy`, `RepeatGuard`), `packages/bloodmode/src/recall_lex.blood` (`rank_tools`), `packages/bloodmode/src/entropy_form.blood`, `packages/bloodmode/src/audit.blood`, `packages/bloodmode/src/actors.blood`, `packages/bloodmode/src/declarations.blood`. **Don't copy:** unbounded script execution. Always enforce `SandboxLimits` and `ToolPolicy`.
 - **Skip:** `packages/tui`, `packages/chord`, `packages/durable`, `packages/evals`, `docs/benchmarks.md`.
 
 ### `durable` (`packages/durable` — `pi_durable`)
