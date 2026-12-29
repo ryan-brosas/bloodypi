@@ -2,7 +2,7 @@
 
 BloodyPi is a native Blood (`0.0.26`) port of [Pi](https://github.com/earendil-works/pi), a minimal, extensible coding agent harness.
 
-It compiles to a single `5.2 MiB` native ELF binary (`./bloodypi`) with no JavaScript runtime, supporting interactive TUI mode, non-interactive print mode (`-p`), JSON event streaming (`--mode json`), JSON-RPC (`--mode rpc`), session persistence and HTML export, MCP tool servers, sandboxed Lua 5.1 `codemode` execution (`execute_lua`), the full upstream model catalog (`catalog_generated.blood`), image & classifier APIs, OAuth PKCE/device-code login, and built-in LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, `pi-messages`, `google-interactions`, and `mistral-conversations`).
+It compiles to a single `5.2 MiB` native ELF binary (`./bloodypi`) with no JavaScript runtime, supporting interactive TUI mode with full slash commands (`/login`..`/quit`), non-interactive print mode (`-p`), JSON event streaming (`--mode json`), JSON-RPC (`--mode rpc`), session persistence and HTML export, MCP tool servers, sandboxed Lua 5.1 `codemode` execution (`execute_lua`), the full upstream model catalog (`catalog_generated.blood`), image & classifier APIs, all 10 OAuth PKCE/device-code providers, and built-in LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, AWS Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, and `mistral-conversations`).
 
 ## Quickstart
 
@@ -37,7 +37,7 @@ Run interactively in a project directory, or run a single prompt non-interactive
 ./bloodypi --mode json -p "List files in src/"
 ```
 
-Set a provider API key via environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`), authenticate via OAuth PKCE / device-code (`./bloodypi auth login <provider>`), or configure custom providers in `models.json`.
+Set a provider API key via environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`), authenticate via OAuth PKCE / device-code (`./bloodypi auth login <provider>` or `auth logout <provider>`), or configure custom/virtual providers in `models.json`.
 
 ## Omarchy / Linux-First Alpha
 
@@ -59,14 +59,14 @@ BloodyPi mirrors the 12-package monorepo layout of `upstream-pi/packages/*`:
 | `packages/schema` | `pi_schema` | JSON Schema validation without eval | Implemented |
 | `packages/telemetry` | `pi_telemetry` | Vendor-neutral telemetry contracts and typed schemas | Implemented |
 | `packages/env` | `pi_env` | Local execution environment, file listing, and search | Implemented |
-| `packages/ai` | `pi_ai` | Unified multi-provider LLM API (OpenAI, Anthropic, Google, `pi-messages`, `google-interactions`, `mistral-conversations`, images, classifiers), SSE decoders, OAuth PKCE/device-code/token refresh, full model catalog (`catalog_generated.blood`) | Implemented |
+| `packages/ai` | `pi_ai` | Unified multi-provider LLM API (OpenAI, Anthropic, Google, Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, `mistral-conversations`, `openrouter-chat-images`, `system-one` classifiers), SSE decoders, all 10 OAuth PKCE/device-code providers, full model catalog (`catalog_generated.blood`) | Implemented |
 | `packages/mcp` | `pi_mcp` | Standalone Model Context Protocol client | Implemented |
 | `packages/agent` | `pi_agent` | Agent loop, tool dispatch, and event types | Implemented |
-| `packages/tui` | `pi_tui` | Terminal UI with differential rendering, themes, and overlays | Implemented |
+| `packages/tui` | `pi_tui` | Terminal UI with differential rendering, themes, full slash commands (`/login`..`/quit`), and overlays | Implemented |
 | `packages/codemode` | `pi_codemode` | Sandboxed Lua 5.1 tool-calling execution (`execute_lua`) | Implemented |
 | `packages/durable` | `pi_durable` | Durable conversation, task, and document runtime | Implemented |
 | `packages/chord` | `pi_chord` | Cross-process object runtime, contracts, stores, and links | Implemented |
-| `packages/coding-agent` | `pi_coding_agent` | Interactive CLI, built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`), sessions, RPC, HTML export | Implemented |
+| `packages/coding-agent` | `pi_coding_agent` | Interactive CLI, built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`), sessions, virtual models, usage totals, project trust, RPC, HTML export | Implemented |
 | `packages/evals` | `pi_evals` | Agent evaluation harness | Implemented |
 
 See [docs/slices.md](docs/slices.md) for the vertical slice breakdown and carry-over ledger.
@@ -102,6 +102,7 @@ Like upstream Pi, BloodyPi runs with the OS permissions of the launching user an
 
 ## Contributing and Docs
 
+- [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
 - [AGENTS.md](AGENTS.md) — Operational rules for Blood 0.0.26, build/test commands, and git safety.
 - [docs/README.md](docs/README.md) — Task-routed documentation hub.
 - [docs/process.md](docs/process.md) — Docs-with-code maintenance and API review rules.
