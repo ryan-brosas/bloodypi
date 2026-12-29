@@ -484,3 +484,252 @@ test "event lifecycle ordering and real Unix ms and RFC 3339 timestamps" {
     }
     }
 }
+
+fn make_responses_test_model(base_url: str) -> pi_ai.models.ModelSpec {
+    pi_ai.models.ModelSpec {
+        id: "gpt-5.2-codex",
+        name: "GPT-5.2 Codex Test",
+        api: .OpenAIResponses,
+        api_raw: "openai-responses",
+        provider: "openai",
+        base_url: base_url.clone(),
+        reasoning: false,
+        context_window: 128000u64,
+        max_tokens: 4096u64,
+    }
+}
+
+fn responses_tool_call_sse(call_id: str, tool_name: str, args_raw: str) -> str {
+    let cid_json = std.json.encode(call_id)
+    let name_json = std.json.encode(tool_name)
+    let args_json_str = std.json.encode(args_raw)
+    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":${cid_json},\"name\":${name_json}}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":${args_json_str}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+}
+
+fn responses_text_sse(text: str) -> str {
+    let text_json = std.json.encode(text)
+    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":${text_json}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+}
+
+fn parse_http_content_length(headers: str) -> u64 {
+    let lines = headers.split("\r\n")
+    for line in lines {
+        if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+            let val_str = line[15u64..line.len()].trim()
+            let parsed = try { std.num.parse_u64(val_str)? } catch {
+                std.Malformed => 0u64,
+                std.Overflow => 0u64,
+            }
+            if parsed > 0u64 {
+                return parsed
+            }
+        }
+    }
+    0u64
+}
+
+fn read_http_request(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let acc = ""
+    let loops = 0u64
+    while loops < 64u64 {
+        loops = loops + 1u64
+        let chunk = std.bytes.Bytes.new()
+        let n = try { std.sys.Net.recv(conn, mut chunk)? } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        acc.push(pi_ai.bytes_to_str_lossy(move chunk))
+        let hdr_opt: Option<u64> = try { .Some(acc.find("\r\n\r\n")?) } catch { std.NotFound { .. } => .None }
+        if hdr_opt is .Some(hdr_end) {
+            let body_start = hdr_end + 4u64
+            let content_len = parse_http_content_length(acc[0u64..hdr_end])
+            if acc.len() >= body_start + content_len {
+                break
+            }
+        }
+    }
+    acc
+}
+
+fn serve_responses_sequence_and_capture(
+    listener: std.os.Fd,
+    responses: [str],
+) -> Vec<str> needs { std.sys.Net } {
+    let captured: Vec<str> = []
+    for sse_body in responses {
+        let accepted = try {
+            let c = std.sys.Net.accept(listener)?
+            Option<std.os.Fd>.Some(move c)
+        } catch {
+            std.sys.IoError { .. } => Option<std.os.Fd>.None,
+        }
+        match move accepted {
+            .Some(conn) => {
+                defer std.sys.Net.close_quiet(move conn)
+                let req = read_http_request(conn)
+                captured.push(move req)
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                let _head_sent = try {
+                    let _ = std.sys.Net.send(conn, head)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _body_sent = try {
+                    let _ = std.sys.Net.send(conn, sse_body)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            },
+            .None => (),
+        }
+    }
+    captured
+}
+
+test "end-to-end 7-tool loop against loopback OpenAI Responses SSE server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let tmp = std.r#test.TempDir.with_prefix("pi_agent_7tools")?
+    defer {
+        let _closed = try {
+            tmp.close()?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    let notes_path = std.path.join(tmp.path(), "sub/notes.txt")
+    let notes_json = std.json.encode(notes_path)
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 16 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let s1 = responses_tool_call_sse("fc_write", "write", "{\"path\":${notes_json},\"content\":\"alpha\\nbeta\\ngamma\\n\"}")
+    let s2 = responses_tool_call_sse("fc_read", "read", "{\"path\":${notes_json},\"offset\":null,\"limit\":2}")
+    let s3 = responses_tool_call_sse("fc_edit", "edit", "{\"path\":${notes_json},\"oldText\":\"beta\",\"newText\":\"BETA_UPDATED\",\"edits\":null}")
+    let s4 = responses_tool_call_sse("fc_grep", "grep", "{\"pattern\":\"BETA_UPDATED\",\"path\":null,\"glob\":\"*.txt\",\"ignoreCase\":false,\"literal\":true,\"context\":null,\"limit\":null}")
+    let s5 = responses_tool_call_sse("fc_find", "find", "{\"pattern\":\"**/*.txt\",\"path\":null,\"limit\":null}")
+    let s6 = responses_tool_call_sse("fc_ls", "ls", "{\"path\":null,\"limit\":null}")
+    let s7 = responses_tool_call_sse("fc_bash", "bash", "{\"command\":\"cat sub/notes.txt\",\"timeout\":null}")
+    let s8 = responses_text_sse("All 7 tools verified.")
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let server_task = fork {
+            let resps = [s1.clone(), s2.clone(), s3.clone(), s4.clone(), s5.clone(), s6.clone(), s7.clone(), s8.clone()]
+            serve_responses_sequence_and_capture(listener, resps)
+        }
+
+        let cfg = pi_coding_agent.session_runner.AgentConfig {
+            cwd: tmp.path(),
+            system_prompt: "You are helpful.",
+            model: make_responses_test_model("http://127.0.0.1:${port}/v1"),
+            api_key: .Some("sk-test"),
+        }
+        let sm = pi_coding_agent.session.SessionManager.in_memory(tmp.path(), "sess-7tools", "0")
+        let tools = pi_coding_agent.tools.registry.ToolRegistry.new(tmp.path())
+        let mcp = pi_mcp.client.McpManager.disabled()
+        let session = pi_coding_agent.session_runner.AgentSession.new(move cfg, move sm, move tools, move mcp)
+
+        let ok_tools: Vec<str> = []
+        let cancel = std.tasks.scope_token()
+
+        let _new_msgs = provide { http.Client.Reactor(reactor_cfg), pi_telemetry.noop.NoopTelemetry } {
+            session.prompt("Run all 7 tools", cancel, |ev| {
+                match ev {
+                    .ToolExecutionEnd { tool_name, is_error, .. } => {
+                        if !is_error {
+                            ok_tools.push(tool_name.clone())
+                        }
+                    },
+                    _ => (),
+                }
+            })
+        }
+        let captured_reqs = server_task.join()?
+
+        assert ok_tools.len() == 7u64
+        assert captured_reqs.len() == 8u64
+
+        let final_req = captured_reqs[7u64]
+        let body_pos = try { final_req.find("\r\n\r\n")? } catch { std.NotFound { .. } => 0u64 }
+        assert body_pos > 0u64
+        let req_body = final_req[(body_pos + 4u64)..final_req.len()]
+        let req_doc = pi_ai.parse_json_obj(req_body)
+        assert req_doc is .Some(_)
+
+        let saw_write = false
+        let saw_read = false
+        let saw_edit = false
+        let saw_grep = false
+        let saw_find = false
+        let saw_ls = false
+        let saw_bash = false
+
+        if req_doc is .Some(doc) {
+            if doc.get_view("input") is .Some(inp) {
+                for i in 0u64..inp.len() {
+                    if inp.at_view(i) is .Some(item) {
+                        let kind = pi_ai.json_str(item, "type") ?? ""
+                        if kind == "function_call_output" {
+                            let cid = pi_ai.json_str(item, "call_id") ?? ""
+                            let out = pi_ai.json_str(item, "output") ?? ""
+                            if cid == "fc_write" {
+                                assert out.contains("Successfully wrote")
+                                saw_write = true
+                            } else if cid == "fc_read" {
+                                assert out.contains("alpha")
+                                assert out.contains("beta")
+                                assert !out.contains("gamma")
+                                saw_read = true
+                            } else if cid == "fc_edit" {
+                                assert out.contains("Successfully replaced")
+                                saw_edit = true
+                            } else if cid == "fc_grep" {
+                                assert out.contains("BETA_UPDATED")
+                                assert out.contains("notes.txt")
+                                saw_grep = true
+                            } else if cid == "fc_find" {
+                                assert out.contains("notes.txt")
+                                saw_find = true
+                            } else if cid == "fc_ls" {
+                                assert out.contains("sub")
+                                saw_ls = true
+                            } else if cid == "fc_bash" {
+                                assert out.contains("alpha")
+                                assert out.contains("BETA_UPDATED")
+                                saw_bash = true
+                            }
+                        }
+                    }
+                }
+            } else {
+                assert false
+            }
+        }
+
+        assert saw_write
+        assert saw_read
+        assert saw_edit
+        assert saw_grep
+        assert saw_find
+        assert saw_ls
+        assert saw_bash
+
+        assert std.sys.Fs.read_text(notes_path)? == "alpha\nBETA_UPDATED\ngamma\n"
+        let all_msgs = session.messages()
+        assert pi_ai.types.message_plain_text(all_msgs[all_msgs.len() - 1u64]) == "All 7 tools verified."
+    }
+    }
+}
