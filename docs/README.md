@@ -10,7 +10,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 ### `ai` (`packages/ai` — `pi_ai`)
 - **Docs:** core plus [slices.md](slices.md) (`pi_ai` row); about 5k tokens.
 - **Recipes:** "I want to add or update an LLM wire protocol", "I want to parse SSE chunks into `Message`", "I want to configure thinking budgets or usage costs".
-- **Reference code:** `packages/ai/src/client.blood` (`stream_cancellable`, `stream`), `packages/ai/src/anthropic.blood` (`build_request`, `Decoder`), `packages/ai/src/openai_responses.blood` (`build_request`, `Decoder`), `packages/ai/src/lib.blood` (`thinking_budget_for_level`, `compute_usage_cost`). **Don't copy:** raw `String` secrets—always wrap credentials in `std.Redacted`.
+- **Reference code:** `packages/ai/src/client.blood` (`stream_cancellable`, `stream`), `packages/ai/src/anthropic.blood` (`build_request`, `Decoder`), `packages/ai/src/openai_responses.blood` (`build_request`, `Decoder`), `packages/ai/src/transform_messages.blood` (`pi_ai.transform_messages`, `transform_for_model`), `packages/ai/src/lib.blood` (`thinking_budget_for_level`, `compute_usage_cost`). **Don't copy:** raw `String` secrets—always wrap credentials in `std.Redacted`.
 - **Skip:** `packages/tui`, `packages/coding-agent`, `packages/chord`, `packages/durable`, `packages/evals`, `docs/benchmarks.md`.
 
 ### `tools` (`packages/coding-agent` — `pi_coding_agent.tools.*`)
@@ -40,7 +40,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 ### `coding-agent` (`packages/coding-agent` — `pi_coding_agent`)
 - **Docs:** core plus [AGENTS.md](../AGENTS.md) and [benchmarks.md](benchmarks.md) (for CLI startup/RSS); about 7k tokens.
 - **Recipes:** "I want to add a CLI flag or subcommand", "I want to add an RPC command", "I want to change session persistence or HTML export", "I want to change `--mode json` event output".
-- **Reference code:** `packages/coding-agent/src/main.blood`, `packages/coding-agent/src/args.blood`, `packages/coding-agent/src/print_mode.blood` (`run_text`, `run_json`), `packages/coding-agent/src/rpc_mode.blood` (`LfLineReader`, `handle_rpc_line`, `run_rpc_loop`), `packages/coding-agent/src/export_html.blood` (`render_session_html`, `export_session_file`), `packages/coding-agent/src/session.blood` (`SessionManager`). **Don't copy:** `sleep` loops in tests or `$PWD`-based path resolution.
+- **Reference code:** `packages/coding-agent/src/main.blood`, `packages/coding-agent/src/args.blood`, `packages/coding-agent/src/print_mode.blood` (`run_text`, `run_json`), `packages/coding-agent/src/rpc_mode.blood` (`LfLineReader`, `handle_rpc_line`, `run_rpc_loop`), `packages/coding-agent/src/export_html.blood` (`render_session_html`, `export_session_file`), `packages/coding-agent/src/session.blood` (`SessionManager`), `packages/coding-agent/src/linux.blood` (`pi_coding_agent.linux`: `resolve_cwd`, `copy_to_clipboard`, `paste_from_clipboard`, `open_in_external_editor`, `load_omarchy_theme`), `packages/coding-agent/src/doctor.blood` (`pi_coding_agent.doctor`: `run_doctor`, `collect_doctor_report`), `packages/coding-agent/src/package_manager.blood` (`pi_coding_agent.package_manager`: `install_package`, `remove_package`, `list_packages`, `update_packages`). **Don't copy:** `sleep` loops in tests or `$PWD`-based path resolution.
 - **Skip:** `packages/chord`, `packages/durable`, `packages/evals`.
 
 ### `evals` (`packages/evals` — `pi_evals`)

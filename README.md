@@ -8,16 +8,23 @@ It compiles to a single `5.2 MiB` native ELF binary (`./bloodypi`) with no JavaS
 
 Requires the `blood` (`0.0.26`) toolchain.
 
-Build the release binary from the repository root:
+Build and install on Linux (installs to `~/.local/bin/bloodypi` and runs diagnostics):
+
+```bash
+./scripts/install-linux.sh
+```
+
+Or build the release binary in the repository root:
 
 ```bash
 blood build pi_coding_agent.main --release -o ./bloodypi
 ```
 
-Verify the binary and list available models:
+Verify the binary, run Linux/Omarchy diagnostics, and list available models:
 
 ```bash
 ./bloodypi --version
+./bloodypi --doctor
 ./bloodypi --list-models
 ```
 
@@ -25,11 +32,23 @@ Run interactively in a project directory, or run a single prompt non-interactive
 
 ```bash
 ./bloodypi
+./bloodypi --use-theme omarchy
 ./bloodypi -p "Summarize the repository layout"
 ./bloodypi --mode json -p "List files in src/"
 ```
 
 Set a provider API key via environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) or configure custom providers in `models.json`.
+
+## Omarchy / Linux-First Alpha
+
+BloodyPi targets Linux and [Omarchy](https://omarchy.org) desktops out of the box:
+
+- **One-step install & diagnostics:** `./scripts/install-linux.sh` builds a stripped release binary, installs it to `${PREFIX:-$HOME/.local/bin}/bloodypi`, and runs `./bloodypi --doctor` to verify toolchain, environment, and `~/.pi/agent` paths.
+- **Kernel `/proc/self/cwd` resolution:** `resolve_cwd()` reads `/proc/self/cwd` via libc rather than trusting `$PWD`, so relative tool paths stay accurate even when a parent process changes directories.
+- **Wayland clipboard & OSC 52:** Copy/paste uses `wl-copy` / `wl-paste` on Wayland with OSC 52 terminal fallback.
+- **External editor:** Opens `$EDITOR` or `omarchy-launch-editor` directly from the TUI.
+- **Omarchy `colors.toml` theme sync:** Pass `--use-theme omarchy` (or `--use-theme catppuccin`) to sync TUI colors from your active Omarchy `colors.toml` palette.
+- **Skill, prompt, and theme packs:** Manage git and local packs via `./bloodypi install <source> [-l|--local]`, `remove`, `list`, and `update`.
 
 ## Packages
 
