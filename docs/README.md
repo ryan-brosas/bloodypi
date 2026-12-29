@@ -4,6 +4,30 @@ BloodyPi is a 12-package Blood `0.0.26` workspace (`workspace.blood`) layered bo
 
 Read only your task's row in order and in full. **Never read whole:** `upstream-pi/` bulk sources, `docs/benchmarks.md` raw logs, or full test files unrelated to your change.
 **Core:** this README, [process.md](process.md), [slices.md](slices.md) (less the task's skips); about 5k tokens (bytes / 3.5).
+**Verification:** [verify-bloodypi](../.agents/skills/verify-bloodypi/SKILL.md) covers build, test, lint, PTY/TUI, models/auth, and RPC checks.
+
+## User guides
+
+- [CLI and interactive TUI](cli-and-tui.md): Flags, subcommands, print/json/rpc modes, slash commands, editor shortcuts, scrolling, overlays, and easter eggs.
+- [Providers and models](providers-and-models.md): API keys, all 10 OAuth providers, `models-store.json` refresh, auth-only `--list-models`, `models.json`, virtual models, and flagship defaults.
+- [Themes and keybindings](themes-and-keybindings.md): OkHSL `dark` and `light` palettes, custom JSON themes, Omarchy `colors.toml` sync, `/theme` live preview, `keybindings.json`, and `settings.json`.
+- [Sessions and RPC](sessions-and-rpc.md): JSONL v3 sessions, `/tree` navigation, branching, compaction, HTML export, `--mode json`, and `--mode rpc`.
+- [Packages, MCP, and codemode](packages-mcp-codemode.md): Package manager (`install`, `remove`, `list`, `update`), skills, prompt templates, MCP servers, `execute_lua` codemode, project trust, and containerization.
+
+## Package READMEs
+
+- [packages/schema/README.md](../packages/schema/README.md) (`pi_schema`)
+- [packages/telemetry/README.md](../packages/telemetry/README.md) (`pi_telemetry`)
+- [packages/env/README.md](../packages/env/README.md) (`pi_env`)
+- [packages/ai/README.md](../packages/ai/README.md) (`pi_ai`)
+- [packages/mcp/README.md](../packages/mcp/README.md) (`pi_mcp`)
+- [packages/agent/README.md](../packages/agent/README.md) (`pi_agent`)
+- [packages/tui/README.md](../packages/tui/README.md) (`pi_tui`)
+- [packages/codemode/README.md](../packages/codemode/README.md) (`pi_codemode`)
+- [packages/durable/README.md](../packages/durable/README.md) (`pi_durable`)
+- [packages/chord/README.md](../packages/chord/README.md) (`pi_chord`)
+- [packages/coding-agent/README.md](../packages/coding-agent/README.md) (`pi_coding_agent`)
+- [packages/evals/README.md](../packages/evals/README.md) (`pi_evals`)
 
 ## Tasks
 
@@ -22,7 +46,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 ### `tui` (`packages/tui` — `pi_tui`)
 - **Docs:** core plus [AGENTS.md](../AGENTS.md) (Blood invariants); about 6k tokens.
 - **Recipes:** "I want to add an overlay or slash command", "I want to map theme tokens to terminal styles", "I want to handle `AgentEvent` updates in the UI actor loop".
-- **Reference code:** `packages/tui/src/state.blood` (`TuiState`, `OverlayKind` including `LoginPicker`/`SettingsMenu`/`Hotkeys`, `DisplayBlockKind`, `UiCommand`, `builtin_slash_commands`), `packages/tui/src/runtime.blood` (`run_interactive`, `handle_msg`, `handle_terminal_event`), `packages/tui/src/theme.blood` (`UiPalette`, `to_tui_theme`), `packages/tui/src/render.blood`, `packages/tui/src/input.blood` (`execute_slash_command`). **Don't copy:** upward imports from `pi_coding_agent` into `pi_tui`—keep `pi_tui` dependent only on `pi_ai` and `pi_agent`.
+- **Reference code:** `packages/tui/src/state.blood` (`TuiState`, `OverlayKind` including `LoginPicker`/`LogoutPicker`/`SettingsMenu`/`ThemePicker`/`ThinkingPicker`/`ForkPicker`/`ScopedModelsPicker`/`TrustPicker`, `DisplayBlockKind`, `UiCommand`, `builtin_slash_commands`), `packages/tui/src/runtime.blood` (`run_interactive`, `handle_msg`, `handle_terminal_event`), `packages/tui/src/theme.blood` (`UiPalette`, `to_tui_theme`), `packages/tui/src/render.blood`, `packages/tui/src/input.blood` (`execute_slash_command`), `packages/tui/src/oklab.blood`, `packages/tui/src/logo.blood`, `packages/tui/src/latex.blood`, `packages/tui/src/mermaid.blood`, `packages/tui/src/diff.blood`, `packages/tui/src/markdown.blood`, `packages/tui/src/terminal_image.blood`, `packages/tui/src/kill_ring.blood`, `packages/tui/src/undo_stack.blood`, `packages/tui/src/word_nav.blood`, `packages/tui/src/easter_eggs.blood`. **Don't copy:** upward imports from `pi_coding_agent` into `pi_tui`—keep `pi_tui` dependent only on `pi_ai` and `pi_agent`.
 - **Skip:** `packages/ai` wire decoders, `packages/mcp`, `packages/chord`, `packages/durable`, `packages/evals`.
 
 ### `codemode` (`packages/codemode` — `pi_codemode`)
@@ -46,7 +70,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 ### `coding-agent` (`packages/coding-agent` — `pi_coding_agent`)
 - **Docs:** core plus [AGENTS.md](../AGENTS.md) and [benchmarks.md](benchmarks.md) (for CLI startup/RSS); about 7k tokens.
 - **Recipes:** "I want to add a CLI flag or subcommand", "I want to add an RPC command", "I want to change session persistence or HTML export", "I want to change `--mode json` event output".
-- **Reference code:** `packages/coding-agent/src/main.blood`, `packages/coding-agent/src/args.blood`, `packages/coding-agent/src/subcommands.blood` (`auth login <provider>`, `auth logout <provider>`), `packages/coding-agent/src/virtual_models.blood` (`VirtualModel`, `load_virtual_models`, `resolve_virtual_model`), `packages/coding-agent/src/usage_totals.blood` (`SessionUsageTotals`, `compute_session_stats`, `format_session_stats`), `packages/coding-agent/src/session_ops.blood` (`clone_session`, `import_session`, `export_session_auto`, `share_session_gist`, `collect_bug_report`), `packages/coding-agent/src/trust.blood` (`save_project_trust`), `packages/coding-agent/src/print_mode.blood` (`run_text`, `run_json`), `packages/coding-agent/src/rpc_mode.blood` (`LfLineReader`, `handle_rpc_line`, `run_rpc_loop`), `packages/coding-agent/src/export_html.blood` (`render_session_html`, `export_session_file`), `packages/coding-agent/src/session.blood` (`SessionManager`), `packages/coding-agent/src/linux.blood` (`pi_coding_agent.linux`: `resolve_cwd`, `copy_to_clipboard`, `paste_from_clipboard`, `open_in_external_editor`, `load_omarchy_theme`), `packages/coding-agent/src/doctor.blood` (`pi_coding_agent.doctor`: `run_doctor`, `collect_doctor_report`), `packages/coding-agent/src/package_manager.blood` (`pi_coding_agent.package_manager`: `install_package`, `remove_package`, `list_packages`, `update_packages`). **Don't copy:** `sleep` loops in tests or `$PWD`-based path resolution.
+- **Reference code:** `packages/coding-agent/src/main.blood`, `packages/coding-agent/src/args.blood`, `packages/coding-agent/src/subcommands.blood` (`auth login <provider>`, `auth logout <provider>`), `packages/coding-agent/src/model_defaults.blood` (`default_model_per_provider`, `default_model_for_provider`, `pick_default_model`), `packages/coding-agent/src/virtual_models.blood` (`VirtualModel`, `load_virtual_models`, `resolve_virtual_model`), `packages/coding-agent/src/usage_totals.blood` (`SessionUsageTotals`, `compute_session_stats`, `format_session_stats`), `packages/coding-agent/src/session_ops.blood` (`clone_session`, `import_session`, `export_session_auto`, `share_session_gist`, `collect_bug_report`), `packages/coding-agent/src/trust.blood` (`save_project_trust`), `packages/coding-agent/src/print_mode.blood` (`run_text`, `run_json`), `packages/coding-agent/src/rpc_mode.blood` (`LfLineReader`, `handle_rpc_line`, `run_rpc_loop`), `packages/coding-agent/src/export_html.blood` (`render_session_html`, `export_session_file`), `packages/coding-agent/src/session.blood` (`SessionManager`), `packages/coding-agent/src/linux.blood` (`pi_coding_agent.linux`: `resolve_cwd`, `copy_to_clipboard`, `paste_from_clipboard`, `open_in_external_editor`, `load_omarchy_theme`), `packages/coding-agent/src/doctor.blood` (`pi_coding_agent.doctor`: `run_doctor`, `collect_doctor_report`), `packages/coding-agent/src/package_manager.blood` (`pi_coding_agent.package_manager`: `install_package`, `remove_package`, `list_packages`, `update_packages`). **Don't copy:** `sleep` loops in tests or `$PWD`-based path resolution.
 - **Skip:** `packages/chord`, `packages/durable`, `packages/evals`.
 
 ### `evals` (`packages/evals` — `pi_evals`)

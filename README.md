@@ -1,8 +1,8 @@
 # BloodyPi
 
-BloodyPi is a native Blood (`0.0.26`) port of [Pi](https://github.com/earendil-works/pi), a minimal, extensible coding agent harness.
+BloodyPi is a native Blood (`0.0.26`) port of [Pi](https://github.com/earendil-works/pi), a minimal, extensible coding agent.
 
-It compiles to a single `5.2 MiB` native ELF binary (`./bloodypi`) with no JavaScript runtime, supporting interactive TUI mode with full slash commands (`/login`..`/quit`), non-interactive print mode (`-p`), JSON event streaming (`--mode json`), JSON-RPC (`--mode rpc`), session persistence and HTML export, MCP tool servers, sandboxed Lua 5.1 `codemode` execution (`execute_lua`), the full upstream model catalog (`catalog_generated.blood`), image & classifier APIs, all 10 OAuth PKCE/device-code providers, and built-in LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, AWS Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, and `mistral-conversations`).
+It compiles to a single `5.88 MiB` (`6,161,112 B`) native ELF binary (`./bloodypi`) with no JavaScript runtime. It supports interactive TUI mode with OkHSL themes, LaTeX math, Mermaid diagrams, inline word-level diffs, Kitty/iTerm2 images, Emacs kill-ring/undo editing, scrollbar drag, overlays, and full slash commands (`/login`..`/quit`), plus non-interactive print mode (`-p`), JSON event streaming (`--mode json`), JSON-RPC (`--mode rpc`), JSONL v3 sessions, dark/light HTML export (`--export`), MCP tool servers, sandboxed Lua 5.1 `codemode` execution (`execute_lua`), provider-keyed `models-store.json` catalog loading and remote refresh, auth-only `--list-models`, flagship model defaults (`model_defaults.blood`), `catalog_generated.blood`, image and classifier APIs, all 10 OAuth PKCE/device-code providers (including `openai-codex`), and built-in LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, AWS Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, and `mistral-conversations`).
 
 ## Quickstart
 
@@ -17,10 +17,10 @@ Build and install on Linux (installs to `~/.local/bin/bloodypi` and runs diagnos
 Or build the release binary in the repository root:
 
 ```bash
-blood build pi_coding_agent.main --release -o ./bloodypi
+TMPDIR=/var/tmp blood --db $(mktemp -d /var/tmp/blood-XXXX) build pi_coding_agent.main --release -o ./bloodypi
 ```
 
-Verify the binary, run Linux/Omarchy diagnostics, and list available models:
+Verify the binary, run Linux and Omarchy diagnostics, and list authenticated models:
 
 ```bash
 ./bloodypi --version
@@ -37,15 +37,15 @@ Run interactively in a project directory, or run a single prompt non-interactive
 ./bloodypi --mode json -p "List files in src/"
 ```
 
-Set a provider API key via environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`), authenticate via OAuth PKCE / device-code (`./bloodypi auth login <provider>` or `auth logout <provider>`), or configure custom/virtual providers in `models.json`.
+Set a provider API key via environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`), authenticate via OAuth PKCE or device-code (`./bloodypi auth login <provider>` or `auth logout <provider>`), or configure custom and virtual providers in `models.json`.
 
-## Omarchy / Linux-First Alpha
+## Omarchy and Linux-first alpha
 
 BloodyPi targets Linux and [Omarchy](https://omarchy.org) desktops out of the box:
 
-- **One-step install & diagnostics:** `./scripts/install-linux.sh` builds a stripped release binary, installs it to `${PREFIX:-$HOME/.local/bin}/bloodypi`, and runs `./bloodypi --doctor` to verify toolchain, environment, and `~/.pi/agent` paths.
-- **Kernel `/proc/self/cwd` resolution:** `resolve_cwd()` reads `/proc/self/cwd` via libc rather than trusting `$PWD`, so relative tool paths stay accurate even when a parent process changes directories.
-- **Wayland clipboard & OSC 52:** Copy/paste uses `wl-copy` / `wl-paste` on Wayland with OSC 52 terminal fallback.
+- **One-step install and diagnostics:** `./scripts/install-linux.sh` builds a stripped release binary, installs it to `${PREFIX:-$HOME/.local/bin}/bloodypi`, and runs `./bloodypi --doctor` to verify toolchain, environment, and `~/.bloodypi/agent` paths.
+- **Kernel `/proc/self/cwd` resolution:** `resolve_cwd()` reads `/proc/self/cwd` via libc rather than trusting `$PWD`, so relative tool paths stay accurate when a parent process changes directories.
+- **Wayland clipboard and OSC 52:** Copy and paste uses `wl-copy` and `wl-paste` on Wayland with OSC 52 terminal fallback.
 - **External editor:** Opens `$EDITOR` or `omarchy-launch-editor` directly from the TUI.
 - **Omarchy `colors.toml` theme sync:** Pass `--use-theme omarchy` (or `--use-theme catppuccin`) to sync TUI colors from your active Omarchy `colors.toml` palette.
 - **Skill, prompt, and theme packs:** Manage git and local packs via `./bloodypi install <source> [-l|--local]`, `remove`, `list`, and `update`.
@@ -54,59 +54,81 @@ BloodyPi targets Linux and [Omarchy](https://omarchy.org) desktops out of the bo
 
 BloodyPi mirrors the 12-package monorepo layout of `upstream-pi/packages/*`:
 
-| Package | Blood Module | Role | Status |
+| Package | Blood Module | Role | README |
 |---|---|---|---|
-| `packages/schema` | `pi_schema` | JSON Schema validation without eval | Implemented |
-| `packages/telemetry` | `pi_telemetry` | Vendor-neutral telemetry contracts and typed schemas | Implemented |
-| `packages/env` | `pi_env` | Local execution environment, file listing, and search | Implemented |
-| `packages/ai` | `pi_ai` | Unified multi-provider LLM API (OpenAI, Anthropic, Google, Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, `mistral-conversations`, `openrouter-chat-images`, `system-one` classifiers), SSE decoders, all 10 OAuth PKCE/device-code providers, full model catalog (`catalog_generated.blood`) | Implemented |
-| `packages/mcp` | `pi_mcp` | Standalone Model Context Protocol client | Implemented |
-| `packages/agent` | `pi_agent` | Agent loop, tool dispatch, and event types | Implemented |
-| `packages/tui` | `pi_tui` | Terminal UI with differential rendering, themes, full slash commands (`/login`..`/quit`), and overlays | Implemented |
-| `packages/codemode` | `pi_codemode` | Sandboxed Lua 5.1 tool-calling execution (`execute_lua`) | Implemented |
-| `packages/durable` | `pi_durable` | Durable conversation, task, and document runtime | Implemented |
-| `packages/chord` | `pi_chord` | Cross-process object runtime, contracts, stores, and links | Implemented |
-| `packages/coding-agent` | `pi_coding_agent` | Interactive CLI, built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`), sessions, virtual models, usage totals, project trust, RPC, HTML export | Implemented |
-| `packages/evals` | `pi_evals` | Agent evaluation harness | Implemented |
+| `packages/schema` | `pi_schema` | JSON Schema validation without eval | [README](packages/schema/README.md) |
+| `packages/telemetry` | `pi_telemetry` | Vendor-neutral telemetry contracts and typed schemas | [README](packages/telemetry/README.md) |
+| `packages/env` | `pi_env` | Local execution environment, file listing, and search | [README](packages/env/README.md) |
+| `packages/ai` | `pi_ai` | Unified multi-provider LLM API, SSE decoders, all 10 OAuth PKCE/device-code providers, and full model catalog | [README](packages/ai/README.md) |
+| `packages/mcp` | `pi_mcp` | Standalone Model Context Protocol client | [README](packages/mcp/README.md) |
+| `packages/agent` | `pi_agent` | Agent loop, tool dispatch, and event types | [README](packages/agent/README.md) |
+| `packages/tui` | `pi_tui` | Terminal UI with differential rendering, OkHSL themes, LaTeX, Mermaid, diffs, images, and overlays | [README](packages/tui/README.md) |
+| `packages/codemode` | `pi_codemode` | Sandboxed Lua 5.1 tool-calling execution (`execute_lua`) | [README](packages/codemode/README.md) |
+| `packages/durable` | `pi_durable` | Durable conversation, task, and document runtime | [README](packages/durable/README.md) |
+| `packages/chord` | `pi_chord` | Cross-process object runtime, contracts, stores, and links | [README](packages/chord/README.md) |
+| `packages/coding-agent` | `pi_coding_agent` | Interactive CLI, built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`), sessions, virtual models, RPC, and HTML export | [README](packages/coding-agent/README.md) |
+| `packages/evals` | `pi_evals` | Agent evaluation harness | [README](packages/evals/README.md) |
 
 See [docs/slices.md](docs/slices.md) for the vertical slice breakdown and carry-over ledger.
 
-## Development
+## Development and verification
+
+Run the full gate suite (`check`, `lint`, `test`, `test --release`, and release build) or the `pyte`-based PTY suite:
 
 ```bash
-blood check                                              # Type and capability check all workspace packages
-blood lint                                               # Run Blood linter
-blood test                                               # Run test suite (debug)
-blood test --release                                     # Run test suite (release)
-blood build pi_coding_agent.main --release -o ./bloodypi # Build release binary
+./.agents/skills/verify-bloodypi/scripts/verify-gates.sh
+python3 ./.agents/skills/verify-bloodypi/scripts/verify-pty.py ./bloodypi
 ```
 
-When multiple agents run `blood` in the same worktree, pass `--db $(mktemp -d)` to avoid database lock contention.
+Or run individual `blood` commands with isolated temp and database paths:
+
+```bash
+export TMPDIR=/var/tmp
+DB_DIR=$(mktemp -d /var/tmp/blood-XXXX)
+blood --db "$DB_DIR" check
+blood --db "$DB_DIR" lint
+blood --db "$DB_DIR" test
+blood --db "$DB_DIR" test --release
+blood --db "$DB_DIR" build pi_coding_agent.main --release -o ./bloodypi
+```
+
+See [.agents/skills/verify-bloodypi/SKILL.md](.agents/skills/verify-bloodypi/SKILL.md) for the verification checklist and [CONTRIBUTING.md](CONTRIBUTING.md) for contributor rules.
 
 ## Benchmarks (`./bloodypi` vs `pi`)
 
-Measured on Linux (32 cores, 15 alternating A/B runs, 0 errors; see [docs/benchmarks.md](docs/benchmarks.md)):
+Measured on Linux (`894b0c0`, stripped ELF vs `pi` `1.12.0` + `bun` `1.4.0`, 15 alternating A/B runs with 0 errors and 5 PTY startup runs; see [docs/benchmarks.md](docs/benchmarks.md)):
 
 | Metric | `./bloodypi` | `pi` (Bun bundle) | Ratio |
 |---|---|---|---|
-| Footprint | `5.17 MiB` (`5,425,592 B`) | `86.93 MiB` (`91,148,672 B`) | `16.8x` smaller |
-| `--version` latency (median) | `1.08 ms` | `188.06 ms` | `174.9x` faster |
-| `--help` latency (median) | `1.43 ms` | `1537.49 ms` | `1078.7x` faster |
-| `--list-models` latency (median) | `2.33 ms` | `1220.94 ms` | `524.0x` faster |
-| `--version` peak RSS | `11.26 MiB` (`11,528 KiB`) | `124.26 MiB` (`127,244 KiB`) | `11.0x` lower |
-| `--list-models` peak RSS | `11.52 MiB` (`11,800 KiB`) | `338.54 MiB` (`346,664 KiB`) | `29.4x` lower |
+| Footprint | `5.88 MiB` (`6,161,112 B`) | `86.93 MiB` (`91,148,672 B`) | `14.8x` smaller |
+| `--version` latency (median) | `1.62 ms` | `364.34 ms` | `225.3x` faster |
+| `--help` latency (median) | `1.53 ms` | `1,269.86 ms` | `831.6x` faster |
+| `--list-models` latency (median) | `871.99 ms` | `1,157.37 ms` | `1.3x` faster |
+| `--version` peak RSS (median) | `13,192 KiB` | `125,340 KiB` | `9.5x` lower |
+| `--help` peak RSS (median) | `13,192 KiB` | `346,836 KiB` | `26.3x` lower |
+| `--list-models` peak RSS (median) | `13,192 KiB` | `349,208 KiB` | `26.5x` lower |
+| PTY first-byte (`--no-session`, median) | `160.3 ms` | `932.3 ms` | `5.8x` faster |
 
-## Permissions and Containerization
+Note: `--list-models` on `./bloodypi` calls `refresh_configured_provider_catalogs`, which performs an HTTP refresh when cached provider catalogs are stale (`4.03 ms` user + `2.87 ms` sys CPU out of `880.14 ms` wall time in single-run profiling).
 
-Like upstream Pi, BloodyPi runs with the OS permissions of the launching user and process. Blood's `workspace.blood` capability grants (`Fs`, `Net`) govern compile-time package access, not OS sandboxing of subprocesses spawned by the `bash` tool. Run `./bloodypi` inside a container or VM when stronger isolation is required.
+## Permissions and containerization
 
-## Contributing and Docs
+BloodyPi runs with the OS permissions of the launching user and process. Blood's `workspace.blood` capability grants (`.Fs`, `.Net`) govern compile-time package access, not OS sandboxing of subprocesses spawned by the `bash` tool. Run `./bloodypi` inside a container or VM when stronger isolation is required. See [SECURITY.md](SECURITY.md) for the full security policy.
 
-- [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
-- [AGENTS.md](AGENTS.md) — Operational rules for Blood 0.0.26, build/test commands, and git safety.
-- [docs/README.md](docs/README.md) — Task-routed documentation hub.
-- [docs/process.md](docs/process.md) — Docs-with-code maintenance and API review rules.
-- [docs/slices.md](docs/slices.md) — Vertical slice map and carry-over ledger.
-- [docs/benchmarks.md](docs/benchmarks.md) — Reproducible benchmark methodology and results.
-- [LICENSE](LICENSE) — MIT License.
-- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Attribution for Pi and Blood.
+## User guides and project docs
+
+- [docs/README.md](docs/README.md): Task-routed documentation hub.
+- [docs/cli-and-tui.md](docs/cli-and-tui.md): CLI flags, modes, slash commands, editor shortcuts, overlays, and easter eggs.
+- [docs/providers-and-models.md](docs/providers-and-models.md): API keys, all 10 OAuth providers, `models-store.json`, `models.json`, virtual models, and flagship defaults.
+- [docs/themes-and-keybindings.md](docs/themes-and-keybindings.md): OkHSL themes, custom JSON themes, Omarchy sync, `keybindings.json`, and `settings.json`.
+- [docs/sessions-and-rpc.md](docs/sessions-and-rpc.md): JSONL v3 sessions, `/tree`, branching, compaction, HTML export, and `--mode rpc`.
+- [docs/packages-mcp-codemode.md](docs/packages-mcp-codemode.md): Package manager, skills, prompts, MCP servers, `execute_lua` codemode, and project trust.
+- [CHANGELOG.md](CHANGELOG.md): Release history and notable changes.
+- [CONTRIBUTING.md](CONTRIBUTING.md): Contributor guidelines and verification gates.
+- [SECURITY.md](SECURITY.md): Security policy, credential handling, and vulnerability reporting.
+- [AGENTS.md](AGENTS.md): Operational rules for Blood `0.0.26`, build/test commands, and git safety.
+- [docs/process.md](docs/process.md): Docs-with-code maintenance and API review rules.
+- [docs/slices.md](docs/slices.md): Vertical slice map and carry-over ledger.
+- [docs/benchmarks.md](docs/benchmarks.md): Reproducible benchmark methodology and results.
+- [LICENSE](LICENSE): MIT License.
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): Attribution for Pi and Blood.
