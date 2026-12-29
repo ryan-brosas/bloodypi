@@ -219,7 +219,7 @@ class TerminalEmulator:
                 for rr in range(0, self.r):
                     for cc in range(self.cols):
                         self.grid[rr][cc] = self._blank()
-                for cc in range(0, self.c + 1):
+                for cc in range(0, min(self.cols, self.c + 1)):
                     self.grid[self.r][cc] = self._blank()
         elif final == "K":
             mode = self._parse_params(raw, 0)[0]
@@ -227,7 +227,7 @@ class TerminalEmulator:
                 for cc in range(self.c, self.cols):
                     self.grid[self.r][cc] = self._blank()
             elif mode == 1:
-                for cc in range(0, self.c + 1):
+                for cc in range(0, min(self.cols, self.c + 1)):
                     self.grid[self.r][cc] = self._blank()
             elif mode == 2:
                 for cc in range(self.cols):
