@@ -14,6 +14,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - [Sessions and RPC](sessions-and-rpc.md): JSONL v3 sessions, `/tree` navigation, branching, compaction, HTML export, `--mode json`, and `--mode rpc`.
 - [Packages, MCP, and bloodmode](packages-mcp-codemode.md): Package manager (`install`, `remove`, `list`, `update`), skills, prompt templates, MCP servers, `bloodmode` Lua sandbox, CAS mesh, SQLite index, project trust, and containerization.
 - [Background jobs](packages-jobs.md): Native `pi_jobs` runner, 1 MiB stream spooler, built-in `jobs` tool, and `bloodypi jobs` CLI.
+- [Repository cartography](packages-repomap.md): Native `pi_repomap` extractor, heat-diffusion `substrate`, built-in `map` tool, and `bloodypi map` CLI.
 
 ## Package READMEs
 
@@ -26,6 +27,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - [packages/tui/README.md](../packages/tui/README.md) (`pi_tui`)
 - [packages/bloodmode/README.md](../packages/bloodmode/README.md) (`pi_bloodmode`)
 - [packages/jobs/README.md](../packages/jobs/README.md) (`pi_jobs`)
+- [packages/repomap/README.md](../packages/repomap/README.md) (`pi_repomap`)
 - [packages/durable/README.md](../packages/durable/README.md) (`pi_durable`)
 - [packages/chord/README.md](../packages/chord/README.md) (`pi_chord`)
 - [packages/coding-agent/README.md](../packages/coding-agent/README.md) (`pi_coding_agent`)
@@ -61,6 +63,12 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - **Docs:** core plus [packages-jobs.md](packages-jobs.md) and [slices.md](slices.md) (`pi_jobs` row).
 - **Recipes:** "I want to run or tail a background OS process", "I want to update job spooling, watchdogs, or `bloodypi jobs`".
 - **Reference code:** `packages/jobs/src/lib.blood` (`start_job`, `wait_job`, `tail_job`, `stop_job`, `list_jobs`, `close_job`), `packages/jobs/src/runner.blood`, `packages/jobs/src/spool.blood`, `packages/jobs/src/jobs.blood`, `packages/jobs/src/serve.blood`, `packages/coding-agent/src/tools/jobs.blood`.
+- **Skip:** `packages/tui`, `packages/ai`, `packages/chord`, `packages/durable`, `packages/evals`.
+
+### `repomap` (`packages/repomap` (`pi_repomap`) and `map` tool)
+- **Docs:** core plus [packages-repomap.md](packages-repomap.md) and [slices.md](slices.md) (`pi_repomap` row).
+- **Recipes:** "I want to sketch, focus, dwell, or compute change impact on a repository", "I want to update `.blood` symbol/call extraction or `pi_repomap.substrate`".
+- **Reference code:** `packages/repomap/src/ops.blood` (`sketch`, `focus`, `dwell`, `impact`, `sync`, `status`), `packages/repomap/src/extract.blood`, `packages/repomap/src/heat.blood`, `packages/repomap/src/substrate.blood` (`assemble_fact_graph`, `diffuse_mass`, `certify_diffusion`, `solve_diffusion`), `packages/coding-agent/src/tools/map.blood`.
 - **Skip:** `packages/tui`, `packages/ai`, `packages/chord`, `packages/durable`, `packages/evals`.
 
 ### `durable` (`packages/durable` — `pi_durable`)
