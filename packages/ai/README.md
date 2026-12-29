@@ -4,7 +4,7 @@ LLM wire protocols, SSE stream decoders, 44-provider model catalog, OAuth authen
 
 ## Purpose and layer
 
-`pi_ai` sits in the provider and protocol layer of the 12-package workspace (`workspace.blood`). It depends only on Blood stdlib packages and is used by `pi_mcp`, `pi_agent`, `pi_tui`, `pi_codemode`, `pi_durable`, `pi_coding_agent`, and `pi_evals`.
+`pi_ai` sits in the provider and protocol layer of the 12-package workspace (`workspace.blood`). It depends only on Blood stdlib packages and is used by `pi_mcp`, `pi_agent`, `pi_tui`, `pi_bloodmode`, `pi_durable`, `pi_coding_agent`, and `pi_evals`.
 
 ## Dependencies and capability grants
 

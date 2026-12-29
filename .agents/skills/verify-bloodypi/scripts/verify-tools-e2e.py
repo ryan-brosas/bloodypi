@@ -370,10 +370,79 @@ def check_tool_filtering(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
     return True, "--tools read,grep and --tools -bash verified", {}
 
 
+def check_bloodmode(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
+    lua_script = "\n".join(
+        [
+            'local w = call_tool("write", [[{"path":"bm_test.txt","content":"bloodmode_e2e_ok\\n"}]])',
+            'local r = call_tool("read", [[{"path":"bm_test.txt"}]])',
+            'local mp = mesh_put("bm_key", [[{"v":42}]])',
+            'local mg = mesh_get("bm_key")',
+            'local dr = decision_raise("dec_bm_e2e_01", "Approve deploy?", "coordinator")',
+            'local dg = decision_get("dec_bm_e2e_01")',
+            'print("READ=" .. tostring(r))',
+            'print("MESH_PUT=" .. tostring(mp))',
+            'print("MESH_GET=" .. tostring(mg))',
+            'print("DEC_RAISE=" .. tostring(dr))',
+            'print("DEC_GET=" .. tostring(dg))',
+            'return "BLOODMODE_SCRIPT_DONE"',
+        ]
+    )
+    turns = [
+        _sse_tool_call("fc_bm_main", "bloodmode", {"script": lua_script}),
+        _sse_tool_call("fc_bm_recurse", "bloodmode", {"script": 'return call_tool("bloodmode", "{}")'}),
+        _sse_text("BLOODMODE_OK"),
+    ]
+    with (
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-agent-") as agent_dir,
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-bm-") as ws,
+        _MockResponsesServer(turns) as srv,
+    ):
+        _write_agent_config(agent_dir, srv.port)
+        proc = _run_bloodypi(bin_path, ws, agent_dir, "Exercise bloodmode Lua sandbox")
+        if proc.returncode != 0:
+            return False, f"exit={proc.returncode}, stderr={proc.stderr.strip()!r}", {"stdout": proc.stdout}
+        if "BLOODMODE_OK" not in proc.stdout:
+            return False, f"missing BLOODMODE_OK in stdout: {proc.stdout!r}", {}
+        if len(srv.requests) != len(turns):
+            return False, f"expected {len(turns)} requests, got {len(srv.requests)}", {}
+
+        outputs = _extract_tool_outputs(srv.requests[-1])
+        main_out = outputs.get("fc_bm_main", "")
+        if not main_out:
+            return False, "missing function_call_output for fc_bm_main", {"seen": list(outputs.keys())}
+        _assert_no_tool_error(main_out, "fc_bm_main")
+        for expected in ("bloodmode_e2e_ok", "bm_key", "dec_bm_e2e_01", "Approve deploy?", "BLOODMODE_SCRIPT_DONE"):
+            if expected not in main_out:
+                return False, f"bloodmode output missing {expected!r}: {main_out!r}", {}
+
+        recurse_out = outputs.get("fc_bm_recurse", "")
+        if "self-recursion" not in recurse_out.lower():
+            return False, f"bloodmode self-recursion was not blocked: {recurse_out!r}", {}
+
+        written_path = os.path.join(ws, "bm_test.txt")
+        if not os.path.isfile(written_path):
+            return False, "bloodmode write did not create bm_test.txt", {}
+        with open(written_path, "r", encoding="utf-8") as fh:
+            if "bloodmode_e2e_ok" not in fh.read():
+                return False, "bm_test.txt missing expected content", {}
+
+        mesh_path = os.path.join(ws, ".bloodypi", "runtime", "mesh.json")
+        if not os.path.isfile(mesh_path):
+            return False, "bloodmode did not persist .bloodypi/runtime/mesh.json", {}
+        with open(mesh_path, "r", encoding="utf-8") as fh:
+            mesh_raw = fh.read()
+        json.loads(mesh_raw)
+        if "bm_key" not in mesh_raw or "dec_bm_e2e_01" not in mesh_raw:
+            return False, f"mesh.json missing expected keys: {mesh_raw!r}", {}
+
+    return True, "bloodmode Lua write/read, mesh CAS, decision, and self-recursion block verified", {"turns": len(turns)}
+
+
 CHECKS: list[tuple[str, Callable[[str], tuple[bool, str, dict[str, Any]]]]] = [
     ("full_default_tools", check_full_default_tools),
     ("nongit_grep_find", check_nongit_grep_find),
     ("tool_filtering", check_tool_filtering),
+    ("bloodmode", check_bloodmode),
 ]
 
 

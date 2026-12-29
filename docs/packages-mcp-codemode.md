@@ -1,6 +1,6 @@
-# Packages, skills, MCP, codemode, and security
+# Packages, skills, MCP, bloodmode, and security
 
-`bloodypi` supports git-backed packages, Markdown skills and prompt templates, stdio and HTTP MCP servers, a sandboxed Lua 5.1 codemode engine, and project-level trust gating.
+`bloodypi` supports git-backed packages, Markdown skills and prompt templates, stdio and HTTP MCP servers, a sandboxed Lua 5.1 bloodmode runtime, and project-level trust gating.
 
 ## Package manager
 
@@ -69,13 +69,18 @@ Servers are defined under `"mcpServers"` using either `stdio` (`command`, `args`
 
 Discovered tools are registered with qualified names in the form `mcp__<server>__<tool>`. Inspect configured servers with `bloodypi mcp list`, `bloodypi mcp status`, or `/mcp` in the TUI. Disable MCP with `--no-mcp`.
 
-## Sandboxed Lua 5.1 codemode (`pi_codemode`)
+## Sandboxed Lua 5.1 bloodmode (`pi_bloodmode`)
 
-`packages/codemode` provides `CodemodeSandbox` and `execute_lua` to run agent-generated Lua 5.1 tool-calling scripts without Node.js or external runtimes:
+`packages/bloodmode` provides `BloodmodeSandbox` and the built-in `bloodmode` tool to run agent-generated Lua 5.1 scripts and tool pipelines without Node.js or external runtimes.
 
-- **Host bridge:** Scripts invoke registered tools through `call_tool(name, args_json)` and emit output through `print(...)`.
-- **Resource budgets (`SandboxLimits`):** Enforces `max_steps` (default `64`), `max_output_items` (`64`), and `max_output_chars` (`32768`).
-- **Isolation:** The Lua VM runs with `lua.Limits.standard()` and exposes only the `call_tool` host function, preventing arbitrary filesystem or network access outside registered tools.
+- **Built-in `bloodmode` tool:** Accepts a Lua `script`, a `steps` pipeline, or a direct `action` (`exec`, `mesh_get`, `mesh_put`, `mesh_delete`, `decision_raise`, `decision_answer`, `decision_get`, `decision_cancel`, `recall`, `declarations`, `actors`). Default state is stored under `<cwd>/.bloodypi/runtime`.
+- **Host bridge (`sandbox`):** Lua scripts invoke enabled tools via `call_tool(name, args_json)`, emit output via `print(...)`, and call `mesh_get`, `mesh_put`, `mesh_delete`, `decision_raise`, `decision_answer`, `decision_get`, `decision_cancel`, `recall_rank`, `entropy_compact`, `actor_spawn`, and `actor_status`.
+- **Resource budgets (`budget`):** `SandboxLimits` and `BudgetTracker` enforce `max_steps` (default `64`), `max_output_items` (`64`), and `max_output_chars` (`32768`), with `bound_model_output` for deterministic truncation.
+- **Policy and circuit breaker (`policy`):** `ToolPolicy` blocks model-only tools and self-recursion (`call_tool("bloodmode", ...)`). `RepeatGuard` warns at 3 identical runs and blocks at 6.
+- **CAS mesh and decisions (`mesh_cas`):** Persists compare-and-swap key-value entries and coordinator decisions to `.bloodypi/runtime/mesh.json` with tombstone bounding and short-lock reaping.
+- **SQLite index (`index_db`):** `IndexDb` stores conversation, actor, and decision metadata in `.bloodypi/runtime/index.sqlite`.
+- **Recall, entropy, audit, and actors:** `recall_lex` ranks tools with BM25 and fuzzy matching (`rank_tools`). `entropy_form` normalizes and compacts JSON payloads. `audit` provides `AuditLog`, `ResultCache`, and sidecar capture. `actors` tracks `ActorRegistry` and `ActorBudgetLedger`.
+- **CLI (`bloodypi bloodmode`):** Run `bloodypi bloodmode eval`, `bloodypi bloodmode mesh`, `bloodypi bloodmode declarations`, or `bloodypi bloodmode actors` from the terminal.
 
 ## Project trust (`/trust` and `--approve`)
 
