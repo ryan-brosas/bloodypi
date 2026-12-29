@@ -9,7 +9,7 @@ All notable changes to BloodyPi are documented in this file.
 - **OpenAI Codex parity (`pi_ai`, `pi_coding_agent`)**: Added `openai-codex` OAuth PKCE login, JWT account extraction, and ChatGPT backend Responses API parity, isolated from `OPENAI_API_KEY`.
 - **Full TUI rendering and editor parity (`pi_tui`)**:
   - `oklab.blood`: OkHSL to sRGB conversion and `okhsl(...)` theme token parsing.
-  - `logo.blood`: 4x2 half-block BloodyPi crimson/ember logo, wordmark, braille spinner frames, and 2-line footer hints.
+  - `logo.blood`: 5x2 half-block BloodyPi crimson/ember logo, wordmark, braille spinner frames, and 2-line footer hints.
   - `latex.blood`, `mermaid.blood`, `diff.blood`, `markdown.blood`, `terminal_image.blood`: LaTeX math-to-Unicode conversion, Mermaid flowchart and sequence diagram rendering, inline word-level diff highlighting, full Markdown blocks, and Kitty/iTerm2 terminal image rendering with ASCII fallback.
   - `kill_ring.blood`, `undo_stack.blood`, `word_nav.blood`: Emacs kill ring (`Ctrl+K`, `Ctrl+Y`, `Alt+Y`), bounded coalesced undo/redo (`Ctrl+_`), and word boundary navigation.
   - `easter_eggs.blood`: `/armin`, `/3d`, and `/radius` interactive animations.

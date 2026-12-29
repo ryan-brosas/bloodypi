@@ -120,7 +120,7 @@ Type `/` at the start of the editor to trigger autocomplete, or submit a command
 | `/show-images` | Toggle inline terminal image rendering. |
 | `/armin` | Display the animated Armin XBM bitmap overlay. |
 | `/3d` | Display the animated 3D BloodyPi logo overlay. |
-| `/radius` | Display the animated Pi-to-Radius morph overlay. |
+| `/radius` | Display the animated BloodyPi-to-Radius morph overlay. |
 | `/quit`, `/exit` | Exit `bloodypi`. |
 
 ## Editor shortcuts and input modes
