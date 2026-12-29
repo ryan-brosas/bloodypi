@@ -5,8 +5,8 @@ fn resolve_cwd() -> str needs { std.sys.Env } {
 }
 
 fn load_prompt_text_or_file(cwd: str, val: str) -> str needs { std.sys.Fs } {
-    let candidate = if val.starts_with("/") { val.clone() } else { std.path.join(cwd, val.clone()) }
-    if std.sys.Fs.exists(candidate.clone()) ?? false {
+    let candidate = if val.starts_with("/") { val } else { std.path.join(cwd, val) }
+    if std.sys.Fs.exists(candidate) ?? false {
         return try { std.sys.Fs.read_text(candidate)? } catch {
             std.sys.IoError { .. } => val,
             std.Malformed { .. } => val,
@@ -15,9 +15,137 @@ fn load_prompt_text_or_file(cwd: str, val: str) -> str needs { std.sys.Fs } {
     val.clone()
 }
 
-fn make_session_id(cwd: str) -> str {
+fn new_session_id(cwd: str) -> str {
     let slug = pi_core.session.encode_cwd_slug(cwd)
     "session-${slug}-1"
+}
+
+enum AgentReq {
+    Prompt { text: str, cancel_source: std.tasks.CancelSource },
+    Compact { instructions: Option<str>, cancel_source: std.tasks.CancelSource },
+    SelectModel { provider: str, model_id: str },
+    SetThinking { level: pi_core.types.ThinkingLevel },
+    NewSession,
+    SwitchSession { path: str },
+    BranchTo { entry_id: str },
+    ForkSession,
+    RenameSession { name: str },
+    ExportSession { path: Option<str> },
+    Shutdown,
+}
+
+fn swap_cancel_slot(mut slot: Option<std.tasks.CancelSource>, move next: Option<std.tasks.CancelSource>, cancel_first: bool) {
+    let prev = std.mem.replace(mut slot, move next)
+    match move prev {
+        .Some(cs) => {
+            if cancel_first {
+                cs.cancel()
+            }
+            std.tasks.CancelSource.close(move cs)
+        },
+        .None => (),
+    }
+}
+
+fn close_agent_req(move req: AgentReq) {
+    match move req {
+        .Prompt { cancel_source, .. } => std.tasks.CancelSource.close(move cancel_source),
+        .Compact { cancel_source, .. } => std.tasks.CancelSource.close(move cancel_source),
+        .SelectModel { .. } => (),
+        .SetThinking { .. } => (),
+        .NewSession => (),
+        .SwitchSession { .. } => (),
+        .BranchTo { .. } => (),
+        .ForkSession => (),
+        .RenameSession { .. } => (),
+        .ExportSession { .. } => (),
+        .Shutdown => (),
+    }
+}
+
+fn send_req(sink: std.sync.Sink<AgentReq>, move req: AgentReq) {
+    match sink.send(move req) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => close_agent_req(move item),
+        .Err(.Closed { item }) => close_agent_req(move item),
+    }
+}
+
+fn build_agent_session(
+    cli: pi_cli.args.CliArgs,
+    paths: pi_core.settings.AgentPaths,
+    settings: pi_core.settings.Settings,
+    model: pi_core.models.ModelSpec,
+    thinking: pi_core.types.ThinkingLevel,
+    cwd: str,
+    move sm: pi_core.session.SessionManager,
+) -> pi_agent.session_runner.AgentSession needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    let tools = pi_tools.registry.ToolRegistry.from_flags(
+        cwd,
+        cli.tools,
+        cli.exclude_tools,
+        cli.no_tools,
+        cli.no_builtin_tools,
+    )
+    let mcp = if cli.no_mcp {
+        pi_agent.mcp_client.McpManager.disabled()
+    } else {
+        pi_agent.mcp_client.McpManager.load_and_connect(cwd, true)
+    }
+
+    let custom_prompt = match cli.system_prompt {
+        .Some(sp) => Option<str>.Some(load_prompt_text_or_file(cwd, sp)),
+        .None => Option<str>.None,
+    }
+    let append_parts: Vec<str> = []
+    for ap in cli.append_system_prompt {
+        append_parts.push(load_prompt_text_or_file(cwd, ap))
+    }
+    let append_prompt: Option<str> = if append_parts.is_empty() {
+        .None
+    } else {
+        .Some(pi_core.resources.join_strs(append_parts.view_of(), "\n"))
+    }
+
+    let context_files = if cli.no_context_files {
+        []
+    } else {
+        pi_core.resources.discover_context_files(paths.agent_dir, cwd)
+    }
+    let skills = if cli.no_skills {
+        []
+    } else {
+        pi_core.resources.load_skills_from_dir(std.path.join(paths.agent_dir, "skills"))
+    }
+    let selected_tool_names: Vec<str> = []
+    for spec in tools.specs() {
+        selected_tool_names.push(spec.name.clone())
+    }
+    let sys_prompt = pi_core.resources.build_system_prompt(pi_core.resources.SystemPromptOptions {
+        custom_prompt: custom_prompt.clone(),
+        append_system_prompt: append_prompt.clone(),
+        selected_tools: selected_tool_names,
+        model_name: .Some(model.name.clone()),
+        model_id: .Some(model.id.clone()),
+        model_provider: .Some(model.provider.clone()),
+        cwd: cwd.clone(),
+        context_files: context_files,
+        skills: skills,
+    })
+
+    let cfg = pi_agent.session_runner.AgentConfig {
+        cwd: cwd.clone(),
+        system_prompt: sys_prompt,
+        model: model.clone(),
+        thinking: thinking,
+        api_key: cli.api_key.clone(),
+        custom_prompt: custom_prompt,
+        append_system_prompt: append_prompt,
+        compaction_enabled: settings.compaction_enabled,
+        reserve_tokens: settings.reserve_tokens,
+        keep_recent_tokens: settings.keep_recent_tokens,
+    }
+    pi_agent.session_runner.AgentSession.new(move cfg, move sm, move tools, move mcp)
 }
 
 fn open_or_create_session(
@@ -26,16 +154,16 @@ fn open_or_create_session(
     cwd: str,
 ) -> pi_core.session.SessionManager needs { std.sys.Fs, std.sys.Clock } {
     let ts = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-    let default_id = cli.session_id ?? make_session_id(cwd.clone())
+    let default_id = cli.session_id ?? new_session_id(cwd)
     if cli.no_session {
         return pi_core.session.SessionManager.in_memory(cwd, default_id, ts)
     }
 
-    let sess_dir = cli.session_dir ?? pi_core.session.session_dir_for_cwd(paths.sessions_dir.clone(), cwd.clone())
+    let sess_dir = cli.session_dir ?? pi_core.session.session_dir_for_cwd(paths.sessions_dir, cwd)
     if cli.continue_session {
-        if pi_core.session.find_latest_session(sess_dir.clone()) is .Some(latest) {
+        if pi_core.session.find_latest_session(sess_dir) is .Some(latest) {
             let opened = try {
-                Option<pi_core.session.SessionManager>.Some(pi_core.session.SessionManager.open_file(latest, cwd.clone())?)
+                Option<pi_core.session.SessionManager>.Some(pi_core.session.SessionManager.open_file(latest, cwd)?)
             } catch {
                 std.sys.IoError { .. } => .None,
                 std.Malformed { .. } => .None,
@@ -47,9 +175,9 @@ fn open_or_create_session(
     }
 
     if cli.session is .Some(target) {
-        let p = if target.ends_with(".jsonl") { target.clone() } else { std.path.join(sess_dir.clone(), "${target}.jsonl") }
+        let p = if target.ends_with(".jsonl") { target } else { std.path.join(sess_dir, "${target}.jsonl") }
         let opened = try {
-            Option<pi_core.session.SessionManager>.Some(pi_core.session.SessionManager.open_file(p, cwd.clone())?)
+            Option<pi_core.session.SessionManager>.Some(pi_core.session.SessionManager.open_file(p, cwd)?)
         } catch {
             std.sys.IoError { .. } => .None,
             std.Malformed { .. } => .None,
@@ -60,9 +188,9 @@ fn open_or_create_session(
     }
 
     if cli.fork is .Some(target) {
-        let p = if target.ends_with(".jsonl") { target.clone() } else { std.path.join(sess_dir.clone(), "${target}.jsonl") }
+        let p = if target.ends_with(".jsonl") { target } else { std.path.join(sess_dir, "${target}.jsonl") }
         let opened = try {
-            Option<pi_core.session.SessionManager>.Some(pi_core.session.SessionManager.open_file(p, cwd.clone())?)
+            Option<pi_core.session.SessionManager>.Some(pi_core.session.SessionManager.open_file(p, cwd)?)
         } catch {
             std.sys.IoError { .. } => .None,
             std.Malformed { .. } => .None,
@@ -112,6 +240,137 @@ fn select_model(
     }
 }
 
+fn run_tui_actor(
+    cwd: str,
+    sess_dir: str,
+    catalog: Vec<pi_core.models.ModelSpec>,
+    sess_ch: std.sync.Channel<pi_agent.session_runner.AgentSession>,
+    req_ch: std.sync.Channel<AgentReq>,
+    rx_ch: std.sync.Channel<pi_tui.runtime.Msg>,
+    waker: terminal.Waker,
+) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
+    let actor_session = sess_ch.recv() catch {
+        std.sync.ChannelClosed { .. } => return,
+    }
+    let ui_sink = rx_ch.sink()
+    defer std.sync.Sink.release(move ui_sink)
+    while true {
+        let req = req_ch.recv() catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        match move req {
+            .Prompt { text, cancel_source } => {
+                defer std.tasks.CancelSource.close(move cancel_source)
+                let req_cancel = cancel_source.token()
+                let _ = actor_session.prompt(text, req_cancel, |ev| {
+                    let _ = ui_sink.send(pi_tui.runtime.Msg.Agent(ev.clone()))
+                    let _ = waker.wake()
+                })
+                let _ = ui_sink.send(pi_tui.runtime.Msg.StreamFinished)
+                let _ = waker.wake()
+            },
+            .Compact { instructions, cancel_source } => {
+                defer std.tasks.CancelSource.close(move cancel_source)
+                let req_cancel = cancel_source.token()
+                let ok = actor_session.compact(instructions, req_cancel, |ev| {
+                    let _ = ui_sink.send(pi_tui.runtime.Msg.Agent(ev.clone()))
+                    let _ = waker.wake()
+                })
+                if !ok {
+                    let _ = ui_sink.send(pi_tui.runtime.Msg.Notice { text: "Compaction failed or nothing to compact", is_error: true })
+                }
+                let _ = ui_sink.send(pi_tui.runtime.Msg.StreamFinished)
+                let _ = waker.wake()
+            },
+            .SelectModel { provider, model_id } => {
+                if pi_core.models.resolve_model(catalog.view_of(), model_id, .Some(provider)) is .Some(res) {
+                    let mid = res.model.id.clone()
+                    let prov = res.model.provider.clone()
+                    actor_session.set_model(move res.model)
+                    let _ = ui_sink.send(pi_tui.runtime.Msg.FooterUpdate {
+                        model_id: mid,
+                        provider: prov,
+                        thinking: actor_session.config.thinking,
+                    })
+                    let _ = waker.wake()
+                } else {
+                    let _ = ui_sink.send(pi_tui.runtime.Msg.Notice { text: "Model not found", is_error: true })
+                    let _ = waker.wake()
+                }
+            },
+            .SetThinking { level } => {
+                actor_session.set_thinking(level)
+                let _ = ui_sink.send(pi_tui.runtime.Msg.FooterUpdate {
+                    model_id: actor_session.config.model.id.clone(),
+                    provider: actor_session.config.model.provider.clone(),
+                    thinking: level,
+                })
+                let _ = waker.wake()
+            },
+            .NewSession => {
+                let ts_now = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+                let new_id = new_session_id(cwd)
+                let file_path = std.path.join(sess_dir, "${new_id}.jsonl")
+                actor_session.session = pi_core.session.SessionManager.create(file_path, cwd, new_id, ts_now)
+                let _ = ui_sink.send(pi_tui.runtime.Msg.Notice { text: "Started new session", is_error: false })
+                let _ = waker.wake()
+            },
+            .SwitchSession { path } => {
+                let opened = try {
+                    Option<pi_core.session.SessionManager>.Some(pi_core.session.SessionManager.open_file(path, cwd)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                    std.Malformed { .. } => .None,
+                }
+                match move opened {
+                    .Some(sm_new) => {
+                        actor_session.session = move sm_new
+                        let _ = ui_sink.send(pi_tui.runtime.Msg.Notice { text: "Switched session: ${path}", is_error: false })
+                    },
+                    .None => {
+                        let _ = ui_sink.send(pi_tui.runtime.Msg.Notice { text: "Failed to open session: ${path}", is_error: true })
+                    },
+                }
+                let _ = waker.wake()
+            },
+            .BranchTo { entry_id } => {
+                let ok = actor_session.branch_to(entry_id)
+                let msg_txt = if ok { "Branched to ${entry_id}" } else { "Branch target not found: ${entry_id}" }
+                let _ = ui_sink.send(pi_tui.runtime.Msg.Notice { text: msg_txt, is_error: !ok })
+                let _ = waker.wake()
+            },
+            .ForkSession => {
+                let ts_now = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+                let fork_id = new_session_id(cwd)
+                let fork_file = std.path.join(sess_dir, "${fork_id}.jsonl")
+                actor_session.session = actor_session.session.fork_session(fork_file, fork_id, ts_now)
+                let _ = ui_sink.send(pi_tui.runtime.Msg.Notice { text: "Forked session", is_error: false })
+                let _ = waker.wake()
+            },
+            .RenameSession { name } => {
+                actor_session.set_name(name)
+                let _ = ui_sink.send(pi_tui.runtime.Msg.Notice { text: "Renamed session to ${name}", is_error: false })
+                let _ = waker.wake()
+            },
+            .ExportSession { path } => {
+                let out_path = path ?? "session.html"
+                let html_str = pi_cli.export_html.render_session_html(actor_session.session)
+                let ok = try {
+                    std.sys.Fs.write(out_path, std.bytes.of_str(html_str))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let msg_txt = if ok { "Exported session to ${out_path}" } else { "Failed to export session to ${out_path}" }
+                let _ = ui_sink.send(pi_tui.runtime.Msg.Notice { text: msg_txt, is_error: !ok })
+                let _ = waker.wake()
+            },
+            .Shutdown => break,
+        }
+    }
+    actor_session.shutdown()
+}
+
 fn run_cli() -> u8 needs {
     http.Client,
     std.sys.Env,
@@ -122,6 +381,7 @@ fn run_cli() -> u8 needs {
     std.tasks.Tasks,
     terminal.HostSys,
     terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
     std.os.Libc,
     std.os.ExitCleanup,
 } {
@@ -194,89 +454,19 @@ fn run_cli() -> u8 needs {
     } else if cli.no_approve {
         false
     } else {
-        pi_core.settings.is_project_trusted(paths.trust_path.clone(), cwd.clone())
+        pi_core.settings.is_project_trusted(paths.trust_path, cwd)
     }
-    let settings = pi_core.settings.load_settings(paths.agent_dir.clone(), cwd.clone(), trusted)
+    let settings = pi_core.settings.load_settings(paths.agent_dir, cwd, trusted)
 
-    let builtin = pi_core.models.builtin_catalog()
-    let extra = pi_core.models.load_models_store(paths.models_store_path.clone())
-    let catalog = pi_core.models.merge_catalogs(builtin.view_of(), extra.view_of())
+    let catalog = pi_cli.subcommands.load_model_catalog(paths)
     let (model, thinking) = select_model(cli, settings, catalog.view_of())
 
-    let sm = open_or_create_session(cli, paths, cwd.clone())
-    if cli.name is .Some(n) {
-        let _ = sm.append_entry(pi_core.session.SessionEntryKind.SessionInfo { name: .Some(n.clone()) }, "2026-01-01T00:00:00.000Z", 0u64)
-    }
-    let header = sm.header.clone()
-    let sess_id = sm.header.id.clone()
-    let sess_file = sm.file_path.clone()
-
-    let tools = pi_tools.registry.ToolRegistry.from_flags(
-        cwd.clone(),
-        cli.tools,
-        cli.exclude_tools,
-        cli.no_tools,
-        cli.no_builtin_tools,
-    )
-    let mcp = if cli.no_mcp {
-        pi_agent.mcp_client.McpManager.disabled()
-    } else {
-        pi_agent.mcp_client.McpManager.load_and_connect(cwd.clone(), true)
-    }
-
-    let custom_prompt = match cli.system_prompt {
-        .Some(sp) => Option<str>.Some(load_prompt_text_or_file(cwd.clone(), sp)),
-        .None => Option<str>.None,
-    }
-    let append_parts: Vec<str> = []
-    for ap in cli.append_system_prompt {
-        append_parts.push(load_prompt_text_or_file(cwd, ap))
-    }
-    let append_prompt: Option<str> = if append_parts.is_empty() {
-        .None
-    } else {
-        .Some(pi_core.resources.join_strs(append_parts.view_of(), "\n"))
-    }
-
-    let context_files = if cli.no_context_files {
+    let prompt_templates = if cli.no_prompt_templates {
         []
     } else {
-        pi_core.resources.discover_context_files(paths.agent_dir.clone(), cwd.clone())
+        pi_core.resources.load_prompt_templates(paths.agent_dir, cwd, cli.prompt_templates.view_of())
     }
-    let skills = if cli.no_skills {
-        []
-    } else {
-        pi_core.resources.load_skills_from_dir(std.path.join(paths.agent_dir.clone(), "skills"))
-    }
-    let selected_tool_names: Vec<str> = []
-    for spec in tools.specs() {
-        selected_tool_names.push(spec.name.clone())
-    }
-    let sys_prompt = pi_core.resources.build_system_prompt(pi_core.resources.SystemPromptOptions {
-        custom_prompt: custom_prompt.clone(),
-        append_system_prompt: append_prompt.clone(),
-        selected_tools: selected_tool_names,
-        model_name: .Some(model.name.clone()),
-        model_id: .Some(model.id.clone()),
-        model_provider: .Some(model.provider.clone()),
-        cwd: cwd.clone(),
-        context_files: context_files,
-        skills: skills,
-    })
 
-    let cfg = pi_agent.session_runner.AgentConfig {
-        cwd: cwd.clone(),
-        system_prompt: sys_prompt,
-        model: model.clone(),
-        thinking: thinking,
-        api_key: cli.api_key,
-        custom_prompt: custom_prompt,
-        append_system_prompt: append_prompt,
-        compaction_enabled: settings.compaction_enabled,
-        reserve_tokens: settings.reserve_tokens,
-        keep_recent_tokens: settings.keep_recent_tokens,
-    }
-    let session = pi_agent.session_runner.AgentSession.new(move cfg, move sm, move tools, move mcp)
     scope {
     let cancel = std.tasks.scope_token()
 
@@ -285,6 +475,14 @@ fn run_cli() -> u8 needs {
             std.sys.Stdio.eprintln("Error: RPC mode does not accept @file arguments")
             return 1u8
         }
+        let sm = open_or_create_session(cli, paths, cwd)
+        if cli.name is .Some(n) {
+            let ts_name = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+            let _ = sm.append_entry(pi_core.session.SessionEntryKind.SessionInfo { name: .Some(n.clone()) }, ts_name, 0u64)
+        }
+        let sess_id = sm.header.id.clone()
+        let sess_file = sm.file_path.clone()
+        let session = build_agent_session(cli, paths, settings, model, thinking, cwd, move sm)
         let rpc_state = pi_cli.rpc_mode.RpcState {
             session: move session,
             model: model,
@@ -294,6 +492,7 @@ fn run_cli() -> u8 needs {
             session_name: cli.name,
             catalog: catalog,
             cancel: cancel,
+            prompt_templates: prompt_templates,
         }
         let rc = pi_cli.rpc_mode.run_rpc_loop(mut rpc_state)
         rpc_state.session.shutdown()
@@ -301,20 +500,38 @@ fn run_cli() -> u8 needs {
     }
 
     if cli.mode is .Some(.Json) || cli.mode is .Some(.Text) || cli.print {
-        let prompt_text = try {
-            pi_cli.print_mode.build_prompt_text(cwd, cli.file_args.view_of(), cli.messages.view_of(), .None)?
+        let stdin_prefix = try {
+            pi_cli.print_mode.read_piped_stdin()?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Error: Failed to read piped stdin")
+                return 1u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("Error: Piped stdin is not valid UTF-8")
+                return 1u8
+            },
+        }
+        let raw_prompt = try {
+            pi_cli.print_mode.build_prompt_text(cwd, cli.file_args.view_of(), cli.messages.view_of(), stdin_prefix)?
         } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("Error: Failed to read @file attachment")
-                session.shutdown()
                 return 1u8
             },
             std.Malformed { .. } => {
                 std.sys.Stdio.eprintln("Error: @file attachment is not valid UTF-8")
-                session.shutdown()
                 return 1u8
             },
         }
+        let prompt_text = pi_core.resources.expand_prompt_template(raw_prompt, prompt_templates.view_of()) ?? raw_prompt
+        let sm = open_or_create_session(cli, paths, cwd)
+        if cli.name is .Some(n) {
+            let ts_name = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+            let _ = sm.append_entry(pi_core.session.SessionEntryKind.SessionInfo { name: .Some(n.clone()) }, ts_name, 0u64)
+        }
+        let header = sm.header.clone()
+        let session = build_agent_session(cli, paths, settings, model, thinking, cwd, move sm)
         if cli.mode is .Some(.Json) {
             let rc = pi_cli.print_mode.run_json(mut session, header, prompt_text, cancel)
             session.shutdown()
@@ -326,50 +543,117 @@ fn run_cli() -> u8 needs {
     }
 
     let theme_name = cli.use_theme ?? settings.theme
-    let tui_state = pi_tui.state.TuiState.new(cwd.clone(), theme_name)
+    let sess_dir = cli.session_dir ?? pi_core.session.session_dir_for_cwd(paths.sessions_dir, cwd)
+    let tui_state = pi_tui.state.TuiState.new(cwd, theme_name)
     tui_state.footer.model_id = model.id.clone()
     tui_state.footer.provider = model.provider.clone()
     tui_state.footer.thinking_level = thinking
+    tui_state.footer.session_name = cli.name.clone()
+    tui_state.populate_models(catalog.view_of())
+    tui_state.populate_sessions_from_dir(sess_dir)
+    tui_state.populate_git_branch()
+    let sm = open_or_create_session(cli, paths, cwd)
+    if cli.name is .Some(n) {
+        let ts_name = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+        let _ = sm.append_entry(pi_core.session.SessionEntryKind.SessionInfo { name: .Some(n.clone()) }, ts_name, 0u64)
+    }
+    tui_state.populate_tree(sm)
+    let session = build_agent_session(cli, paths, settings, model, thinking, cwd, move sm)
+
     let wch = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wch)
-    let rx_ch = std.sync.Channel.new<pi_tui.runtime.Msg>(64u64)
+    let rx_ch = std.sync.Channel.new<pi_tui.runtime.Msg>(256u64)
     defer std.sync.Channel.release(move rx_ch)
+    let req_ch = std.sync.Channel.new<AgentReq>(64u64)
+    defer std.sync.Channel.close_drain(move req_ch, |move r| close_agent_req(move r))
+    let sess_ch = std.sync.Channel.new<pi_agent.session_runner.AgentSession>(1u64)
+    defer std.sync.Channel.release(move sess_ch)
+    let _ = sess_ch.send(move session)
+
+    let req_sink = req_ch.sink()
+    defer std.sync.Sink.release(move req_sink)
+    let waker = wch.waker()
+
+    let actor_task = fork {
+        provide { std.sys.Env.Snapshot } {
+            run_tui_actor(
+                cwd,
+                sess_dir,
+                catalog,
+                sess_ch,
+                req_ch,
+                rx_ch,
+                waker,
+            )
+        }
+    }
+
+    let active_cancel: Option<std.tasks.CancelSource> = .None
     let rc = pi_tui.runtime.run_interactive(mut tui_state, wch, rx_ch, |mut ts, cmd| {
         match cmd {
             .SubmitPrompt { text } => {
-                let _ = session.prompt(text, cancel.clone(), |ev| { ts.apply_agent_event(ev) })
+                let cs = std.tasks.CancelSource.new()
+                let actor_cs = cs.share()
+                swap_cancel_slot(mut active_cancel, .Some(cs), true)
+                let expanded = pi_core.resources.expand_prompt_template(text, prompt_templates.view_of()) ?? text.clone()
+                send_req(req_sink, AgentReq.Prompt { text: expanded, cancel_source: move actor_cs })
             },
-            .AbortStream => cancel.cancel(),
-            .Compact { custom_instructions } => {
-                let _ = session.compact(custom_instructions, cancel.clone(), |ev| { ts.apply_agent_event(ev) })
-            },
-            .SelectModel { provider, model_id } => {
-                if pi_core.models.resolve_model(catalog.view_of(), model_id.clone(), .Some(provider.clone())) is .Some(res) {
-                    session.set_model(res.model.clone())
-                    ts.footer.model_id = res.model.id
-                    ts.footer.provider = res.model.provider
+            .AbortStream => {
+                if active_cancel is .Some(cs) {
+                    cs.cancel()
                 }
             },
+            .Compact { custom_instructions } => {
+                let cs = std.tasks.CancelSource.new()
+                let actor_cs = cs.share()
+                swap_cancel_slot(mut active_cancel, .Some(cs), true)
+                send_req(req_sink, AgentReq.Compact { instructions: custom_instructions.clone(), cancel_source: move actor_cs })
+            },
+            .SelectModel { provider, model_id } => {
+                send_req(req_sink, AgentReq.SelectModel { provider: provider.clone(), model_id: model_id.clone() })
+            },
             .SetThinking { level } => {
-                session.set_thinking(level)
-                ts.footer.thinking_level = level
+                send_req(req_sink, AgentReq.SetThinking { level: level })
             },
             .NewSession => {
-                let ts_now = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-                session.session = pi_core.session.SessionManager.in_memory(cwd.clone(), make_session_id(cwd.clone()), ts_now)
                 ts.clear_history()
+                send_req(req_sink, AgentReq.NewSession)
             },
             .ClearHistory => ts.clear_history(),
-            .RenameSession { name } => ts.footer.session_name = .Some(name.clone()),
+            .SwitchSession { path } => {
+                send_req(req_sink, AgentReq.SwitchSession { path: path.clone() })
+            },
+            .BranchTo { entry_id } => {
+                send_req(req_sink, AgentReq.BranchTo { entry_id: entry_id.clone() })
+            },
+            .ForkSession => {
+                send_req(req_sink, AgentReq.ForkSession)
+            },
+            .RenameSession { name } => {
+                ts.footer.session_name = .Some(name.clone())
+                send_req(req_sink, AgentReq.RenameSession { name: name.clone() })
+            },
             .SetTheme { name } => ts.set_theme_name(name),
-            .SwitchSession { .. } => (),
-            .BranchTo { .. } => (),
-            .ForkSession => (),
-            .ExportSession { .. } => (),
-            .Quit => (),
+            .ExportSession { path } => {
+                send_req(req_sink, AgentReq.ExportSession { path: path.clone() })
+            },
+            .Quit => {
+                if active_cancel is .Some(cs) {
+                    cs.cancel()
+                }
+                send_req(req_sink, AgentReq.Shutdown)
+            },
         }
     })
-    session.shutdown()
+    match move active_cancel {
+        .Some(cs) => {
+            cs.cancel()
+            std.tasks.CancelSource.close(move cs)
+        },
+        .None => (),
+    }
+    send_req(req_sink, AgentReq.Shutdown)
+    let _ = actor_task.join()
     if rc < 0i32 { 1u8 } else { 0u8 }
     }
 }
@@ -382,6 +666,7 @@ pub fn main() -> u8 {
         http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
         terminal.HostSys,
         terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
         std.os.Libc,
         std.os.ExitCleanup,
     } {
