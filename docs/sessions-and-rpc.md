@@ -58,7 +58,7 @@ When conversation tokens approach the context window limit (and `autoCompact` is
 
 Export a session to a standalone dark/light HTML file from the CLI or TUI:
 
-- CLI: `pi --export <session.jsonl> [output.html]`
+- CLI: `bloodypi --export <session.jsonl> [output.html]`
 - TUI: `/export [output-path]` (writes `.jsonl` if the path ends in `.jsonl`, otherwise writes `.html`).
 
 The generated HTML includes dark/light theme support, an interactive tree sidebar, syntax-highlighted code blocks, and rendered edit diffs.
@@ -76,8 +76,8 @@ The generated HTML includes dark/light theme support, an interactive tree sideba
 
 Supported RPC `type` commands:
 
-- **Prompting and control:** `prompt`, `steer`, `follow_up`, `abort`, `bash`.
-- **State and history:** `get_state`, `get_messages`, `get_last_assistant_text`, `get_session_stats`, `get_commands`.
-- **Models and thinking:** `set_model`, `cycle_model`, `get_available_models`, `set_thinking_level`, `cycle_thinking_level`.
-- **Session management:** `new_session`, `switch_session`, `set_session_name`, `compact`, `export_html`, `get_fork_messages`, `fork`.
-- **Queue and retry settings:** `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`.
+- **Prompting and control:** `prompt`, `steer`, `follow_up`, `abort`, `bash`, `abort_bash`.
+- **State and history:** `get_state`, `get_messages`, `get_entries`, `get_tree`, `get_last_assistant_text`, `get_session_stats`, `get_commands`.
+- **Models and thinking:** `set_model`, `cycle_model`, `get_available_models`, `set_thinking_level`, `cycle_thinking_level`, `get_available_thinking_levels`.
+- **Session management:** `new_session`, `switch_session`, `set_session_name`, `compact`, `export_html`, `get_fork_messages`, `fork`, `clone`.
+- **Queue and retry settings:** `set_steering_mode`, `set_follow_up_mode`, `clear_queue`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`.

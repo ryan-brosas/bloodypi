@@ -1,6 +1,6 @@
 # pi_ai
 
-LLM wire protocols, SSE stream decoders, model catalog, OAuth authentication, and cross-provider message transforms.
+LLM wire protocols, SSE stream decoders, 44-provider model catalog, OAuth authentication, and cross-provider message transforms.
 
 ## Purpose and layer
 

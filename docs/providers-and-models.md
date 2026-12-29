@@ -1,6 +1,6 @@
 # Providers and models
 
-`bloodypi` resolves credentials from explicit CLI flags, environment variables, and `~/.bloodypi/agent/auth.json`. It supports API keys, 10 OAuth flows, remote catalog refresh, custom `models.json` providers, and virtual model aliases.
+`bloodypi` resolves credentials from explicit CLI flags, environment variables, and `~/.bloodypi/agent/auth.json`. It supports 44 built-in providers, API keys, 10 OAuth flows, remote catalog refresh, custom `models.json` providers, and virtual model aliases.
 
 ## API keys and environment variables
 
@@ -29,12 +29,12 @@ Anthropic tokens starting with `sk-ant-oat` are treated as OAuth tokens automati
 
 ## Auth CLI subcommands
 
-Manage stored credentials with `pi auth`:
+Manage stored credentials with `bloodypi auth`:
 
-- `pi auth status`: List known providers and whether each is configured via `explicit`, `env`, or `auth.json`.
-- `pi auth check`: Same as `status`, but exits with code `1` if no provider is configured.
-- `pi auth login <provider> [--api-key <key>] [--no-browser]`: Run OAuth login for supported providers, or store an API key with `--api-key`. Refreshes the provider's remote model catalog on success.
-- `pi auth logout <provider>`: Remove a provider entry from `auth.json`.
+- `bloodypi auth status`: List known providers and whether each is configured via `explicit`, `env`, or `auth.json`.
+- `bloodypi auth check`: Same as `status`, but exits with code `1` if no provider is configured.
+- `bloodypi auth login <provider> [--api-key <key>] [--no-browser]`: Run OAuth login for supported providers, or store an API key with `--api-key`. Refreshes the provider's remote model catalog on success.
+- `bloodypi auth logout <provider>`: Remove a provider entry from `auth.json`.
 
 In the interactive TUI, use `/login` and `/logout` to perform the same actions via overlays.
 
@@ -59,7 +59,7 @@ Expired OAuth tokens are refreshed automatically using the stored `refresh` toke
 
 ### OpenAI Codex ChatGPT OAuth
 
-`openai-codex` uses `https://auth.openai.com/oauth/authorize` with `id_token_add_organizations=true`, `codex_cli_simplified_flow=true`, and `originator=pi`. After token exchange, `bloodypi` decodes the JWT access token payload, extracts `chatgpt_account_id` from the `https://api.openai.com/auth` claim, and stores it as `accountId` in `auth.json`. Token refresh for `auth.openai.com` uses form-encoded `application/x-www-form-urlencoded` requests.
+`openai-codex` uses `https://auth.openai.com/oauth/authorize` with `id_token_add_organizations=true`, `codex_cli_simplified_flow=true`, and `originator=bloodypi`. After token exchange, `bloodypi` decodes the JWT access token payload, extracts `chatgpt_account_id` from the `https://api.openai.com/auth` claim, and stores it as `accountId` in `auth.json`. Token refresh for `auth.openai.com` uses form-encoded `application/x-www-form-urlencoded` requests.
 
 ## Remote catalog refresh (`models-store.json`)
 
@@ -71,7 +71,7 @@ When online (without `--offline`), `bloodypi` caches provider model catalogs in 
 
 ## Auth-only `--list-models`
 
-`pi --list-models [search]` filters the merged catalog (built-in catalog, `models.json`, and `models-store.json`) to providers that currently have valid credentials. If `search` is given, it matches case-insensitively against `provider/model` and model display names.
+`bloodypi --list-models [search]` filters the merged catalog (built-in catalog, `models.json`, and `models-store.json`) to providers that currently have valid credentials. If `search` is given, it matches case-insensitively against `provider/model` and model display names.
 
 ## Custom providers (`models.json`)
 

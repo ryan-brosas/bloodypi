@@ -516,6 +516,11 @@ def check_startup(bin_path: str, repo_root: str) -> tuple[bool, str, dict]:
             errors.append("TUI did not render editor borders within timeout")
         if lines and ("bloodypi" in lines[0].lower() and "────" not in lines[0]):
             errors.append(f"unexpected top bar on row 0: {lines[0]!r}")
+        screen_text = "\n".join(lines)
+        if "bloodypi" not in screen_text.lower():
+            errors.append("startup banner missing 'bloodypi'")
+        if re.search(r"\bpi v", screen_text.lower()):
+            errors.append("startup banner still contains 'pi v'")
         if len(borders) < 2:
             errors.append(f"expected >=2 full-width editor borders, found {borders}")
         else:
@@ -889,7 +894,7 @@ def check_cli_rpc_export(bin_path: str, repo_root: str) -> tuple[bool, str, dict
     # --help, --version, --doctor
     for flag, needle in (
         (["--help"], "Usage:"),
-        (["--version"], "pi "),
+        (["--version"], "bloodypi "),
         (["--doctor"], "bloodypi doctor"),
     ):
         res = run_cli(flag, use_synthetic_env=(flag != ["--doctor"]))
@@ -920,6 +925,9 @@ def check_cli_rpc_export(bin_path: str, repo_root: str) -> tuple[bool, str, dict
         '{"type":"get_state","id":"1"}\n'
         '{"type":"get_available_models","id":"2"}\n'
         '{"type":"get_commands","id":"3"}\n'
+        '{"type":"get_available_thinking_levels","id":"4"}\n'
+        '{"type":"get_entries","id":"5"}\n'
+        '{"type":"get_tree","id":"6"}\n'
     )
     rpc_res = subprocess.run(
         [bin_path, "--mode", "rpc", "--no-session"],
@@ -944,7 +952,14 @@ def check_cli_rpc_export(bin_path: str, repo_root: str) -> tuple[bool, str, dict
                 continue
             if obj.get("type") == "response" and obj.get("success") is True:
                 cmds_seen.add(str(obj.get("command", "")))
-        missing = {"get_state", "get_available_models", "get_commands"} - cmds_seen
+        missing = {
+            "get_state",
+            "get_available_models",
+            "get_commands",
+            "get_available_thinking_levels",
+            "get_entries",
+            "get_tree",
+        } - cmds_seen
         if missing:
             errors.append(f"--mode rpc missing responses for {sorted(missing)}")
 
