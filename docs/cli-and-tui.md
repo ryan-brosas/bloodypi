@@ -6,14 +6,14 @@
 
 Run subcommands before any prompt text or `@file` arguments:
 
-- `pi auth <status|check|login|logout>`: Inspect or manage provider credentials.
-- `pi mcp <list|status>`: Inspect global and project MCP server definitions.
-- `pi install <source> [-l|--local]`: Add a package to `settings.json` and clone git sources into `~/.bloodypi/agent/git/`.
-- `pi remove <source> [-l|--local]` (or `pi uninstall`): Remove a package from `settings.json`.
-- `pi update [source...]`: Pull fast-forward updates for installed git packages.
-- `pi list`: List globally and locally installed packages.
-- `pi config`: Print active configuration paths and settings.
-- `pi doctor`: Check Linux, Wayland clipboard, `$EDITOR`, CLI tools, and `~/.bloodypi/agent` health.
+- `bloodypi auth <status|check|login|logout>`: Inspect or manage provider credentials.
+- `bloodypi mcp <list|status>`: Inspect global and project MCP server definitions.
+- `bloodypi install <source> [-l|--local]`: Add a package to `settings.json` and clone git sources into `~/.bloodypi/agent/git/`.
+- `bloodypi remove <source> [-l|--local]` (or `bloodypi uninstall`): Remove a package from `settings.json`.
+- `bloodypi update [source...]`: Pull fast-forward updates for installed git packages.
+- `bloodypi list`: List globally and locally installed packages.
+- `bloodypi config`: Print active configuration paths and settings.
+- `bloodypi doctor`: Check Linux, Wayland clipboard, `$EDITOR`, CLI tools, and `~/.bloodypi/agent` health.
 
 ## CLI flags
 
@@ -80,7 +80,7 @@ The interactive TUI renders in alternate-screen mode (`fullscreen` by default) w
 
 1. **History viewport:** Scrollable list of user messages, assistant markdown responses, collapsible thinking blocks, syntax-highlighted code blocks, tool calls, diffs, and bash output. When empty and `quietStartup` is false, it shows the startup banner.
 2. **Search bar (optional):** Appears between the history viewport and the editor when `Ctrl+F` is active, showing match count and index.
-3. **Editor:** Bordered multi-line input box with `Message pi (/ for commands, @ for files, ! for bash)...` placeholder.
+3. **Editor:** Bordered multi-line input box with `Message bloodypi (/ for commands, @ for files, ! for bash)...` placeholder.
 4. **Footer:** Displays current `provider/model`, thinking level, session name, token counts, cost, git branch, and status notices.
 
 ## Slash commands
@@ -119,7 +119,7 @@ Type `/` at the start of the editor to trigger autocomplete, or submit a command
 | `/theme [name]` | Open the live-preview theme picker or switch themes directly. |
 | `/show-images` | Toggle inline terminal image rendering. |
 | `/armin` | Display the animated Armin XBM bitmap overlay. |
-| `/3d` | Display the animated 3D Pi logo overlay. |
+| `/3d` | Display the animated 3D BloodyPi logo overlay. |
 | `/radius` | Display the animated Pi-to-Radius morph overlay. |
 | `/quit`, `/exit` | Exit `bloodypi`. |
 
@@ -172,8 +172,8 @@ Default bindings (customizable in `keybindings.json`):
 ## Easter eggs
 
 - `/armin`: Renders the 31x36 Armin XBM bitmap.
-- `/3d`: Renders a rotating, flying 3D Pi voxel logo.
-- `/radius`: Morphs the 3D Pi logo into the Radius mark.
+- `/3d`: Renders a rotating, flying 3D BloodyPi crimson/ember voxel logo.
+- `/radius`: Morphs the 3D BloodyPi emblem into the Radius mark.
 
 ## Terminal and tmux setup
 

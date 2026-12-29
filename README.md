@@ -59,7 +59,7 @@ BloodyPi mirrors the 12-package monorepo layout of `upstream-pi/packages/*`:
 | `packages/schema` | `pi_schema` | JSON Schema validation without eval | [README](packages/schema/README.md) |
 | `packages/telemetry` | `pi_telemetry` | Vendor-neutral telemetry contracts and typed schemas | [README](packages/telemetry/README.md) |
 | `packages/env` | `pi_env` | Local execution environment, file listing, and search | [README](packages/env/README.md) |
-| `packages/ai` | `pi_ai` | Unified multi-provider LLM API, SSE decoders, all 10 OAuth PKCE/device-code providers, and full model catalog | [README](packages/ai/README.md) |
+| `packages/ai` | `pi_ai` | Unified multi-provider LLM API (44 providers), SSE decoders, all 10 OAuth PKCE/device-code providers, and full model catalog | [README](packages/ai/README.md) |
 | `packages/mcp` | `pi_mcp` | Standalone Model Context Protocol client | [README](packages/mcp/README.md) |
 | `packages/agent` | `pi_agent` | Agent loop, tool dispatch, and event types | [README](packages/agent/README.md) |
 | `packages/tui` | `pi_tui` | Terminal UI with differential rendering, OkHSL themes, LaTeX, Mermaid, diffs, images, and overlays | [README](packages/tui/README.md) |

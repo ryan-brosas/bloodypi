@@ -6,10 +6,10 @@
 
 Manage packages via CLI subcommands or directly in `settings.json` under `"packages"`:
 
-- `pi install <source> [-l|--local]`: Add `<source>` to `~/.bloodypi/agent/settings.json` (or `<cwd>/.bloodypi/settings.json` with `-l` / `--local`). If `<source>` is a git URL (`git:`, `https://`, `http://`, `ssh://`, or `git@`), `bloodypi` shallow-clones it (`git clone --depth 1`) into `~/.bloodypi/agent/git/<slug>`.
-- `pi remove <source> [-l|--local]` (or `pi uninstall`): Remove `<source>` from global or local `settings.json`.
-- `pi list`: List all global and local packages.
-- `pi update [source...]`: Run `git pull --ff-only` in each cloned git package directory.
+- `bloodypi install <source> [-l|--local]`: Add `<source>` to `~/.bloodypi/agent/settings.json` (or `<cwd>/.bloodypi/settings.json` with `-l` / `--local`). If `<source>` is a git URL (`git:`, `https://`, `http://`, `ssh://`, or `git@`), `bloodypi` shallow-clones it (`git clone --depth 1`) into `~/.bloodypi/agent/git/<slug>`.
+- `bloodypi remove <source> [-l|--local]` (or `bloodypi uninstall`): Remove `<source>` from global or local `settings.json`.
+- `bloodypi list`: List all global and local packages.
+- `bloodypi update [source...]`: Run `git pull --ff-only` in each cloned git package directory.
 
 ## Skills and prompt templates
 
@@ -67,7 +67,7 @@ Servers are defined under `"mcpServers"` using either `stdio` (`command`, `args`
 }
 ```
 
-Discovered tools are registered with qualified names in the form `mcp__<server>__<tool>`. Inspect configured servers with `pi mcp list`, `pi mcp status`, or `/mcp` in the TUI. Disable MCP with `--no-mcp`.
+Discovered tools are registered with qualified names in the form `mcp__<server>__<tool>`. Inspect configured servers with `bloodypi mcp list`, `bloodypi mcp status`, or `/mcp` in the TUI. Disable MCP with `--no-mcp`.
 
 ## Sandboxed Lua 5.1 codemode (`pi_codemode`)
 
