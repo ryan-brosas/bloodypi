@@ -108,8 +108,6 @@ class TerminalEmulator:
                 self.grid[self.r][self.c] = Cell(ch, self.fg, self.bg, self.attrs)
                 self._last_ch = ch
                 self.c += 1
-                if self.c >= self.cols:
-                    self.c = self.cols - 1
         elif st == "ESC":
             if ch == "[":
                 self._state = "CSI"
@@ -257,8 +255,6 @@ class TerminalEmulator:
                         self.r += 1
                 self.grid[self.r][self.c] = Cell(self._last_ch, self.fg, self.bg, self.attrs)
                 self.c += 1
-                if self.c >= self.cols:
-                    self.c = self.cols - 1
         elif final == "s" and not is_priv:
             self.saved_pos = (self.r, self.c)
         elif final == "u" and not is_priv:
@@ -339,6 +335,19 @@ class TerminalEmulator:
 _SYNTHETIC_AGENT_DIR: Optional[str] = None
 
 
+def _clean_base_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        if (
+            k.endswith("_API_KEY")
+            or k.startswith("PI_")
+            or k.startswith("BLOODYPI_")
+            or k in ("OPENAI_ORG_ID", "ANTHROPIC_AUTH_TOKEN")
+        ):
+            env.pop(k, None)
+    return env
+
+
 def bloodypi_env() -> dict[str, str]:
     if _SYNTHETIC_AGENT_DIR:
         return {"BLOODYPI_AGENT_DIR": _SYNTHETIC_AGENT_DIR}
@@ -368,7 +377,7 @@ class PtySession:
         if pid == 0:
             if cwd:
                 os.chdir(cwd)
-            env = os.environ.copy()
+            env = _clean_base_env() if env_extra is not None else os.environ.copy()
             env["TERM"] = "xterm-256color"
             env["COLORTERM"] = "truecolor"
             env.pop("NO_COLOR", None)
@@ -862,7 +871,8 @@ def check_overlays_and_eggs(bin_path: str, repo_root: str) -> tuple[bool, str, d
 
 def check_cli_rpc_export(bin_path: str, repo_root: str) -> tuple[bool, str, dict]:
     errors: list[str] = []
-    sub_env = {**os.environ, **bloodypi_env()}
+    sub_env = {**_clean_base_env(), **bloodypi_env()}
+    doctor_env = {**_clean_base_env(), "HOME": "/tmp"}
 
     def run_cli(
         args: list[str], timeout: float = 10.0, use_synthetic_env: bool = True
@@ -870,7 +880,7 @@ def check_cli_rpc_export(bin_path: str, repo_root: str) -> tuple[bool, str, dict
         return subprocess.run(
             [bin_path, *args],
             cwd=repo_root,
-            env=sub_env if use_synthetic_env else os.environ,
+            env=sub_env if use_synthetic_env else doctor_env,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -888,13 +898,13 @@ def check_cli_rpc_export(bin_path: str, repo_root: str) -> tuple[bool, str, dict
         elif flag == ["--doctor"] and ".bloodypi/agent" not in res.stdout:
             errors.append(f"--doctor missing .bloodypi/agent path: {res.stdout!r}")
 
-    # --list-models
-    lm_all = run_cli(["--list-models"])
+    # --list-models --offline
+    lm_all = run_cli(["--offline", "--list-models"])
     if lm_all.returncode != 0 or "provider" not in lm_all.stdout:
         errors.append(f"--list-models failed (rc={lm_all.returncode})")
 
-    # --list-models codex
-    lm_codex = run_cli(["--list-models", "codex"])
+    # --list-models codex --offline
+    lm_codex = run_cli(["--offline", "--list-models", "codex"])
     if lm_codex.returncode != 0:
         errors.append(f"--list-models codex failed (rc={lm_codex.returncode})")
     else:

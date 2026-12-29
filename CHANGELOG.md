@@ -20,7 +20,7 @@ All notable changes to BloodyPi are documented in this file.
 - **AWS Bedrock Converse + SigV4 (`pi_ai`)**: Added `pi_ai.bedrock` with AWS SigV4 SHA-256 HMAC request signing, Converse streaming request builder and decoder, and `ApiKind.BedrockConverseStream` dispatch in `pi_ai.client`.
 - **Image and classifier APIs (`pi_ai`)**: Added `openrouter-chat-images` to `pi_ai.images`, and `cloudflare-workers-ai-system-one` and `typesafe-system-one` classifiers to `pi_ai.classifiers`.
 - **Coding-agent parity modules (`pi_coding_agent`)**: Added `virtual_models` (`VirtualModel`, `load_virtual_models`, `resolve_virtual_model`), `usage_totals` (`SessionUsageTotals`, `compute_session_stats`, `format_session_stats`), `session_ops` (`clone_session`, `import_session`, `export_session_auto`, `share_session_gist`, `collect_bug_report`), and `trust` (`save_project_trust`).
-- **Verification skill and harnesses (`.agents/skills/verify-bloodypi/`)**: Added `verify-gates.sh` for check/lint/debug/release/build gates and `verify-pty.py` for `pyte`-based PTY verification of startup, editor shortcuts, scrolling, overlays, easter eggs, CLI, and RPC.
+- **Verification skill and harnesses (`.agents/skills/verify-bloodypi/`)**: Added `verify-gates.sh` for check/lint/debug/release/build gates and `verify-pty.py` for stdlib-based (`TerminalEmulator`) PTY verification of startup, editor shortcuts, scrolling, overlays, easter eggs, CLI, and RPC.
 
 ## [0.1.0]
 

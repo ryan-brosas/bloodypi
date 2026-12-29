@@ -40,7 +40,7 @@ blood --db "$DB_DIR" build pi_coding_agent.main --release -o ./bloodypi
 Run the PTY harness for interactive TUI, scrolling, mouse wheel/scrollbar, overlay (`ModelPicker`, etc.), and `/3d` rendering checks:
 
 ```bash
-python3 ./.agents/skills/verify-bloodypi/scripts/verify-pty.py ./bloodypi
+python3 ./.agents/skills/verify-bloodypi/scripts/verify-pty.py --bin ./bloodypi
 ```
 
 Ensure the PTY test uses a real VT/ANSI emulator (such as `pyte`) rather than naive regex/substring matching so CSI ECH (`\x1b[NX`) clears and cursor positioning are evaluated accurately.
