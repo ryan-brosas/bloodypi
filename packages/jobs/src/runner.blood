@@ -1,0 +1,401 @@
+// Native OS process runner: spawn, spool, wait, tail, stop, and list jobs via std.sys.Process, std.sys.Fs, and std.sys.Clock.
+namespace pi_jobs.runner
+
+pub struct JobSpec {
+    pub id: str,
+    pub program: str,
+    pub args: Vec<str>,
+    pub cwd: str,
+    pub label: str,
+    pub timeout_ms: u64,
+    pub lifetime: str,
+}
+
+pub struct JobHandle {
+    pub id: str,
+    pub job_dir: str,
+    pub pid: u32,
+    pub child: Option<std.sys.IoChild>,
+    pub started_ms: u64,
+    pub timeout_ms: u64,
+    pub state: pi_jobs.jobs.JobState,
+    pub ring: pi_jobs.jobs.Ring,
+}
+
+fn exit_code_of(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128 + number.to_i32(),
+        .Unknown => 1,
+    }
+}
+
+fn write_receipt(
+    job_dir: str,
+    id: str,
+    meta: str,
+    code: i32,
+    flags: u32,
+    stdout_text: str,
+    stderr_text: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dec = pi_jobs.report.decode(pi_jobs.report.Raw {
+        code: code,
+        flags: flags,
+        stdout: stdout_text.clone(),
+        stderr: stderr_text.clone(),
+    })
+    let body = pi_jobs.report.show(dec)
+    let _ = id
+    let _ = meta
+    pi_jobs.store.put(job_dir, "result.json", body)?
+    pi_jobs.store.put(job_dir, "receipt.json", body)?
+    body
+}
+
+/// Spawns an OS process in `<state_dir>/jobs/<id>` with stdout/stderr spool files.
+pub fn start(state_dir: str, spec: JobSpec) -> JobHandle needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, pi_jobs.result.ErrInfo } {
+    if !pi_jobs.store.valid_job_id(spec.id) {
+        fail pi_jobs.result.err_info(2, "invalid job id")
+    }
+    let jobs_dir = pi_jobs.store.ensure_store(state_dir, true)?
+    let dir = pi_jobs.store.create_job_dir(jobs_dir, spec.id)?
+    let started_ms = pi_jobs.time.wall_ms()
+    let meta = pi_jobs.jobs.meta_json(spec.label, started_ms, spec.lifetime, true)
+    pi_jobs.store.put(dir, "meta.json", meta)?
+    let out_spool = std.path.join(dir, "stdout.ring")
+    let err_spool = std.path.join(dir, "stderr.ring")
+    pi_jobs.spool.init_spool(out_spool)?
+    pi_jobs.spool.init_spool(err_spool)?
+    let ring = pi_jobs.jobs.started_ring(spec.id, meta)
+    pi_jobs.store.put(dir, "events.jsonl", pi_jobs.jobs.ring_lines(ring))?
+
+    let cmd = std.sys.Command {
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        cwd: spec.cwd.clone(),
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let pid = child.pid()
+    let pid_buf = std.text.Builder.new()
+    pid_buf.push_u64(pid.to_u64())
+    try {
+        pi_jobs.store.put(dir, "pid", pid_buf.finish())?
+        pi_jobs.store.put(dir, "ready", "ready")?
+    } catch {
+        err => {
+            child.abort()
+            fail err
+        },
+    }
+
+    JobHandle {
+        id: spec.id.clone(),
+        job_dir: dir,
+        pid: pid,
+        child: .Some(move child),
+        started_ms: pi_jobs.time.now_ms(),
+        timeout_ms: spec.timeout_ms,
+        state: .Running,
+        ring: ring,
+    }
+}
+
+fn drain_one_stream(
+    mut child: std.sys.IoChild,
+    spool_path: str,
+    is_err: bool,
+    closed: bool,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let rounds = if closed { 64u64 } else { 1u64 }
+    let r = 0u64
+    while r < rounds {
+        buf.clear()
+        let n = try {
+            if is_err {
+                child.read_stderr_within(mut buf, 1000000u64)?
+            } else {
+                child.read_stdout_within(mut buf, 1000000u64)?
+            }
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        let slice_vec: Vec<u8> = []
+        let i = 0u64
+        while i < n {
+            slice_vec.push(buf.byte(i))
+            i += 1u64
+        }
+        let _ = pi_jobs.spool.append_spool(spool_path, slice_vec.view_of(), false)?
+        r += 1u64
+    }
+    if closed {
+        let empty: Vec<u8> = []
+        let _ = pi_jobs.spool.append_spool(spool_path, empty.view_of(), true)?
+    }
+}
+
+fn drain_child_streams(
+    mut child: std.sys.IoChild,
+    out_spool: str,
+    err_spool: str,
+    closed: bool,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    drain_one_stream(mut child, out_spool, false, closed)?
+    drain_one_stream(mut child, err_spool, true, closed)?
+}
+
+pub fn close_handle(move handle: JobHandle) needs { std.sys.Process } {
+    let JobHandle { id: _, job_dir: _, pid: _, child, started_ms: _, timeout_ms: _, state: _, ring: _ } = handle
+    match child {
+        .Some(c) => c.abort(),
+        .None => {},
+    }
+}
+
+/// Waits for a running job to finish (or time out), spooling stdout/stderr and writing receipt.json.
+pub fn wait(mut handle: JobHandle) -> pi_jobs.report.Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out_spool = std.path.join(handle.job_dir, "stdout.ring")
+    let err_spool = std.path.join(handle.job_dir, "stderr.ring")
+    let meta = pi_jobs.store.read_job_file(handle.job_dir, "meta.json", pi_jobs.jobs.META_LIMIT)?
+
+    let child_opt = handle.child
+    handle.child = .None
+    match child_opt {
+        .None => {
+            let empty_report = pi_jobs.report.decode(pi_jobs.report.Raw {
+                code: 0,
+                flags: 0u32,
+                stdout: "",
+                stderr: "",
+            })
+            empty_report
+        },
+        .Some(ch) => {
+            let c = ch
+            let timed_out = false
+            let cancelled = false
+            let term_sent = false
+            let kill_sent = false
+            let kill_deadline = 0u64
+            let exit_opt: Option<std.sys.Exit> = .None
+            try {
+                while exit_opt is .None {
+                    drain_child_streams(mut c, out_spool, err_spool, false)?
+                    let now = pi_jobs.time.now_ms()
+                    if !cancelled && pi_jobs.store.present_in_job(handle.job_dir, "stop")? {
+                        cancelled = true
+                    } else if !cancelled && !timed_out && handle.timeout_ms > 0u64 && (now - handle.started_ms) >= handle.timeout_ms {
+                        timed_out = true
+                    }
+                    if (cancelled || timed_out) && !term_sent {
+                        term_sent = true
+                        let _ = pi_jobs.watchdog.send_signal(handle.pid, pi_jobs.watchdog.SIGTERM)
+                        kill_deadline = now + pi_jobs.watchdog.DEFAULT_GRACE_MS
+                    } else if term_sent && !kill_sent && now >= kill_deadline {
+                        kill_sent = true
+                        let _ = pi_jobs.watchdog.send_signal(handle.pid, pi_jobs.watchdog.SIGKILL)
+                    }
+                    let tw = try {
+                        c.try_wait()?
+                    } catch {
+                        std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown),
+                    }
+                    match tw {
+                        .Some(ex) => {
+                            exit_opt = .Some(ex)
+                        },
+                        .None => {
+                            if term_sent {
+                                let w_res = try {
+                                    c.wait_within(10000000u64)?
+                                } catch {
+                                    std.sys.IoError { .. } => Option.Some(std.sys.Exit.Unknown),
+                                }
+                                if w_res is .Some(ex) {
+                                    exit_opt = .Some(ex)
+                                }
+                            } else {
+                                std.sys.Clock.sleep(std.time.millis(10i64))
+                            }
+                        },
+                    }
+                }
+                drain_child_streams(mut c, out_spool, err_spool, true)?
+            } catch {
+                err => {
+                    c.abort()
+                    fail err
+                },
+            }
+            let _ = try {
+                c.close_exit()?
+            } catch {
+                std.sys.IoError { .. } => std.sys.Exit.Unknown,
+            }
+            let code = match exit_opt {
+                .Some(ex) => exit_code_of(ex),
+                .None => 1,
+            }
+            let flags = (if timed_out { pi_jobs.report.TIMED_OUT } else { 0u32 })
+                | (if cancelled { pi_jobs.report.CANCELLED } else { 0u32 })
+            let (_, out_bytes, _) = pi_jobs.spool.read_spool(out_spool, 0u64, pi_jobs.spool.READ_MAX)?
+            let (_, err_bytes, _) = pi_jobs.spool.read_spool(err_spool, 0u64, pi_jobs.spool.READ_MAX)?
+            let out_text = pi_jobs.streams.decode_text(out_bytes.view_of())
+            let err_text = pi_jobs.streams.decode_text(err_bytes.view_of())
+            let _ = write_receipt(handle.job_dir, handle.id, meta, code, flags, out_text, err_text)?
+
+            let next_state = if timed_out {
+                pi_jobs.jobs.JobState.TimedOut
+            } else if cancelled {
+                pi_jobs.jobs.JobState.Stopped
+            } else if code == 0 {
+                pi_jobs.jobs.JobState.Exited
+            } else {
+                pi_jobs.jobs.JobState.Failed
+            }
+            handle.state = next_state
+            handle.ring = pi_jobs.jobs.push_event(handle.ring, "job.finished", "{\"receiptAvailable\":true}")
+            pi_jobs.store.put(handle.job_dir, "events.jsonl", pi_jobs.jobs.ring_lines(handle.ring))?
+
+            let rep = pi_jobs.report.decode(pi_jobs.report.Raw {
+                code: code,
+                flags: flags,
+                stdout: out_text,
+                stderr: err_text,
+            })
+            rep
+        },
+    }
+}
+
+/// Reads bounded stdout or stderr bytes from a job's spool starting at `offset`.
+pub fn tail(state_dir: str, id: str, stream: str, offset: u64, max: u64) -> pi_jobs.spool.ReadRecord needs { std.sys.Fs } fails { std.sys.IoError, pi_jobs.result.ErrInfo } {
+    if !pi_jobs.store.valid_job_id(id) {
+        fail pi_jobs.result.err_info(2, "invalid job id")
+    }
+    if stream != "stdout" && stream != "stderr" {
+        fail pi_jobs.result.err_info(2, "stream must be stdout or stderr")
+    }
+    let jobs_dir = pi_jobs.store.ensure_store(state_dir, false)?
+    let dir = pi_jobs.store.job_dir(jobs_dir, id)
+    let spool_name = if stream == "stdout" { "stdout.ring" } else { "stderr.ring" }
+    let spool_path = std.path.join(dir, spool_name)
+    let (sp, bytes, closed, total_count) = pi_jobs.spool.read_spool_with_count(spool_path, offset, max)?
+    let st_str = if closed {
+        let rec = pi_jobs.store.read_job_file(dir, "receipt.json", pi_jobs.jobs.SPOOL_LIMIT)?
+        if rec.is_empty() {
+            "exited"
+        } else {
+            match pi_jobs.codec.read(rec) {
+                .Ok(doc) => {
+                    let s = pi_jobs.codec.text_field(doc, "state")
+                    if s.is_empty() { "exited" } else { s }
+                },
+                .Err(_) => "exited",
+            }
+        }
+    } else {
+        "running"
+    }
+    let next_off = sp.start + bytes.len()
+    pi_jobs.spool.ReadRecord {
+        id: id.clone(),
+        stream: stream.clone(),
+        start: sp.start,
+        omitted: sp.omitted,
+        bytes: bytes,
+        eof: pi_jobs.spool.ended(closed, next_off, total_count),
+        state: st_str,
+    }
+}
+
+/// Requests a job to stop by writing its stop marker and signalling its PID if alive.
+pub fn stop(state_dir: str, id: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, pi_jobs.result.ErrInfo } {
+    if !pi_jobs.store.valid_job_id(id) {
+        fail pi_jobs.result.err_info(2, "invalid job id")
+    }
+    let jobs_dir = pi_jobs.store.ensure_store(state_dir, true)?
+    let dir = pi_jobs.store.job_dir(jobs_dir, id)
+    if !std.sys.Fs.exists(dir)? {
+        return false
+    }
+    pi_jobs.store.put(dir, "stop", "1")?
+    let pid_text = pi_jobs.store.read_job_file(dir, "pid", 64u64)?
+    match pi_jobs.time.read_u32(pi_jobs.text.trim(pid_text)) {
+        .Some(pid) => pi_jobs.watchdog.terminate_pid(pid, pi_jobs.watchdog.DEFAULT_GRACE_MS),
+        .None => true,
+    }
+}
+
+/// Lists all jobs persisted in `<state_dir>/jobs/`.
+pub fn list(state_dir: str) -> Vec<pi_jobs.jobs.Entry> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, pi_jobs.result.ErrInfo } {
+    let jobs_dir = pi_jobs.store.ensure_store(state_dir, false)?
+    let ids = pi_jobs.store.list_job_ids(jobs_dir)?
+    let entries: Vec<pi_jobs.jobs.Entry> = []
+    for id in ids {
+        let dir = pi_jobs.store.job_dir(jobs_dir, id)
+        let meta = pi_jobs.store.read_job_file(dir, "meta.json", pi_jobs.jobs.META_LIMIT)?
+        if meta.is_empty() {
+            continue
+        }
+        let label = pi_jobs.jobs.meta_label(meta)
+        let session = pi_jobs.jobs.is_session(meta)
+        let started_ms = match pi_jobs.codec.read(meta) {
+            .Ok(doc) => pi_jobs.codec.u64_field(doc, "startedAt") ?? 0u64,
+            .Err(_) => 0u64,
+        }
+        let receipt = pi_jobs.store.read_job_file(dir, "receipt.json", pi_jobs.jobs.SPOOL_LIMIT)?
+        if !receipt.is_empty() {
+            match pi_jobs.codec.read(receipt) {
+                .Ok(doc) => {
+                    let st = pi_jobs.jobs.parse_state(pi_jobs.codec.text_field(doc, "state"))
+                    let code_opt: Option<i32> = match pi_jobs.codec.u64_field(doc, "exitCode") {
+                        .Some(c) => .Some(c.to_i32()),
+                        .None => .None,
+                    }
+                    entries.push(pi_jobs.jobs.Entry {
+                        id: pi_jobs.jobs.public_id(id, meta),
+                        state: st,
+                        label: label,
+                        started_ms: started_ms,
+                        exit_code: code_opt,
+                        session: session,
+                    })
+                },
+                .Err(_) => {},
+            }
+        } else {
+            let pid_text = pi_jobs.store.read_job_file(dir, "pid", 64u64)?
+            let alive = match pi_jobs.time.read_u32(pi_jobs.text.trim(pid_text)) {
+                .Some(pid) => pi_jobs.monitor.is_pid_alive(pid),
+                .None => false,
+            }
+            let st = if alive {
+                pi_jobs.jobs.JobState.Running
+            } else if pi_jobs.store.present_in_job(dir, "ready")? {
+                pi_jobs.jobs.JobState.Failed
+            } else {
+                pi_jobs.jobs.JobState.Starting
+            }
+            entries.push(pi_jobs.jobs.Entry {
+                id: pi_jobs.jobs.public_id(id, meta),
+                state: st,
+                label: label,
+                started_ms: started_ms,
+                exit_code: .None,
+                session: session,
+            })
+        }
+    }
+    entries
+}
