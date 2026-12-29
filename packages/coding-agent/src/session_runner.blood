@@ -1,0 +1,252 @@
+namespace pi_coding_agent.session_runner
+
+pub struct AgentConfig {
+    pub cwd: str,
+    pub system_prompt: str = "",
+    pub model: pi_ai.models.ModelSpec,
+    pub thinking: pi_ai.types.ThinkingLevel = .Off,
+    pub api_key: Option<str> = .None,
+    pub custom_prompt: Option<str> = .None,
+    pub append_system_prompt: Option<str> = .None,
+    pub compaction_enabled: bool = true,
+    pub reserve_tokens: u64 = 16384u64,
+    pub keep_recent_tokens: u64 = 20000u64,
+}
+
+pub struct AgentSession {
+    pub config: AgentConfig,
+    pub session: pi_coding_agent.session.SessionManager,
+    pub tools: pi_coding_agent.tools.registry.ToolRegistry,
+    pub mcp: pi_mcp.client.McpManager,
+    pub steering_queue: Vec<str> = [],
+    pub follow_up_queue: Vec<str> = [],
+}
+
+pub fn AgentSession.new(
+    move config: AgentConfig,
+    move session: pi_coding_agent.session.SessionManager,
+    move tools: pi_coding_agent.tools.registry.ToolRegistry,
+    move mcp: pi_mcp.client.McpManager,
+) -> AgentSession {
+    AgentSession {
+        config: move config,
+        session: move session,
+        tools: move tools,
+        mcp: move mcp,
+    }
+}
+
+fn effective_system_prompt(config: AgentConfig) -> str {
+    let out = ""
+    if config.custom_prompt is .Some(cp) {
+        out.push(cp)
+    } else {
+        out.push(config.system_prompt)
+    }
+    if config.append_system_prompt is .Some(ap) {
+        if !ap.is_empty() {
+            if !out.is_empty() {
+                out.push("\n\n")
+            }
+            out.push(ap)
+        }
+    }
+    out
+}
+
+fn try_save_session(session: pi_coding_agent.session.SessionManager) -> bool needs { std.sys.Fs } {
+    try {
+        session.save()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+layer RegistryToolHost(tools_ref: pi_coding_agent.tools.registry.ToolRegistry): pi_agent.loop.ToolHost needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn specs() -> Vec<pi_ai.types.ToolSpec> {
+        tools_ref.specs()
+    }
+    fn execute(name: str, args_json: str) -> pi_ai.types.ToolResult {
+        tools_ref.execute(name, args_json, .None)
+    }
+}
+
+pub fn AgentSession.prompt(
+    mut s: AgentSession,
+    text: str,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> Vec<pi_ai.types.Message> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let comp_cfg = pi_coding_agent.compaction.Config {
+        enabled: s.config.compaction_enabled,
+        reserve_tokens: s.config.reserve_tokens,
+        keep_recent_tokens: s.config.keep_recent_tokens,
+    }
+
+    let pre_ctx = s.session.build_session_context()
+    if pi_coding_agent.compaction.should_compact(pre_ctx.messages.view_of(), s.config.model.context_window, comp_cfg) {
+        let _ = pi_coding_agent.compaction.compact_session(
+            mut s.session,
+            s.config.model,
+            s.config.api_key.clone(),
+            s.config.keep_recent_tokens,
+            .None,
+            "threshold",
+            cancel,
+            on_event,
+        )
+    }
+
+    let wall_ns = std.time.wall_ns()
+    let now_ms = wall_ns / 1_000_000i64
+    let ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: wall_ns })
+    let user_msg = pi_ai.types.text_message(.User, text.clone(), now_ms)
+
+    let ctx = s.session.build_session_context()
+    let prompts: Vec<pi_ai.types.Message> = []
+    prompts.push(user_msg.clone())
+
+    let loop_cfg = pi_agent.loop.Config {
+        model: s.config.model.clone(),
+        thinking: s.config.thinking,
+        api_key: s.config.api_key.clone(),
+        system_prompt: effective_system_prompt(s.config),
+    }
+
+    let queues = pi_agent.loop.Queues {
+        steering: std.mem.take(mut s.steering_queue),
+        follow_up: std.mem.take(mut s.follow_up_queue),
+    }
+
+    let res = provide { RegistryToolHost(s.tools) } {
+        pi_agent.loop.run_agent_loop(
+            loop_cfg,
+            ctx.messages.view_of(),
+            prompts,
+            mut s.mcp,
+            mut queues,
+            cancel,
+            on_event,
+        )
+    }
+
+    if res.overflow_detected && s.config.compaction_enabled && !cancel.is_cancelled() {
+        let _ = s.session.append_message(user_msg.clone(), ts_str, now_ms.to_u64())
+        let compacted = pi_coding_agent.compaction.compact_session(
+            mut s.session,
+            s.config.model,
+            s.config.api_key.clone(),
+            s.config.keep_recent_tokens,
+            .None,
+            "overflow",
+            cancel,
+            on_event,
+        )
+        if compacted && !cancel.is_cancelled() {
+            let retry_ctx = s.session.build_session_context()
+            let empty_prompts: Vec<pi_ai.types.Message> = []
+            let retry_queues = pi_agent.loop.Queues {}
+            let retry_res = provide { RegistryToolHost(s.tools) } {
+                pi_agent.loop.run_agent_loop(
+                    loop_cfg,
+                    retry_ctx.messages.view_of(),
+                    empty_prompts,
+                    mut s.mcp,
+                    mut retry_queues,
+                    cancel,
+                    on_event,
+                )
+            }
+            let salt = 1u64
+            for m in retry_res.new_messages {
+                let _ = s.session.append_message(m.clone(), ts_str, salt)
+                salt = salt + 1u64
+            }
+            let _saved = try_save_session(s.session)
+            on_event(.AgentSettled { aborted: retry_res.aborted })
+            return retry_res.new_messages
+        }
+        let _saved = try_save_session(s.session)
+        on_event(.AgentSettled { aborted: cancel.is_cancelled() || res.aborted })
+        return res.new_messages
+    }
+
+    let salt = 1u64
+    for m in res.new_messages {
+        let _ = s.session.append_message(m.clone(), ts_str, salt)
+        salt = salt + 1u64
+    }
+    let _saved = try_save_session(s.session)
+    on_event(.AgentSettled { aborted: res.aborted })
+    res.new_messages
+}
+
+pub fn AgentSession.steer(mut s: AgentSession, text: str) {
+    s.steering_queue.push(text.clone())
+}
+
+pub fn AgentSession.follow_up(mut s: AgentSession, text: str) {
+    s.follow_up_queue.push(text.clone())
+}
+
+pub fn AgentSession.compact(
+    mut s: AgentSession,
+    custom_instructions: Option<str>,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> bool needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    pi_coding_agent.compaction.compact_session(
+        mut s.session,
+        s.config.model,
+        s.config.api_key.clone(),
+        s.config.keep_recent_tokens,
+        custom_instructions,
+        "manual",
+        cancel,
+        on_event,
+    )
+}
+
+pub fn AgentSession.messages(s: AgentSession) -> Vec<pi_ai.types.Message> {
+    let ctx = s.session.build_session_context()
+    ctx.messages
+}
+
+pub fn AgentSession.set_model(mut s: AgentSession, move model: pi_ai.models.ModelSpec) needs { std.sys.Clock } {
+    let ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let _ = s.session.append_entry(
+        .ModelChange { provider: model.provider.clone(), model_id: model.id.clone() },
+        ts_str,
+        1u64,
+    )
+    s.config.model = move model
+}
+
+pub fn AgentSession.set_thinking(mut s: AgentSession, lvl: pi_ai.types.ThinkingLevel) needs { std.sys.Clock } {
+    let ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let lvl_str = pi_ai.types.thinking_level_to_str(lvl)
+    let _ = s.session.append_entry(
+        .ThinkingLevelChange { thinking_level: move lvl_str },
+        ts_str,
+        1u64,
+    )
+    s.config.thinking = lvl
+}
+
+pub fn AgentSession.set_name(mut s: AgentSession, name: str) needs { std.sys.Clock } {
+    let ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let _ = s.session.append_entry(
+        .SessionInfo { name: .Some(name.clone()) },
+        ts_str,
+        1u64,
+    )
+}
+
+pub fn AgentSession.branch_to(mut s: AgentSession, entry_id: str) -> bool {
+    s.session.branch_to(entry_id)
+}
+
+pub fn AgentSession.shutdown(mut s: AgentSession) needs { http.Client } {
+    s.mcp.shutdown()
+}

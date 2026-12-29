@@ -1,0 +1,270 @@
+namespace pi_agent.loop
+
+pub struct Config {
+    pub model: pi_ai.models.ModelSpec,
+    pub thinking: pi_ai.types.ThinkingLevel = .Off,
+    pub api_key: Option<str> = .None,
+    pub system_prompt: str = "",
+    pub max_turns: u64 = 64u64,
+}
+
+pub struct Queues {
+    pub steering: Vec<str> = [],
+    pub follow_up: Vec<str> = [],
+}
+
+pub struct LoopResult {
+    pub new_messages: Vec<pi_ai.types.Message> = [],
+    pub aborted: bool = false,
+    pub overflow_detected: bool = false,
+    pub error_message: Option<str> = .None,
+}
+
+pub fn is_context_overflow_error(msg: str) -> bool {
+    let low = msg.lower()
+    if low.contains("context length") { return true }
+    if low.contains("context_length_exceeded") { return true }
+    if low.contains("maximum context") { return true }
+    if low.contains("prompt is too long") { return true }
+    if low.contains("too many tokens") { return true }
+    if low.contains("token limit") { return true }
+    if low.contains("exceeds the model") { return true }
+    if low.contains("request_too_large") { return true }
+    false
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+fn extract_tool_calls(msg: pi_ai.types.Message) -> Vec<(str, str, str)> {
+    let calls: Vec<(str, str, str)> = []
+    for b in msg.content {
+        if b is .ToolCall { id, name, arguments_json, .. } {
+            calls.push((id.clone(), name.clone(), arguments_json.clone()))
+        }
+    }
+    calls
+}
+
+fn drain_queue_as_user_messages(
+    mut queue: Vec<str>,
+    mut working: Vec<pi_ai.types.Message>,
+    mut new_msgs: Vec<pi_ai.types.Message>,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) needs { std.sys.Clock } {
+    let ts = now_ms()
+    for text in queue {
+        let msg = pi_ai.types.text_message(.User, text.clone(), ts)
+        on_event(.MessageStart { message: msg.clone() })
+        on_event(.MessageEnd { message: msg.clone() })
+        working.push(msg.clone())
+        new_msgs.push(move msg)
+    }
+    queue.clear()
+}
+
+pub service ToolHost {
+    fn specs() -> Vec<pi_ai.types.ToolSpec>
+    fn execute(name: str, args_json: str) -> pi_ai.types.ToolResult
+}
+
+pub fn run_agent_loop(
+    config: Config,
+    history: [pi_ai.types.Message],
+    prompts: Vec<pi_ai.types.Message>,
+    mut mcp: pi_mcp.client.McpManager,
+    mut queues: Queues,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> LoopResult needs { ToolHost, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let working: Vec<pi_ai.types.Message> = []
+    for h in history {
+        working.push(h.clone())
+    }
+    let new_messages: Vec<pi_ai.types.Message> = []
+
+    let all_tools: Vec<pi_ai.types.ToolSpec> = []
+    for ts in ToolHost.specs() {
+        all_tools.push(ts.clone())
+    }
+    for ms in mcp.specs() {
+        all_tools.push(ms.clone())
+    }
+
+    on_event(.AgentStart)
+    on_event(.TurnStart)
+
+    for p in prompts {
+        on_event(.MessageStart { message: p.clone() })
+        on_event(.MessageEnd { message: p.clone() })
+        working.push(p.clone())
+        new_messages.push(p.clone())
+    }
+
+    let aborted = false
+    let overflow_detected = false
+    let error_message: Option<str> = .None
+    let turn = 0u64
+
+    while turn < config.max_turns {
+        turn = turn + 1u64
+        if cancel.is_cancelled() {
+            aborted = true
+            break
+        }
+
+        let ctx_msgs: Vec<pi_ai.types.Message> = []
+        for wm in working {
+            ctx_msgs.push(wm.clone())
+        }
+        let ctx_tools: Vec<pi_ai.types.ToolSpec> = []
+        for ts in all_tools {
+            ctx_tools.push(ts.clone())
+        }
+        let model_ctx = pi_ai.types.ModelContext {
+            system_prompt: config.system_prompt.clone(),
+            messages: move ctx_msgs,
+            tools: move ctx_tools,
+        }
+        let stream_opts = pi_ai.StreamOptions {
+            api_key: config.api_key.clone(),
+            thinking: config.thinking,
+        }
+
+        let placeholder = pi_ai.types.Message {
+            role: .Assistant,
+            timestamp: now_ms(),
+            provider: .Some(config.model.provider.clone()),
+            model: .Some(config.model.id.clone()),
+            api: .Some(config.model.api_raw.clone()),
+        }
+        on_event(.MessageStart { message: move placeholder })
+
+        let assistant_msg = pi_ai.client.stream_cancellable(
+            config.model,
+            model_ctx,
+            stream_opts,
+            cancel,
+            |delta, usage| {
+                on_event(.MessageUpdate { usage: usage, delta: delta.clone() })
+                !cancel.is_cancelled()
+            },
+        )
+
+        on_event(.MessageEnd { message: assistant_msg.clone() })
+        working.push(assistant_msg.clone())
+        new_messages.push(assistant_msg.clone())
+
+        if assistant_msg.stop_reason == .Some(.Aborted) || cancel.is_cancelled() {
+            aborted = true
+            break
+        }
+
+        if assistant_msg.stop_reason == .Some(.Error) {
+            let err_str = assistant_msg.error_message.clone() ?? "Model error"
+            if is_context_overflow_error(err_str) {
+                overflow_detected = true
+            }
+            error_message = .Some(move err_str)
+            let empty_results: Vec<pi_ai.types.Message> = []
+            on_event(.TurnEnd { message: move assistant_msg, tool_results: move empty_results })
+            break
+        }
+
+        let calls = extract_tool_calls(assistant_msg)
+        let turn_tool_results: Vec<pi_ai.types.Message> = []
+
+        for call in calls {
+            if cancel.is_cancelled() {
+                aborted = true
+                break
+            }
+            let call_id = call.0.clone()
+            let tool_name = call.1.clone()
+            let args_json = call.2.clone()
+
+            on_event(.ToolExecutionStart {
+                tool_call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                args_json: args_json.clone(),
+            })
+
+            let t0 = std.sys.Clock.now()
+            let res = if mcp.has_tool(tool_name) {
+                mcp.call_tool(tool_name, args_json)
+            } else {
+                ToolHost.execute(tool_name, args_json)
+            }
+            let t1 = std.sys.Clock.now()
+            let dur_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+
+            on_event(.ToolExecutionEnd {
+                tool_call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                result: res.clone(),
+                is_error: res.is_error,
+                duration_ms: dur_ms,
+            })
+
+            let tool_msg = pi_ai.types.Message {
+                role: .ToolResult,
+                content: move res.content,
+                timestamp: now_ms(),
+                tool_call_id: .Some(move call_id),
+                tool_name: .Some(move tool_name),
+                is_error: res.is_error,
+            }
+            on_event(.MessageStart { message: tool_msg.clone() })
+            on_event(.MessageEnd { message: tool_msg.clone() })
+            working.push(tool_msg.clone())
+            new_messages.push(tool_msg.clone())
+            turn_tool_results.push(move tool_msg)
+
+            // Check steering after each tool execution; if steering is queued,
+            // skip remaining tools? No, we already executed this one; break if steering.
+            if !queues.steering.is_empty() {
+                break
+            }
+        }
+
+        let had_calls = !turn_tool_results.is_empty()
+        on_event(.TurnEnd { message: move assistant_msg, tool_results: move turn_tool_results })
+
+        if aborted {
+            break
+        }
+
+        if !queues.steering.is_empty() {
+            drain_queue_as_user_messages(mut queues.steering, mut working, mut new_messages, on_event)
+            on_event(.TurnStart)
+            continue
+        }
+
+        if had_calls {
+            on_event(.TurnStart)
+            continue
+        }
+
+        if !queues.follow_up.is_empty() {
+            drain_queue_as_user_messages(mut queues.follow_up, mut working, mut new_messages, on_event)
+            on_event(.TurnStart)
+            continue
+        }
+
+        break
+    }
+
+    let final_msgs: Vec<pi_ai.types.Message> = []
+    for nm in new_messages {
+        final_msgs.push(nm.clone())
+    }
+    on_event(.AgentEnd { messages: move final_msgs, will_retry: false })
+
+    LoopResult {
+        new_messages: move new_messages,
+        aborted: aborted,
+        overflow_detected: overflow_detected,
+        error_message: move error_message,
+    }
+}

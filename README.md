@@ -1,0 +1,90 @@
+# BloodyPi
+
+BloodyPi is a native Blood (`0.0.26`) port of [Pi](upstream-pi/README.md), a minimal, extensible coding agent harness.
+
+It compiles to a single `5.2 MiB` native ELF binary (`./bloodypi`) with no JavaScript runtime, supporting interactive TUI mode, non-interactive print mode (`-p`), JSON event streaming (`--mode json`), JSON-RPC (`--mode rpc`), session persistence and HTML export, MCP tool servers, and four built-in LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini).
+
+## Quickstart
+
+Requires the `blood` (`0.0.26`) toolchain.
+
+Build the release binary from the repository root:
+
+```bash
+blood build pi_coding_agent.main --release -o ./bloodypi
+```
+
+Verify the binary and list available models:
+
+```bash
+./bloodypi --version
+./bloodypi --list-models
+```
+
+Run interactively in a project directory, or run a single prompt non-interactively:
+
+```bash
+./bloodypi
+./bloodypi -p "Summarize the repository layout"
+./bloodypi --mode json -p "List files in src/"
+```
+
+Set a provider API key via environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) or configure custom providers in `models.json`.
+
+## Packages
+
+BloodyPi mirrors the 12-package monorepo layout of `upstream-pi/packages/*`:
+
+| Package | Blood Module | Role | Status |
+|---|---|---|---|
+| `packages/schema` | `pi_schema` | JSON Schema validation without eval | Scaffold |
+| `packages/telemetry` | `pi_telemetry` | Vendor-neutral telemetry contracts and typed schemas | Scaffold |
+| `packages/env` | `pi_env` | Remote execution environment client and daemon | Scaffold |
+| `packages/ai` | `pi_ai` | Unified multi-provider LLM API (OpenAI, Anthropic, Google), SSE decoders, auth, models | Implemented |
+| `packages/mcp` | `pi_mcp` | Standalone Model Context Protocol client | Implemented |
+| `packages/agent` | `pi_agent` | Agent loop, tool dispatch, and event types | Implemented |
+| `packages/tui` | `pi_tui` | Terminal UI with differential rendering, themes, and overlays | Implemented |
+| `packages/codemode` | `pi_codemode` | Sandboxed tool-calling execution | Scaffold |
+| `packages/durable` | `pi_durable` | Durable conversation, task, and document runtime | Scaffold |
+| `packages/chord` | `pi_chord` | Cross-process object runtime, contracts, stores, and links | Scaffold |
+| `packages/coding-agent` | `pi_coding_agent` | Interactive CLI, built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`), sessions, RPC, HTML export | Implemented |
+| `packages/evals` | `pi_evals` | Agent evaluation harness | Scaffold |
+
+See [docs/slices.md](docs/slices.md) for the vertical slice breakdown and carry-over ledger.
+
+## Development
+
+```bash
+blood check                                              # Type and capability check all workspace packages
+blood lint                                               # Run Blood linter
+blood test                                               # Run test suite (debug)
+blood test --release                                     # Run test suite (release)
+blood build pi_coding_agent.main --release -o ./bloodypi # Build release binary
+```
+
+When multiple agents run `blood` in the same worktree, pass `--db $(mktemp -d)` to avoid database lock contention.
+
+## Benchmarks (`./bloodypi` vs `pi`)
+
+Measured on Linux (32 cores, 15 alternating A/B runs, 0 errors; see [docs/benchmarks.md](docs/benchmarks.md)):
+
+| Metric | `./bloodypi` | `pi` (Bun bundle) | Ratio |
+|---|---|---|---|
+| Footprint | `5.17 MiB` (`5,425,592 B`) | `86.93 MiB` (`91,148,672 B`) | `16.8x` smaller |
+| `--version` latency (median) | `1.08 ms` | `188.06 ms` | `174.9x` faster |
+| `--help` latency (median) | `1.43 ms` | `1537.49 ms` | `1078.7x` faster |
+| `--list-models` latency (median) | `2.33 ms` | `1220.94 ms` | `524.0x` faster |
+| `--version` peak RSS | `11.26 MiB` (`11,528 KiB`) | `124.26 MiB` (`127,244 KiB`) | `11.0x` lower |
+| `--list-models` peak RSS | `11.52 MiB` (`11,800 KiB`) | `338.54 MiB` (`346,664 KiB`) | `29.4x` lower |
+
+## Permissions and Containerization
+
+Like upstream Pi, BloodyPi runs with the OS permissions of the launching user and process. Blood's `workspace.blood` capability grants (`Fs`, `Net`) govern compile-time package access, not OS sandboxing of subprocesses spawned by the `bash` tool. Run `./bloodypi` inside a container or VM when stronger isolation is required.
+
+## Contributing and Docs
+
+- [AGENTS.md](AGENTS.md) — Operational rules for Blood 0.0.26, build/test commands, and git safety.
+- [docs/README.md](docs/README.md) — Task-routed documentation hub.
+- [docs/process.md](docs/process.md) — Docs-with-code maintenance and API review rules.
+- [docs/slices.md](docs/slices.md) — Vertical slice map and carry-over ledger.
+- [docs/benchmarks.md](docs/benchmarks.md) — Reproducible benchmark methodology and results.

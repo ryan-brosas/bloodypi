@@ -1,0 +1,78 @@
+# Development Rules
+
+## Conversational Style
+
+- Keep answers short and concise.
+- No emojis in commits, issues, PR comments, or code.
+- No fluff or filler text. Technical prose only; be direct.
+- Define unavoidable jargon before using it.
+- Explain non-trivial designs as: problem, concrete example or short trace, then solution. State why the solution is necessary.
+- When the user asks a question, answer it first before making edits or running implementation commands.
+- When responding to feedback, state explicitly whether you agree or disagree before reporting changes.
+- Wait for all parallel reviewers to finish and synthesize one combined report instead of relaying findings piecemeal.
+
+## Blood 0.0.26 Code Invariants
+
+- **No `let mut`:** Blood 0.0.26 does not have `let mut`. Use immutable `let` bindings, `mut param: T` function parameters, or struct/collection methods.
+- **Pattern matching:** Use `if x is .Some(v)` and `match` with leading-dot enum variants (`.Some(v)`, `.None`, `.Ok(v)`, `.Err(e)`).
+- **Dot paths only:** Use `.` for all module, type, and associated-function paths (`pi_ai.types.Message`, `std.sys.Fs`, `Decoder.new`), never `::`.
+- **CLI arguments:** Read program arguments via `std.os.args()` (`std.os.args()[0]` is the executable name).
+- **Secrets:** Wrap API keys, bearer tokens, and credentials in `std.Redacted` so they cannot be printed or logged accidentally.
+- **Capabilities and errors:** Declare explicit `needs { ... }` effect capabilities and `fails { ... }` error types on functions that perform I/O or can fail. Keep `workspace.blood` grants minimal.
+- **No stubs or unrequested defensive checks:** Validate at trust boundaries (CLI args, JSON/SSE wire input, filesystem/RPC boundaries). Do not add redundant runtime guards between typed internal callers, and do not leave `TODO` stubs.
+
+## Concept-First Module Layout
+
+- Layer the 12 packages bottom-up with no upward or circular dependencies:
+  `schema`, `telemetry`, `env` -> `ai`, `mcp` -> `agent` -> `tui` -> `codemode`, `durable`, `chord` -> `coding-agent` -> `evals`.
+- Keep one concept per `.blood` file, named after the concept.
+- File order:
+  1. First-line `//` comment stating what the file owns and guarantees.
+  2. Imports.
+  3. Exported types.
+  4. Public entry points, followed by helpers in call order.
+  5. Constants directly above their first user.
+- Keep functions short and single-purpose. Replace boolean mode flags with two functions or a tagged enum.
+- Comments explain *why* (cost, race, decided invariant), never *what* the next line does or review/ticket history.
+
+## Commands and Wait Rules
+
+Run commands from the repository root. Use `--db $(mktemp -d)` when multiple agents run `blood` concurrently in the same workspace.
+
+- **Type and effect check:** `blood check` (or `blood --db $(mktemp -d) check`)
+- **Lint:** `blood lint`
+- **Tests (debug):** `blood test`
+- **Tests (release):** `blood test --release`
+- **Release binary:** `blood build pi_coding_agent.main --release -o ./bloodypi`
+
+Never use `sleep N` to wait for a command. Start background commands with a PID and log file and wait on process exit or a log pattern under a hard timeout:
+
+```bash
+nohup <cmd> > /tmp/run.log 2>&1 & pid=$!
+timeout 900 tail --pid=$pid -f /dev/null
+```
+
+Or wait for a log line:
+
+```bash
+timeout 900 grep -q -m1 '<pattern>' <(tail -F /tmp/run.log)
+```
+
+## Multi-Agent Shared-Worktree Git Safety
+
+Multiple sessions may edit different files in this worktree concurrently. Never touch files outside your assignment.
+
+- Stage explicit paths only: `git add <path1> <path2>`.
+- **Banned commands:** `git add -A`, `git add .`, `git reset --hard`, `git checkout .`, `git clean -fd`, `git stash`, `git commit --no-verify`, force-push, and touching `main` directly.
+- **PR review without checkout:** Inspect PRs with `gh pr view`, `gh pr diff`, `gh api`, and `git show <ref>:<path>`. Do not run `gh pr checkout` or `git switch`.
+- **Multi-line comments:** Write to a temp file and pass `--body-file`.
+- **Never commit unless explicitly asked.**
+
+## Subsystem Docs
+
+Do not duplicate subsystem details here. Start at [docs/README.md](docs/README.md) and read only the row for your task:
+
+- [docs/README.md](docs/README.md) — Task-routed doc hub (`ai`, `tools`, `tui`, `durable`, `chord`, `coding-agent`, `evals`)
+- [docs/process.md](docs/process.md) — Docs-with-code maintenance and API review rules
+- [docs/slices.md](docs/slices.md) — 12-package vertical slice map and carry-over ledger
+- [docs/benchmarks.md](docs/benchmarks.md) — `./bloodypi` vs `pi` benchmark methodology and results

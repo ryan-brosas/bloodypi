@@ -1,0 +1,50 @@
+# BloodyPi Docs: start here
+
+BloodyPi is a 12-package Blood `0.0.26` workspace (`workspace.blood`) layered bottom-up: `schema`, `telemetry`, and `env` provide foundational contracts; `ai` and `mcp` handle LLM wire protocols and MCP tool servers; `agent` drives the tool-calling loop; `tui` renders the terminal interface; `codemode`, `durable`, and `chord` provide sandboxed execution, durable state, and cross-process object hosting; `coding-agent` (`pi_coding_agent.main`) delivers the CLI, built-in tools, session persistence, HTML export, and RPC mode; and `evals` hosts evaluation suites. Every package declares explicit `needs` capabilities and compiles to a single native binary with no JS runtime.
+
+Read only your task's row in order and in full. **Never read whole:** `upstream-pi/` bulk sources, `docs/benchmarks.md` raw logs, or full test files unrelated to your change.
+**Core:** this README, [process.md](process.md), [slices.md](slices.md) (less the task's skips); about 5k tokens (bytes / 3.5).
+
+## Tasks
+
+### `ai` (`packages/ai` — `pi_ai`)
+- **Docs:** core plus [slices.md](slices.md) (`pi_ai` row); about 5k tokens.
+- **Recipes:** "I want to add or update an LLM wire protocol", "I want to parse SSE chunks into `Message`", "I want to configure thinking budgets or usage costs".
+- **Reference code:** `packages/ai/src/client.blood` (`stream_cancellable`, `stream`), `packages/ai/src/anthropic.blood` (`build_request`, `Decoder`), `packages/ai/src/openai_responses.blood` (`build_request`, `Decoder`), `packages/ai/src/lib.blood` (`thinking_budget_for_level`, `compute_usage_cost`). **Don't copy:** raw `String` secrets—always wrap credentials in `std.Redacted`.
+- **Skip:** `packages/tui`, `packages/coding-agent`, `packages/chord`, `packages/durable`, `packages/evals`, `docs/benchmarks.md`.
+
+### `tools` (`packages/coding-agent` — `pi_coding_agent.tools.*`)
+- **Docs:** core plus [AGENTS.md](../AGENTS.md) (Blood invariants); about 6k tokens.
+- **Recipes:** "I want to add a built-in coding tool", "I want to register a tool in the tool registry", "I want to truncate large tool output safely".
+- **Reference code:** `packages/coding-agent/src/tools/` (`read.blood`, `edit.blood`, `write.blood`, `bash.blood`, `grep.blood`, `find.blood`, `ls.blood`, `registry.blood`, `truncate.blood`, `path_utils.blood`). **Don't copy:** reading `$PWD` directly for relative paths—resolve via `getcwd()`.
+- **Skip:** `packages/ai` wire decoders, `packages/tui`, `packages/chord`, `packages/durable`, `packages/evals`.
+
+### `tui` (`packages/tui` — `pi_tui`)
+- **Docs:** core plus [AGENTS.md](../AGENTS.md) (Blood invariants); about 6k tokens.
+- **Recipes:** "I want to add an overlay or slash command", "I want to map theme tokens to terminal styles", "I want to handle `AgentEvent` updates in the UI actor loop".
+- **Reference code:** `packages/tui/src/state.blood` (`TuiState`, `OverlayKind`, `DisplayBlockKind`, `UiCommand`), `packages/tui/src/runtime.blood` (`run_interactive`, `handle_msg`, `handle_terminal_event`), `packages/tui/src/theme.blood` (`UiPalette`, `to_tui_theme`), `packages/tui/src/render.blood`, `packages/tui/src/input.blood`. **Don't copy:** upward imports from `pi_coding_agent` into `pi_tui`—keep `pi_tui` dependent only on `pi_ai` and `pi_agent`.
+- **Skip:** `packages/ai` wire decoders, `packages/mcp`, `packages/chord`, `packages/durable`, `packages/evals`.
+
+### `durable` (`packages/durable` — `pi_durable`)
+- **Docs:** core plus [slices.md](slices.md) (`pi_durable` row and `Carry-over`); about 5k tokens.
+- **Recipes:** "I want to check the current `pi_durable` scaffold contract" (currently a compiling scaffold; full durable runtime is tracked in [slices.md](slices.md)).
+- **Reference code:** `packages/durable/package.blood`, `packages/durable/src/lib.blood`, and upstream reference `upstream-pi/packages/durable/README.md`. **Don't copy:** Node/workerd-specific runtime assumptions—Blood targets native `std.tasks` and `std.sys.Fs`.
+- **Skip:** `packages/tui`, `packages/ai` wire decoders, `packages/evals`, `docs/benchmarks.md`.
+
+### `chord` (`packages/chord` — `pi_chord`)
+- **Docs:** core plus [slices.md](slices.md) (`pi_chord` row and `Carry-over`); about 5k tokens.
+- **Recipes:** "I want to check the current `pi_chord` scaffold contract" (currently a compiling scaffold; full cross-process object runtime is tracked in [slices.md](slices.md)).
+- **Reference code:** `packages/chord/package.blood`, `packages/chord/src/lib.blood`, and upstream reference `upstream-pi/packages/chord/docs/slices.md`. **Don't copy:** JS `WeakMap` GC-test patterns verbatim—adapt ownership and cleanup to Blood's value/move semantics.
+- **Skip:** `packages/tui`, `packages/ai`, `packages/evals`, `docs/benchmarks.md`.
+
+### `coding-agent` (`packages/coding-agent` — `pi_coding_agent`)
+- **Docs:** core plus [AGENTS.md](../AGENTS.md) and [benchmarks.md](benchmarks.md) (for CLI startup/RSS); about 7k tokens.
+- **Recipes:** "I want to add a CLI flag or subcommand", "I want to add an RPC command", "I want to change session persistence or HTML export", "I want to change `--mode json` event output".
+- **Reference code:** `packages/coding-agent/src/main.blood`, `packages/coding-agent/src/args.blood`, `packages/coding-agent/src/print_mode.blood` (`run_text`, `run_json`), `packages/coding-agent/src/rpc_mode.blood` (`LfLineReader`, `handle_rpc_line`, `run_rpc_loop`), `packages/coding-agent/src/export_html.blood` (`render_session_html`, `export_session_file`), `packages/coding-agent/src/session.blood` (`SessionManager`). **Don't copy:** `sleep` loops in tests or `$PWD`-based path resolution.
+- **Skip:** `packages/chord`, `packages/durable`, `packages/evals`.
+
+### `evals` (`packages/evals` — `pi_evals`)
+- **Docs:** core plus [slices.md](slices.md) (`pi_evals` row and `Carry-over`); about 5k tokens.
+- **Recipes:** "I want to check the current `pi_evals` scaffold contract" (currently a compiling scaffold; evaluation scenarios are tracked in [slices.md](slices.md)).
+- **Reference code:** `packages/evals/package.blood`, `packages/evals/src/lib.blood`. **Don't copy:** live-provider API calls in default `blood test`—gate real-provider evals behind explicit env flags.
+- **Skip:** `packages/tui`, `packages/chord`, `packages/durable`.
