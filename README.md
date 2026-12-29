@@ -37,18 +37,18 @@ BloodyPi mirrors the 12-package monorepo layout of `upstream-pi/packages/*`:
 
 | Package | Blood Module | Role | Status |
 |---|---|---|---|
-| `packages/schema` | `pi_schema` | JSON Schema validation without eval | Scaffold |
-| `packages/telemetry` | `pi_telemetry` | Vendor-neutral telemetry contracts and typed schemas | Scaffold |
-| `packages/env` | `pi_env` | Remote execution environment client and daemon | Scaffold |
+| `packages/schema` | `pi_schema` | JSON Schema validation without eval | Implemented |
+| `packages/telemetry` | `pi_telemetry` | Vendor-neutral telemetry contracts and typed schemas | Implemented |
+| `packages/env` | `pi_env` | Local execution environment, file listing, and search | Implemented |
 | `packages/ai` | `pi_ai` | Unified multi-provider LLM API (OpenAI, Anthropic, Google), SSE decoders, auth, models | Implemented |
 | `packages/mcp` | `pi_mcp` | Standalone Model Context Protocol client | Implemented |
 | `packages/agent` | `pi_agent` | Agent loop, tool dispatch, and event types | Implemented |
 | `packages/tui` | `pi_tui` | Terminal UI with differential rendering, themes, and overlays | Implemented |
-| `packages/codemode` | `pi_codemode` | Sandboxed tool-calling execution | Scaffold |
-| `packages/durable` | `pi_durable` | Durable conversation, task, and document runtime | Scaffold |
-| `packages/chord` | `pi_chord` | Cross-process object runtime, contracts, stores, and links | Scaffold |
+| `packages/codemode` | `pi_codemode` | Sandboxed tool-calling execution | Implemented |
+| `packages/durable` | `pi_durable` | Durable conversation, task, and document runtime | Implemented |
+| `packages/chord` | `pi_chord` | Cross-process object runtime, contracts, stores, and links | Implemented |
 | `packages/coding-agent` | `pi_coding_agent` | Interactive CLI, built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`), sessions, RPC, HTML export | Implemented |
-| `packages/evals` | `pi_evals` | Agent evaluation harness | Scaffold |
+| `packages/evals` | `pi_evals` | Agent evaluation harness | Implemented |
 
 See [docs/slices.md](docs/slices.md) for the vertical slice breakdown and carry-over ledger.
 

@@ -27,14 +27,14 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 
 ### `durable` (`packages/durable` — `pi_durable`)
 - **Docs:** core plus [slices.md](slices.md) (`pi_durable` row and `Carry-over`); about 5k tokens.
-- **Recipes:** "I want to check the current `pi_durable` scaffold contract" (currently a compiling scaffold; full durable runtime is tracked in [slices.md](slices.md)).
-- **Reference code:** `packages/durable/package.blood`, `packages/durable/src/lib.blood`, and upstream reference `upstream-pi/packages/durable/README.md`. **Don't copy:** Node/workerd-specific runtime assumptions—Blood targets native `std.tasks` and `std.sys.Fs`.
+- **Recipes:** "I want to persist durable conversations, tasks, or WAL records", "I want to configure `RetryPolicy` or `WalStorage`".
+- **Reference code:** `packages/durable/src/storage.blood` (`MemStorage`, `WalStorage`, `WalRecord`), `packages/durable/src/tasks.blood` (`TaskRecord`, `TaskStatus`, `Signal`, `TimerSpec`), `packages/durable/src/harness.blood` (`RetryPolicy`), `packages/durable/src/errors.blood` (`DurableError`). **Don't copy:** Node/workerd-specific runtime assumptions—Blood targets native `std.tasks` and `std.sys.Fs`.
 - **Skip:** `packages/tui`, `packages/ai` wire decoders, `packages/evals`, `docs/benchmarks.md`.
 
 ### `chord` (`packages/chord` — `pi_chord`)
 - **Docs:** core plus [slices.md](slices.md) (`pi_chord` row and `Carry-over`); about 5k tokens.
-- **Recipes:** "I want to check the current `pi_chord` scaffold contract" (currently a compiling scaffold; full cross-process object runtime is tracked in [slices.md](slices.md)).
-- **Reference code:** `packages/chord/package.blood`, `packages/chord/src/lib.blood`, and upstream reference `upstream-pi/packages/chord/docs/slices.md`. **Don't copy:** JS `WeakMap` GC-test patterns verbatim—adapt ownership and cleanup to Blood's value/move semantics.
+- **Recipes:** "I want to register contracts or documents on `ChordHost`", "I want to enqueue or claim jobs in `JobQueue`".
+- **Reference code:** `packages/chord/src/host.blood` (`ChordHost`, `HostState`), `packages/chord/src/jobs.blood` (`JobQueue`, `JobRecord`, `JobStatus`), `packages/chord/src/registries.blood` (`Registry`, `RegistryEntry`), `packages/chord/src/documents.blood` (`DocumentAddress`, `DocumentHistory`, `DocumentRecord`). **Don't copy:** JS `WeakMap` GC-test patterns verbatim—adapt ownership and cleanup to Blood's value/move semantics.
 - **Skip:** `packages/tui`, `packages/ai`, `packages/evals`, `docs/benchmarks.md`.
 
 ### `coding-agent` (`packages/coding-agent` — `pi_coding_agent`)
@@ -45,6 +45,6 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 
 ### `evals` (`packages/evals` — `pi_evals`)
 - **Docs:** core plus [slices.md](slices.md) (`pi_evals` row and `Carry-over`); about 5k tokens.
-- **Recipes:** "I want to check the current `pi_evals` scaffold contract" (currently a compiling scaffold; evaluation scenarios are tracked in [slices.md](slices.md)).
-- **Reference code:** `packages/evals/package.blood`, `packages/evals/src/lib.blood`. **Don't copy:** live-provider API calls in default `blood test`—gate real-provider evals behind explicit env flags.
+- **Recipes:** "I want to define an `EvalPlan` or run `run_eval_plan`", "I want to format markdown or JSON eval reports".
+- **Reference code:** `packages/evals/src/plan.blood` (`EvalPlan`, `EvalCase`, `EvalAssertion`), `packages/evals/src/harness.blood` (`run_eval_plan`, `EvalRunResult`, `EvalCaseResult`, `AssertionResult`), `packages/evals/src/report.blood` (`format_markdown_report`, `format_json_report`). **Don't copy:** live-provider API calls in default `blood test`—gate real-provider evals behind explicit env flags.
 - **Skip:** `packages/tui`, `packages/chord`, `packages/durable`.
