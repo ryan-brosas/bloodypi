@@ -45,7 +45,13 @@ python3 ./.agents/skills/verify-bloodypi/scripts/verify-pty.py --bin ./bloodypi
 
 Ensure the PTY test uses a real VT/ANSI emulator (such as `pyte`) rather than naive regex/substring matching so CSI ECH (`\x1b[NX`) clears and cursor positioning are evaluated accurately.
 
-## CLI, Models/Auth, RPC, and Parity
+## CLI, Models/Auth, Tools E2E, RPC, and Parity
+
+- **Tools E2E**: Run the loopback OpenAI Responses SSE harness against the compiled binary (`write`, `read`, `edit`, `grep`, `find`, `ls`, `bash`, non-git `grep`/`find`, and `--tools` filtering):
+
+  ```bash
+  python3 ./.agents/skills/verify-bloodypi/scripts/verify-tools-e2e.py --bin ./bloodypi
+  ```
 
 - **Models & auth**: Verify `models-store.json` uses the provider-keyed schema and `--list-models` enforces auth-only gating (e.g., `OPENAI_API_KEY` must not unlock `openai-codex`).
 - **RPC**: Verify `--mode rpc` NDJSON command/event round-trips against `pi` parity expectations.

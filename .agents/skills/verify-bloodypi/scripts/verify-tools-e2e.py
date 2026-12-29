@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""End-to-end tool execution verification for ./bloodypi over loopback OpenAI Responses SSE (stdlib only)."""
+
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Optional
+
+
+def _clean_base_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        if (
+            k.endswith("_API_KEY")
+            or k.startswith("PI_")
+            or k.startswith("BLOODYPI_")
+            or k in ("OPENAI_ORG_ID", "ANTHROPIC_AUTH_TOKEN")
+        ):
+            env.pop(k, None)
+    return env
+
+
+def _sse_tool_call(call_id: str, name: str, args: dict[str, Any]) -> bytes:
+    args_json = json.dumps(args)
+    events = [
+        (
+            "response.output_item.added",
+            {"type": "response.output_item.added", "item": {"type": "function_call", "call_id": call_id, "name": name}},
+        ),
+        (
+            "response.function_call_arguments.delta",
+            {"type": "response.function_call_arguments.delta", "delta": args_json},
+        ),
+        (
+            "response.output_item.done",
+            {"type": "response.output_item.done", "item": {"type": "function_call"}},
+        ),
+        (
+            "response.completed",
+            {"type": "response.completed", "response": {"usage": {"input_tokens": 100, "output_tokens": 25, "total_tokens": 125}}},
+        ),
+    ]
+    return _format_sse(events)
+
+
+def _sse_text(text: str) -> bytes:
+    events = [
+        (
+            "response.output_item.added",
+            {"type": "response.output_item.added", "item": {"type": "message"}},
+        ),
+        (
+            "response.output_text.delta",
+            {"type": "response.output_text.delta", "delta": text},
+        ),
+        (
+            "response.output_item.done",
+            {"type": "response.output_item.done", "item": {"type": "message"}},
+        ),
+        (
+            "response.completed",
+            {"type": "response.completed", "response": {"usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}}},
+        ),
+    ]
+    return _format_sse(events)
+
+
+def _format_sse(events: list[tuple[str, dict[str, Any]]]) -> bytes:
+    chunks: list[str] = []
+    for ev_name, payload in events:
+        chunks.append(f"event: {ev_name}\ndata: {json.dumps(payload)}\n\n")
+    return "".join(chunks).encode("utf-8")
+
+
+def _extract_tool_outputs(req_body: dict[str, Any]) -> dict[str, str]:
+    outputs: dict[str, str] = {}
+    for item in req_body.get("input", []):
+        if isinstance(item, dict) and item.get("type") == "function_call_output":
+            call_id = str(item.get("call_id", ""))
+            outputs[call_id] = str(item.get("output", ""))
+    return outputs
+
+
+class _MockResponsesServer:
+    def __init__(self, turns: list[bytes]) -> None:
+        self.turns = turns
+        self.requests: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        self._turn_idx = 0
+
+        parent = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    parsed = {"_raw": raw.decode("utf-8", errors="replace")}
+
+                with parent._lock:
+                    parent.requests.append(parsed)
+                    idx = parent._turn_idx
+                    parent._turn_idx += 1
+
+                if idx >= len(parent.turns):
+                    body = _sse_text("ERROR: unexpected extra turn")
+                else:
+                    body = parent.turns[idx]
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+
+        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = self._httpd.server_address[1]
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_MockResponsesServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=2.0)
+
+
+def _write_agent_config(agent_dir: str, port: int) -> None:
+    models_cfg = {
+        "providers": {
+            "mock-openai": {
+                "baseUrl": f"http://127.0.0.1:{port}/v1",
+                "api": "openai-responses",
+                "models": [
+                    {
+                        "id": "mock-responses-1",
+                        "name": "Mock Responses 1",
+                        "reasoning": False,
+                        "contextWindow": 32768,
+                        "maxTokens": 4096,
+                    }
+                ],
+            }
+        }
+    }
+    auth_cfg = {
+        "mock-openai": {
+            "type": "api_key",
+            "key": "sk-mock-synthetic",
+        }
+    }
+    with open(os.path.join(agent_dir, "models.json"), "w", encoding="utf-8") as fh:
+        json.dump(models_cfg, fh)
+    with open(os.path.join(agent_dir, "auth.json"), "w", encoding="utf-8") as fh:
+        json.dump(auth_cfg, fh)
+    with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as fh:
+        fh.write("{}\n")
+
+
+def _run_bloodypi(
+    bin_path: str,
+    cwd: str,
+    agent_dir: str,
+    prompt: str,
+    extra_args: Optional[list[str]] = None,
+    timeout: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    env = _clean_base_env()
+    env["BLOODYPI_AGENT_DIR"] = agent_dir
+    cmd = [
+        bin_path,
+        "--offline",
+        "-p",
+        "--no-session",
+        "--provider",
+        "mock-openai",
+        "--model",
+        "mock-responses-1",
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
+    cmd.append(prompt)
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _assert_no_tool_error(output: str, tool_name: str) -> None:
+    lower = output.lower()
+    for bad in ("tool is disabled", "invalid arguments for tool", "unknown tool:"):
+        if bad in lower:
+            raise AssertionError(f"{tool_name} returned error output: {output!r}")
+
+
+def check_full_default_tools(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
+    turns = [
+        _sse_tool_call("fc_write", "write", {"path": "created.txt", "content": "hello\nworld_token\n"}),
+        _sse_tool_call("fc_read", "read", {"path": "created.txt"}),
+        _sse_tool_call("fc_edit", "edit", {"path": "created.txt", "oldText": "world_token", "newText": "edited_token"}),
+        _sse_tool_call(
+            "fc_grep",
+            "grep",
+            {"pattern": "needle", "path": None, "glob": "*.txt", "ignoreCase": True, "context": 1, "limit": 10},
+        ),
+        _sse_tool_call("fc_find", "find", {"pattern": "*.txt"}),
+        _sse_tool_call("fc_ls", "ls", {"path": "sub"}),
+        _sse_tool_call("fc_bash", "bash", {"command": "cat created.txt"}),
+        _sse_text("ALL_TOOLS_OK"),
+    ]
+    with (
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-agent-") as agent_dir,
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-git-") as ws,
+        _MockResponsesServer(turns) as srv,
+    ):
+        _write_agent_config(agent_dir, srv.port)
+        subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+        os.makedirs(os.path.join(ws, "sub"), exist_ok=True)
+        os.makedirs(os.path.join(ws, "ignored_dir"), exist_ok=True)
+        with open(os.path.join(ws, ".gitignore"), "w", encoding="utf-8") as fh:
+            fh.write("ignored.txt\nignored_dir/\n")
+        with open(os.path.join(ws, "ignored.txt"), "w", encoding="utf-8") as fh:
+            fh.write("SECRET_NEEDLE should not be matched\n")
+        with open(os.path.join(ws, "ignored_dir", "skip.txt"), "w", encoding="utf-8") as fh:
+            fh.write("SECRET_NEEDLE in ignored dir\n")
+        with open(os.path.join(ws, "alpha.txt"), "w", encoding="utf-8") as fh:
+            fh.write("line1\nNeedleAlpha\nline3\n")
+        with open(os.path.join(ws, "sub", "beta.txt"), "w", encoding="utf-8") as fh:
+            fh.write("top\nNEEDLE_BETA\nbottom\n")
+        with open(os.path.join(ws, "sub", "data.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"ok": true}\n')
+
+        proc = _run_bloodypi(bin_path, ws, agent_dir, "Exercise all 7 built-in tools")
+        if proc.returncode != 0:
+            return False, f"exit={proc.returncode}, stderr={proc.stderr.strip()!r}", {"stdout": proc.stdout}
+        if "ALL_TOOLS_OK" not in proc.stdout:
+            return False, f"missing ALL_TOOLS_OK in stdout: {proc.stdout!r}", {}
+        if len(srv.requests) != len(turns):
+            return False, f"expected {len(turns)} requests, got {len(srv.requests)}", {}
+
+        final_outputs = _extract_tool_outputs(srv.requests[-1])
+        expected_ids = ["fc_write", "fc_read", "fc_edit", "fc_grep", "fc_find", "fc_ls", "fc_bash"]
+        for cid in expected_ids:
+            if cid not in final_outputs:
+                return False, f"missing function_call_output for {cid}", {"seen": list(final_outputs.keys())}
+            _assert_no_tool_error(final_outputs[cid], cid)
+
+        if "world_token" not in final_outputs["fc_read"]:
+            return False, f"read output missing world_token: {final_outputs['fc_read']!r}", {}
+        grep_out = final_outputs["fc_grep"]
+        if "NeedleAlpha" not in grep_out or "NEEDLE_BETA" not in grep_out:
+            return False, f"grep output missing expected matches: {grep_out!r}", {}
+        if "SECRET_NEEDLE" in grep_out or "ignored.txt" in grep_out:
+            return False, f"grep leaked gitignored file: {grep_out!r}", {}
+        find_out = final_outputs["fc_find"]
+        if "alpha.txt" not in find_out or "beta.txt" not in find_out or "created.txt" not in find_out:
+            return False, f"find output missing expected files: {find_out!r}", {}
+        if "ignored.txt" in find_out:
+            return False, f"find leaked gitignored file: {find_out!r}", {}
+        ls_out = final_outputs["fc_ls"]
+        if "beta.txt" not in ls_out or "data.json" not in ls_out:
+            return False, f"ls output missing expected entries: {ls_out!r}", {}
+        if "edited_token" not in final_outputs["fc_bash"]:
+            return False, f"bash output missing edited_token: {final_outputs['fc_bash']!r}", {}
+
+    return True, "all 7 default tools + gitignore verified", {"turns": len(turns)}
+
+
+def check_nongit_grep_find(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
+    turns = [
+        _sse_tool_call("fc_grep_ng", "grep", {"pattern": "plain_dir_needle", "glob": "*.txt"}),
+        _sse_tool_call("fc_find_ng", "find", {"pattern": "*.txt"}),
+        _sse_text("NONGIT_OK"),
+    ]
+    with (
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-agent-") as agent_dir,
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-nongit-") as ws,
+        _MockResponsesServer(turns) as srv,
+    ):
+        _write_agent_config(agent_dir, srv.port)
+        os.makedirs(os.path.join(ws, "nested"), exist_ok=True)
+        with open(os.path.join(ws, "notes.txt"), "w", encoding="utf-8") as fh:
+            fh.write("plain_dir_needle_1\n")
+        with open(os.path.join(ws, "nested", "more.txt"), "w", encoding="utf-8") as fh:
+            fh.write("plain_dir_needle_2\n")
+
+        proc = _run_bloodypi(bin_path, ws, agent_dir, "Non-git grep and find")
+        if proc.returncode != 0:
+            return False, f"exit={proc.returncode}, stderr={proc.stderr.strip()!r}", {}
+        if "NONGIT_OK" not in proc.stdout:
+            return False, f"missing NONGIT_OK in stdout: {proc.stdout!r}", {}
+
+        outputs = _extract_tool_outputs(srv.requests[-1])
+        grep_out = outputs.get("fc_grep_ng", "")
+        find_out = outputs.get("fc_find_ng", "")
+        if "plain_dir_needle_1" not in grep_out or "plain_dir_needle_2" not in grep_out:
+            return False, f"non-git grep missing matches: {grep_out!r}", {}
+        if "notes.txt" not in find_out or "more.txt" not in find_out:
+            return False, f"non-git find missing files: {find_out!r}", {}
+
+    return True, "non-git grep + find verified", {"turns": len(turns)}
+
+
+def check_tool_filtering(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
+    with (
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-agent-") as agent_dir,
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-filter-") as ws,
+    ):
+        with open(os.path.join(ws, "sample.txt"), "w", encoding="utf-8") as fh:
+            fh.write("filter_needle\n")
+
+        # 1) --tools read,grep
+        turns_allow = [
+            _sse_tool_call("fc_grep_allow", "grep", {"pattern": "filter_needle"}),
+            _sse_tool_call("fc_write_blocked", "write", {"path": "blocked.txt", "content": "nope"}),
+            _sse_text("ALLOWLIST_OK"),
+        ]
+        with _MockResponsesServer(turns_allow) as srv:
+            _write_agent_config(agent_dir, srv.port)
+            proc = _run_bloodypi(bin_path, ws, agent_dir, "Test allowlist", extra_args=["--tools", "read,grep"])
+            if proc.returncode != 0 or "ALLOWLIST_OK" not in proc.stdout:
+                return False, f"--tools read,grep failed: rc={proc.returncode}, out={proc.stdout!r}, err={proc.stderr!r}", {}
+            outputs = _extract_tool_outputs(srv.requests[-1])
+            if "filter_needle" not in outputs.get("fc_grep_allow", ""):
+                return False, f"--tools read,grep grep failed: {outputs.get('fc_grep_allow')!r}", {}
+            if "disabled" not in outputs.get("fc_write_blocked", "").lower():
+                return False, f"--tools read,grep did not disable write: {outputs.get('fc_write_blocked')!r}", {}
+            if os.path.exists(os.path.join(ws, "blocked.txt")):
+                return False, "write created blocked.txt despite --tools read,grep", {}
+
+        # 2) --tools -bash
+        turns_exclude = [
+            _sse_tool_call("fc_grep_ok", "grep", {"pattern": "filter_needle"}),
+            _sse_tool_call("fc_bash_blocked", "bash", {"command": "echo SHOULD_NOT_RUN"}),
+            _sse_text("EXCLUDE_OK"),
+        ]
+        with _MockResponsesServer(turns_exclude) as srv:
+            _write_agent_config(agent_dir, srv.port)
+            proc = _run_bloodypi(bin_path, ws, agent_dir, "Test exclude", extra_args=["--tools", "-bash"])
+            if proc.returncode != 0 or "EXCLUDE_OK" not in proc.stdout:
+                return False, f"--tools -bash failed: rc={proc.returncode}, out={proc.stdout!r}, err={proc.stderr!r}", {}
+            outputs = _extract_tool_outputs(srv.requests[-1])
+            if "filter_needle" not in outputs.get("fc_grep_ok", ""):
+                return False, f"--tools -bash grep failed: {outputs.get('fc_grep_ok')!r}", {}
+            bash_out = outputs.get("fc_bash_blocked", "")
+            if "disabled" not in bash_out.lower() or "SHOULD_NOT_RUN" in bash_out:
+                return False, f"--tools -bash did not disable bash: {bash_out!r}", {}
+
+    return True, "--tools read,grep and --tools -bash verified", {}
+
+
+CHECKS: list[tuple[str, Callable[[str], tuple[bool, str, dict[str, Any]]]]] = [
+    ("full_default_tools", check_full_default_tools),
+    ("nongit_grep_find", check_nongit_grep_find),
+    ("tool_filtering", check_tool_filtering),
+]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify ./bloodypi tool execution end-to-end via loopback OpenAI Responses SSE.")
+    parser.add_argument("--bin", default="./bloodypi", help="Path to bloodypi binary")
+    parser.add_argument("--json", action="store_true", help="Emit JSON report")
+    args = parser.parse_args()
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.abspath(os.path.join(script_dir, "..", "..", "..", ".."))
+    bin_path = args.bin if os.path.isabs(args.bin) else os.path.abspath(os.path.join(repo_root, args.bin))
+
+    if not os.path.isfile(bin_path) or not os.access(bin_path, os.X_OK):
+        msg = f"Binary not found or not executable: {bin_path}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg, "results": []}))
+        else:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        return 1
+
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for name, fn in CHECKS:
+        t0 = time.monotonic()
+        try:
+            ok, message, details = fn(bin_path)
+        except Exception as exc:
+            ok, message, details = False, f"exception: {exc}", {}
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        if not ok:
+            all_ok = False
+        results.append(
+            {
+                "name": name,
+                "status": "PASS" if ok else "FAIL",
+                "elapsed_ms": elapsed_ms,
+                "message": message,
+                "details": details,
+            }
+        )
+
+    if args.json:
+        print(json.dumps({"ok": all_ok, "results": results}, indent=2))
+    else:
+        name_w = max(len(r["name"]) for r in results)
+        for r in results:
+            print(f"{r['status']:<4}  {r['name']:<{name_w}}  {r['elapsed_ms']:>7.1f}ms  {r['message']}")
+        passed = sum(1 for r in results if r["status"] == "PASS")
+        print(f"\nSummary: {passed}/{len(results)} passed")
+
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
