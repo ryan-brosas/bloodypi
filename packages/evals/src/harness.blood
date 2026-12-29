@@ -1,0 +1,337 @@
+// Offline evaluation harness driving pi_agent.loop against a loopback HTTP SSE mock server and MemoryTelemetry.
+namespace pi_evals.harness
+
+pub struct AssertionResult {
+    pub label: str,
+    pub passed: bool,
+    pub detail: str,
+}
+
+pub struct EvalCaseResult {
+    pub case_id: str,
+    pub case_name: str,
+    pub eval_set: str,
+    pub passed: bool,
+    pub output_text: str,
+    pub turns: u64,
+    pub tool_calls: Vec<str>,
+    pub duration_ms: u64,
+    pub span_count: u64,
+    pub assertions: Vec<AssertionResult>,
+    pub error_message: Option<str> = .None,
+}
+
+pub struct EvalRunResult {
+    pub plan_name: str,
+    pub model_id: str,
+    pub total_cases: u64,
+    pub passed_cases: u64,
+    pub failed_cases: u64,
+    pub total_duration_ms: u64,
+    pub total_spans: u64,
+    pub cases: Vec<EvalCaseResult>,
+}
+
+layer EvalToolHost: pi_agent.loop.ToolHost {
+    fn specs() -> Vec<pi_ai.types.ToolSpec> {
+        [
+            pi_ai.types.ToolSpec {
+                name: "echo",
+                description: "Echoes the provided JSON arguments.",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}",
+            },
+            pi_ai.types.ToolSpec {
+                name: "lookup",
+                description: "Deterministic key lookup for offline evals.",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}}}",
+            },
+        ]
+    }
+
+    fn execute(name: str, args_json: str) -> pi_ai.types.ToolResult {
+        let out = if name == "echo" {
+            "echo:${args_json}"
+        } else if name == "lookup" {
+            if args_json.contains("version") {
+                "bloodypi-0.1.0"
+            } else {
+                "lookup:${args_json}"
+            }
+        } else {
+            "unknown_tool:${name}"
+        }
+        pi_ai.types.ToolResult {
+            content: [.Text { text: move out }],
+            details_json: "{}",
+            is_error: false,
+        }
+    }
+}
+
+fn make_eval_model(provider: str, model_id: str, base_url: str) -> pi_ai.models.ModelSpec {
+    pi_ai.models.ModelSpec {
+        id: model_id.clone(),
+        name: "Eval Mock Model",
+        api: .OpenAICompletions,
+        api_raw: pi_ai.models.api_kind_to_str(.OpenAICompletions),
+        provider: provider.clone(),
+        base_url: base_url.clone(),
+        reasoning: false,
+        context_window: 128000u64,
+        max_tokens: 4096u64,
+        cost: pi_ai.models.ModelCostRates {
+            input: 0.0,
+            output: 0.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+        },
+    }
+}
+
+fn evaluate_assertion(
+    a: pi_evals.plan.EvalAssertion,
+    output_text: str,
+    turns: u64,
+    tool_calls: Vec<str>,
+) -> AssertionResult {
+    let label = pi_evals.plan.assertion_label(a)
+    match a {
+        .Contains { substring } => {
+            let ok = output_text.contains(substring)
+            AssertionResult {
+                label: move label,
+                passed: ok,
+                detail: if ok { "matched" } else { "missing substring \"${substring}\"" },
+            }
+        },
+        .NotContains { substring } => {
+            let ok = !output_text.contains(substring)
+            AssertionResult {
+                label: move label,
+                passed: ok,
+                detail: if ok { "absent" } else { "unexpected substring \"${substring}\"" },
+            }
+        },
+        .ToolCalled { name } => {
+            let ok = tool_calls.contains(name)
+            AssertionResult {
+                label: move label,
+                passed: ok,
+                detail: if ok { "called" } else { "tool \"${name}\" was not called" },
+            }
+        },
+        .MaxTurns { max_turns } => {
+            let ok = turns <= max_turns
+            AssertionResult {
+                label: move label,
+                passed: ok,
+                detail: if ok { "${turns} <= ${max_turns}" } else { "${turns} > ${max_turns}" },
+            }
+        },
+    }
+}
+
+fn extract_final_assistant_text(messages: Vec<pi_ai.types.Message>) -> str {
+    let out = ""
+    for msg in messages {
+        if msg.role == .Assistant {
+            let t = pi_ai.types.message_plain_text(msg)
+            if !t.is_empty() {
+                out = move t
+            }
+        }
+    }
+    out
+}
+
+fn clone_mock_responses(responses: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for turn in responses {
+        let chunks: Vec<str> = []
+        for c in turn {
+            chunks.push(c.clone())
+        }
+        out.push(move chunks)
+    }
+    out
+}
+
+fn run_single_case(
+    provider: str,
+    model_id: str,
+    eval_case: pi_evals.plan.EvalCase,
+) -> EvalCaseResult needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, pi_telemetry.memory.Telemetry, pi_telemetry.memory.MemoryControl } fails { std.sys.IoError } {
+    pi_telemetry.memory.MemoryControl.reset()
+    let t0 = std.sys.Clock.now()
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 8 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    let server_responses = clone_mock_responses(eval_case.mock_responses)
+    let turns = 0u64
+    let tool_calls: Vec<str> = []
+    let output_text = ""
+    let err_msg: Option<str> = .None
+
+    let case_attrs: Map<str, pi_telemetry.types.AttributeValue> = Map.new()
+    case_attrs.insert("eval.case_id", .Str(eval_case.id.clone()))
+    case_attrs.insert("eval.set", .Str(eval_case.eval_set.clone()))
+    let case_span_id = pi_telemetry.memory.Telemetry.start_span(pi_telemetry.types.SpanOptions {
+        name: "eval.case",
+        attributes: move case_attrs,
+    })
+
+    scope {
+        let server_task = fork {
+            for turn_chunks in server_responses {
+                let accepted = try {
+                    let c = std.sys.Net.accept(listener)?
+                    Option<std.os.Fd>.Some(move c)
+                } catch {
+                    std.sys.IoError { .. } => Option<std.os.Fd>.None,
+                }
+                match move accepted {
+                    .Some(conn) => {
+                        defer std.sys.Net.close_quiet(move conn)
+                        let req_buf = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+                            std.sys.IoError { .. } => 0u64,
+                        }
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                        let _ = std.sys.Net.send(conn, head)?
+                        for chunk in turn_chunks {
+                            let _ = std.sys.Net.send(conn, chunk)?
+                        }
+                    },
+                    .None => break,
+                }
+            }
+        }
+
+        let model = make_eval_model(provider, model_id, "http://127.0.0.1:${port}/v1")
+        let cfg = pi_agent.loop.Config {
+            model: move model,
+            thinking: .Off,
+            api_key: .Some("sk-eval-mock"),
+            system_prompt: eval_case.system_prompt.clone(),
+            max_turns: eval_case.max_turns,
+        }
+        let prompts: Vec<pi_ai.types.Message> = [
+            pi_ai.types.text_message(.User, eval_case.prompt.clone(), 1i64),
+        ]
+        let mcp = pi_mcp.client.McpManager.disabled()
+        let queues = pi_agent.loop.Queues {}
+        let cancel_source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_source)
+        let cancel = cancel_source.token()
+
+        let loop_res = provide { http.Client.Reactor(reactor_cfg), EvalToolHost } {
+            pi_agent.loop.run_agent_loop(
+                cfg,
+                [],
+                prompts,
+                mut mcp,
+                mut queues,
+                cancel,
+                |ev| {
+                    match ev {
+                        .TurnEnd { .. } => {
+                            turns = turns + 1u64
+                        },
+                        .ToolExecutionStart { tool_name, .. } => {
+                            tool_calls.push(tool_name.clone())
+                            let attrs: Map<str, pi_telemetry.types.AttributeValue> = Map.new()
+                            attrs.insert("tool.name", .Str(tool_name.clone()))
+                            pi_telemetry.memory.Telemetry.add_event(case_span_id, "tool.call", attrs)
+                        },
+                        _ => (),
+                    }
+                },
+            )
+        }
+        server_task.join()?
+        output_text = extract_final_assistant_text(loop_res.new_messages)
+        err_msg = loop_res.error_message
+    }
+
+    let status: pi_telemetry.types.SpanStatus = if err_msg is .Some(msg) {
+        .Error { name: "EvalLoopError", message: msg.clone() }
+    } else {
+        .Ok
+    }
+    pi_telemetry.memory.Telemetry.end_span(case_span_id, status)
+
+    let settled = pi_telemetry.memory.MemoryControl.settled_spans()
+    let span_count = settled.len()
+    let t1 = std.sys.Clock.now()
+    let duration_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+
+    let assertion_results: Vec<AssertionResult> = []
+    let all_passed = err_msg is .None
+    for a in eval_case.assertions {
+        let ar = evaluate_assertion(a, output_text, turns, tool_calls)
+        if !ar.passed {
+            all_passed = false
+        }
+        assertion_results.push(move ar)
+    }
+
+    EvalCaseResult {
+        case_id: eval_case.id.clone(),
+        case_name: eval_case.name.clone(),
+        eval_set: eval_case.eval_set.clone(),
+        passed: all_passed,
+        output_text: move output_text,
+        turns: turns,
+        tool_calls: move tool_calls,
+        duration_ms: duration_ms,
+        span_count: span_count,
+        assertions: move assertion_results,
+        error_message: move err_msg,
+    }
+}
+
+pub fn run_eval_plan(
+    plan: pi_evals.plan.EvalPlan,
+) -> EvalRunResult needs { std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { std.sys.IoError } {
+    let t0 = std.sys.Clock.now()
+    let results: Vec<EvalCaseResult> = []
+    let passed_cases = 0u64
+    let failed_cases = 0u64
+    let total_spans = 0u64
+
+    provide { pi_telemetry.memory.MemoryTelemetry } {
+        for eval_case in plan.cases {
+            let res = run_single_case(plan.provider, plan.model_id, eval_case)?
+            if res.passed {
+                passed_cases = passed_cases + 1u64
+            } else {
+                failed_cases = failed_cases + 1u64
+            }
+            total_spans = total_spans + res.span_count
+            results.push(move res)
+        }
+    }
+
+    let t1 = std.sys.Clock.now()
+    let total_duration_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+
+    EvalRunResult {
+        plan_name: plan.name.clone(),
+        model_id: plan.model_id.clone(),
+        total_cases: results.len(),
+        passed_cases: passed_cases,
+        failed_cases: failed_cases,
+        total_duration_ms: total_duration_ms,
+        total_spans: total_spans,
+        cases: move results,
+    }
+}
