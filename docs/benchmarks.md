@@ -66,7 +66,7 @@ Time from process spawn to first byte emitted in a PTY (`--no-session`), measure
 
 ## Limiter analysis
 
-- **CLI & `contour` startup:** `pi` and `contour` initialize the `bun` `1.4.0` runtime and load JS modules on every invocation (`252.91 ms` to `1,503.02 ms` wall, `109 MiB` to `345 MiB` RSS). `./bloodypi` is ahead-of-time compiled to native x86-64 machine code and completes `--version`, `--help`, and `bloodmode eval` in `1.29 to 1.52 ms` at `15.4 MiB` RSS.
+- **CLI & `contour` startup:** `pi` and `contour` initialize the `bun` `1.4.0` runtime and load JS modules on every invocation (`252.91 ms` to `1,503.02 ms` wall, `109 MiB` to `345 MiB` RSS). `./bloodypi` is ahead-of-time compiled to native x86-64 machine code and completes `--version`, `--help`, and `bloodmode eval` in `1.29 to 1.52 ms` at `15,740 to 15,996 KiB` RSS (`15.4 to 15.6 MiB`).
 - **`map sketch` and `map impact`:** Bounded by workspace file walking, multi-language symbol/import parsing, and Chebyshev heat diffusion across the repository (`~33 MiB` RSS, `175 to 188 ms`).
 - **`jobs` and `bloodmode mesh`:** Multi-command lifecycles include repeated OS process spawn overhead (4 subprocesses for `jobs`, 2 for `mesh put` + `get`).
 
