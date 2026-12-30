@@ -34,5 +34,7 @@ SOFTWARE.
 
 ## Blood (`anomalyco/blood`)
 
+The [Blood skill](.agents/skills/blood/SKILL.md) and its references come from [Blood v0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26/skills/blood) under the [MIT license](.agents/skills/blood/LICENSE).
+
 - **Repository:** https://github.com/anomalyco/blood
 - **Role:** Compiler, `std` library, and workspace packages (`http`, `lua`, and related toolchain dependencies) used to build and run BloodyPi.

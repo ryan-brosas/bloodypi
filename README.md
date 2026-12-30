@@ -76,6 +76,14 @@ See [docs/slices.md](docs/slices.md) for the vertical slice breakdown and carry-
 
 ## Development and verification
 
+Use Pi's test entry points from the repository root. The scripts run native Blood tests with a temporary home and database.
+
+```bash
+./test.sh
+./test.sh scripts/test-suite.sh coding-agent
+./test.sh --release
+```
+
 Run the full gate suite (`check`, `lint`, `test`, `test --release`, and release build) or the `pyte`-based PTY suite:
 
 ```bash

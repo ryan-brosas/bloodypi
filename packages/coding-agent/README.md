@@ -93,7 +93,7 @@ The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`
 | `modes/interactive/` | TUI bootstrapper (`runner.blood`), background actor loop (`actor.blood`, `UiSyncSlot`), slash-command handlers (`commands.blood`), `SessionRuntime` to `TuiState` projections (`projections.blood`), trust-gated theme loader (`themes.blood`), and facade (`lib.blood`) |
 | `utils/linux.blood` | Linux and Omarchy helpers (`resolve_cwd`, clipboard, editor, `colors.toml`) |
 
-Unit tests sit beside the module they cover (`*_tests.blood`), with 7 inline tests inside `cli/args.blood`, `core/crash_log.blood`, `core/model_defaults.blood`, and `core/secrets.blood`. Cross-cutting suites, the `FauxServer` test helper (`harness.blood`), behavioral suites (`suite_*_tests.blood`), regressions (`regressions_*_tests.blood`), `std.Tape` property and fuzz tests (`property_fuzz_tests.blood`), and `verify` formal stateful conformance and shrinking property tests (`model_verify_tests.blood`) live in `src/tests/`. See [docs/testing.md](../../docs/testing.md) for the full test file map (333/333 passing in debug and `--release`, 5/5 passing under `--fuzz 100`).
+Unit tests sit beside the module they cover (`*_tests.blood`) or inline with the implementation. Cross-cutting suites, the `FauxServer` test helper (`harness.blood`), behavioral suites (`suite_*_tests.blood`), regressions (`regressions_*_tests.blood`), `std.Tape` property and fuzz tests (`property_fuzz_tests.blood`), and `verify` formal stateful conformance and shrinking property tests (`model_verify_tests.blood`) live in `src/tests/`. See [docs/testing.md](../../docs/testing.md) for the test file map, upstream parity cases, and verification commands.
 
 ## Check, test, and build
 

@@ -81,11 +81,11 @@ You cannot combine `--fork` with `--session`, `--continue`, `--resume`, or `--no
 
 | Tool | Behavior and guarantees |
 | --- | --- |
-| `read` | Streaming `64 KiB` chunked line reader (`offset`, `limit`) with bounded output; sniffs image magic bytes (`PNG`, `JPEG`, `GIF`, `WebP`, `BMP`) in pure Blood (`image_process.blood`), applies JPEG and WebP EXIF orientation transforms, converts BMP, resizes large images with Lanczos resampling (default `2000x2000`, `4.5 MiB` base64 cap), and emits native image blocks. |
+| `read` | Streams text in 64 KiB chunks. Applies `offset` and `limit` before the 2,000-line and 50 KiB caps. A final newline creates an addressable empty row. Continuation notices count file rows, while truncation totals measure the selected text. Sniffs image magic bytes (`PNG`, `JPEG`, `GIF`, `WebP`, `BMP`) in pure Blood (`image_process.blood`), applies JPEG and WebP EXIF orientation transforms, converts BMP, resizes large images with Lanczos resampling (default `2000x2000`, `4.5 MiB` base64 cap), and emits native image blocks. |
 | `edit` | Applies one or more atomic text replacements (`edits: [{oldText, newText}]`) against the original file (`edit_diff.blood`), preserves UTF-8 BOM and CRLF line endings, serializes concurrent mutations per canonical file path through `FileMutationQueue`, and returns structured unified diffs. |
 | `write` | Creates missing parent directories, checks cancellation, and serializes writes through `FileMutationQueue`. |
 | `bash` | Runs commands in an isolated process group with cancellation and optional `timeout`, streams output through `OutputAccumulator` with UTF-8 boundary holdback, spills full output to a temp file when exceeding display bounds (`2,000` lines / `50 KiB`), and returns up to `1 MiB` (`1,048,576` B) of head/tail structured JSON output plus `full_output_path`. |
-| `grep` | Regex and literal content search with glob filtering, gitignore support, cancellation, and bounded output. |
+| `grep` | Regex and literal content search with glob filtering, gitignore support, and cancellation. Like Pi, each displayed line is limited to 500 UTF-16 code units without splitting a character. The overall output limit remains 50 KiB. |
 | `find` | Glob-based file discovery with gitignore support, cancellation, and bounded output. |
 | `ls` | Case-insensitive sorted directory listing including dotfiles, with cancellation and bounded output. |
 | `tool_search` | BM25 and fuzzy discovery over deferred built-in and MCP tools; activates matching tools in `ToolCatalog` so their full schemas appear on the next turn. |
