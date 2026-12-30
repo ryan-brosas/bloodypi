@@ -332,20 +332,9 @@ class TerminalEmulator:
         return {c.fg for c in self.grid[row] if c.fg is not None and c.ch != " "}
 
 
+from _verify_env import clean_base_env as _clean_base_env
+
 _SYNTHETIC_AGENT_DIR: Optional[str] = None
-
-
-def _clean_base_env() -> dict[str, str]:
-    env = os.environ.copy()
-    for k in list(env.keys()):
-        if (
-            k.endswith("_API_KEY")
-            or k.startswith("PI_")
-            or k.startswith("BLOODYPI_")
-            or k in ("OPENAI_ORG_ID", "ANTHROPIC_AUTH_TOKEN")
-        ):
-            env.pop(k, None)
-    return env
 
 
 def bloodypi_env() -> dict[str, str]:

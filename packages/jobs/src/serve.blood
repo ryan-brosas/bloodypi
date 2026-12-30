@@ -95,3 +95,444 @@ pub fn run_batch(
     }
     (results, out_cb)
 }
+
+pub struct ServeState {
+    pub store_dir: str,
+    pub self_exe: str,
+    pub budget: pi_jobs.decision.ConcurrentBudget,
+    pub quit: bool,
+    pub active_ids: Vec<str>,
+}
+
+pub struct ServeReply {
+    pub json: str,
+    pub quit: bool,
+}
+
+pub fn serve_state_new(
+    store_dir: str,
+    self_exe: str,
+    cb: pi_jobs.decision.ConcurrentBudget,
+) -> ServeState {
+    let active: Vec<str> = []
+    ServeState {
+        store_dir: store_dir.clone(),
+        self_exe: self_exe.clone(),
+        budget: pi_jobs.decision.ConcurrentBudget {
+            concurrency: cb.concurrency,
+            in_flight: cb.in_flight,
+            budget: pi_jobs.decision.Budget {
+                remaining: cb.budget.remaining,
+                evaluations: cb.budget.evaluations,
+                tokens: cb.budget.tokens,
+                limit: cb.budget.limit,
+            },
+            stopped: cb.stopped,
+        },
+        quit: false,
+        active_ids: active,
+    }
+}
+
+fn id_prefix(req_id: str) -> str {
+    if req_id.is_empty() {
+        ""
+    } else {
+        let out = std.text.Builder.new()
+        out.push_str("\"id\":")
+        out.push_str(req_id)
+        out.push_byte(44u8)
+        out.finish()
+    }
+}
+
+fn extract_req_id(doc: std.json.Value) -> str {
+    match pi_jobs.codec.field(doc, "id") {
+        .Some(v) => v.encode(),
+        .None => "",
+    }
+}
+
+fn reply_ok(req_id: str, op: str, body_fields: str, quit: bool) -> ServeReply {
+    let out = std.text.Builder.new()
+    out.push_byte(123u8)
+    out.push_str(id_prefix(req_id))
+    out.push_str("\"ok\":true,\"op\":")
+    out.push_str(pi_jobs.print.quote(op))
+    if !body_fields.is_empty() {
+        out.push_byte(44u8)
+        out.push_str(body_fields)
+    }
+    out.push_byte(125u8)
+    ServeReply {
+        json: out.finish(),
+        quit: quit,
+    }
+}
+
+fn reply_err(req_id: str, op: str, code: i32, message: str) -> ServeReply {
+    let out = std.text.Builder.new()
+    out.push_byte(123u8)
+    out.push_str(id_prefix(req_id))
+    out.push_str("\"ok\":false")
+    if !op.is_empty() {
+        out.push_str(",\"op\":")
+        out.push_str(pi_jobs.print.quote(op))
+    }
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code.to_i64())
+    out.push_str(",\"message\":")
+    out.push_str(pi_jobs.print.quote(message))
+    out.push_str("}}")
+    ServeReply {
+        json: out.finish(),
+        quit: false,
+    }
+}
+
+fn field_str_alt(doc: std.json.Value, k1: str, k2: str) -> str {
+    let a = pi_jobs.codec.text_field(doc, k1)
+    if !a.is_empty() { a } else { pi_jobs.codec.text_field(doc, k2) }
+}
+
+fn field_u64_alt(doc: std.json.Value, k1: str, k2: str) -> Option<u64> {
+    match pi_jobs.codec.u64_field(doc, k1) {
+        .Some(v) => .Some(v),
+        .None => pi_jobs.codec.u64_field(doc, k2),
+    }
+}
+
+fn release_active_id(mut state: ServeState, job_id: str) {
+    let next: Vec<str> = []
+    let found = false
+    for item in state.active_ids {
+        if !found && item == job_id {
+            found = true
+        } else {
+            next.push(item.clone())
+        }
+    }
+    state.active_ids = next
+    if found {
+        pi_jobs.decision.release_slot(mut state.budget)
+    }
+}
+
+fn is_terminal_state_name(s: str) -> bool {
+    s == "exited" || s == "failed" || s == "timed_out" || s == "cancelled" || s == "stopped"
+}
+
+fn reap_terminal_active(mut state: ServeState) needs { std.sys.Fs, std.sys.Process } {
+    let still_active: Vec<str> = []
+    let i = 0u64
+    while i < state.active_ids.len() {
+        let jid = state.active_ids[i].clone()
+        let terminal = try {
+            let st = pi_jobs.runner.status_job(state.store_dir, jid)?
+            is_terminal_state_name(st.state)
+        } catch {
+            std.sys.IoError { .. } => true,
+            pi_jobs.result.ErrInfo { .. } => true,
+        }
+        if terminal {
+            pi_jobs.decision.release_slot(mut state.budget)
+        } else {
+            still_active.push(jid)
+        }
+        i += 1u64
+    }
+    state.active_ids = still_active
+}
+
+fn handle_start(mut state: ServeState, req_id: str, doc: std.json.Value) -> ServeReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let job_id = field_str_alt(doc, "jobId", "job_id")
+    let command = pi_jobs.codec.text_field(doc, "command")
+    if job_id.is_empty() || command.is_empty() {
+        return reply_err(req_id, "start", 2, "start requires jobId and command")
+    }
+    let timeout_ms = field_u64_alt(doc, "timeoutMs", "timeout_ms") ?? 30000u64
+    if timeout_ms > pi_jobs.time.JOB_MAX {
+        return reply_err(req_id, "start", 2, "timeoutMs exceeds maximum")
+    }
+    let cwd = pi_jobs.codec.text_field(doc, "cwd")
+    reap_terminal_active(mut state)
+    if !pi_jobs.decision.try_acquire_slot(mut state.budget) {
+        return reply_err(req_id, "start", 429, "concurrency limit reached")
+    }
+    if pi_jobs.decision.try_reserve(mut state.budget) is .None {
+        pi_jobs.decision.release_slot(mut state.budget)
+        return reply_err(req_id, "start", 429, "evaluation budget exhausted")
+    }
+    let spec = pi_jobs.runner.DetachedStartSpec {
+        self_exe: state.self_exe.clone(),
+        store_dir: state.store_dir.clone(),
+        id: job_id.clone(),
+        command: command,
+        cwd: cwd,
+        timeout_ms: timeout_ms,
+    }
+    let res: pi_jobs.result.CoreResult<pi_jobs.runner.StartDetachedResult> = try {
+        .Ok(pi_jobs.runner.start_detached(spec)?)
+    } catch {
+        pi_jobs.result.ErrInfo { code, message } => .Err(pi_jobs.result.err_info(code, message)),
+        std.sys.IoError { .. } => .Err(pi_jobs.result.err_info(1, "failed to start detached job")),
+    }
+    match res {
+        .Ok(started) => {
+            if is_terminal_state_name(started.state) {
+                pi_jobs.decision.release_slot(mut state.budget)
+            } else {
+                state.active_ids.push(job_id.clone())
+            }
+            let body = std.text.Builder.new()
+            body.push_str("\"jobId\":")
+            body.push_str(pi_jobs.print.quote(started.id))
+            body.push_str(",\"pid\":")
+            body.push_u64(started.pid.to_u64())
+            body.push_str(",\"state\":")
+            body.push_str(pi_jobs.print.quote(started.state))
+            reply_ok(req_id, "start", body.finish(), false)
+        },
+        .Err(e) => {
+            pi_jobs.decision.release_slot(mut state.budget)
+            pi_jobs.decision.abort_before_dispatch(mut state.budget)
+            reply_err(req_id, "start", e.code, e.message)
+        },
+    }
+}
+
+fn parse_opt_token_field(doc: std.json.Value, k1: str, k2: str) -> Result<u64, str> {
+    let val_opt: Option<std.json.Value> = match pi_jobs.codec.field(doc, k1) {
+        .Some(v) => .Some(v),
+        .None => pi_jobs.codec.field(doc, k2),
+    }
+    match val_opt {
+        .None => .Ok(0u64),
+        .Some(v) => {
+            match v {
+                .Null => .Ok(0u64),
+                _ => match v.as_i64() {
+                    .Some(n) if n >= 0i64 => .Ok(n.to_u64()),
+                    _ => .Err("${k1} must be a non-negative integer"),
+                },
+            }
+        },
+    }
+}
+
+fn handle_decision(mut state: ServeState, req_id: str, doc: std.json.Value) -> ServeReply {
+    let v_str = pi_jobs.codec.text_field(doc, "verdict")
+    let reason = pi_jobs.codec.text_field(doc, "reason")
+    let verdict = if v_str == "approve" {
+        pi_jobs.decision.Verdict.Approve
+    } else if v_str == "deny" {
+        pi_jobs.decision.Verdict.Deny { reason: reason }
+    } else if v_str == "escalate" {
+        pi_jobs.decision.Verdict.Escalate { reason: reason }
+    } else {
+        return reply_err(req_id, "decision", 2, "invalid verdict: expected approve, deny, or escalate")
+    }
+    let in_tok = match parse_opt_token_field(doc, "inputTokens", "input_tokens") {
+        .Ok(n) => n,
+        .Err(msg) => return reply_err(req_id, "decision", 2, msg),
+    }
+    let out_tok = match parse_opt_token_field(doc, "outputTokens", "output_tokens") {
+        .Ok(n) => n,
+        .Err(msg) => return reply_err(req_id, "decision", 2, msg),
+    }
+    let acct_reason = pi_jobs.decision.account_decision(mut state.budget, pi_jobs.decision.Usage.Known { input: in_tok, output: out_tok })
+    if !acct_reason.is_empty() {
+        return reply_err(req_id, "decision", 429, acct_reason)
+    }
+    let rem_tokens = if state.budget.budget.limit >= state.budget.budget.tokens {
+        state.budget.budget.limit - state.budget.budget.tokens
+    } else {
+        0u64
+    }
+    let body = std.text.Builder.new()
+    body.push_str("\"decision\":")
+    body.push_str(pi_jobs.decision.verdict_json(verdict))
+    body.push_str(",\"remainingTokens\":")
+    body.push_u64(rem_tokens)
+    body.push_str(",\"stopped\":")
+    body.push_str(pi_jobs.print.boolean(state.budget.stopped))
+    reply_ok(req_id, "decision", body.finish(), false)
+}
+
+fn handle_list(state: ServeState, req_id: str) -> ServeReply needs { std.sys.Fs, std.sys.Process } {
+    let res: pi_jobs.result.CoreResult<Vec<pi_jobs.jobs.Entry>> = try {
+        .Ok(pi_jobs.runner.list(state.store_dir)?)
+    } catch {
+        pi_jobs.result.ErrInfo { code, message } => .Err(pi_jobs.result.err_info(code, message)),
+        std.sys.IoError { .. } => .Err(pi_jobs.result.err_info(1, "failed to list jobs")),
+    }
+    match res {
+        .Ok(entries) => {
+            let body = std.text.Builder.new()
+            body.push_str("\"result\":")
+            body.push_str(pi_jobs.jobs.list_json(entries, false))
+            reply_ok(req_id, "list", body.finish(), false)
+        },
+        .Err(e) => reply_err(req_id, "list", e.code, e.message),
+    }
+}
+
+fn handle_status(mut state: ServeState, req_id: str, job_id: str) -> ServeReply needs { std.sys.Fs, std.sys.Process } {
+    let res: pi_jobs.result.CoreResult<pi_jobs.runner.JobStatus> = try {
+        .Ok(pi_jobs.runner.status_job(state.store_dir, job_id)?)
+    } catch {
+        pi_jobs.result.ErrInfo { code, message } => .Err(pi_jobs.result.err_info(code, message)),
+        std.sys.IoError { .. } => .Err(pi_jobs.result.err_info(1, "failed to read job status")),
+    }
+    match res {
+        .Ok(st) => {
+            if is_terminal_state_name(st.state) {
+                release_active_id(mut state, job_id)
+            }
+            let body = std.text.Builder.new()
+            body.push_str("\"result\":")
+            body.push_str(pi_jobs.runner.job_status_json(st))
+            reply_ok(req_id, "status", body.finish(), false)
+        },
+        .Err(e) => reply_err(req_id, "status", e.code, e.message),
+    }
+}
+
+fn handle_tail(state: ServeState, req_id: str, doc: std.json.Value, job_id: str) -> ServeReply needs { std.sys.Fs } {
+    let stream_raw = pi_jobs.codec.text_field(doc, "stream")
+    let stream = if stream_raw.is_empty() { "stdout" } else { stream_raw }
+    let offset = pi_jobs.codec.u64_field(doc, "offset") ?? 0u64
+    let max_bytes = field_u64_alt(doc, "maxBytes", "max_bytes") ?? pi_jobs.spool.READ_MAX
+    let use_b64 = pi_jobs.codec.bool_field(doc, "base64") ?? false
+    let res: pi_jobs.result.CoreResult<pi_jobs.spool.ReadRecord> = try {
+        .Ok(pi_jobs.runner.tail(state.store_dir, job_id, stream, offset, max_bytes)?)
+    } catch {
+        pi_jobs.result.ErrInfo { code, message } => .Err(pi_jobs.result.err_info(code, message)),
+        std.sys.IoError { .. } => .Err(pi_jobs.result.err_info(1, "failed to tail job")),
+    }
+    match res {
+        .Ok(rec) => {
+            let body = std.text.Builder.new()
+            body.push_str("\"result\":")
+            body.push_str(pi_jobs.spool.record(rec, use_b64))
+            reply_ok(req_id, "tail", body.finish(), false)
+        },
+        .Err(e) => reply_err(req_id, "tail", e.code, e.message),
+    }
+}
+
+fn handle_wait(mut state: ServeState, req_id: str, doc: std.json.Value, job_id: str) -> ServeReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let timeout_ms = field_u64_alt(doc, "timeoutMs", "timeout_ms") ?? pi_jobs.time.WAIT_DEFAULT
+    let res: pi_jobs.result.CoreResult<pi_jobs.runner.JobStatus> = try {
+        .Ok(pi_jobs.runner.wait_detached(state.store_dir, job_id, timeout_ms)?)
+    } catch {
+        pi_jobs.result.ErrInfo { code, message } => .Err(pi_jobs.result.err_info(code, message)),
+        std.sys.IoError { .. } => .Err(pi_jobs.result.err_info(1, "failed to wait for job")),
+    }
+    match res {
+        .Ok(st) => {
+            if is_terminal_state_name(st.state) {
+                release_active_id(mut state, job_id)
+            }
+            let body = std.text.Builder.new()
+            body.push_str("\"result\":")
+            body.push_str(pi_jobs.runner.job_status_json(st))
+            reply_ok(req_id, "wait", body.finish(), false)
+        },
+        .Err(e) => reply_err(req_id, "wait", e.code, e.message),
+    }
+}
+
+fn handle_stop(mut state: ServeState, req_id: str, doc: std.json.Value, job_id: str) -> ServeReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let grace_ms = field_u64_alt(doc, "graceMs", "grace_ms") ?? pi_jobs.watchdog.DEFAULT_GRACE_MS
+    let res: pi_jobs.result.CoreResult<pi_jobs.runner.JobStatus> = try {
+        .Ok(pi_jobs.runner.stop_detached(state.store_dir, job_id, grace_ms)?)
+    } catch {
+        pi_jobs.result.ErrInfo { code, message } => .Err(pi_jobs.result.err_info(code, message)),
+        std.sys.IoError { .. } => .Err(pi_jobs.result.err_info(1, "failed to stop job")),
+    }
+    match res {
+        .Ok(st) => {
+            release_active_id(mut state, job_id)
+            let body = std.text.Builder.new()
+            body.push_str("\"result\":")
+            body.push_str(pi_jobs.runner.job_status_json(st))
+            reply_ok(req_id, "stop", body.finish(), false)
+        },
+        .Err(e) => reply_err(req_id, "stop", e.code, e.message),
+    }
+}
+
+fn handle_close(mut state: ServeState, req_id: str, job_id: str) -> ServeReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let res: pi_jobs.result.CoreResult<bool> = try {
+        .Ok(pi_jobs.runner.close_detached(state.store_dir, job_id)?)
+    } catch {
+        pi_jobs.result.ErrInfo { code, message } => .Err(pi_jobs.result.err_info(code, message)),
+        std.sys.IoError { .. } => .Err(pi_jobs.result.err_info(1, "failed to close job")),
+    }
+    match res {
+        .Ok(closed) => {
+            release_active_id(mut state, job_id)
+            let body = std.text.Builder.new()
+            body.push_str("\"jobId\":")
+            body.push_str(pi_jobs.print.quote(job_id))
+            body.push_str(",\"closed\":")
+            body.push_str(pi_jobs.print.boolean(closed))
+            reply_ok(req_id, "close", body.finish(), false)
+        },
+        .Err(e) => reply_err(req_id, "close", e.code, e.message),
+    }
+}
+
+/// Dispatches a single NDJSON serve request line against `state`.
+pub fn handle_serve_line(mut state: ServeState, line: str) -> ServeReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let trimmed = pi_jobs.text.trim(line)
+    if trimmed.is_empty() {
+        return reply_err("", "", 2, "empty request line")
+    }
+    let doc = match pi_jobs.codec.read(trimmed) {
+        .Ok(v) => v,
+        .Err(e) => return reply_err("", "", e.code, e.message),
+    }
+    let req_id = extract_req_id(doc)
+    let op = pi_jobs.codec.text_field(doc, "op")
+    if op.is_empty() {
+        return reply_err(req_id, "", 2, "missing op field")
+    }
+    if op == "ping" {
+        return reply_ok(req_id, "ping", "\"pong\":true", false)
+    }
+    if op == "quit" {
+        state.quit = true
+        return reply_ok(req_id, "quit", "\"quitting\":true", true)
+    }
+    if op == "start" {
+        return handle_start(mut state, req_id, doc)
+    }
+    if op == "decision" {
+        return handle_decision(mut state, req_id, doc)
+    }
+    if op == "list" {
+        return handle_list(state, req_id)
+    }
+    let job_id = field_str_alt(doc, "jobId", "job_id")
+    if job_id.is_empty() {
+        return reply_err(req_id, op, 2, "missing jobId")
+    }
+    if op == "status" {
+        return handle_status(mut state, req_id, job_id)
+    }
+    if op == "tail" {
+        return handle_tail(state, req_id, doc, job_id)
+    }
+    if op == "wait" {
+        return handle_wait(mut state, req_id, doc, job_id)
+    }
+    if op == "stop" {
+        return handle_stop(mut state, req_id, doc, job_id)
+    }
+    if op == "close" {
+        return handle_close(mut state, req_id, job_id)
+    }
+    reply_err(req_id, op, 2, "unknown op")
+}
