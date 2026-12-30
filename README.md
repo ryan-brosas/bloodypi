@@ -2,7 +2,7 @@
 
 BloodyPi is a native Blood (`0.0.26`) port of [Pi](https://github.com/earendil-works/pi), a minimal, extensible coding agent.
 
-It compiles to a single `5.88 MiB` (`6,161,112 B`) native ELF binary (`./bloodypi`) with no JavaScript runtime. It supports interactive TUI mode with OkHSL themes, LaTeX math, Mermaid diagrams, inline word-level diffs, Kitty/iTerm2 images, Emacs kill-ring/undo editing, scrollbar drag, overlays, and full slash commands (`/login`..`/quit`), plus non-interactive print mode (`-p`), JSON event streaming (`--mode json`), JSON-RPC (`--mode rpc`), JSONL v3 sessions, dark/light HTML export (`--export`), MCP tool servers, sandboxed Lua 5.1 `bloodmode` execution (`pi_bloodmode`, built-in `bloodmode` tool, CAS mesh, SQLite index, and `bloodypi bloodmode` CLI), provider-keyed `models-store.json` catalog loading and remote refresh, auth-only `--list-models`, flagship model defaults (`model_defaults.blood`), `catalog_generated.blood`, image and classifier APIs, all 10 OAuth PKCE/device-code providers (including `openai-codex`), and built-in LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, AWS Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, and `mistral-conversations`).
+It compiles to a single `12.31 MiB` (`12,907,048 B`) native ELF binary (`./bloodypi`) with no JavaScript runtime. It supports interactive TUI mode with OkHSL themes, LaTeX math, Mermaid diagrams, inline word-level diffs, Kitty/iTerm2 images, Emacs kill-ring/undo editing, scrollbar drag, overlays, and full slash commands (`/login`..`/quit`), plus non-interactive print mode (`-p`), JSON event streaming (`--mode json`), JSON-RPC (`--mode rpc`), JSONL v3 sessions, dark/light HTML export (`--export`), MCP tool servers, and the four native Fabric Runtime subsystems (`bloodmode`, `jobs`, `map`, and `review`) wired as built-in tools, CLI subcommands, and expandable TUI tool cards. It also includes provider-keyed `models-store.json` catalog loading and remote refresh, auth-only `--list-models`, flagship model defaults (`model_defaults.blood`), `catalog_generated.blood`, image and classifier APIs, all 10 OAuth PKCE/device-code providers (including `openai-codex`), and built-in LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, AWS Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, and `mistral-conversations`).
 
 ## Quickstart
 
@@ -97,22 +97,22 @@ blood --db "$DB_DIR" build pi_coding_agent.main --release -o ./bloodypi
 
 See [.agents/skills/verify-bloodypi/SKILL.md](.agents/skills/verify-bloodypi/SKILL.md) for the verification checklist and [CONTRIBUTING.md](CONTRIBUTING.md) for contributor rules.
 
-## Benchmarks (`./bloodypi` vs `pi`)
+## Benchmarks (`./bloodypi` vs `pi` and `contour`)
 
-Measured on Linux (`894b0c0`, stripped ELF vs `pi` `1.12.0` + `bun` `1.4.0`, 15 alternating A/B runs with 0 errors and 5 PTY startup runs; see [docs/benchmarks.md](docs/benchmarks.md)):
+Measured on Linux (`316dab9`, stripped ELF vs `pi` `1.12.0` and `contour` `0.5.2` on `bun` `1.4.0`, 10 alternating A/B runs with 0 errors and 5 PTY startup runs; see [docs/benchmarks.md](docs/benchmarks.md)):
 
-| Metric | `./bloodypi` | `pi` (Bun bundle) | Ratio |
+| Metric | `./bloodypi` | Baseline (`pi` / `contour` on `bun`) | Ratio |
 |---|---|---|---|
-| Footprint | `5.88 MiB` (`6,161,112 B`) | `86.93 MiB` (`91,148,672 B`) | `14.8x` smaller |
-| `--version` latency (median) | `1.62 ms` | `364.34 ms` | `225.3x` faster |
-| `--help` latency (median) | `1.53 ms` | `1,269.86 ms` | `831.6x` faster |
-| `--list-models` latency (median) | `871.99 ms` | `1,157.37 ms` | `1.3x` faster |
-| `--version` peak RSS (median) | `13,192 KiB` | `125,340 KiB` | `9.5x` lower |
-| `--help` peak RSS (median) | `13,192 KiB` | `346,836 KiB` | `26.3x` lower |
-| `--list-models` peak RSS (median) | `13,192 KiB` | `349,208 KiB` | `26.5x` lower |
-| PTY first-byte (`--no-session`, median) | `160.3 ms` | `932.3 ms` | `5.8x` faster |
-
-Note: `--list-models` on `./bloodypi` calls `refresh_configured_provider_catalogs`, which performs an HTTP refresh when cached provider catalogs are stale (`4.03 ms` user + `2.87 ms` sys CPU out of `880.14 ms` wall time in single-run profiling).
+| Binary / runtime footprint | `12.31 MiB` (`12,907,048 B`) | `77.02 MiB` (`bun` runtime alone) | `6.3x` smaller |
+| `--version` latency (median) | `1.29 ms` | `252.91 ms` (`pi`) | `196.1x` faster |
+| `--help` latency (median) | `1.52 ms` | `1,503.02 ms` (`pi`) | `988.8x` faster |
+| `--version` peak RSS (median) | `15,740 KiB` | `125,928 KiB` (`pi`) | `8.0x` lower |
+| `--help` peak RSS (median) | `15,740 KiB` | `345,150 KiB` (`pi`) | `21.9x` lower |
+| PTY first-byte (`--no-session`, median) | `6.8 ms` | `1,483.5 ms` (`pi`) | `218.2x` faster |
+| `review --staged --json` (median) | `20.49 ms` (`15,740 KiB`) | `361.57 ms` (`109,394 KiB`, `contour`) | `17.6x` faster |
+| `bloodmode eval` (Lua tool call) | `1.50 ms` (`15,996 KiB`) | Native built-in | `0` errors |
+| `jobs` full lifecycle (`start`+`wait`+`tail`+`close`) | `18.71 ms` (`15,996 KiB`) | Native built-in | `0` errors |
+| `map sketch --budget 2000` (BloodyPi repo) | `174.99 ms` (`32,858 KiB`) | Native built-in | `0` errors |
 
 ## Permissions and containerization
 

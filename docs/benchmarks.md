@@ -1,71 +1,84 @@
-# Benchmarks: `./bloodypi` vs `pi`
+# Benchmarks: `./bloodypi` vs `pi` and Upstream Fabric Tools
 
-Measured comparison between the stripped native Blood release binary (`./bloodypi`) and the upstream TypeScript and Bun CLI (`pi`).
+Measured comparison between the stripped native Blood release binary (`./bloodypi`) and the upstream TypeScript/Bun CLIs (`pi` and `contour`), plus native Fabric Runtime timings (`map`, `jobs`, `bloodmode`).
 
 ## Environment and methodology
 
-- **Host:** Linux `7.3.11-1-omarchy` (`x86_64`), 32 logical CPUs (24 cores), load average `5.48 / 6.07 / 6.72` at start and `9.45 / 7.36 / 7.13` after CLI runs.
-- **Target revision:** `main` (`894b0c0`), `./bloodypi` (`pi 0.1.0 (bloodypi)`) built with `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` via `blood build pi_coding_agent.main --release -o ./bloodypi` (stripped ELF 64-bit LSB PIE executable).
-- **Baseline:** `pi` `1.12.0` running on `bun` `1.4.0`.
-- **CLI runs:** 15 alternating A/B invocations per flag (`./bloodypi` then `pi`), 0 errors.
+- **Host:** Linux `7.3.11-1-omarchy` (`x86_64`), 32 logical CPUs (`nproc`), load average `8.12, 12.75, 13.14` at start and `11.80, 13.28, 13.31` after completion.
+- **Target revision:** `main` (`316dab9`), `./bloodypi` (`bloodypi 0.1.0`) built with `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` via `blood build pi_coding_agent.main --release -o ./bloodypi` (stripped ELF binary, `12,907,048 B` / `12.31 MiB`, including native `pi_bloodmode`, `pi_jobs`, `pi_repomap`, and `pi_review`).
+- **Baselines:** `pi` `1.12.0` and `contour` `0.5.2` running on `bun` `1.4.0` (`bun` binary alone is `80,761,952 B` / `77.02 MiB`).
+- **CLI & review runs:** 10 alternating A/B invocations per benchmark, 0 errors, verifying exit status and non-empty structured output on every iteration.
 - **Peak RSS:** Measured via `os.wait4` `ru_maxrss` because `/usr/bin/time` is not installed on this host.
-- **PTY startup:** 5 runs of `./.agents/skills/verify-bloodypi/scripts/verify-pty.py --filter startup --json`, 0 errors.
+- **PTY startup:** 5 runs of `./.agents/skills/verify-bloodypi/scripts/verify-pty.py --bin ./bloodypi --filter startup --json`, 0 errors.
+- **Skipped differential comparison:** `upstream-pi-fovea` side-by-side timing was skipped because the `ast-grep` binary is not installed on this host.
 
 ## Measured results
 
 ### Binary and runtime footprint
 
-Measured with `stat` across the binary and runtime files.
+Measured with `stat` on the target binary and runtime.
 
-| Binary | Total size | Breakdown |
+| Binary | Size | Notes |
 |---|---|---|
-| `./bloodypi` | `6,161,112 B` (`5.88 MiB`) | Single stripped native ELF binary |
-| `pi` | `91,148,672 B` (`86.93 MiB`) | Launcher `494 B`, `bun` `80,761,952 B`, `dist/bundle/` `10,386,226 B` |
-| **Ratio** | **`14.8x` smaller** | Single binary vs runtime plus bundle |
+| `./bloodypi` | `12,907,048 B` (`12.31 MiB`) | Single stripped native ELF binary (includes `bloodmode`, `jobs`, `map`, `review`) |
+| `bun` runtime (`pi` / `contour`) | `80,761,952 B` (`77.02 MiB`) | Shared `bun` `1.4.0` binary before JS bundle/package payload (`pi` launcher `494 B`, `contour` launcher `5,195 B`) |
 
-### CLI startup latency
+### CLI startup latency and peak RSS (`./bloodypi` vs `pi`)
 
-Median and range across 15 alternating runs per command.
+Median and range across 10 alternating runs per command (`0` errors).
 
-| Command | `./bloodypi` | `pi` | Speedup | Output size |
-|---|---|---|---|---|
-| `--version` | `1.62 ms` (`1.34 to 2.07 ms`) | `364.34 ms` (`261.68 to 454.57 ms`) | `225.3x` faster | `20 B` vs `7 B` |
-| `--help` | `1.53 ms` (`1.12 to 2.56 ms`) | `1,269.86 ms` (`1,153.07 to 2,335.28 ms`) | `831.6x` faster | `3,662 B` vs `11,191 B` |
-| `--list-models` | `871.99 ms` (`856.87 to 901.44 ms`) | `1,157.37 ms` (`911.14 to 1,518.01 ms`) | `1.3x` faster | `7,653 B` vs `11,176 B` |
+| Command | `./bloodypi` Latency | `pi` Latency | Speedup | `./bloodypi` RSS | `pi` RSS | RSS Reduction |
+|---|---|---|---|---|---|---|
+| `--version` | `1.29 ms` (`1.11 to 1.56 ms`) | `252.91 ms` (`219.94 to 384.78 ms`) | `196.1x` faster | `15,740 KiB` (`15,476 to 15,740`) | `125,928 KiB` (`124,284 to 127,044`) | `8.0x` lower |
+| `--help` | `1.52 ms` (`1.22 to 1.85 ms`) | `1,503.02 ms` (`1,147.86 to 2,280.76 ms`) | `988.8x` faster | `15,740 KiB` (`15,740 to 15,740`) | `345,150 KiB` (`338,640 to 347,372`) | `21.9x` lower |
 
-### Peak RSS
-
-Median and range of `os.wait4` `ru_maxrss` across 15 alternating runs per command.
-
-| Command | `./bloodypi` | `pi` | Reduction |
-|---|---|---|---|
-| `--version` | `13,192 KiB` (`12,920 to 13,192 KiB`, `12.88 MiB`) | `125,340 KiB` (`123,404 to 127,120 KiB`, `122.40 MiB`) | `9.5x` lower |
-| `--help` | `13,192 KiB` (`13,192 to 13,192 KiB`, `12.88 MiB`) | `346,836 KiB` (`334,200 to 349,152 KiB`, `338.71 MiB`) | `26.3x` lower |
-| `--list-models` | `13,192 KiB` (`13,192 to 13,192 KiB`, `12.88 MiB`) | `349,208 KiB` (`333,828 to 352,756 KiB`, `341.02 MiB`) | `26.5x` lower |
+Output sizes: `--version` emitted `15 B` (`./bloodypi`) vs `7 B` (`pi`); `--help` emitted `4,227 B` (`./bloodypi`) vs `11,191 B` (`pi`).
 
 ### PTY startup first-byte latency
 
-Time from process spawn to first byte emitted in a PTY (`--no-session`), measured across 5 runs of `verify-pty.py --filter startup --json`.
+Time from process spawn to first byte emitted in a PTY (`--no-session`), measured across 5 runs of `verify-pty.py --filter startup --json` (`0` errors).
 
 | Binary | Median | Range | Speedup |
 |---|---|---|---|
-| `./bloodypi --no-session` | `160.3 ms` | `153.1 to 162.4 ms` | `5.8x` faster |
-| `pi --no-session` | `932.3 ms` | `878.2 to 1,034.1 ms` | Baseline |
+| `./bloodypi --no-session` | `6.8 ms` | `6.1 to 8.6 ms` | `218.2x` faster |
+| `pi --no-session` | `1,483.5 ms` | `1,264.8 to 1,612.9 ms` | Baseline |
+
+### Staged structural review (`./bloodypi review` vs `contour`)
+
+10 alternating A/B runs of `review --staged --json` against an identical temporary Git repository with a staged TypeScript file containing nested conditionals and loops (`0` errors).
+
+| Binary | Median Latency | Range | Speedup | Peak RSS | Output Size |
+|---|---|---|---|---|---|
+| `./bloodypi review --staged --json` | `20.49 ms` | `17.04 to 24.66 ms` | `17.6x` faster | `15,740 KiB` (`15,740 to 15,740`) | `1,157 B` |
+| `contour review --staged --json` | `361.57 ms` | `306.51 to 500.09 ms` | Baseline | `109,394 KiB` (`102,136 to 112,044`) | `2,173 B` |
+
+### Native Fabric Runtime operations (`./bloodypi`)
+
+10 runs per operation on `316dab9` (`0` errors).
+
+| Operation | Median Latency | Range | Peak RSS | Output / Work Verified |
+|---|---|---|---|---|
+| `map sketch --budget 2000` (BloodyPi repo) | `174.99 ms` | `165.36 to 187.05 ms` | `32,858 KiB` (`32,508 to 33,448`) | `825 B` token-budgeted map |
+| `map impact --target packages/repomap/src/lib.blood --budget 2000` | `188.02 ms` | `180.59 to 202.89 ms` | `33,386 KiB` (`32,428 to 33,908`) | `7,994 B` diffused impact report |
+| `jobs` lifecycle (`start` + `wait` + `tail` + `close`, 4 spawns) | `18.71 ms` | `18.41 to 19.32 ms` | `15,996 KiB` | Detached spawn, `exited` wait, `bench_ok` tail, cleanup |
+| `bloodmode eval` (Lua `call_tool('read', ...)` on `workspace.blood`) | `1.50 ms` | `1.32 to 1.66 ms` | `15,996 KiB` | `675 B` JSON with `Workspace` contents |
+| `bloodmode mesh put` + `mesh get` (2 spawns) | `23.13 ms` | `22.37 to 24.67 ms` | `15,996 KiB` | Atomic CAS write + verified `"v1"` read |
 
 ## Limiter analysis
 
-- **`--version` and `--help`:** `pi` initializes the `bun` JavaScript runtime and parses the `10.39 MiB` `dist/bundle/` on every invocation. `./bloodypi` is ahead-of-time compiled to native x86-64 machine code and exits in under `2.6 ms`.
-- **`--list-models`:** `./bloodypi --list-models` calls `refresh_configured_provider_catalogs` in `packages/coding-agent/src/main.blood`, which performs HTTP requests when cached provider catalogs are stale. In a single-run `ru_utime` and `ru_stime` check, `./bloodypi --list-models` used `4.03 ms` user CPU and `2.87 ms` sys CPU out of `880.14 ms` wall time, while `pi --list-models` used `1,156.07 ms` user CPU and `157.07 ms` sys CPU out of `935.67 ms` wall time.
+- **CLI & `contour` startup:** `pi` and `contour` initialize the `bun` `1.4.0` runtime and load JS modules on every invocation (`252.91 ms` to `1,503.02 ms` wall, `109 MiB` to `345 MiB` RSS). `./bloodypi` is ahead-of-time compiled to native x86-64 machine code and completes `--version`, `--help`, and `bloodmode eval` in `1.29 to 1.52 ms` at `15.4 MiB` RSS.
+- **`map sketch` and `map impact`:** Bounded by workspace file walking, multi-language symbol/import parsing, and Chebyshev heat diffusion across the repository (`~33 MiB` RSS, `175 to 188 ms`).
+- **`jobs` and `bloodmode mesh`:** Multi-command lifecycles include repeated OS process spawn overhead (4 subprocesses for `jobs`, 2 for `mesh put` + `get`).
 
 ## Reproducing
 
-1. Build the release binary:
+1. Build the stripped release binary:
 	```bash
-	blood build pi_coding_agent.main --release -o ./bloodypi
+	TMPDIR=/var/tmp blood --db $(mktemp -d /var/tmp/blood-XXXX) build pi_coding_agent.main --release -o ./bloodypi
+	strip --strip-unneeded ./bloodypi
 	```
-2. Run 15 alternating A/B invocations for `--version`, `--help`, and `--list-models` using `os.wait4` (or `/usr/bin/time -v` if installed) to record wall-clock latency, `ru_maxrss`, exit status, and stdout byte count.
-3. Run PTY startup measurement:
+2. Run PTY startup verification:
 	```bash
-	./.agents/skills/verify-bloodypi/scripts/verify-pty.py --filter startup --json
+	./.agents/skills/verify-bloodypi/scripts/verify-pty.py --bin ./bloodypi --filter startup --json
 	```
-4. Report median, min, max, sample count, error count, host load, and any output-size differences.
+3. Run 10 alternating A/B invocations via `os.wait4` for `./bloodypi` vs `pi` (`--version`, `--help`), `./bloodypi review --staged --json` vs `contour review --staged --json` on a staged TS diff, and 10 runs each of `map sketch`, `map impact`, `jobs start/wait/tail/close`, `bloodmode eval`, and `bloodmode mesh put/get`.
