@@ -63,16 +63,20 @@ def check_source(src: pathlib.Path, out: dict[str, list[str]]) -> int:
         m = re.search(r"^namespace\s+(\S+)", text, re.M)
         namespace = m.group(1) if m else ""
         if f.is_relative_to(src):
-            if (f.name.endswith(("_tests.blood", "_spec.blood")) or f.name == "tests.blood"
+            if (f.name.endswith(("_test.blood", "_tests.blood", "_spec.blood")) or f.name == "tests.blood"
                     or "tests" in rel.parts or re.search(r'^\s*test\s+"', text, re.M)):
                 out["1 src root"].append(f"{rel}: move tests to scripts/test/")
             want = expected_namespace(f.relative_to(src))
             if namespace != want:
                 out["3 namespace"].append(f"{rel}: found {namespace or 'none'}, want {want}")
-        elif namespace not in runtime_names and not (
-            namespace.startswith(PKG + ".") and namespace.endswith("." + f.stem)
-        ):
-            out["3 namespace"].append(f"{rel}: expected a runtime namespace or {PKG}.*.{f.stem}")
+        else:
+            if not f.name.endswith("_tests.blood"):
+                out["1 src root"].append(f"{rel}: use *_tests.blood so lint recognizes test helpers")
+            names = {f.stem, f.stem.removesuffix("_tests")}
+            if namespace not in runtime_names and not (
+                namespace.startswith(PKG + ".") and namespace.rsplit(".", 1)[-1] in names
+            ):
+                out["3 namespace"].append(f"{rel}: expected a runtime namespace or a matching test name")
         for n, line in enumerate(lines, 1):
             if TODO_RE.search(line):
                 out["5 stubs and secrets"].append(f"{rel}:{n}: TODO/FIXME")

@@ -45,7 +45,7 @@ description: >-
 
 Put every coding-agent test and test helper under `packages/coding-agent/scripts/test/`. Use the root for individual `*_tests.blood` files, `suite/` for session suites and their harness, `suite/regressions/` for regressions, `session-manager/` for session storage and `fixtures/` for shared inputs. Keep `package.blood`'s test batch separate from the runtime batch.
 
-Retain a test's namespace when moving it so filters stay stable. New tests may share a runtime namespace for internal access or use a `pi_coding_agent` namespace ending in the test file stem. Blood 0.0.26 lets files in the same namespace call private free functions by bare name. Private methods are file-local. Keep test doubles in the test batch.
+Use `*_tests.blood` even for shared helpers like `suite/harness_tests.blood` so Blood lint recognizes test code. Preserve existing namespaces to keep filters stable. Use a runtime namespace or a `pi_coding_agent` namespace ending in the filename stem with or without `_tests`. Blood 0.0.26 lets files in the same namespace call private free functions by bare name. Private methods are file-local. Keep test doubles in the test batch.
 
 ## File rules
 
