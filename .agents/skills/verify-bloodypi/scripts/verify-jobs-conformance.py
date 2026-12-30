@@ -60,7 +60,7 @@ def _cleanup_job(bin_path: str, state_dir: str, job_id: str) -> None:
 
 
 def check_detached_async_start(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
-    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-async-") as state_dir:
+    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-async-", ignore_cleanup_errors=True) as state_dir:
         try:
             proc, elapsed = _run_jobs(
                 bin_path,
@@ -90,7 +90,7 @@ def check_live_incremental_tail_stop_eof(bin_path: str) -> tuple[bool, str, dict
         "python3 -u -c \"import time; print('tick1', flush=True); "
         "time.sleep(0.3); print('tick2', flush=True); time.sleep(10)\""
     )
-    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-tail-") as state_dir:
+    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-tail-", ignore_cleanup_errors=True) as state_dir:
         try:
             start_proc, _ = _run_jobs(
                 bin_path,
@@ -180,7 +180,7 @@ def check_live_incremental_tail_stop_eof(bin_path: str) -> tuple[bool, str, dict
 
 def check_ring_buffer_wraparound(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
     ring_cmd = "python3 -c \"import sys; sys.stdout.write('A' * (1600 * 1024) + 'TAIL_MARKER_END\\n')\""
-    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-ring-") as state_dir:
+    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-ring-", ignore_cleanup_errors=True) as state_dir:
         try:
             start_proc, _ = _run_jobs(
                 bin_path,
@@ -250,7 +250,7 @@ def check_ring_buffer_wraparound(bin_path: str) -> tuple[bool, str, dict[str, An
 
 
 def check_timeout_kill(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
-    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-timeout-") as state_dir:
+    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-timeout-", ignore_cleanup_errors=True) as state_dir:
         try:
             t0 = time.monotonic()
             start_proc, _ = _run_jobs(
@@ -281,7 +281,7 @@ def check_timeout_kill(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
 
 
 def check_concurrent_list_close_and_path_traversal(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
-    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-conc-") as state_dir:
+    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-conc-", ignore_cleanup_errors=True) as state_dir:
         try:
             p1, _ = _run_jobs(bin_path, ["start", "--id", "j_c1", "--state-dir", state_dir, "--", "sleep 5"], timeout=5.0)
             p2, _ = _run_jobs(bin_path, ["start", "--id", "j_c2", "--state-dir", state_dir, "--", "sleep 5"], timeout=5.0)
@@ -337,7 +337,7 @@ def _read_line_with_timeout(proc: subprocess.Popen[str], timeout_s: float) -> st
 
 
 def check_interactive_ndjson_serve(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
-    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-serve-") as state_dir:
+    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-serve-", ignore_cleanup_errors=True) as state_dir:
         proc = subprocess.Popen(
             [bin_path, "jobs", "serve", "--state-dir", state_dir],
             env=_clean_env(),
@@ -414,7 +414,7 @@ def check_interactive_ndjson_serve(bin_path: str) -> tuple[bool, str, dict[str, 
 
 
 def check_grandchild_cleanup_and_id_reuse(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
-    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-gc-") as state_dir:
+    with tempfile.TemporaryDirectory(prefix="bloodypi-jobs-gc-", ignore_cleanup_errors=True) as state_dir:
         token = f"BLOODYPI_GC_TOK_{os.getpid()}_{int(time.time() * 1000)}"
         try:
             cmd = f"python3 -c 'import time; time.sleep(30)' {token}; echo after"
