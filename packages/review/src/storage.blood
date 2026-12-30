@@ -1,0 +1,316 @@
+// Disposable local temporary storage for cached extraction facts and checkpoint markers.
+namespace pi_review.storage
+
+
+const FACT_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+const CHECKPOINT_BYTES: u64 = 1024u64
+const MAX_FILES: u64 = 128u64
+const MAX_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+const SWEEP_INTERVAL_NS: u64 = 60_000_000_000u64
+
+/// Summary of a temporary storage prune or dry-run pass.
+@derive(std.Eq, std.Show)
+pub struct StoragePruneResult {
+    pub dry_run: bool,
+    pub files_before: u64,
+    pub bytes_before: u64,
+    pub files_after: u64,
+    pub bytes_after: u64,
+    pub removed_files: u64,
+    pub removed_bytes: u64,
+    pub candidates: Vec<str>,
+    pub skipped: u64,
+    pub failed: u64,
+    pub error: Option<str> = .None,
+}
+
+/// Bounded local cache directory manager for disposable analysis artifacts.
+pub struct TemporaryStorage {
+    pub directory: str,
+    pub max_files: u64,
+    pub max_bytes: u64,
+    pub last_sweep_ns: u64,
+    pub has_swept: bool,
+}
+
+/// Resolves the default temporary storage directory under `TMPDIR` or `/tmp`.
+pub fn default_storage_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.is_empty() { "/tmp" } else { v },
+        .None => "/tmp",
+    }
+    if base.ends_with("/") {
+        "${base}pi-review"
+    } else {
+        "${base}/pi-review"
+    }
+}
+
+/// Creates a `TemporaryStorage` using the default `TMPDIR/pi-review` directory.
+pub fn TemporaryStorage.default() -> TemporaryStorage needs { std.sys.Env } {
+    TemporaryStorage {
+        directory: default_storage_dir(),
+        max_files: MAX_FILES,
+        max_bytes: MAX_BYTES,
+        last_sweep_ns: 0u64,
+        has_swept: false,
+    }
+}
+
+/// Creates a `TemporaryStorage` rooted at `directory`.
+pub fn TemporaryStorage.at(directory: str) -> TemporaryStorage {
+    TemporaryStorage {
+        directory: directory.clone(),
+        max_files: MAX_FILES,
+        max_bytes: MAX_BYTES,
+        last_sweep_ns: 0u64,
+        has_swept: false,
+    }
+}
+
+/// Returns the deterministic filename for `root` and `kind` (`"facts"` or `"checkpoint"`).
+pub fn TemporaryStorage.name(this_val: TemporaryStorage, root: str, kind: str) -> str {
+    let ext = if kind == "facts" { "json" } else { "txt" }
+    "${kind}-${pi_review.util.digest(root)}.${ext}"
+}
+
+fn cap_for(name: str) -> u64 {
+    if name.starts_with("facts-") { FACT_BYTES } else { CHECKPOINT_BYTES }
+}
+
+fn is_managed_name(name: str) -> bool {
+    (name.starts_with("facts-") && name.ends_with(".json"))
+        || (name.starts_with("checkpoint-") && name.ends_with(".txt"))
+}
+
+fn is_temp_name(name: str) -> bool {
+    name.ends_with(".tmp") && (name.starts_with("facts-") || name.starts_with("checkpoint-"))
+}
+
+/// Reads cached `kind` data for `root`, returning `.None` on miss or error.
+pub fn TemporaryStorage.read(
+    mut this_val: TemporaryStorage,
+    root: str,
+    kind: str,
+) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let name = this_val.name(root, kind)
+    let path = pi_review.util.join_path(this_val.directory, name)
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        let _ = this_val.housekeep(root, false)
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        let text = std.sys.Fs.read_text(path)?
+        if text.len() > cap_for(name) {
+            .None
+        } else {
+            .Some(text)
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let _ = this_val.housekeep(root, false)
+    text_opt
+}
+
+/// Atomically writes `data` for `root` and `kind`, enforcing size caps and housekeeping.
+pub fn TemporaryStorage.write(
+    mut this_val: TemporaryStorage,
+    root: str,
+    kind: str,
+    data: str,
+) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let name = this_val.name(root, kind)
+    if data.len() > cap_for(name) {
+        return false
+    }
+    let ok = try {
+        std.sys.Fs.make_dir_all(this_val.directory)?
+        let stamp = std.sys.Clock.now()
+        let temp_name = "${name}.${stamp}.tmp"
+        let temp_path = pi_review.util.join_path(this_val.directory, temp_name)
+        let final_path = pi_review.util.join_path(this_val.directory, name)
+        std.sys.Fs.write(temp_path, std.bytes.of_str(data))?
+        std.sys.Fs.rename(temp_path, final_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = this_val.housekeep(root, ok)
+    ok
+}
+
+/// Throttled housekeeping pass that protects `root`'s current files.
+pub fn TemporaryStorage.housekeep(
+    mut this_val: TemporaryStorage,
+    root: str,
+    changed: bool,
+) -> StoragePruneResult needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if !changed && this_val.has_swept && now >= this_val.last_sweep_ns && (now - this_val.last_sweep_ns) < SWEEP_INTERVAL_NS {
+        return StoragePruneResult {
+            dry_run: false,
+            files_before: 0u64,
+            bytes_before: 0u64,
+            files_after: 0u64,
+            bytes_after: 0u64,
+            removed_files: 0u64,
+            removed_bytes: 0u64,
+            candidates: [],
+            skipped: 0u64,
+            failed: 0u64,
+            error: .None,
+        }
+    }
+    this_val.last_sweep_ns = now
+    this_val.has_swept = true
+    this_val.prune(false, .Some(root.clone()))
+}
+
+/// Prunes (or previews when `dry_run` is true) disposable entries in `this_val.directory`.
+pub fn TemporaryStorage.prune(
+    this_val: TemporaryStorage,
+    dry_run: bool,
+    keep_root: Option<str>,
+) -> StoragePruneResult needs { std.sys.Fs } {
+    let protected_facts = match keep_root {
+        .Some(r) => this_val.name(r, "facts"),
+        .None => "",
+    }
+    let protected_ckpt = match keep_root {
+        .Some(r) => this_val.name(r, "checkpoint"),
+        .None => "",
+    }
+    let empty_res = StoragePruneResult {
+        dry_run: dry_run,
+        files_before: 0u64,
+        bytes_before: 0u64,
+        files_after: 0u64,
+        bytes_after: 0u64,
+        removed_files: 0u64,
+        removed_bytes: 0u64,
+        candidates: [],
+        skipped: 0u64,
+        failed: 0u64,
+        error: .None,
+    }
+    let dir_exists = std.sys.Fs.exists(this_val.directory) ?? false
+    if !dir_exists {
+        return empty_res
+    }
+    let entries = try {
+        std.sys.Fs.list(this_val.directory)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return StoragePruneResult {
+                dry_run: dry_run,
+                files_before: 0u64,
+                bytes_before: 0u64,
+                files_after: 0u64,
+                bytes_after: 0u64,
+                removed_files: 0u64,
+                removed_bytes: 0u64,
+                candidates: [],
+                skipped: 0u64,
+                failed: 1u64,
+                error: .Some("IoError"),
+            }
+        }
+    }
+    entries.sort_by { a, b =>
+        if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    }
+
+    let names: Vec<str> = []
+    let sizes: Vec<u64> = []
+    let total_bytes = 0u64
+    let skipped = 0u64
+    for entry in entries {
+        let name = entry.name.clone()
+        if !is_managed_name(name) && !is_temp_name(name) {
+            skipped += 1u64
+            continue
+        }
+        let full = pi_review.util.join_path(this_val.directory, name)
+        let sz = try {
+            std.sys.Fs.read_text(full)?.len()
+        } catch {
+            std.sys.IoError { .. } => {
+                skipped += 1u64
+                continue
+            }
+            std.Malformed { .. } => {
+                skipped += 1u64
+                continue
+            }
+        }
+        names.push(name.clone())
+        sizes.push(sz)
+        total_bytes += sz
+    }
+
+    let count = names.len()
+    let bytes = total_bytes
+    let files_before = count
+    let bytes_before = bytes
+    let removed_files = 0u64
+    let removed_bytes = 0u64
+    let failed = 0u64
+    let candidates: Vec<str> = []
+
+    let i = 0u64
+    while i < names.len() {
+        let name = names[i].clone()
+        let sz = sizes[i]
+        let is_prot = (!protected_facts.is_empty() && name == protected_facts)
+            || (!protected_ckpt.is_empty() && name == protected_ckpt)
+        let pressure = try {
+            pi_review.policy.retention(count, bytes, this_val.max_files, this_val.max_bytes)?.evict
+        } catch {
+            pi_review.policy.PolicyError { .. } => false,
+        }
+        let expired = is_temp_name(name)
+        let oversized = sz > cap_for(name)
+        let should_remove = pi_review.policy.prune(is_prot, true, pressure, expired, oversized).remove
+        if should_remove {
+            candidates.push(name.clone())
+            if dry_run {
+                count -= 1u64
+                bytes -= sz
+            } else {
+                let full = pi_review.util.join_path(this_val.directory, name)
+                let deleted = try {
+                    std.sys.Fs.remove(full)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if deleted {
+                    count -= 1u64
+                    bytes -= sz
+                    removed_files += 1u64
+                    removed_bytes += sz
+                } else {
+                    failed += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    StoragePruneResult {
+        dry_run: dry_run,
+        files_before: files_before,
+        bytes_before: bytes_before,
+        files_after: count,
+        bytes_after: bytes,
+        removed_files: removed_files,
+        removed_bytes: removed_bytes,
+        candidates: candidates,
+        skipped: skipped,
+        failed: failed,
+        error: .None,
+    }
+}

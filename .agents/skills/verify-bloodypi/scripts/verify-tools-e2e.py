@@ -591,6 +591,142 @@ def check_map(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
     return True, "map sketch/focus/impact verified", {"turns": len(turns)}
 
 
+def check_review(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
+    turns: list[TurnSpec] = [
+        _sse_tool_call("fc_review_staged", "review", {"target": "staged"}),
+        _sse_tool_call(
+            "fc_review_boundary",
+            "review",
+            {
+                "target": "staged",
+                "boundaries": [
+                    {
+                        "from": "src/a.blood",
+                        "to": "src/b.blood",
+                        "reason": "a must not import b",
+                    }
+                ],
+            },
+        ),
+        _sse_text("REVIEW_E2E_OK"),
+    ]
+    with (
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-agent-") as agent_dir,
+        tempfile.TemporaryDirectory(prefix="bloodypi-e2e-review-") as ws,
+        _MockResponsesServer(turns) as srv,
+    ):
+        _write_agent_config(agent_dir, srv.port)
+        os.makedirs(os.path.join(ws, "src"), exist_ok=True)
+        with open(os.path.join(ws, "workspace.blood"), "w", encoding="utf-8") as fh:
+            fh.write('Workspace {\n    name: "review-e2e",\n    members: ["src"],\n}\n')
+        with open(os.path.join(ws, "src", "b.blood"), "w", encoding="utf-8") as fh:
+            fh.write("namespace b\n\npub fn helper(x: i64) -> i64 {\n    x + 1\n}\n")
+        with open(os.path.join(ws, "src", "a.blood"), "w", encoding="utf-8") as fh:
+            fh.write("namespace a\n\npub fn entry() -> i64 {\n    1\n}\n")
+
+        def _git(*git_args: str) -> None:
+            res = subprocess.run(
+                ["git", *git_args],
+                cwd=ws,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"git {' '.join(git_args)} failed: {res.stderr.strip()}")
+
+        _git("init")
+        _git("config", "user.email", "e2e@bloodypi.local")
+        _git("config", "user.name", "E2E")
+        _git("add", "workspace.blood", "src/b.blood", "src/a.blood")
+        _git("commit", "-m", "init")
+
+        with open(os.path.join(ws, "src", "a.blood"), "w", encoding="utf-8") as fh:
+            fh.write(
+                "namespace a\n\nimport b\n\npub fn entry(x: i64) -> i64 {\n"
+                "    if x > 0 {\n        b.helper(x)\n    } else {\n        0\n    }\n}\n"
+            )
+        _git("add", "src/a.blood")
+
+        proc = _run_bloodypi(bin_path, ws, agent_dir, "Exercise review tool")
+        if proc.returncode != 0:
+            return False, f"exit={proc.returncode}, stderr={proc.stderr.strip()!r}", {"stdout": proc.stdout}
+        if "REVIEW_E2E_OK" not in proc.stdout:
+            return False, f"missing REVIEW_E2E_OK in stdout: {proc.stdout!r}", {}
+        if len(srv.requests) != len(turns):
+            return False, f"expected {len(turns)} requests, got {len(srv.requests)}", {}
+
+        outputs = _extract_tool_outputs(srv.requests[-1])
+        expected_ids = ["fc_review_staged", "fc_review_boundary"]
+        for cid in expected_ids:
+            if cid not in outputs:
+                return False, f"missing function_call_output for {cid}", {"seen": list(outputs.keys())}
+            _assert_no_tool_error(outputs[cid], cid)
+
+        staged_out = outputs["fc_review_staged"]
+        if "Review" not in staged_out or "Delta SLOC" not in staged_out:
+            return False, f"review staged output missing report metrics: {staged_out!r}", {}
+
+        boundary_out = outputs["fc_review_boundary"]
+        if "explicit policy" not in boundary_out and "policy violations" not in boundary_out:
+            return False, f"review boundary output missing policy finding: {boundary_out!r}", {}
+
+        env = _clean_base_env()
+        env["BLOODYPI_AGENT_DIR"] = agent_dir
+        cli_proc = subprocess.run(
+            [bin_path, "review", "--staged", "--json"],
+            cwd=ws,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        if cli_proc.returncode != 0:
+            return False, f"cli review exit={cli_proc.returncode}, stderr={cli_proc.stderr.strip()!r}", {"stdout": cli_proc.stdout}
+        try:
+            report_json = json.loads(cli_proc.stdout)
+        except Exception as exc:
+            return False, f"cli review --json invalid JSON: {exc}", {"stdout": cli_proc.stdout}
+        if report_json.get("schemaVersion") != 1:
+            return False, f"unexpected schemaVersion: {report_json.get('schemaVersion')!r}", {}
+        if "blockingFindings" not in report_json:
+            return False, "missing blockingFindings in CLI JSON output", {}
+        if report_json.get("target") != "staged":
+            return False, f"unexpected target: {report_json.get('target')!r}", {}
+        if "src/a.blood" not in report_json.get("changed", []):
+            return False, f"src/a.blood missing from changed: {report_json.get('changed')!r}", {}
+
+        cli_block_proc = subprocess.run(
+            [
+                bin_path,
+                "review",
+                "--staged",
+                "--boundary",
+                "src/a.blood:src/b.blood:blocked",
+                "--json",
+            ],
+            cwd=ws,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        if cli_block_proc.returncode != 2:
+            return (
+                False,
+                f"cli review --boundary expected exit=2, got {cli_block_proc.returncode}, stderr={cli_block_proc.stderr.strip()!r}",
+                {"stdout": cli_block_proc.stdout},
+            )
+        try:
+            block_json = json.loads(cli_block_proc.stdout)
+        except Exception as exc:
+            return False, f"cli review --boundary --json invalid JSON: {exc}", {"stdout": cli_block_proc.stdout}
+        if block_json.get("blockingFindings", 0) < 1:
+            return False, f"expected blockingFindings >= 1, got {block_json.get('blockingFindings')!r}", {}
+
+    return True, "review tool (staged + boundary) and CLI --staged --json (exit 0 + exit 2) verified", {"turns": len(turns)}
+
+
 CHECKS: list[tuple[str, Callable[[str], tuple[bool, str, dict[str, Any]]]]] = [
     ("full_default_tools", check_full_default_tools),
     ("nongit_grep_find", check_nongit_grep_find),
@@ -598,6 +734,7 @@ CHECKS: list[tuple[str, Callable[[str], tuple[bool, str, dict[str, Any]]]]] = [
     ("bloodmode", check_bloodmode),
     ("jobs", check_jobs),
     ("map", check_map),
+    ("review", check_review),
 ]
 
 

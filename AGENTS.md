@@ -23,8 +23,8 @@
 
 ## Concept-First Module Layout
 
-- Layer the 12 packages bottom-up with no upward or circular dependencies:
-  `schema`, `telemetry`, `env` -> `ai`, `mcp` -> `agent` -> `tui` -> `codemode`, `durable`, `chord` -> `coding-agent` -> `evals`.
+- Layer the 15 packages bottom-up with no upward or circular dependencies:
+  `schema`, `telemetry`, `env` -> `ai`, `mcp` -> `agent` -> `tui` -> `bloodmode`, `durable`, `chord`, `jobs`, `repomap` -> `review` -> `coding-agent` -> `evals`.
 - Keep one concept per `.blood` file, named after the concept.
 - File order:
   1. First-line `//` comment stating what the file owns and guarantees.
