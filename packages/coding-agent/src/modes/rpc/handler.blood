@@ -1,0 +1,565 @@
+// Owns exhaustive typed RPC command execution against SessionRuntime.
+namespace pi_coding_agent.modes.rpc.handler
+
+@derive(Copy, Eq, Show)
+pub struct RpcExecutionState {
+    pub is_streaming: bool = false,
+    pub is_compacting: bool = false,
+}
+
+/// Runs one command, handing every NDJSON line to `emit` as it is produced so prompt and bash output streams live.
+pub fn execute_rpc_command_streaming(
+    mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    mut state: RpcExecutionState,
+    mut cancel_source: std.tasks.CancelSource,
+    move req: pi_coding_agent.modes.rpc.protocol.RpcRequest,
+    emit: |str| -> (),
+) needs { http.Client, pi_coding_agent.core.tools.mutation_queue.FileMutationQueue, pi_telemetry.memory.Telemetry, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let live = pi_agent.loop.LiveQueues.new()
+    let settled = execute_rpc_command_streaming_live(mut runtime, mut state, mut cancel_source, move req, live, emit)
+    for s in live.drain_steering_inputs() {
+        runtime.steer_with_images(s.text, s.images.view_of())
+    }
+    for f in live.drain_follow_up_inputs() {
+        runtime.follow_up_with_images(f.text, f.images.view_of())
+    }
+    pi_agent.loop.LiveQueues.close(move live)
+    if settled is .Some(line) {
+        emit(line)
+    }
+}
+
+/// Runs one command against a caller-owned `LiveQueues` so mid-turn `steer`/`follow_up` reach the active agent loop.
+/// Returns a deferred terminal `agent_settled` line for prompts so callers can clear streaming state before emitting it.
+pub fn execute_rpc_command_streaming_live(
+    mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    mut state: RpcExecutionState,
+    mut cancel_source: std.tasks.CancelSource,
+    move req: pi_coding_agent.modes.rpc.protocol.RpcRequest,
+    live: pi_agent.loop.LiveQueues,
+    emit: |str| -> (),
+) -> Option<str> needs { http.Client, pi_coding_agent.core.tools.mutation_queue.FileMutationQueue, pi_telemetry.memory.Telemetry, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    if req.command is .Prompt { message, images, streaming_behavior } {
+        return exec_prompt(mut runtime, mut state, mut cancel_source, live, req.id, message, images.view_of(), streaming_behavior, emit)
+    }
+    for line in run_command(mut runtime, mut state, mut cancel_source, move req, live, emit) {
+        emit(line)
+    }
+    .None
+}
+
+/// Queues messages the reader received mid-turn once the turn is over, so they reach the next prompt.
+pub fn apply_pending(
+    mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    steer: [pi_agent.loop.QueuedInput],
+    follow_up: [pi_agent.loop.QueuedInput],
+) {
+    for raw in steer {
+        let text = expand_message(runtime, raw.text)
+        runtime.steer_with_images(text, raw.images.view_of())
+    }
+    for raw in follow_up {
+        let text = expand_message(runtime, raw.text)
+        runtime.follow_up_with_images(text, raw.images.view_of())
+    }
+}
+
+priv fn run_command(
+    mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    mut state: RpcExecutionState,
+    mut cancel_source: std.tasks.CancelSource,
+    move req: pi_coding_agent.modes.rpc.protocol.RpcRequest,
+    live: pi_agent.loop.LiveQueues,
+    emit: |str| -> (),
+) -> Vec<str> needs { http.Client, pi_coding_agent.core.tools.mutation_queue.FileMutationQueue, pi_telemetry.memory.Telemetry, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let id = req.id
+    match move req.command {
+        .Prompt { message, images, streaming_behavior } => {
+            if exec_prompt(mut runtime, mut state, mut cancel_source, live, id, message, images.view_of(), streaming_behavior, emit) is .Some(settled) {
+                [settled]
+            } else {
+                []
+            }
+        },
+        .Steer { message, images } => {
+            let text = expand_message(runtime, message)
+            runtime.steer_with_images(text, images.view_of())
+            [ok(id, "steer", .Some("{\"disposition\":\"queued\"}"))]
+        },
+        .FollowUp { message, images } => {
+            let text = expand_message(runtime, message)
+            runtime.follow_up_with_images(text, images.view_of())
+            [ok(id, "follow_up", .Some("{\"disposition\":\"queued\"}"))]
+        },
+        .Abort => {
+            cancel_source.cancel()
+            [ok(id, "abort", .None)]
+        },
+        .NewSession { parent_session } => [transition_resp(id, "new_session", runtime.new_session(parent_session))],
+        .GetState => [exec_get_state(runtime, state, id)],
+        .SetModel { provider, model_id } => [match runtime.set_model_by_pattern(model_id, .Some(provider.clone())) {
+            .Ok(m) => ok(id, "set_model", .Some(pi_coding_agent.modes.rpc.protocol.encode_model(m))),
+            .Err(_) => err(id, "set_model", "Model not found: ${provider}/${model_id}"),
+        }],
+        .CycleModel { direction } => [exec_cycle_model(mut runtime, direction, id)],
+        .GetAvailableModels => [exec_get_available_models(runtime, id)],
+        .SetThinkingLevel { level } => {
+            runtime.set_thinking_level(level)
+            [ok(id, "set_thinking_level", .None)]
+        },
+        .CycleThinkingLevel => [exec_cycle_thinking_level(mut runtime, id)],
+        .GetAvailableThinkingLevels => [ok(id, "get_available_thinking_levels", .Some(if runtime.model.reasoning {
+            "{\"levels\":[\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}"
+        } else {
+            "{\"levels\":[\"off\"]}"
+        }))],
+        .SetSteeringMode { mode } => {
+            runtime.services.settings.effective.steering = mode
+            [ok(id, "set_steering_mode", .None)]
+        },
+        .SetFollowUpMode { mode } => {
+            runtime.services.settings.effective.follow_up = mode
+            [ok(id, "set_follow_up_mode", .None)]
+        },
+        .SetAutoCompaction { enabled } => {
+            runtime.services.settings.effective.compaction.enabled = enabled
+            [ok(id, "set_auto_compaction", .None)]
+        },
+        .SetAutoRetry { enabled } => {
+            runtime.services.settings.effective.retry.enabled = enabled
+            [ok(id, "set_auto_retry", .None)]
+        },
+        .AbortRetry => {
+            cancel_source.cancel()
+            [ok(id, "abort_retry", .None)]
+        },
+        .Compact { custom_instructions } => {
+            exec_compact(mut runtime, mut state, mut cancel_source, custom_instructions, id, emit)
+            []
+        },
+        .Bash { command, exclude_from_context, timeout_ms } => {
+            exec_bash(mut runtime, mut cancel_source, command, exclude_from_context, timeout_ms, id, emit)
+            []
+        },
+        .AbortBash => {
+            cancel_source.cancel()
+            [ok(id, "abort_bash", .None)]
+        },
+        .GetSessionStats => [ok(id, "get_session_stats", .Some(pi_coding_agent.modes.rpc.protocol.encode_session_stats(
+            runtime.session.header.id, runtime.session.file_path, runtime.session_stats(),
+        )))],
+        .ExportHtml { output_path, theme } => [match runtime.export_html(output_path, theme) {
+            .Ok(path) => {
+                let out = std.bytes.Bytes.new()
+                push_kv(mut out, "{\"path\":", path)
+                out.push_byte(125u8)
+                ok_bytes(id, "export_html", move out, "{}")
+            },
+            .Err(e) => err(id, "export_html", format_runtime_error(e)),
+        }],
+        .SwitchSession { session_path } => [transition_resp(id, "switch_session", runtime.switch_session(session_path))],
+        .Fork { entry_id } => [exec_fork(mut runtime, entry_id, id)],
+        .Branch { entry_id, summarize, custom_instructions } => [exec_branch(mut runtime, mut cancel_source, entry_id, summarize, custom_instructions, id)],
+        .Clone => [transition_resp(id, "clone", runtime.clone_current_session())],
+        .GetForkMessages => [exec_get_fork_messages(runtime, id)],
+        .GetLastAssistantText => [exec_get_last_assistant_text(runtime, id)],
+        .SetSessionName { name } => {
+            runtime.set_session_name(name)
+            [ok(id, "set_session_name", .None)]
+        },
+        .GetMessages => [exec_get_messages(runtime, id)],
+        .GetEntries { since } => [exec_get_entries(runtime, since, id)],
+        .GetTree => {
+            let tree = runtime.session.get_tree()
+            [ok(id, "get_tree", .Some(pi_coding_agent.modes.rpc.protocol.encode_tree_nodes(tree.view_of(), runtime.session.leaf_id)))]
+        },
+        .GetCommands => [exec_get_commands(runtime, id)],
+        .ClearQueue => [exec_clear_queue(mut runtime, id)],
+        .Reload => {
+            runtime.reload_services()
+            let diags = runtime.take_unreported_diagnostics()
+            [ok(id, "reload", .Some("{\"reloaded\":true,\"diagnosticsCount\":${diags.len()}}"))]
+        },
+    }
+}
+
+priv fn exec_prompt(
+    mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    mut state: RpcExecutionState,
+    mut cancel_source: std.tasks.CancelSource,
+    live: pi_agent.loop.LiveQueues,
+    id: Option<str>,
+    raw_message: str,
+    images: [pi_ai.types.ContentBlock],
+    streaming_behavior: Option<pi_coding_agent.modes.rpc.protocol.StreamingBehavior>,
+    emit: |str| -> (),
+) -> Option<str> needs { http.Client, pi_coding_agent.core.tools.mutation_queue.FileMutationQueue, pi_telemetry.memory.Telemetry, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let message = expand_message(runtime, raw_message)
+    if state.is_streaming {
+        emit(queue_while_streaming(mut runtime, id, message, images, streaming_behavior))
+        return .None
+    }
+    emit(ok(id, "prompt", .Some("{\"disposition\":\"started\"}")))
+    state.is_streaming = true
+    let bus_ref = runtime.event_bus.share()
+    defer bus_ref.close()
+    let sub = bus_ref.subscribe("agent_event")
+    // Hold agent_settled so the RPC loop can clear streaming state and drain trailing queues
+    // before telling the client it may send the next prompt.
+    let held_settled: Option<str> = .None
+    let _msgs = runtime.prompt_with_images_live(message, images, live, cancel_source.token(), |_ev| {
+        for json in bus_ref.drain(sub) {
+            if is_agent_settled_line(json) {
+                held_settled = .Some(json.clone())
+            } else {
+                emit(json)
+            }
+        }
+    })
+    for json in bus_ref.drain(sub) {
+        if is_agent_settled_line(json) {
+            held_settled = .Some(json.clone())
+        } else {
+            emit(json)
+        }
+    }
+    bus_ref.unsubscribe(sub)
+    state.is_streaming = false
+    match move held_settled {
+        .Some(line) => .Some(move line),
+        .None => .Some("{\"type\":\"agent_settled\",\"aborted\":false}"),
+    }
+}
+
+priv fn is_agent_settled_line(line: str) -> bool {
+    line.starts_with("{\"type\":\"agent_settled\"")
+}
+
+priv fn queue_while_streaming(
+    mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    id: Option<str>,
+    message: str,
+    images: [pi_ai.types.ContentBlock],
+    streaming_behavior: Option<pi_coding_agent.modes.rpc.protocol.StreamingBehavior>,
+) -> str {
+    match streaming_behavior {
+        .Some(.Steer) => {
+            runtime.steer_with_images(message, images)
+            ok(id, "prompt", .Some("{\"disposition\":\"steered\"}"))
+        },
+        .Some(.FollowUp) => {
+            runtime.follow_up_with_images(message, images)
+            ok(id, "prompt", .Some("{\"disposition\":\"queued\"}"))
+        },
+        .None => err(id, "prompt", "Agent is already streaming; specify streamingBehavior ('steer' or 'followUp')"),
+    }
+}
+
+priv fn expand_message(runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, raw: str) -> str {
+    pi_coding_agent.core.resources.expand_prompt_template(raw, runtime.services.resources.prompt_templates.view_of()) ?? raw.clone()
+}
+
+priv fn exec_bash(
+    mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    mut cancel_source: std.tasks.CancelSource,
+    command: str,
+    exclude_from_context: bool,
+    timeout_ms: Option<u64>,
+    id: Option<str>,
+    emit: |str| -> (),
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let res = runtime.run_bash(
+        command,
+        pi_coding_agent.core.runtime.session_runtime.BashRunOptions { exclude_from_context: exclude_from_context, timeout_ms: timeout_ms },
+        cancel_source.token(),
+    )
+    let upd = std.bytes.Bytes.new()
+    upd.push_str("{\"type\":\"bash_execution_update\"")
+    if id is .Some(req_id) { push_kv(mut upd, ",\"id\":", req_id) }
+    push_kv(mut upd, ",\"delta\":", res.output)
+    upd.push_byte(125u8)
+    emit(upd.to_str() catch { std.Malformed { .. } => "{}" })
+
+    let data = std.bytes.Bytes.new()
+    push_kv(mut data, "{\"output\":", res.output)
+    data.push_str(",\"exitCode\":${res.exit_code},\"cancelled\":${cancel_source.is_cancelled()},\"truncated\":false,\"excludedFromContext\":${res.excluded_from_context}}")
+    emit(ok_bytes(id, "bash", move data, "{}"))
+}
+
+priv fn exec_compact(
+    mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    mut state: RpcExecutionState,
+    mut cancel_source: std.tasks.CancelSource,
+    custom_instructions: Option<str>,
+    id: Option<str>,
+    emit: |str| -> (),
+) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    state.is_compacting = true
+    let res = runtime.compact(custom_instructions, cancel_source.token(), |ev| { emit(pi_agent.events.event_to_json(ev)) })
+    state.is_compacting = false
+    match res {
+        .Ok(o) => emit(ok(id, "compact", .Some(pi_coding_agent.modes.rpc.protocol.encode_compaction_outcome(o)))),
+        .Err(e) => emit(err(id, "compact", format_compaction_error(e))),
+    }
+}
+
+priv fn exec_fork(mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, entry_id: str, id: Option<str>) -> str needs { std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let .Some(entry) = runtime.session.get_entry(entry_id) else { return err(id, "fork", "Entry not found: ${entry_id}") }
+    let text = match entry.kind { .Message { message } => pi_ai.types.message_plain_text(message), _ => "" }
+    let tr_res = match entry.parent_id {
+        .Some(pid) => runtime.fork_session(.Some(pid)),
+        .None => runtime.new_session(runtime.session.file_path.clone()),
+    }
+    match tr_res {
+        .Ok(tr) => {
+            let out = std.bytes.Bytes.new()
+            push_kv(mut out, "{\"text\":", text)
+            push_kv(mut out, ",\"cancelled\":false,\"sessionId\":", tr.session_id)
+            if tr.session_file is .Some(sf) { push_kv(mut out, ",\"sessionFile\":", sf) }
+            out.push_byte(125u8)
+            ok_bytes(id, "fork", move out, "{\"text\":\"\",\"cancelled\":false}")
+        },
+        .Err(e) => err(id, "fork", format_runtime_error(e)),
+    }
+}
+
+priv fn exec_branch(
+    mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    mut cancel_source: std.tasks.CancelSource,
+    entry_id: str,
+    summarize: pi_coding_agent.core.runtime.session_runtime.BranchSummarizePolicy,
+    custom_instructions: Option<str>,
+    id: Option<str>,
+) -> str needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    match runtime.branch_to(entry_id, summarize, custom_instructions, cancel_source.token()) {
+        .Ok(outcome_opt) => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"cancelled\":false,\"leafId\":")
+            push_opt_json_str(mut out, runtime.session.leaf_id)
+            if outcome_opt is .Some(o) { push_kv(mut out, ",\"summary\":", o.data.summary) }
+            out.push_byte(125u8)
+            ok_bytes(id, "branch", move out, "{\"cancelled\":false}")
+        },
+        .Err(e) => err(id, "branch", format_runtime_error(e)),
+    }
+}
+
+priv fn exec_get_state(runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, state: RpcExecutionState, id: Option<str>) -> str {
+    let eff = runtime.services.settings.effective
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    out.push_str(pi_coding_agent.modes.rpc.protocol.encode_model(runtime.model))
+    out.push_str(",\"thinkingLevel\":\"${pi_ai.types.thinking_level_to_str(runtime.thinking)}\"")
+    out.push_str(",\"isStreaming\":${state.is_streaming},\"isCompacting\":${state.is_compacting}")
+    out.push_str(",\"steeringMode\":\"${eff.steering.as_str()}\",\"followUpMode\":\"${eff.follow_up.as_str()}\"")
+    if runtime.session.file_path is .Some(sf) { push_kv(mut out, ",\"sessionFile\":", sf) }
+    push_kv(mut out, ",\"sessionId\":", runtime.session.header.id)
+    if runtime.session.get_session_name() is .Some(sn) { push_kv(mut out, ",\"sessionName\":", sn) }
+    let pending = runtime.steering_queue.len() + runtime.follow_up_queue.len()
+    out.push_str(",\"autoCompactionEnabled\":${eff.compaction.enabled},\"autoRetryEnabled\":${eff.retry.enabled}")
+    out.push_str(",\"messageCount\":${runtime.messages().len()},\"pendingMessageCount\":${pending}}")
+    ok_bytes(id, "get_state", move out, "{}")
+}
+
+priv fn exec_cycle_model(
+    mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    direction: pi_coding_agent.core.runtime.session_runtime.ModelCycleDirection,
+    id: Option<str>,
+) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let pool_len = if !runtime.services.available_chat_models.is_empty() { runtime.services.available_chat_models.len() } else { runtime.services.full_chat_models.len() }
+    if pool_len <= 1u64 { return ok(id, "cycle_model", .Some("null")) }
+    match runtime.cycle_model(direction) {
+        .Some(m) => ok(id, "cycle_model", .Some("{\"model\":${pi_coding_agent.modes.rpc.protocol.encode_model(m)},\"thinkingLevel\":\"${pi_ai.types.thinking_level_to_str(runtime.thinking)}\",\"isScoped\":false}")),
+        .None => ok(id, "cycle_model", .Some("null")),
+    }
+}
+
+priv fn exec_get_available_models(runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, id: Option<str>) -> str {
+    let pool = if !runtime.services.available_chat_models.is_empty() { runtime.services.available_chat_models.view_of() } else { runtime.services.full_chat_models.view_of() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"models\":[")
+    for i in 0u64..pool.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(pi_coding_agent.modes.rpc.protocol.encode_model(pool[i]))
+    }
+    out.push_str("]}")
+    ok_bytes(id, "get_available_models", move out, "{\"models\":[]}")
+}
+
+priv fn exec_cycle_thinking_level(mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, id: Option<str>) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if !runtime.model.reasoning { return ok(id, "cycle_thinking_level", .Some("null")) }
+    let next: pi_ai.types.ThinkingLevel = match runtime.thinking {
+        .Off => .Minimal, .Minimal => .Low, .Low => .Medium, .Medium => .High, .High | .XHigh | .Max => .Off,
+    }
+    runtime.set_thinking_level(next)
+    ok(id, "cycle_thinking_level", .Some("{\"level\":\"${pi_ai.types.thinking_level_to_str(next)}\"}"))
+}
+
+priv fn exec_get_fork_messages(runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, id: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"messages\":[")
+    let first = true
+    for entry in runtime.session.entries {
+        if entry.kind is .Message { message } && message.role == .User {
+            if !first { out.push_byte(44u8) }
+            first = false
+            push_kv(mut out, "{\"entryId\":", entry.id)
+            push_kv(mut out, ",\"text\":", pi_ai.types.message_plain_text(message))
+            out.push_byte(125u8)
+        }
+    }
+    out.push_str("]}")
+    ok_bytes(id, "get_fork_messages", move out, "{\"messages\":[]}")
+}
+
+priv fn exec_get_last_assistant_text(runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, id: Option<str>) -> str {
+    let last_text: Option<str> = .None
+    for m in runtime.messages() {
+        if m.role == .Assistant {
+            let t = pi_ai.types.message_plain_text(m)
+            if !t.trim().is_empty() {
+                last_text = .Some(move t)
+            } else {
+                // Skip empty replies from aborted, failed, or tool-call-only turns (#12119);
+                // an empty normal stop stays the last reply and clears any earlier answer.
+                match m.stop_reason {
+                    .Some(.Aborted) | .Some(.Error) | .Some(.ToolUse) => (),
+                    _ => { last_text = .None },
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"text\":")
+    push_opt_json_str(mut out, last_text)
+    out.push_byte(125u8)
+    ok_bytes(id, "get_last_assistant_text", move out, "{\"text\":null}")
+}
+
+priv fn exec_get_messages(runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, id: Option<str>) -> str {
+    let msgs = runtime.messages()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"messages\":[")
+    for i in 0u64..msgs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        pi_ai.types.message_to_json_into(msgs[i], mut out)
+    }
+    out.push_str("]}")
+    ok_bytes(id, "get_messages", move out, "{\"messages\":[]}")
+}
+
+priv fn exec_get_entries(runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, since: Option<str>, id: Option<str>) -> str {
+    let entries = runtime.session.entries.view_of()
+    let start = 0u64
+    if since is .Some(since_id) {
+        let found: Option<u64> = for i in 0u64..entries.len() {
+            if entries[i].id == since_id { break .Some(i) }
+        } else { .None }
+        match found { .Some(idx) => { start = idx + 1u64 }, .None => return err(id, "get_entries", "Entry not found: ${since_id}") }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"entries\":[")
+    for i in start..entries.len() {
+        if i > start { out.push_byte(44u8) }
+        out.push_str(pi_coding_agent.core.session.entry_to_json(entries[i]))
+    }
+    out.push_str("],\"leafId\":")
+    push_opt_json_str(mut out, runtime.session.leaf_id)
+    out.push_byte(125u8)
+    ok_bytes(id, "get_entries", move out, "{\"entries\":[],\"leafId\":null}")
+}
+
+priv fn exec_get_commands(runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, id: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"commands\":[")
+    let first = true
+    for item in pi_tui.state.builtin_slash_commands() {
+        let name = if item.name.starts_with("/") { item.name[1u64..item.name.len()].clone() } else { item.name.clone() }
+        push_command_item(mut out, mut first, name, item.description, "builtin")
+    }
+    for tmpl in runtime.services.resources.prompt_templates {
+        push_command_item(mut out, mut first, tmpl.name, tmpl.description, "prompt")
+    }
+    for skill in runtime.services.resources.skills {
+        push_command_item(mut out, mut first, "skill:${skill.name}", skill.description, "skill")
+    }
+    out.push_str("]}")
+    ok_bytes(id, "get_commands", move out, "{\"commands\":[]}")
+}
+
+priv fn exec_clear_queue(mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, id: Option<str>) -> str {
+    let steering = std.mem.take(mut runtime.steering_queue)
+    let follow_up = std.mem.take(mut runtime.follow_up_queue)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"steering\":[")
+    push_queued_text_array(mut out, steering.view_of())
+    out.push_str("],\"followUp\":[")
+    push_queued_text_array(mut out, follow_up.view_of())
+    out.push_str("]}")
+    ok_bytes(id, "clear_queue", move out, "{\"steering\":[],\"followUp\":[]}")
+}
+
+priv fn ok(id: Option<str>, command: str, data_json: Option<str>) -> str { pi_coding_agent.modes.rpc.protocol.encode_response_ok(id, command, data_json) }
+priv fn err(id: Option<str>, command: str, msg: str) -> str { pi_coding_agent.modes.rpc.protocol.encode_response_err(id, command, msg) }
+priv fn ok_bytes(id: Option<str>, command: str, move out: std.bytes.Bytes, fallback: str) -> str { ok(id, command, .Some(out.to_str() catch { std.Malformed { .. } => fallback.clone() })) }
+
+priv fn transition_resp(id: Option<str>, command: str, res: Result<pi_coding_agent.core.runtime.session_runtime.SessionTransition, pi_coding_agent.core.runtime.session_runtime.RuntimeError>) -> str {
+    match res {
+        .Ok(tr) => {
+            let out = std.bytes.Bytes.new()
+            push_kv(mut out, "{\"cancelled\":false,\"sessionId\":", tr.session_id)
+            if tr.session_file is .Some(sf) { push_kv(mut out, ",\"sessionFile\":", sf) }
+            if tr.cwd_changed { out.push_str(",\"cwdChanged\":true") }
+            out.push_byte(125u8)
+            ok_bytes(id, command, move out, "{\"cancelled\":false}")
+        },
+        .Err(e) => err(id, command, format_runtime_error(e)),
+    }
+}
+
+priv fn push_kv(mut out: std.bytes.Bytes, prefix: str, val: str) {
+    out.push_str(prefix)
+    pi_ai.types.push_json_str(mut out, val)
+}
+
+priv fn push_command_item(mut out: std.bytes.Bytes, mut first: bool, name: str, description: str, source: str) {
+    if !first { out.push_byte(44u8) }
+    first = false
+    push_kv(mut out, "{\"name\":", name)
+    push_kv(mut out, ",\"description\":", description)
+    push_kv(mut out, ",\"source\":", source)
+    out.push_byte(125u8)
+}
+
+priv fn push_queued_text_array(mut out: std.bytes.Bytes, items: [pi_agent.loop.QueuedInput]) {
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        pi_ai.types.push_json_str(mut out, items[i].text)
+    }
+}
+
+priv fn push_opt_json_str(mut out: std.bytes.Bytes, val: Option<str>) {
+    match val { .Some(v) => pi_ai.types.push_json_str(mut out, v), .None => out.push_str("null") }
+}
+
+priv fn format_runtime_error(e: pi_coding_agent.core.runtime.session_runtime.RuntimeError) -> str {
+    match e {
+        .SessionNotFound { path } => "Session not found: ${path}",
+        .InvalidSession { path, detail } => "Invalid session (${path}): ${detail}",
+        .EntryNotFound { id } => "Entry not found: ${id}",
+        .NothingToClone => "Cannot clone session: no current entries",
+        .ModelNotFound { pattern } => "Model not found: ${pattern}",
+        .CompactionFailed { detail } => "Compaction failed: ${detail}",
+        .ExportFailed { path, detail } => "Export failed (${path}): ${detail}",
+        .Io { detail } => detail.clone(),
+    }
+}
+
+priv fn format_compaction_error(e: pi_coding_agent.core.compaction.engine.CompactionError) -> str {
+    match e {
+        .NothingToCompact => "Nothing to compact",
+        .Aborted => "Compaction aborted",
+        .ModelError { message } => message.clone(),
+        .EmptySummary => "Compaction produced an empty summary",
+    }
+}

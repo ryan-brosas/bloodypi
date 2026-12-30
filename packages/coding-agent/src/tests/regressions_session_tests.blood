@@ -1,0 +1,587 @@
+// Owns ported upstream session, runtime, compaction, RPC, and discovery regression tests tagged with upstream issue numbers.
+namespace pi_coding_agent.tests.regressions_session_tests
+
+fn make_temp_dir(prefix: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let dir = std.path.join(base, "bp_reg_sess_${prefix}_${pid}_${nonce}")
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+fn cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)?; () }
+}
+
+fn faux_reactor_cfg() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+}
+
+fn make_runtime(
+    cwd: str,
+    agent_dir: str,
+    model: pi_ai.models.ModelSpec,
+    persist_session: bool,
+) -> pi_coding_agent.core.runtime.session_runtime.SessionRuntime needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    pi_coding_agent.core.runtime.create_session_runtime(
+        pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+            init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                cwd: cwd.clone(),
+                agent_dir: .Some(agent_dir.clone()),
+                explicit_api_key: .Some(std.Redacted.new("faux-key")),
+                trust_override: .ForceUntrusted,
+                mcp_startup: .Disabled,
+            },
+            persist_session: persist_session,
+            explicit_model: .Some(model.clone()),
+        },
+    )
+}
+
+fn run_rpc_lines(
+    mut rt: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    raw_line: str,
+) -> Vec<str> needs {
+    http.Client,
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    pi_telemetry.memory.Telemetry,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let out: Vec<str> = []
+    match pi_coding_agent.modes.rpc.protocol.parse_rpc_command(raw_line) {
+        .Ok(req) => {
+            let state = pi_coding_agent.modes.rpc.handler.RpcExecutionState {}
+            let cancel_source = std.tasks.CancelSource.new()
+            defer cancel_source.close()
+            pi_coding_agent.modes.rpc.handler.execute_rpc_command_streaming(
+                mut rt, mut state, mut cancel_source, move req, |line| { out.push(line.clone()) },
+            )
+        },
+        .Err(err) => {
+            out.push(err.to_response().to_json())
+        },
+    }
+    out
+}
+
+fn make_usage(input: u64, output: u64) -> pi_ai.types.Usage {
+    pi_ai.types.Usage {
+        input: input,
+        output: output,
+        cache_read: 0u64,
+        cache_write: 0u64,
+        total_tokens: input + output,
+        cost: pi_ai.types.UsageCost {},
+    }
+}
+
+fn make_truncated_assistant(model: pi_ai.models.ModelSpec, call_id: str, ts: i64) -> pi_ai.types.Message {
+    pi_ai.types.Message {
+        role: .Assistant,
+        content: [.ToolCall { id: call_id.clone(), name: "bash", arguments_json: "{\"command\":\"echo\"}" }],
+        timestamp: ts,
+        stop_reason: .Some(.Length),
+        provider: .Some(model.provider.clone()),
+        model: .Some(model.id.clone()),
+        api: .Some(model.api_raw.clone()),
+        usage: .Some(make_usage(100u64, 16u64)),
+    }
+}
+
+fn make_tool_result(call_id: str, tool_name: str, text: str, is_error: bool, ts: i64) -> pi_ai.types.Message {
+    pi_ai.types.Message {
+        role: .ToolResult,
+        content: [.Text { text: text.clone() }],
+        timestamp: ts,
+        tool_call_id: .Some(call_id.clone()),
+        tool_name: .Some(tool_name.clone()),
+        is_error: is_error,
+    }
+}
+
+// Regression #11227: pre-prompt recovery of a resumed length-stopped tool call omits both the truncated call and its toolResult.
+test "regression #11227 transform_for_model and session recovery omit length-stopped tool call and its result" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+        let tmp = make_temp_dir("r11227")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let server = pi_ai.faux.FauxServer.start()?
+        server.set_responses([.Reply { response: pi_ai.faux.FauxResponse { text: "done" } }])
+        let model = server.model("faux-1")
+
+        let history: Vec<pi_ai.types.Message> = [
+            pi_ai.types.text_message(.User, "check status", 1i64),
+            make_truncated_assistant(model, "call_truncated", 2i64),
+            make_tool_result("call_truncated", "bash", "Not executed: output token limit reached.", true, 3i64),
+        ]
+        let transformed = pi_ai.transform_messages.transform_for_model(
+            history.view_of(), model.provider, model.api_raw, model.id,
+        )
+        let has_tool_result = for m in transformed {
+            if m.role == .ToolResult { break true }
+        } else { false }
+        let has_length_assistant = for m in transformed {
+            if m.role == .Assistant && m.stop_reason == .Some(.Length) { break true }
+        } else { false }
+        assert !has_tool_result
+        assert !has_length_assistant
+
+        provide { pi_telemetry.memory.MemoryTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let rt = make_runtime(tmp, agent_dir, model, false)
+            let ts = pi_coding_agent.core.session.current_rfc3339_timestamp()
+            let _ = rt.session.append_message(history[0u64].clone(), ts, 1u64)
+            let _ = rt.session.append_message(history[1u64].clone(), ts, 2u64)
+            let _ = rt.session.append_message(history[2u64].clone(), ts, 3u64)
+            let cancel_src = std.tasks.CancelSource.new()
+            defer cancel_src.close()
+            let _ = rt.prompt_with_images("continue", [], cancel_src.token(), |_ev| {})
+            let reqs = server.recorded_requests()
+            assert reqs.len() == 1u64
+            assert !reqs[0u64].body.contains("call_truncated")
+            assert !reqs[0u64].body.contains("Not executed: output token limit reached.")
+            rt.shutdown()
+        }
+        server.shutdown()
+    }
+}
+
+// Regression #11451: live thinking level is persisted onto the new branch after tree navigation before the next prompt,
+// while a branch level that only differs by clamping ("xhigh" -> "high") is not overwritten.
+test "regression #11451 thinking level after tree navigation" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+        let tmp = make_temp_dir("r11451")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let server = pi_ai.faux.FauxServer.start()?
+        server.set_responses([
+            .Reply { response: pi_ai.faux.FauxResponse { text: "one" } },
+            .Reply { response: pi_ai.faux.FauxResponse { text: "two" } },
+            .Reply { response: pi_ai.faux.FauxResponse { text: "three" } },
+            .Reply { response: pi_ai.faux.FauxResponse { text: "four" } },
+        ])
+        let model = server.model("faux-reasoning")
+
+        provide { pi_telemetry.memory.MemoryTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let rt = make_runtime(tmp, agent_dir, model, false)
+            let cancel_src = std.tasks.CancelSource.new()
+            defer cancel_src.close()
+
+            rt.set_thinking_level(.High)
+            let _ = rt.prompt_with_images("one", [], cancel_src.token(), |_ev| {})
+            let first_answer = rt.session.leaf_id.clone() ?? ""
+            assert !first_answer.is_empty()
+
+            rt.set_thinking_level(.Low)
+            let _ = rt.prompt_with_images("two", [], cancel_src.token(), |_ev| {})
+            let _ = rt.branch_to(first_answer, .SkipSummary, .None, cancel_src.token())
+            assert rt.session.build_session_context().thinking_level == "high"
+
+            let _ = rt.prompt_with_images("three", [], cancel_src.token(), |_ev| {})
+            assert rt.thinking == .Low
+            assert rt.session.build_session_context().thinking_level == "low"
+
+            // Clamped resume level ("xhigh" on a branch while runtime runs at High) must stay "xhigh".
+            rt.set_thinking_level(.High)
+            let ts = pi_coding_agent.core.session.current_rfc3339_timestamp()
+            let _ = rt.session.append_thinking_level_change("xhigh", ts, 99u64)
+            let _ = rt.prompt_with_images("four", [], cancel_src.token(), |_ev| {})
+            assert rt.session.build_session_context().thinking_level == "xhigh"
+            rt.shutdown()
+        }
+        server.shutdown()
+    }
+}
+
+// Regression #12119: get_last_assistant_text skips aborted/error empty turns so the previous answer survives,
+// while a normal empty reply clears the last assistant text.
+test "regression #12119 get_last_assistant_text after error, abort, and empty stop" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+        let tmp = make_temp_dir("r12119")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let server = pi_ai.faux.FauxServer.start()?
+        let model = server.model("faux-1")
+
+        provide { pi_telemetry.memory.MemoryTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let rt = make_runtime(tmp, agent_dir, model, false)
+            let ts = pi_coding_agent.core.session.current_rfc3339_timestamp()
+
+            let _ = rt.session.append_message(pi_ai.types.text_message(.User, "q1", 1i64), ts, 1u64)
+            let _ = rt.session.append_message(pi_ai.types.text_message(.Assistant, "Here is the answer.", 2i64), ts, 2u64)
+            let _ = rt.session.append_message(pi_ai.types.text_message(.User, "q2", 3i64), ts, 3u64)
+            let _ = rt.session.append_message(pi_ai.types.Message {
+                role: .Assistant,
+                content: [.ToolCall { id: "tc_abort", name: "bash", arguments_json: "{}" }],
+                timestamp: 4i64,
+                stop_reason: .Some(.ToolUse),
+            }, ts, 4u64)
+            let _ = rt.session.append_message(pi_ai.types.Message {
+                role: .Assistant,
+                content: [],
+                timestamp: 5i64,
+                stop_reason: .Some(.Aborted),
+            }, ts, 5u64)
+            let abort_resp = run_rpc_lines(mut rt, "{\"id\":\"1\",\"type\":\"get_last_assistant_text\"}")
+            assert abort_resp.len() == 1u64
+            assert abort_resp[0u64].contains("\"text\":\"Here is the answer.\"")
+
+            let _ = rt.session.append_message(pi_ai.types.Message {
+                role: .Assistant,
+                content: [],
+                timestamp: 6i64,
+                stop_reason: .Some(.Error),
+                error_message: .Some("400 invalid_request_error"),
+            }, ts, 6u64)
+            let err_resp = run_rpc_lines(mut rt, "{\"id\":\"2\",\"type\":\"get_last_assistant_text\"}")
+            assert err_resp.len() == 1u64
+            assert err_resp[0u64].contains("\"text\":\"Here is the answer.\"")
+
+            // Normal empty stop reply must NOT fall back to the previous answer.
+            let _ = rt.session.append_message(pi_ai.types.Message {
+                role: .Assistant,
+                content: [],
+                timestamp: 7i64,
+                stop_reason: .Some(.Stop),
+            }, ts, 7u64)
+            let empty_stop_resp = run_rpc_lines(mut rt, "{\"id\":\"3\",\"type\":\"get_last_assistant_text\"}")
+            assert empty_stop_resp.len() == 1u64
+            assert empty_stop_resp[0u64].contains("\"text\":null")
+            rt.shutdown()
+        }
+        server.shutdown()
+    }
+}
+
+// Regression #12576: branch summary includes a selected user message (leaving context),
+// summarizes only abandoned sibling entries, and keeps entries after a selected assistant message.
+test "regression #12576 prepare_branch_entries on sibling branch, selected assistant, and selected user message" {
+    let sm = pi_coding_agent.core.session.SessionManager.in_memory("/tmp/p", "r12576", "2026-01-01T00:00:00Z")
+    let request = "migrate the parser to streaming, keep the public API"
+
+    let _a = sm.append_message(pi_ai.types.text_message(.User, "hello", 1i64), "t1", 1u64)
+    let b = sm.append_message(pi_ai.types.text_message(.Assistant, "hi", 2i64), "t2", 2u64)
+    let c = sm.append_message(pi_ai.types.text_message(.User, request, 3i64), "t3", 3u64)
+    let d = sm.append_message(pi_ai.types.text_message(.Assistant, "Done.", 4i64), "t4", 4u64)
+
+    assert sm.branch_to(b)
+    let e = sm.append_message(pi_ai.types.text_message(.User, "other prompt", 5i64), "t5", 5u64)
+    let f = sm.append_message(pi_ai.types.text_message(.Assistant, "other reply", 6i64), "t6", 6u64)
+    for target in [e, f] {
+        let prep = pi_coding_agent.core.compaction.branch_summary.prepare_branch_entries(sm, d, .Some(target.clone()))
+        assert prep.common_ancestor_id == .Some(b.clone())
+        assert prep.entries.len() == 2u64
+        assert prep.entries[0u64].id == c
+        assert prep.entries[1u64].id == d
+    }
+
+    let prep_asst = pi_coding_agent.core.compaction.branch_summary.prepare_branch_entries(sm, d, .Some(b))
+    assert prep_asst.entries.len() == 2u64
+    assert prep_asst.entries[0u64].id == c
+    assert prep_asst.entries[1u64].id == d
+
+    let prep_user = pi_coding_agent.core.compaction.branch_summary.prepare_branch_entries(sm, d, .Some(c.clone()))
+    assert prep_user.entries.len() == 2u64
+    assert prep_user.entries[0u64].id == c
+}
+
+// Regression #1717/#2113: persisted assistant tool-use message precedes all toolResult messages and AgentSettled fires last.
+test "regression #1717/#2113 session events and branch entries keep assistant before toolResult order" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+        let tmp = make_temp_dir("r1717")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        std.sys.write_text(std.path.join(tmp, "a.txt"), "alpha")?
+        std.sys.write_text(std.path.join(tmp, "b.txt"), "beta")?
+
+        let server = pi_ai.faux.FauxServer.start()?
+        server.set_responses([
+            .Reply {
+                response: pi_ai.faux.FauxResponse {
+                    tool_calls: [
+                        pi_ai.faux.FauxToolCall { id: "tc1", name: "read", arguments_json: "{\"path\":\"a.txt\"}" },
+                        pi_ai.faux.FauxToolCall { id: "tc2", name: "read", arguments_json: "{\"path\":\"b.txt\"}" },
+                    ],
+                    stop_reason: .ToolUse,
+                },
+            },
+            .Reply { response: pi_ai.faux.FauxResponse { text: "done" } },
+        ])
+        let model = server.model("faux-1")
+
+        provide { pi_telemetry.memory.MemoryTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let rt = make_runtime(tmp, agent_dir, model, false)
+            let bus_ref = rt.event_bus.share()
+            let sub = bus_ref.subscribe("agent_event")
+            let events: Vec<str> = []
+            let cancel_src = std.tasks.CancelSource.new()
+            defer cancel_src.close()
+            let _ = rt.prompt_with_images("run tools", [], cancel_src.token(), |_ev| {
+                for ev_json in bus_ref.drain(sub) {
+                    events.push(ev_json.clone())
+                }
+            })
+            bus_ref.unsubscribe(sub)
+            bus_ref.close()
+
+            let roles: Vec<str> = []
+            for e in rt.session.get_branch(.None) {
+                if e.kind is .Message { message } {
+                    roles.push(match message.role {
+                        .System => "system",
+                        .User => "user",
+                        .Assistant => "assistant",
+                        .ToolResult => "toolResult",
+                        .Custom => "custom",
+                    })
+                }
+            }
+            assert roles == ["user", "assistant", "toolResult", "toolResult", "assistant"]
+            assert !events.is_empty()
+            assert events[events.len() - 1u64].contains("agent_settled")
+            let tool_start_idx: Option<u64> = for i in 0u64..events.len() {
+                if events[i].contains("tool_execution_start") { break .Some(i) }
+            } else { .None }
+            assert tool_start_idx is .Some(_)
+            rt.shutdown()
+        }
+        server.shutdown()
+    }
+}
+
+// Regression #2860 (non-JS runtime portion): new_session, fork_session, and switch_session isolate replacement state and clear queues.
+test "regression #2860 replaced session isolates messages and clears pending queues" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+        let tmp = make_temp_dir("r2860")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let server = pi_ai.faux.FauxServer.start()?
+        server.set_responses([
+            .Reply { response: pi_ai.faux.FauxResponse { text: "seed reply" } },
+            .Reply { response: pi_ai.faux.FauxResponse { text: "new reply" } },
+            .Reply { response: pi_ai.faux.FauxResponse { text: "fork reply" } },
+        ])
+        let model = server.model("faux-1")
+
+        provide { pi_telemetry.memory.MemoryTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let rt = make_runtime(tmp, agent_dir, model, true)
+            let cancel_src = std.tasks.CancelSource.new()
+            defer cancel_src.close()
+
+            let _ = rt.prompt_with_images("seed", [], cancel_src.token(), |_ev| {})
+            let orig_path = rt.session.file_path.clone() ?? ""
+            let seed_leaf = rt.session.leaf_id.clone() ?? ""
+            rt.steer("stale steer")
+            rt.follow_up("stale followup")
+
+            let new_tr = match rt.new_session(.Some(orig_path.clone())) {
+                .Ok(t) => t,
+                .Err(_) => { assert false; pi_coding_agent.core.runtime.session_runtime.SessionTransition { session_id: "" } },
+            }
+            assert rt.steering_queue.is_empty()
+            assert rt.follow_up_queue.is_empty()
+            assert new_tr.session_file != .Some(orig_path.clone())
+            let _ = rt.prompt_with_images("fresh", [], cancel_src.token(), |_ev| {})
+            assert rt.messages().len() == 2u64
+            assert pi_ai.types.message_plain_text(rt.messages()[0u64]) == "fresh"
+
+            let target_path = rt.session.file_path.clone() ?? ""
+            let _ = rt.switch_session(orig_path)
+            let _ = rt.fork_session(.Some(seed_leaf))
+            let _ = rt.prompt_with_images("branched", [], cancel_src.token(), |_ev| {})
+            assert rt.messages().len() == 4u64
+            assert pi_ai.types.message_plain_text(rt.messages()[0u64]) == "seed"
+            assert pi_ai.types.message_plain_text(rt.messages()[2u64]) == "branched"
+
+            let _ = rt.switch_session(target_path)
+            assert rt.messages().len() == 2u64
+            assert pi_ai.types.message_plain_text(rt.messages()[0u64]) == "fresh"
+            rt.shutdown()
+        }
+        server.shutdown()
+    }
+}
+
+// Regression #3686 and #5996: set_session_name emits session_info_changed and normalizes CR/LF newlines to spaces.
+test "regression #3686 #5996 set_session_name emits event and strips newlines" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+        let tmp = make_temp_dir("r3686")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let server = pi_ai.faux.FauxServer.start()?
+        let model = server.model("faux-1")
+
+        provide { pi_telemetry.memory.MemoryTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let rt = make_runtime(tmp, agent_dir, model, false)
+            let bus_ref = rt.event_bus.share()
+            let sub = bus_ref.subscribe("session_info_changed")
+            rt.set_session_name("hello\nworld\r\nagain")
+            let events = bus_ref.drain(sub)
+            bus_ref.unsubscribe(sub)
+            bus_ref.close()
+
+            assert rt.session.get_session_name() == .Some("hello world again")
+            assert events.len() == 1u64
+            assert events[0u64].contains("hello world again")
+            rt.shutdown()
+        }
+        server.shutdown()
+    }
+}
+
+// Regression #5868: RPC parser and error response preserve the request id for unknown commands.
+test "regression #5868 rpc unknown command preserves request id" {
+    let parsed = pi_coding_agent.modes.rpc.protocol.parse_rpc_command("{\"id\":\"test\",\"type\":\"foobar\"}")
+    assert parsed is .Err(.UnknownCommand { .. })
+    if parsed is .Err(err) {
+        let json = err.to_response().to_json()
+        assert json == "{\"id\":\"test\",\"type\":\"response\",\"command\":\"foobar\",\"success\":false,\"error\":\"Unknown command: foobar\"}"
+    }
+}
+
+// Regression #7497: session discovery finds sessions through symlinked directory aliases, ignores broken links and file links.
+test "regression #7497 list_sessions discovers sessions through symlinked directories and skips broken/file links" {
+    provide { std.sys.Host } {
+        let tmp = make_temp_dir("r7497")?
+        defer cleanup_dir(tmp)
+
+        let sessions_dir = std.path.join(tmp, "sessions")
+        let linked_target = std.path.join(tmp, "linked-sessions")
+        std.sys.Fs.make_dir_all(sessions_dir)?
+        std.sys.Fs.make_dir_all(linked_target)?
+
+        let linked_sm = pi_coding_agent.core.session.SessionManager.create_with(pi_coding_agent.core.session.CreateOptions {
+            session_file: std.path.join(linked_target, "linked.jsonl"),
+            cwd: tmp.clone(),
+            id: "linked",
+            timestamp: "2026-08-03T00:00:00.000Z",
+        })
+        linked_sm.save()?
+
+        let alias_dir = std.path.join(sessions_dir, "--linked--")
+        std.sys.Fs.symlink(linked_target, alias_dir)?
+
+        let gone_dir = std.path.join(tmp, "removed-sessions")
+        std.sys.Fs.make_dir_all(gone_dir)?
+        std.sys.Fs.symlink(gone_dir, std.path.join(sessions_dir, "--broken--"))?
+        std.sys.Fs.remove_tree(gone_dir)?
+
+        let not_a_dir = std.path.join(tmp, "not-a-directory")
+        std.sys.write_text(not_a_dir, "")?
+        std.sys.Fs.symlink(not_a_dir, std.path.join(sessions_dir, "--file--"))?
+
+        let found = pi_coding_agent.core.session.list_sessions(sessions_dir, tmp)
+        assert found.len() == 1u64
+        assert found[0u64].id == "linked"
+        assert found[0u64].path == std.path.join(alias_dir, "linked.jsonl")
+    }
+}
+
+// Regression #8328: zero-usage assistant replies fall back to estimated message tokens for auto-compaction thresholds.
+test "regression #8328 zero-usage assistant message falls back to message token estimate" {
+    let settings = pi_coding_agent.core.settings.defaults.CompactionSettings {
+        enabled: true,
+        reserve_tokens: 10u64,
+        keep_recent_tokens: 20u64,
+    }
+    let zero_asst = pi_ai.types.Message {
+        role: .Assistant,
+        content: [.Text { text: "response" }],
+        timestamp: 2i64,
+        stop_reason: .Some(.Stop),
+        usage: .Some(make_usage(0u64, 0u64)),
+    }
+
+    let big_user = pi_ai.types.text_message(.User, std.text.repeat("x", 400u64), 1i64)
+    let big_est = pi_coding_agent.core.compaction.engine.estimate_context_tokens([big_user, zero_asst.clone()])
+    assert big_est >= 100u64
+    assert pi_coding_agent.core.compaction.engine.should_compact(big_est, 100u64, settings)
+
+    let small_user = pi_ai.types.text_message(.User, "short", 1i64)
+    let small_est = pi_coding_agent.core.compaction.engine.estimate_context_tokens([small_user, zero_asst])
+    assert small_est < 90u64
+    assert !pi_coding_agent.core.compaction.engine.should_compact(small_est, 100u64, settings)
+}
+
+// Regression #8537 (pure ordering/context portion): custom messages do not orphan toolCall/toolResult pairs in LLM context.
+test "regression #8537 custom message ordering keeps every toolResult immediately after its toolCall" {
+    let sm = pi_coding_agent.core.session.SessionManager.in_memory("/tmp/p", "r8537", "2026-01-01T00:00:00Z")
+    let _ = sm.append_message(pi_ai.types.text_message(.User, "hi", 1i64), "t1", 1u64)
+    let _ = sm.append_message(pi_ai.types.Message {
+        role: .Assistant,
+        content: [.ToolCall { id: "tc_wait", name: "wait", arguments_json: "{}" }],
+        timestamp: 2i64,
+        stop_reason: .Some(.ToolUse),
+    }, "t2", 2u64)
+    let _ = sm.append_message(make_tool_result("tc_wait", "wait", "tool done", false, 3i64), "t3", 3u64)
+    let _ = sm.append_custom_message(pi_coding_agent.core.session.CustomMessageEntryData {
+        custom_type: "subagent-reply",
+        content_json: "\"subagent replied\"",
+        display: true,
+    }, "t4", 4u64)
+    let _ = sm.append_message(pi_ai.types.text_message(.Assistant, "done", 5i64), "t5", 5u64)
+
+    let ctx = sm.build_session_context()
+    let open_ids: Set<str> = Set.new()
+    for m in ctx.messages {
+        if m.role == .Assistant {
+            open_ids = Set.new()
+            for b in m.content {
+                if b is .ToolCall { id, .. } { let _ = open_ids.insert(id.clone()) }
+            }
+        } else if m.role == .ToolResult {
+            let tid = m.tool_call_id ?? ""
+            assert open_ids.contains(tid)
+            let _ = open_ids.remove(tid)
+        } else {
+            open_ids = Set.new()
+        }
+    }
+    assert open_ids.is_empty()
+}
+
+// Regression #8989: compaction context is preserved when a fork references a label boundary.
+test "regression #8989 fork preserves compaction context when boundary points to a label" {
+    let sm = pi_coding_agent.core.session.SessionManager.in_memory("/tmp/p", "r8989", "2026-01-01T00:00:00Z")
+    let old_id = sm.append_message(pi_ai.types.text_message(.User, "old", 1i64), "t1", 1u64)
+    let label_id = sm.append_label(old_id, .Some("checkpoint"), "t2", 2u64)
+    let _kept_id = sm.append_message(pi_ai.types.text_message(.User, "kept", 3i64), "t3", 3u64)
+    let _comp_id = sm.append_compaction(pi_coding_agent.core.session.CompactionEntryData {
+        summary: "summary",
+        first_kept_entry_id: label_id.clone(),
+        tokens_before: 100u64,
+    }, "t4", 4u64)
+    let leaf_id = sm.append_message(pi_ai.types.text_message(.User, "after", 5i64), "t5", 5u64)
+
+    let forked = match sm.create_branched_session(pi_coding_agent.core.session.BranchForkOptions {
+        target_leaf: leaf_id,
+        new_file: "/tmp/p/fork.jsonl",
+        new_id: "r8989-fork",
+        timestamp: "2026-01-02T00:00:00Z",
+    }) {
+        .Ok(f) => f,
+        .Err(_) => { assert false; sm.clone() },
+    }
+    let ctx = forked.build_session_context()
+    assert ctx.messages.len() == 3u64
+    assert pi_ai.types.message_plain_text(ctx.messages[0u64]).contains("summary")
+    assert pi_ai.types.message_plain_text(ctx.messages[1u64]) == "kept"
+    assert pi_ai.types.message_plain_text(ctx.messages[2u64]) == "after"
+}

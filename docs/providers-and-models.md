@@ -1,10 +1,10 @@
 # Providers and models
 
-`bloodypi` resolves credentials from explicit CLI flags, environment variables, and `~/.bloodypi/agent/auth.json`. It supports 44 built-in providers, API keys, 10 OAuth flows, remote catalog refresh, custom `models.json` providers, and virtual model aliases.
+`bloodypi` resolves `std.Redacted<str>` credentials through `CredentialService` from explicit CLI flags, environment variables, and `~/.bloodypi/agent/auth.json`. It supports 44 built-in providers, API keys, 10 OAuth flows, multi-type model catalogs (`chat`, `image`, `classifier`), remote catalog refresh, custom `models.json` providers, and ordered virtual model fallback routing.
 
 ## API keys and environment variables
 
-Credentials are checked in this order:
+`FileCredentialService` (`packages/coding-agent/src/core/runtime/auth_service.blood`) checks credentials in this order:
 
 1. Explicit `--api-key <key>` flag.
 2. Provider environment variables.
@@ -25,16 +25,18 @@ Credentials are checked in this order:
 | `azure`, `azure-openai-responses` | `AZURE_OPENAI_API_KEY` |
 | `github-copilot` | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` |
 
-Anthropic tokens starting with `sk-ant-oat` are treated as OAuth tokens automatically.
+Anthropic tokens starting with `sk-ant-oat` are treated as OAuth tokens automatically. `packages/ai/src/auth.blood` stays free of `std.sys.Process` and rejects `!cmd` strings instead of returning them as literal keys. `packages/coding-agent/src/core/model_catalog.blood` resolves `!cmd` entries in `auth.json` through `packages/coding-agent/src/core/config_value.blood`.
 
-## Auth CLI subcommands
+## Auth CLI subcommands and `auth_guidance`
 
 Manage stored credentials with `bloodypi auth`:
 
-- `bloodypi auth status`: List known providers and whether each is configured via `explicit`, `env`, or `auth.json`.
-- `bloodypi auth check`: Same as `status`, but exits with code `1` if no provider is configured.
-- `bloodypi auth login <provider> [--api-key <key>] [--no-browser]`: Run OAuth login for supported providers, or store an API key with `--api-key`. Refreshes the provider's remote model catalog on success.
-- `bloodypi auth logout <provider>`: Remove a provider entry from `auth.json`.
+- `bloodypi auth status` lists known providers and whether each is configured via `explicit`, `env`, or `auth.json`.
+- `bloodypi auth check` matches `status`, and exits with code `1` if no provider is configured.
+- `bloodypi auth login <provider> [--api-key <key>] [--no-browser]` runs OAuth login for supported providers, or stores an API key with `--api-key`, refreshing the remote model catalog on success.
+- `bloodypi auth logout <provider>` removes a provider entry from `auth.json`.
+
+When credentials are missing, expired, or rejected, `packages/coding-agent/src/core/auth_guidance.blood` (`guidance_for_provider`, `AuthProblem`, `AuthMethodHint`) formats secret-free remediation steps matched to each provider's auth type (`ApiKeyOnly`, `OAuthOnly`, or `OAuthOrApiKey`). For OAuth-only providers, guidance explicitly distinguishes key-based siblings (for example, `OPENAI_API_KEY` authenticates `openai` rather than `openai-codex`, and `GEMINI_API_KEY` authenticates `google` rather than `google-ai-ultra`).
 
 In the interactive TUI, use `/login` and `/logout` to perform the same actions via overlays.
 
@@ -42,7 +44,7 @@ In the interactive TUI, use `/login` and `/logout` to perform the same actions v
 
 `bloodypi` implements OAuth PKCE browser loopback and device-code flows for 10 providers:
 
-| Provider | Display name | Flow | Redirect / device endpoint |
+| Provider | Display name | Flow | Redirect or device endpoint |
 | --- | --- | --- | --- |
 | `github-copilot` | GitHub Copilot | Device code | `https://github.com/login/device/code` |
 | `openai-codex` | OpenAI Codex | PKCE browser | `http://localhost:1455/auth/callback` |
@@ -61,19 +63,33 @@ Expired OAuth tokens are refreshed automatically using the stored `refresh` toke
 
 `openai-codex` uses `https://auth.openai.com/oauth/authorize` with `id_token_add_organizations=true`, `codex_cli_simplified_flow=true`, and `originator=bloodypi`. After token exchange, `bloodypi` decodes the JWT access token payload, extracts `chatgpt_account_id` from the `https://api.openai.com/auth` claim, and stores it as `accountId` in `auth.json`. Token refresh for `auth.openai.com` uses form-encoded `application/x-www-form-urlencoded` requests.
 
-## Remote catalog refresh (`models-store.json`)
+## Multi-type model catalog (`chat`, `image`, `classifier`)
+
+`pi_ai.non_chat_catalog.ModelCatalog` and `pi_coding_agent.core.model_catalog.ModelCatalogSnapshot` load three typed model pools (`ModelType`: `chat`, `image`, `classifier`) by merging built-in catalogs (`catalog_generated.blood`), cached remote catalogs (`models-store.json`), and custom definitions (`models.json`):
+
+- `chat` holds conversation and coding models used by the CLI, TUI, RPC, and `--list-models`.
+- `image` holds image generation models (`openrouter-images`, `openrouter-chat-images`, `pi-image`) queried and invoked via `pi_ai.images.generate_images` and `bloodmode`'s `models.generateImages`.
+- `classifier` holds classification and decision models (`openai-decisions`, `pi-decision`, `llama-cpp-classify`, `cloudflare-workers-ai-system-one`, `typesafe-system-one`) queried and invoked via `pi_ai.classifiers.classify` and `bloodmode`'s `models.classify`.
+
+### Outbound identity headers (`Config.headers`)
+
+`SessionRuntime` populates `pi_agent.loop.Config.headers` (`packages/agent/src/loop.blood`) from `packages/coding-agent/src/core/client_identity.blood` (`default_request_headers`, `ClientIdentity`, `UserAgentMode`, `ClientAttribution`). Requests carry a formatted `User-Agent` (appending the client token only for first-party `pi.dev` hosts) and provider attribution headers for OpenRouter, NVIDIA NIM, and OpenCode.
+
+### Remote catalog refresh (`models-store.json`)
 
 When online (without `--offline`), `bloodypi` caches provider model catalogs in `~/.bloodypi/agent/models-store.json` by fetching `https://pi.dev/api/models/providers/<provider>?types=chat,image,classifier`.
 
-- Cached catalogs use a 4-hour (`14_400_000` ms) TTL tracked by `checkedAt`.
+- Cached catalogs use a 4-hour (`14,400,000` ms) TTL tracked by `checkedAt`.
 - Conditional requests send `If-None-Match` with the stored `etag` and update `checkedAt` on HTTP `304`.
-- Non-chat models (where `type` is present and not `"chat"`) are skipped when loading chat models.
+- Models are routed into the `chat`, `image`, or `classifier` pool based on their `type` field.
 
 ## Auth-only `--list-models`
 
-`bloodypi --list-models [search]` filters the merged catalog (built-in catalog, `models.json`, and `models-store.json`) to providers that currently have valid credentials. If `search` is given, it matches case-insensitively against `provider/model` and model display names.
+`bloodypi --list-models [search]` filters the merged chat and virtual model catalog to providers that currently have valid credentials. If `search` is given, it matches case-insensitively against `provider/model` and model display names.
 
 ## Custom providers (`models.json`)
+
+See the generated [Models Configuration](models-configuration.md) reference for the complete field table built from `packages/ai/src/model_schema.blood` (`pi_ai.model_schema`, exporting `model_cost_schema`, `model_input_limits_schema`, `model_prompt_cache_schema`, `provider_compat_schema`, `thinking_level_schema`, and `api_id_schema`) and `packages/coding-agent/src/core/schemas/{models,settings,references}.blood`. Validate a file with `bloodypi schemas validate models <path>`, and regenerate or drift-check the reference with `packages/coding-agent/scripts/generate-references.sh [--check]` (or `bloodypi schemas references [--out <path>] [--check]`).
 
 Define custom providers and models in `~/.bloodypi/agent/models.json` under a top-level `"providers"` object:
 
@@ -112,13 +128,18 @@ Supported `api` values:
 - `mistral-conversations`
 - `bedrock-converse-stream`
 
-## Virtual models
+## Virtual models and fallback routing
 
-`models.json` can also define virtual model aliases under `"virtualModels"` (either as an array of `{ "name", "targets" }` objects or as a `{ "<name>": ["provider/model", ...] }` map). When you pass a virtual model name to `--model`, `bloodypi` resolves the first target in `targets` that exists in the catalog. A thinking suffix on the virtual model name (such as `fast:low`) is applied if the matched target does not already specify one.
+`models.json` can define virtual model aliases under `"virtualModels"` (either as an array of `{ "name", "targets", "description" }` objects or as a `{ "<name>": ["provider/model", ...] }` map). `packages/coding-agent/src/core/virtual_models.blood` (`route_virtual_model`, `VirtualModelState`) provides ordered fallback routing:
+
+- Resolves the first candidate in `targets` that exists in the available catalog.
+- Applies a thinking suffix on the virtual model name (such as `fast:low`) when the matched candidate does not specify one.
+- Classifies failures into `FallbackErrorKind` (`Transient`, `RateLimit`, `Auth`, `ModelUnavailable`, `NonRetryable`) and advances to the next candidate on retryable errors (`is_retryable_fallback_error`).
+- Persists sticky active-target state along the session branch as `custom` entry `pi.virtual-model-state` so continuations keep the active candidate without flapping. Runtime failover and branch restoration run in `packages/coding-agent/src/core/runtime/virtual_routing.blood` (`ensure_virtual_route_ready`, `try_advance_virtual_fallback`, `load_branch_virtual_state`, `restore_virtual_state_from_session`).
 
 ## Flagship default model selection
 
-When no `--model` flag or `defaultModel` setting is given, `packages/coding-agent/src/model_defaults.blood` selects a flagship default for the active provider:
+When no `--model` flag or `defaultModel` setting is given, `packages/coding-agent/src/core/model_defaults.blood` (`pick_default_model`) selects a flagship default for the active provider:
 
 - `openai-codex`: `gpt-6.3-astra`
 - `openai`: `gpt-6.2-sol`

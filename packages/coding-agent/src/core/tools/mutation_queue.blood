@@ -1,0 +1,201 @@
+// Deadlock-free FIFO per-canonical-path file mutation serialization queue.
+namespace pi_coding_agent.core.tools.mutation_queue
+
+pub shareable service FileMutationQueue default InProcessMutationQueue {
+    fn acquire(keys: [str]) -> u64
+    fn release(ticket_id: u64, keys: [str])
+    fn active_key_count() -> u64 {
+        0u64
+    }
+}
+
+linear struct WaiterEntry {
+    ticket_id: u64,
+    done: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+linear struct QueueState {
+    next_ticket: u64,
+    tails: Map<str, u64>,
+    entries: Vec<WaiterEntry>,
+}
+
+fn QueueState.new() -> QueueState {
+    QueueState {
+        next_ticket: 1u64,
+        tails: Map.new(),
+        entries: Vec.new_linear<WaiterEntry>(),
+    }
+}
+
+fn release_queue_state(move state: std.sync.Shared<std.sync.Mutex<QueueState>>) {
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        let QueueState { entries, .. } = move st
+        entries.drain_with { move entry =>
+            let WaiterEntry { done, .. } = move entry
+            std.sync.Shared.release_with(move done) { move wf => wf.close() }
+        }
+    }
+}
+
+const WAIT_SLICE_NS: u64 = 50000000u64
+
+pub layer InProcessMutationQueue: FileMutationQueue {
+    let state: std.sync.Shared<std.sync.Mutex<QueueState>> =
+        std.sync.Shared.new_mutex<QueueState>(QueueState.new())
+    defer release_queue_state(move state)
+
+    fn acquire(keys: [str]) -> u64 {
+        if keys.len == 0u64 {
+            return 0u64
+        }
+        let my_done = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let preds: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+
+        let ticket_id = std.sync.Shared.with_mutex(state) { mut st =>
+            let id = st.next_ticket
+            st.next_ticket += 1u64
+            let seen_preds: Vec<u64> = []
+            for key in keys {
+                if st.tails.lookup(key) is .Some(pred_id) {
+                    if !seen_preds.contains(pred_id) {
+                        seen_preds.push(pred_id)
+                        if find_entry_flag(st.entries.view_linear(), pred_id) is .Some(flag) {
+                            preds.push_linear(move flag)
+                        }
+                    }
+                }
+                st.tails.insert(key.clone(), id)
+            }
+            st.entries.push_linear(WaiterEntry {
+                ticket_id: id,
+                done: move my_done,
+            })
+            id
+        }
+
+        // Wait outside the mutex in FIFO ticket order; strict ticket monotonicity prevents cycles.
+        preds.drain_with { move pred =>
+            wait_flag_until_set(pred)
+            std.sync.Shared.release_with(move pred) { move wf => wf.close() }
+        }
+        ticket_id
+    }
+
+    fn release(ticket_id: u64, keys: [str]) {
+        if ticket_id == 0u64 {
+            return
+        }
+        let to_signal: Vec<std.sync.Shared<std.sync.WaitFlag>> =
+            Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+
+        std.sync.Shared.with_mutex(state) { mut st =>
+            for key in keys {
+                if st.tails.lookup(key) is .Some(tail_id) {
+                    if tail_id == ticket_id {
+                        let _ = st.tails.remove(key)
+                    }
+                }
+            }
+            if find_entry_index(st.entries.view_linear(), ticket_id) is .Some(idx) {
+                let entry = st.entries.swap_remove(idx) catch {
+                    std.NotFound { .. } => return,
+                }
+                let WaiterEntry { done, .. } = move entry
+                to_signal.push_linear(move done)
+            }
+        }
+
+        to_signal.drain_with { move flag =>
+            std.sync.Shared.with(flag) { wf => wf.notify_all() }
+            std.sync.Shared.release_with(move flag) { move wf => wf.close() }
+        }
+    }
+
+    fn active_key_count() -> u64 {
+        std.sync.Shared.with_mutex(state) { mut st => st.tails.len() }
+    }
+}
+
+pub fn canonicalize_mutation_keys(paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let raw: Vec<str> = []
+    for p in paths {
+        let canon = pi_coding_agent.core.tools.path_utils.canonicalize_for_lock(p)
+        if !canon.is_empty() {
+            raw.push(move canon)
+        }
+    }
+    sort_and_dedup(move raw)
+}
+
+pub fn canonicalize_scoped_keys(
+    paths: [str],
+    handle: pi_coding_agent.core.tools.context.MutationQueueHandle,
+) -> Vec<str> needs { std.sys.Fs } {
+    let raw: Vec<str> = []
+    for p in paths {
+        let canon = pi_coding_agent.core.tools.path_utils.canonicalize_for_lock(p)
+        if !canon.is_empty() {
+            raw.push(handle.key_for(canon))
+        }
+    }
+    sort_and_dedup(move raw)
+}
+
+pub fn with_scoped_mutation_queues<R>(
+    paths: [str],
+    handle: pi_coding_agent.core.tools.context.MutationQueueHandle,
+    body: || -> R from { body } fails E,
+) -> R needs { FileMutationQueue, std.sys.Fs } fails { E } {
+    let keys = canonicalize_scoped_keys(paths, handle)
+    let ticket = FileMutationQueue.acquire(keys.view_of())
+    defer FileMutationQueue.release(ticket, keys.view_of())
+    body()?
+}
+
+fn find_entry_index(entries: [WaiterEntry], ticket_id: u64) -> Option<u64> {
+    for i in 0u64..entries.len {
+        if entries[i].ticket_id == ticket_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_entry_flag(
+    entries: [WaiterEntry],
+    ticket_id: u64,
+) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+    for i in 0u64..entries.len {
+        if entries[i].ticket_id == ticket_id {
+            return .Some(std.sync.Shared.share(entries[i].done))
+        }
+    }
+    .None
+}
+
+fn wait_flag_until_set(flag: std.sync.Shared<std.sync.WaitFlag>) {
+    while true {
+        let done = std.sync.Shared.with(flag) { wf => wf.is_set() }
+        if done {
+            return
+        }
+        let _ = std.sync.Shared.with(flag) { wf => wf.wait_timeout(WAIT_SLICE_NS) }
+    }
+}
+
+fn sort_and_dedup(move items: Vec<str>) -> Vec<str> {
+    items.sort()
+    let out: Vec<str> = []
+    for item in items {
+        let is_dup = if out.len() > 0u64 {
+            out[out.len() - 1u64] == item
+        } else {
+            false
+        }
+        if !is_dup {
+            out.push(item.clone())
+        }
+    }
+    out
+}

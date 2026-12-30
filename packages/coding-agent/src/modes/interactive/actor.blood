@@ -1,0 +1,251 @@
+// Owns the background TUI actor loop connecting pi_tui messages to SessionRuntime and shared UI snapshot syncing.
+namespace pi_coding_agent.modes.interactive.actor
+
+pub enum AgentReq {
+    Prompt { text: str, images: Vec<pi_ai.types.ContentBlock>, cancel_source: std.tasks.CancelSource },
+    Command { cmd: pi_coding_agent.modes.interactive.commands.RuntimeCommand, cancel_source: Option<std.tasks.CancelSource> },
+    Shutdown,
+}
+
+pub struct HostSyncPayload {
+    pub cwd: str,
+    pub trust_decision: pi_coding_agent.core.trust.TrustDecision,
+}
+
+struct UiSyncInner {
+    snapshot: Option<pi_coding_agent.modes.interactive.projections.SessionSnapshot> = .None,
+    host_sync: Option<HostSyncPayload> = .None,
+}
+
+/// Lock-protected handoff slot carrying the latest `SessionSnapshot` and host sync state from actor to UI thread.
+pub struct UiSyncSlot {
+    priv inner: std.sync.Shared<std.sync.Mutex<UiSyncInner>>,
+}
+
+pub fn UiSyncSlot.new() -> UiSyncSlot {
+    UiSyncSlot {
+        inner: std.sync.Shared.new_mutex<UiSyncInner>(UiSyncInner {}),
+    }
+}
+
+pub fn UiSyncSlot.share(slot: UiSyncSlot) -> UiSyncSlot {
+    UiSyncSlot { inner: slot.inner.share() }
+}
+
+pub fn UiSyncSlot.publish(
+    slot: UiSyncSlot,
+    move snap: pi_coding_agent.modes.interactive.projections.SessionSnapshot,
+) {
+    let payload = HostSyncPayload {
+        cwd: snap.cwd.clone(),
+        trust_decision: snap.trust_decision,
+    }
+    std.sync.Shared.with_mutex(slot.inner) { mut cell =>
+        let _ = std.mem.replace(mut cell.snapshot, .Some(move snap))
+        let _ = std.mem.replace(mut cell.host_sync, .Some(move payload))
+    }
+}
+
+pub fn UiSyncSlot.take(
+    slot: UiSyncSlot,
+) -> Option<pi_coding_agent.modes.interactive.projections.SessionSnapshot> {
+    std.sync.Shared.with_mutex(slot.inner) { mut cell =>
+        std.mem.replace(mut cell.snapshot, .None)
+    }
+}
+
+pub fn UiSyncSlot.take_host_sync_for(
+    slot: UiSyncSlot,
+    cwd: str,
+) -> Option<pi_coding_agent.core.trust.TrustDecision> {
+    std.sync.Shared.with_mutex(slot.inner) { mut cell =>
+        match cell.host_sync {
+            .Some(hs) if hs.cwd == cwd => {
+                let decision = hs.trust_decision
+                cell.host_sync = .None
+                .Some(decision)
+            },
+            _ => .None,
+        }
+    }
+}
+
+pub fn UiSyncSlot.close(move slot: UiSyncSlot) {
+    let UiSyncSlot { inner } = move slot
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn swap_cancel_slot(
+    mut slot: Option<std.tasks.CancelSource>,
+    move next: Option<std.tasks.CancelSource>,
+    cancel_first: bool,
+) {
+    let prev = std.mem.replace(mut slot, move next)
+    match move prev {
+        .Some(cs) => {
+            if cancel_first {
+                cs.cancel()
+            }
+            std.tasks.CancelSource.close(move cs)
+        },
+        .None => (),
+    }
+}
+
+pub fn close_agent_req(move req: AgentReq) {
+    match move req {
+        .Prompt { cancel_source, .. } => std.tasks.CancelSource.close(move cancel_source),
+        .Command { cancel_source, .. } => match move cancel_source {
+            .Some(cs) => std.tasks.CancelSource.close(move cs),
+            .None => (),
+        },
+        .Shutdown => (),
+    }
+}
+
+pub fn send_req(sink: std.sync.Sink<AgentReq>, move req: AgentReq) {
+    match sink.send(move req) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => close_agent_req(move item),
+        .Err(.Closed { item }) => close_agent_req(move item),
+    }
+}
+
+pub fn run_tui_actor(
+    rt_ch: std.sync.Channel<pi_coding_agent.core.runtime.session_runtime.SessionRuntime>,
+    req_ch: std.sync.Channel<AgentReq>,
+    rx_ch: std.sync.Channel<pi_tui.runtime.Msg>,
+    move sync_slot: UiSyncSlot,
+    waker: terminal.Waker,
+) needs {
+    http.Client,
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    pi_telemetry.memory.Telemetry,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    defer sync_slot.close()
+    let rt = rt_ch.recv() catch {
+        std.sync.ChannelClosed { .. } => return,
+    }
+    let ui_sink = rx_ch.sink()
+    defer std.sync.Sink.release(move ui_sink)
+
+    while true {
+        let req = req_ch.recv() catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        match move req {
+            .Prompt { text, images, cancel_source } => {
+                defer std.tasks.CancelSource.close(move cancel_source)
+                let req_cancel = cancel_source.token()
+                let _ = rt.prompt_with_images(text, images.view_of(), req_cancel, |ev| {
+                    let _ = ui_sink.send(pi_tui.runtime.Msg.Agent(ev.clone()))
+                    let _ = waker.wake()
+                })
+                let snap = pi_coding_agent.modes.interactive.projections.build_session_snapshot(rt, false)
+                sync_slot.publish(move snap)
+                let _ = ui_sink.send(pi_tui.runtime.Msg.StreamFinished)
+                let _ = waker.wake()
+            },
+            .Command { cmd, cancel_source } => {
+                let outcome = run_command_with_cancel(mut rt, cmd, move cancel_source, ui_sink, waker)
+                deliver_command_outcome(move outcome, ui_sink, sync_slot, waker)
+            },
+            .Shutdown => break,
+        }
+    }
+    rt.shutdown()
+}
+
+fn run_command_with_cancel(
+    mut rt: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    cmd: pi_coding_agent.modes.interactive.commands.RuntimeCommand,
+    move cancel_source: Option<std.tasks.CancelSource>,
+    ui_sink: std.sync.Sink<pi_tui.runtime.Msg>,
+    waker: terminal.Waker,
+) -> pi_coding_agent.modes.interactive.commands.CommandOutcome needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    match move cancel_source {
+        .Some(cs) => {
+            defer std.tasks.CancelSource.close(move cs)
+            let tok = cs.token()
+            pi_coding_agent.modes.interactive.commands.execute_runtime_command(mut rt, cmd, tok, |ev| {
+                let _ = ui_sink.send(pi_tui.runtime.Msg.Agent(ev.clone()))
+                let _ = waker.wake()
+            })
+        },
+        .None => {
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+            let tok = cs.token()
+            pi_coding_agent.modes.interactive.commands.execute_runtime_command(mut rt, cmd, tok, |ev| {
+                let _ = ui_sink.send(pi_tui.runtime.Msg.Agent(ev.clone()))
+                let _ = waker.wake()
+            })
+        },
+    }
+}
+
+fn deliver_command_outcome(
+    move outcome: pi_coding_agent.modes.interactive.commands.CommandOutcome,
+    ui_sink: std.sync.Sink<pi_tui.runtime.Msg>,
+    sync_slot: UiSyncSlot,
+    waker: terminal.Waker,
+) needs { terminal.TermWakeSys } {
+    let woke = false
+    if outcome.snapshot is .Some(snap) {
+        sync_slot.publish(move snap)
+    }
+    if outcome.footer_update is .Some(fu) {
+        let _ = ui_sink.send(pi_tui.runtime.Msg.FooterUpdate {
+            model_id: move fu.model_id,
+            provider: move fu.provider,
+            thinking: fu.thinking,
+        })
+        woke = true
+    }
+    if outcome.bash_finished is .Some(bf) {
+        let _ = ui_sink.send(pi_tui.runtime.Msg.BashFinished {
+            id: move bf.id,
+            output: move bf.output,
+            exit_code: bf.exit_code,
+            duration_ms: bf.duration_ms,
+        })
+        woke = true
+    }
+    if outcome.compaction_notice is .Some((summary, tokens_before)) {
+        let _ = ui_sink.send(pi_tui.runtime.Msg.CompactionNotice {
+            summary: move summary,
+            tokens_before: tokens_before,
+        })
+        woke = true
+    }
+    if outcome.notice is .Some((text, is_error)) {
+        let _ = ui_sink.send(pi_tui.runtime.Msg.Notice {
+            text: move text,
+            is_error: is_error,
+        })
+        woke = true
+    }
+    if outcome.stream_finished {
+        let _ = ui_sink.send(pi_tui.runtime.Msg.StreamFinished)
+        woke = true
+    }
+    if woke {
+        let _ = waker.wake()
+    }
+}

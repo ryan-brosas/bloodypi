@@ -1,0 +1,490 @@
+// Owns the interactive TUI session bootstrapper connecting SessionRuntime, TuiState, actor task, and pi_tui.runtime.
+namespace pi_coding_agent.modes.interactive.runner
+
+pub struct TuiRunOptions {
+    pub use_theme: Option<str> = .None,
+    pub session_name: Option<str> = .None,
+    pub agent_dir: Option<str> = .None,
+    pub no_prompt_templates: bool = false,
+    pub extra_prompt_templates: Vec<str> = [],
+    pub open_resume_picker: bool = false,
+    pub initial_prompt: Option<str> = .None,
+    pub initial_images: Vec<pi_ai.types.ContentBlock> = [],
+}
+
+pub struct UiHostState {
+    pub cwd: str,
+    pub paths: pi_coding_agent.core.settings.AgentPaths,
+    pub trust: pi_coding_agent.core.trust.TrustDecision,
+    pub settings_mgr: pi_coding_agent.core.settings.SettingsManager,
+    pub catalog: Vec<pi_ai.models.ModelSpec>,
+    pub prompt_templates: Vec<pi_coding_agent.core.resources.PromptTemplate>,
+    pub agent_dir_arg: Option<str>,
+    pub no_prompt_templates: bool,
+    pub extra_prompt_templates: Vec<str>,
+}
+
+pub fn UiHostState.from_runtime(
+    runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    opts: TuiRunOptions,
+    active_catalog: [pi_ai.models.ModelSpec],
+) -> UiHostState needs { std.sys.Fs } {
+    let cwd = runtime.services.cwd.clone()
+    let paths = clone_paths(runtime.services.paths)
+    let trust = runtime.services.trust_decision
+    UiHostState {
+        cwd: cwd.clone(),
+        paths: clone_paths(paths),
+        trust: trust,
+        settings_mgr: pi_coding_agent.core.settings.SettingsManager.load(paths.agent_dir, cwd, trust),
+        catalog: clone_models(active_catalog),
+        prompt_templates: clone_templates(runtime.services.resources.prompt_templates.view_of()),
+        agent_dir_arg: opts.agent_dir.clone(),
+        no_prompt_templates: opts.no_prompt_templates,
+        extra_prompt_templates: clone_str_vec(opts.extra_prompt_templates.view_of()),
+    }
+}
+
+/// Runs the interactive terminal UI driven by `SessionRuntime` until clean exit.
+pub fn run_interactive_session(
+    move runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    opts: TuiRunOptions,
+) -> u8 needs {
+    http.Client, pi_coding_agent.core.runtime.auth_service.CredentialService, pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    std.os.ExitCleanup, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+} {
+    let paths = clone_paths(runtime.services.paths)
+    let active_catalog = if !runtime.services.available_chat_models.is_empty() {
+        clone_models(runtime.services.available_chat_models.view_of())
+    } else {
+        clone_models(runtime.services.full_chat_models.view_of())
+    }
+    let host = UiHostState.from_runtime(runtime, opts, active_catalog.view_of())
+    let tui_state = build_initial_tui_state(runtime, opts, active_catalog.view_of())
+
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let rx_ch = std.sync.Channel.new<pi_tui.runtime.Msg>(256u64)
+    defer std.sync.Channel.release(move rx_ch)
+    let req_ch = std.sync.Channel.new<pi_coding_agent.modes.interactive.actor.AgentReq>(64u64)
+    defer std.sync.Channel.close_drain(move req_ch, |move r| pi_coding_agent.modes.interactive.actor.close_agent_req(move r))
+    let rt_ch = std.sync.Channel.new<pi_coding_agent.core.runtime.session_runtime.SessionRuntime>(1u64)
+    defer std.sync.Channel.close_drain(move rt_ch, |move r| r.shutdown())
+    match rt_ch.send(move runtime) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => item.shutdown(),
+        .Err(.Closed { item }) => item.shutdown(),
+    }
+
+    let sync_slot = pi_coding_agent.modes.interactive.actor.UiSyncSlot.new()
+    defer sync_slot.close()
+    let actor_sync_ch = std.sync.Channel.new<pi_coding_agent.modes.interactive.actor.UiSyncSlot>(1u64)
+    defer std.sync.Channel.close_drain(move actor_sync_ch, |move s| s.close())
+    match actor_sync_ch.send(sync_slot.share()) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => item.close(),
+        .Err(.Closed { item }) => item.close(),
+    }
+    let req_sink = req_ch.sink()
+    defer std.sync.Sink.release(move req_sink)
+    let waker = wch.waker()
+
+    scope {
+        let actor_task = fork {
+            provide { std.sys.Env.Snapshot, pi_telemetry.noop.NoopTelemetry } {
+                let sync_opt: Option<pi_coding_agent.modes.interactive.actor.UiSyncSlot> = try {
+                    .Some(actor_sync_ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => .None,
+                }
+                match move sync_opt {
+                    .Some(actor_sync) => pi_coding_agent.modes.interactive.actor.run_tui_actor(rt_ch, req_ch, rx_ch, move actor_sync, waker),
+                    .None => (),
+                }
+            }
+        }
+        let active_cancel: Option<std.tasks.CancelSource> = .None
+        if opts.initial_prompt is .Some(text) {
+            submit_prompt(mut active_cancel, host.prompt_templates.view_of(), req_sink, text, opts.initial_images.clone())
+        }
+        let rc = provide { SlotUiSync(sync_slot) } {
+            pi_tui.runtime.run_interactive(mut tui_state, wch, rx_ch, |mut ts, cmd| {
+                dispatch_ui_command(mut ts, cmd, mut host, sync_slot, mut active_cancel, req_sink)
+            })
+        }
+        match move active_cancel {
+            .Some(cs) => { cs.cancel(); std.tasks.CancelSource.close(move cs) },
+            .None => (),
+        }
+        pi_coding_agent.modes.interactive.actor.send_req(req_sink, .Shutdown)
+        std.sync.Channel.close(rx_ch)
+        let _ = actor_task.join()
+        if rc < 0i32 {
+            let _ = pi_coding_agent.core.crash_log.append_crash(paths.agent_dir, "tui_error", "Interactive TUI exited with status ${rc}")
+            return 1u8
+        }
+        0u8
+    }
+}
+
+/// `pi_tui.runtime.UiSync` layer draining actor snapshots from `UiSyncSlot` on every UI wake.
+pub layer SlotUiSync(
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
+): pi_tui.runtime.UiSync needs { std.sys.Fs } {
+    fn sync(mut state: pi_tui.state.TuiState) -> bool {
+        drain_ui_sync_slot(mut state, sync_slot)
+    }
+}
+
+/// Drains any pending actor snapshot from `sync_slot`, applying it to `ts` and refreshing git/file metadata on cwd switches.
+pub fn drain_ui_sync_slot(
+    mut ts: pi_tui.state.TuiState,
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
+) -> bool needs { std.sys.Fs } {
+    let .Some(snap) = sync_slot.take() else {
+        return false
+    }
+    let next_cwd = snap.cwd.clone()
+    let cwd_changed = !next_cwd.is_empty() && next_cwd != ts.footer.cwd
+    pi_coding_agent.modes.interactive.projections.apply_session_snapshot(mut ts, move snap)
+    if cwd_changed {
+        ts.populate_git_branch()
+        pi_coding_agent.modes.interactive.projections.populate_file_candidates(mut ts, next_cwd)
+    }
+    true
+}
+
+/// Synchronizes `host` cwd, trust decision, settings, and prompt templates whenever the active UI cwd changes.
+pub fn sync_host_state(
+    mut host: UiHostState,
+    ui_cwd: str,
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
+) needs { std.sys.Env, std.sys.Fs } {
+    if ui_cwd.is_empty() || ui_cwd == host.cwd {
+        return
+    }
+    host.cwd = ui_cwd.clone()
+    host.trust = match sync_slot.take_host_sync_for(ui_cwd) {
+        .Some(decision) => decision,
+        .None => evaluate_host_trust(host.paths.agent_dir, host.paths.trust_path, host.cwd),
+    }
+    host.settings_mgr = pi_coding_agent.core.settings.SettingsManager.load(
+        host.paths.agent_dir,
+        host.cwd,
+        host.trust,
+    )
+    if !host.no_prompt_templates {
+        host.prompt_templates = pi_coding_agent.core.resources.load_prompt_templates_with_trust(
+            host.paths.agent_dir,
+            host.cwd,
+            host.extra_prompt_templates.view_of(),
+            host.trust,
+        )
+    }
+}
+
+/// Synchronizes `host` with the latest UI cwd/trust state and dispatches a `UiCommand`.
+pub fn dispatch_ui_command(
+    mut ts: pi_tui.state.TuiState,
+    cmd: pi_tui.state.UiCommand,
+    mut host: UiHostState,
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
+    mut active_cancel: Option<std.tasks.CancelSource>,
+    req_sink: std.sync.Sink<pi_coding_agent.modes.interactive.actor.AgentReq>,
+) needs {
+    http.Client, pi_coding_agent.core.runtime.auth_service.CredentialService, std.sys.Clock, std.sys.Env,
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+} {
+    sync_host_state(mut host, ts.footer.cwd, sync_slot)
+    handle_ui_command(mut ts, cmd, mut host, mut active_cancel, req_sink)
+}
+
+priv fn evaluate_host_trust(
+    agent_dir: str,
+    trust_path: str,
+    cwd: str,
+) -> pi_coding_agent.core.trust.TrustDecision needs { std.sys.Fs } {
+    let global_probe = pi_coding_agent.core.settings.SettingsManager.load(agent_dir, cwd, .Untrusted)
+    let policy = global_probe.effective.project_trust.to_trust_policy()
+    let store = pi_coding_agent.core.trust.ProjectTrustStore.new(trust_path)
+    store.decision(cwd, policy) catch {
+        pi_coding_agent.core.trust.TrustError.InvalidStore { .. }
+        | pi_coding_agent.core.trust.TrustError.Io { .. } => .Untrusted,
+    }
+}
+
+priv fn build_initial_tui_state(
+    rt: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    opts: TuiRunOptions,
+    catalog: [pi_ai.models.ModelSpec],
+) -> pi_tui.state.TuiState needs { pi_coding_agent.core.runtime.auth_service.CredentialService, std.sys.Env, std.sys.Fs } {
+    let settings = rt.services.settings.effective
+    let theme_name = opts.use_theme ?? settings.theme
+    let ts = pi_tui.state.TuiState.new(rt.services.cwd, theme_name)
+    pi_coding_agent.modes.interactive.themes.apply_theme_from_resources(
+        mut ts, theme_name, rt.services.resources, rt.services.paths.agent_dir, rt.services.cwd, rt.services.trust_decision,
+    )
+    ts.available_themes = pi_coding_agent.modes.interactive.themes.discover_themes_from_resources(rt.services.resources)
+    ts.logged_in_providers = pi_coding_agent.modes.interactive.projections.collect_logged_in_providers(ts.login_providers.view_of())
+    ts.show_thinking = !settings.hide_thinking_block
+    ts.auto_compact = settings.compaction.enabled
+    ts.show_images = settings.show_images
+    ts.steering_mode = settings.steering.as_str()
+    ts.follow_up_mode = settings.follow_up.as_str()
+    ts.quiet_startup = settings.quiet_startup
+    apply_loaded_keybindings(mut ts, rt.services.paths.agent_dir)
+
+    ts.footer.model_id = rt.model.id.clone()
+    ts.footer.provider = rt.model.provider.clone()
+    ts.footer.thinking_level = rt.thinking
+    ts.footer.session_name = match opts.session_name { .Some(n) => .Some(n.clone()), .None => rt.session.get_session_name() }
+    ts.footer.context_window = rt.model.context_window
+    ts.footer.auto_compact = settings.compaction.enabled
+    ts.footer.home_dir = std.sys.Env.var("HOME")
+    ts.footer.provider_count = pi_coding_agent.modes.interactive.projections.count_distinct_providers(catalog)
+    ts.populate_models(catalog)
+    pi_coding_agent.modes.interactive.projections.populate_sessions_from_dir(mut ts, rt.session_dir)
+    ts.populate_git_branch()
+    pi_coding_agent.modes.interactive.projections.populate_file_candidates(mut ts, rt.services.cwd)
+    pi_coding_agent.modes.interactive.projections.project_session_to_tui(mut ts, rt.session)
+    for blk in pi_coding_agent.modes.interactive.projections.project_session_blocks(rt.session) {
+        let _ = ts.push_block(blk.clone())
+    }
+    apply_startup_options(mut ts, opts)
+    ts
+}
+
+priv fn handle_ui_command(
+    mut ts: pi_tui.state.TuiState,
+    cmd: pi_tui.state.UiCommand,
+    mut host: UiHostState,
+    mut active_cancel: Option<std.tasks.CancelSource>,
+    req_sink: std.sync.Sink<pi_coding_agent.modes.interactive.actor.AgentReq>,
+) needs { http.Client, pi_coding_agent.core.runtime.auth_service.CredentialService, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    match cmd {
+        .SubmitPrompt { text } => submit_prompt(mut active_cancel, host.prompt_templates.view_of(), req_sink, text, []),
+        .RunBash { command, exclude_from_context } => {
+            let bash_id = "bash-${ts.next_block_id}"
+            let _ = ts.push_bash_execution(bash_id, command, exclude_from_context)
+            send_cmd(req_sink, .RunBash { id: move bash_id, command: command.clone(), exclude_from_context: exclude_from_context })
+        },
+        .AbortStream => if active_cancel is .Some(cs) { cs.cancel() },
+        .Compact { custom_instructions } => {
+            let cs = std.tasks.CancelSource.new()
+            let actor_cs = cs.share()
+            pi_coding_agent.modes.interactive.actor.swap_cancel_slot(mut active_cancel, .Some(cs), true)
+            pi_coding_agent.modes.interactive.actor.send_req(req_sink, .Command {
+                cmd: .Compact { instructions: custom_instructions.clone() }, cancel_source: .Some(move actor_cs),
+            })
+        },
+        .SelectModel { provider, model_id } => {
+            if pi_coding_agent.modes.interactive.projections.find_model_context_window(host.catalog.view_of(), provider, model_id) is .Some(cw) {
+                ts.footer.context_window = cw
+            }
+            send_cmd(req_sink, .SelectModel { provider: provider.clone(), model_id: model_id.clone() })
+        },
+        .SetThinking { level } => send_cmd(req_sink, .SetThinking { level: level }),
+        .NewSession => {
+            ts.clear_history()
+            ts.fork_entries = []
+            pi_coding_agent.modes.interactive.projections.apply_footer_stats(mut ts, pi_coding_agent.core.usage_totals.SessionUsageTotals {})
+            send_cmd(req_sink, .NewSession)
+        },
+        .ClearHistory => ts.clear_history(),
+        .SwitchSession { path } => send_cmd(req_sink, .SwitchSession { path: path.clone() }),
+        .BranchTo { entry_id } => send_cmd(req_sink, .BranchTo { entry_id: entry_id.clone() }),
+        .ForkSession => send_cmd(req_sink, .ForkSession),
+        .ForkAt { entry_id } => send_cmd(req_sink, .ForkAt { entry_id: entry_id.clone() }),
+        .SetEntryLabel { entry_id, label } => send_cmd(req_sink, .SetEntryLabel { entry_id: entry_id.clone(), label: label.clone() }),
+        .RenameSession { name } => { ts.footer.session_name = .Some(name.clone()); send_cmd(req_sink, .RenameSession { name: name.clone() }) },
+        .PreviewTheme { name } => pi_coding_agent.modes.interactive.themes.apply_theme_with_trust(mut ts, name, host.paths.agent_dir, host.cwd, host.trust),
+        .SetTheme { name } => apply_setting_pair(mut ts, mut host, "theme", name, req_sink),
+        .SetSetting { key, value } => apply_setting_pair(mut ts, mut host, key, value, req_sink),
+        .SetProjectTrust { trusted } => save_trust_decision(mut ts, mut host, if trusted { .Trusted } else { .Untrusted }, req_sink),
+        .TrustProject => save_trust_decision(mut ts, mut host, .Trusted, req_sink),
+        .CopyLastResponse => handle_copy_last(mut ts),
+        .OpenExternalEditor => handle_external_editor(mut ts, host.cwd),
+        .ExportSession { path } => send_cmd(req_sink, .ExportSession { path: path.clone() }),
+        .Login { provider } => handle_auth_flow(mut ts, mut host, "login", provider ?? "github-copilot", req_sink),
+        .Logout { provider } => handle_auth_flow(mut ts, mut host, "logout", provider ?? "anthropic", req_sink),
+        .OpenSettings => ts.open_overlay(.SettingsMenu),
+        .ShowHotkeys => ts.open_overlay(.Hotkeys),
+        .ScopedModels { pattern } => handle_scoped_models(mut ts, host.paths, pattern),
+        .CloneSession => send_cmd(req_sink, .CloneSession),
+        .ImportSession { path } => send_cmd(req_sink, .ImportSession { path: path.clone() }),
+        .ShareSession => send_cmd(req_sink, .ShareSession),
+        .ReloadResources => handle_reload_resources(mut ts, mut host, req_sink),
+        .ShowSessionInfo => send_cmd(req_sink, .ShowSessionInfo),
+        .McpCommand { args } => send_cmd(req_sink, .McpCommand { args: args.clone() }),
+        .ShowChangelog => match pi_coding_agent.modes.interactive.projections.read_changelog_preview(host.cwd) {
+            .Some(text) => ts.push_notice(text, false),
+            .None => ts.push_notice("CHANGELOG.md not found", true),
+        },
+        .ReportBug { description } => ts.push_notice(pi_coding_agent.core.session_ops.collect_bug_report(description, host.cwd, ts.footer.model_id), false),
+        .Quit => {
+            if active_cancel is .Some(cs) { cs.cancel() }
+            pi_coding_agent.modes.interactive.actor.send_req(req_sink, .Shutdown)
+        },
+    }
+}
+
+priv fn submit_prompt(
+    mut active_cancel: Option<std.tasks.CancelSource>,
+    templates: [pi_coding_agent.core.resources.PromptTemplate],
+    req_sink: std.sync.Sink<pi_coding_agent.modes.interactive.actor.AgentReq>,
+    text: str,
+    move images: Vec<pi_ai.types.ContentBlock>,
+) {
+    let cs = std.tasks.CancelSource.new()
+    let actor_cs = cs.share()
+    pi_coding_agent.modes.interactive.actor.swap_cancel_slot(mut active_cancel, .Some(cs), true)
+    let expanded = pi_coding_agent.core.resources.expand_prompt_template(text, templates) ?? text.clone()
+    pi_coding_agent.modes.interactive.actor.send_req(req_sink, .Prompt { text: expanded, images: move images, cancel_source: move actor_cs })
+}
+
+/// Applies CLI startup choices to a fresh UI state: the resume picker overlay and the echo of the initial prompt.
+pub fn apply_startup_options(mut ts: pi_tui.state.TuiState, opts: TuiRunOptions) {
+    if opts.open_resume_picker {
+        ts.open_overlay(.SessionPicker)
+    }
+    if opts.initial_prompt is .Some(text) {
+        ts.pending_user_echo = true
+        let _ = ts.push_block(.UserMessage { text: text.clone() })
+    }
+}
+
+priv fn send_cmd(req_sink: std.sync.Sink<pi_coding_agent.modes.interactive.actor.AgentReq>, move cmd: pi_coding_agent.modes.interactive.commands.RuntimeCommand) {
+    pi_coding_agent.modes.interactive.actor.send_req(req_sink, .Command { cmd: move cmd, cancel_source: .None })
+}
+
+priv fn save_trust_decision(
+    mut ts: pi_tui.state.TuiState,
+    mut host: UiHostState,
+    val: pi_coding_agent.core.trust.StoredTrustValue,
+    req_sink: std.sync.Sink<pi_coding_agent.modes.interactive.actor.AgentReq>,
+) needs { std.sys.Env, std.sys.Fs } {
+    if pi_coding_agent.modes.interactive.commands.apply_project_trust(mut ts, host.paths.trust_path, host.cwd, val) {
+        host.trust = val.to_decision()
+        host.settings_mgr = pi_coding_agent.core.settings.SettingsManager.load(
+            host.paths.agent_dir,
+            host.cwd,
+            host.trust,
+        )
+        if !host.no_prompt_templates {
+            host.prompt_templates = pi_coding_agent.core.resources.load_prompt_templates_with_trust(
+                host.paths.agent_dir,
+                host.cwd,
+                host.extra_prompt_templates.view_of(),
+                host.trust,
+            )
+        }
+        send_cmd(req_sink, .ReloadResources)
+    }
+}
+
+priv fn apply_setting_pair(
+    mut ts: pi_tui.state.TuiState, mut host: UiHostState, key: str, value: str,
+    req_sink: std.sync.Sink<pi_coding_agent.modes.interactive.actor.AgentReq>,
+) needs { std.sys.Env, std.sys.Fs } {
+    match pi_coding_agent.modes.interactive.commands.parse_setting_update(key, value) {
+        .Ok(upd) => match pi_coding_agent.modes.interactive.commands.apply_ui_setting(mut ts, mut host.settings_mgr, upd, host.paths.agent_dir, host.cwd, host.trust) {
+            .Ok(.Some(fwd)) => send_cmd(req_sink, move fwd),
+            .Ok(.None) => (),
+            .Err(err) => ts.push_notice("Failed to persist setting ${key}: ${err}", true),
+        },
+        .Err(err) => ts.push_notice(err, true),
+    }
+}
+
+priv fn handle_copy_last(mut ts: pi_tui.state.TuiState) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(last_text) = pi_coding_agent.modes.interactive.projections.find_last_assistant_text(ts) else {
+        ts.push_notice("No assistant response to copy", true); return
+    }
+    if pi_coding_agent.utils.linux.copy_to_clipboard(last_text) { ts.push_notice("Copied last response to clipboard", false); return }
+    let b = std.bytes.of_str(pi_coding_agent.utils.linux.format_osc52(last_text))
+    let ok = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    ts.push_notice(if ok { "Copied last response via OSC 52" } else { "Failed to copy to clipboard" }, !ok)
+}
+
+priv fn handle_external_editor(mut ts: pi_tui.state.TuiState, cwd: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    write_ansi("\x1b[?1049l")
+    if pi_coding_agent.utils.linux.open_in_external_editor(ts.editor.text(), cwd) is .Some(edited) { ts.editor.set_text(move edited) }
+    write_ansi("\x1b[?1049h")
+}
+
+priv fn handle_auth_flow(
+    mut ts: pi_tui.state.TuiState, mut host: UiHostState, action: str, prov: str,
+    req_sink: std.sync.Sink<pi_coding_agent.modes.interactive.actor.AgentReq>,
+) needs { http.Client, pi_coding_agent.core.runtime.auth_service.CredentialService, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if action == "login" { write_ansi("\x1b[?1049l\x1b[?25h\r\n") }
+    let auth_args: Vec<str> = [action.clone(), prov.clone()]
+    let rc_auth = pi_coding_agent.cli.auth.run_auth(auth_args.view_of(), host.agent_dir_arg)
+    if action == "login" { write_ansi("\x1b[?1049h\x1b[?25l") }
+    if rc_auth != 0u8 { ts.push_notice("${action} failed for ${prov}", true); return }
+    let next_avail = pi_coding_agent.core.model_catalog.load_available_model_catalog(host.paths)
+    let cnt = next_avail.len()
+    ts.populate_models(next_avail.view_of())
+    ts.logged_in_providers = pi_coding_agent.modes.interactive.projections.collect_logged_in_providers(ts.login_providers.view_of())
+    ts.footer.provider_count = pi_coding_agent.modes.interactive.projections.count_distinct_providers(next_avail.view_of())
+    host.catalog = move next_avail
+    send_cmd(req_sink, .ReloadResources)
+    ts.push_notice(if action == "login" { "Logged in to ${prov} (${cnt} model(s) available)" } else { "Logged out of ${prov}" }, false)
+}
+
+priv fn handle_scoped_models(mut ts: pi_tui.state.TuiState, paths: pi_coding_agent.core.settings.AgentPaths, pattern: Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    let avail = pi_coding_agent.core.model_catalog.load_available_model_catalog(paths)
+    let filtered = pi_coding_agent.modes.interactive.projections.filter_catalog_models(avail.view_of(), pattern)
+    if filtered.is_empty() { ts.push_notice("No models matched pattern: ${pattern ?? ""}", true); return }
+    ts.populate_models(filtered.view_of())
+    ts.push_notice("Scoped models: ${filtered.len()} model(s) active", false)
+}
+
+priv fn handle_reload_resources(
+    mut ts: pi_tui.state.TuiState, mut host: UiHostState,
+    req_sink: std.sync.Sink<pi_coding_agent.modes.interactive.actor.AgentReq>,
+) needs { std.sys.Env, std.sys.Fs } {
+    apply_loaded_keybindings(mut ts, host.paths.agent_dir)
+    if !host.no_prompt_templates {
+        host.prompt_templates = pi_coding_agent.core.resources.load_prompt_templates_with_trust(
+            host.paths.agent_dir, host.cwd, host.extra_prompt_templates.view_of(), host.trust,
+        )
+    }
+    ts.available_themes = pi_coding_agent.modes.interactive.themes.discover_themes_with_trust(host.paths.agent_dir, host.cwd, host.trust)
+    pi_coding_agent.modes.interactive.themes.apply_theme_with_trust(mut ts, ts.theme_tokens.name.clone(), host.paths.agent_dir, host.cwd, host.trust)
+    pi_coding_agent.modes.interactive.projections.populate_file_candidates(mut ts, host.cwd)
+    send_cmd(req_sink, .ReloadResources)
+    ts.push_notice("Reloaded keybindings, prompts, themes, and files", false)
+}
+
+priv fn apply_loaded_keybindings(mut ts: pi_tui.state.TuiState, agent_dir: str) needs { std.sys.Fs } {
+    let kb = pi_coding_agent.core.keybindings.load_keybindings(agent_dir)
+    ts.keybindings = pi_tui.state.KeyBindings {
+        copy_last: kb.copy_last, external_editor: kb.external_editor, model_picker: kb.model_picker,
+        toggle_thinking: kb.toggle_thinking, toggle_tools: kb.toggle_tools, abort: kb.abort, quit: kb.quit,
+    }
+}
+
+priv fn write_ansi(seq: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(seq)
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn clone_paths(p: pi_coding_agent.core.settings.AgentPaths) -> pi_coding_agent.core.settings.AgentPaths {
+    pi_coding_agent.core.settings.AgentPaths {
+        agent_dir: p.agent_dir.clone(), sessions_dir: p.sessions_dir.clone(), auth_path: p.auth_path.clone(),
+        settings_path: p.settings_path.clone(), models_store_path: p.models_store_path.clone(), mcp_path: p.mcp_path.clone(), trust_path: p.trust_path.clone(),
+    }
+}
+
+priv fn clone_models(specs: [pi_ai.models.ModelSpec]) -> Vec<pi_ai.models.ModelSpec> {
+    let out: Vec<pi_ai.models.ModelSpec> = []; for m in specs { out.push(m.clone()) }; out
+}
+
+priv fn clone_templates(tpls: [pi_coding_agent.core.resources.PromptTemplate]) -> Vec<pi_coding_agent.core.resources.PromptTemplate> {
+    let out: Vec<pi_coding_agent.core.resources.PromptTemplate> = []; for t in tpls { out.push(t.clone()) }; out
+}
+
+priv fn clone_str_vec(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []; for s in items { out.push(s.clone()) }; out
+}

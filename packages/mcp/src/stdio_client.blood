@@ -1,0 +1,545 @@
+// Owns persistent stdio MCP child process transport keeping one process alive across RPC calls.
+namespace pi_mcp.stdio_client
+
+pub struct StdioConnectSpec {
+    pub server_name: str,
+    pub command: str,
+    pub args: Vec<str> = [],
+    pub env: Vec<pi_mcp.types.McpSecretPair> = [],
+    pub cwd: Option<str> = .None,
+    pub timeout_ms: u64 = 30_000u64,
+}
+
+pub linear struct PersistentStdioClient {
+    pub server_name: str,
+    pub command: str,
+    pub args: Vec<str>,
+    pub env: Vec<pi_mcp.types.McpSecretPair>,
+    pub cwd: Option<str>,
+    pub timeout_ms: u64,
+    priv children: Vec<std.sys.IoChild>,
+    priv read_buf: std.bytes.Bytes,
+    priv next_req_id: u64,
+    priv state: pi_mcp.types.McpServerState,
+    priv last_error: Option<str>,
+    priv capabilities: pi_mcp.types.McpServerCapabilities,
+    priv spawn_count: u64,
+}
+
+const DEFAULT_READ_TIMEOUT_NS: u64 = 5_000_000_000u64
+const SHUTDOWN_GRACE_NS: u64 = 500_000_000u64
+const MAX_LINE_BYTES: u64 = 16_777_216u64
+const MAX_SKIPPED_MESSAGES: u64 = 256u64
+const EINTR_CODE: i32 = 4i32
+
+enum ReadLineResult {
+    Line(str),
+    Eof,
+    TimedOut,
+    LineTooLarge(u64),
+}
+
+pub fn PersistentStdioClient.connect(
+    move spec: StdioConnectSpec,
+) -> Result<PersistentStdioClient, str> needs { std.sys.Env, std.sys.Process } {
+    let timeout_ms = if spec.timeout_ms == 0u64 { 30_000u64 } else { spec.timeout_ms }
+    let client = PersistentStdioClient {
+        server_name: move spec.server_name,
+        command: move spec.command,
+        args: move spec.args,
+        env: move spec.env,
+        cwd: move spec.cwd,
+        timeout_ms: timeout_ms,
+        children: std.Vec.new_linear<std.sys.IoChild>(),
+        read_buf: std.bytes.Bytes.new(),
+        next_req_id: 1u64,
+        state: .Disconnected,
+        last_error: .None,
+        capabilities: pi_mcp.types.McpServerCapabilities {},
+        spawn_count: 0u64,
+    }
+    match client.reconnect() {
+        .Ok(()) => .Ok(move client),
+        .Err(err) => {
+            client.shutdown()
+            .Err(move err)
+        },
+    }
+}
+
+pub fn PersistentStdioClient.state(c: PersistentStdioClient) -> pi_mcp.types.McpServerState {
+    c.state
+}
+
+pub fn PersistentStdioClient.last_error(c: PersistentStdioClient) -> Option<str> {
+    c.last_error.clone()
+}
+
+pub fn PersistentStdioClient.capabilities(
+    c: PersistentStdioClient,
+) -> pi_mcp.types.McpServerCapabilities {
+    c.capabilities.clone()
+}
+
+pub fn PersistentStdioClient.spawn_count(c: PersistentStdioClient) -> u64 {
+    c.spawn_count
+}
+
+pub fn PersistentStdioClient.child_pid(c: PersistentStdioClient) -> Option<u32> {
+    let view = c.children.view_linear()
+    if view.len() > 0u64 {
+        .Some(view[0u64].pid())
+    } else {
+        .None
+    }
+}
+
+pub fn PersistentStdioClient.is_alive(
+    mut c: PersistentStdioClient,
+) -> bool needs { std.sys.Process } {
+    let ch = c.children.pop_linear() catch { std.NotFound { .. } => return false }
+    let exited = try {
+        ch.try_wait()?.is_some()
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    if exited {
+        stop_child(move ch)
+        c.state = .Disconnected
+        false
+    } else {
+        c.children.push_linear(move ch)
+        true
+    }
+}
+
+pub fn PersistentStdioClient.reconnect(
+    mut c: PersistentStdioClient,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    drain_children(mut c.children)
+    c.read_buf.clear()
+    c.state = .Connecting
+    c.last_error = .None
+
+    let child_opt = spawn_child(c.command, c.args.view_of(), c.env.view_of(), c.cwd)
+    let child = match move child_opt {
+        .Some(ch) => move ch,
+        .None => {
+            let msg = "Failed to spawn MCP stdio server: ${c.server_name}"
+            c.state = .Failed
+            c.last_error = .Some(msg.clone())
+            return .Err(move msg)
+        },
+    }
+    c.spawn_count = c.spawn_count + 1u64
+    c.children.push_linear(move child)
+
+    let init_id = allocate_req_id(mut c)
+    let init_req = pi_mcp.protocol.build_rpc_request(
+        init_id,
+        "initialize",
+        .Some(pi_mcp.protocol.initialize_params_json()),
+    )
+    let init_res = match send_and_receive(mut c, init_id, init_req) {
+        .Ok(val) => move val,
+        .Err(err) => {
+            let msg = pi_mcp.protocol.rpc_error_message(err)
+            mark_failed(mut c, msg)
+            return .Err(move msg)
+        },
+    }
+    c.capabilities = pi_mcp.protocol.parse_initialize_capabilities(init_res)
+
+    let notif = pi_mcp.protocol.build_rpc_notification("notifications/initialized", .None)
+    if !write_line_to_child(mut c, notif) {
+        let msg = "MCP stdio server closed during initialized notification: ${c.server_name}"
+        mark_failed(mut c, msg)
+        return .Err(move msg)
+    }
+    c.state = .Ready
+    .Ok(())
+}
+
+pub fn PersistentStdioClient.list_tools(
+    mut c: PersistentStdioClient,
+) -> Result<Vec<pi_mcp.types.McpToolRecord>, str> needs { std.sys.Env, std.sys.Process } {
+    ensure_connected(mut c)?
+    let req_id = allocate_req_id(mut c)
+    let req = pi_mcp.protocol.build_rpc_request(req_id, "tools/list", .Some("{}"))
+    match send_and_receive(mut c, req_id, req) {
+        .Ok(res_val) => .Ok(pi_mcp.protocol.parse_tools_list(c.server_name, res_val)),
+        .Err(err) => .Err(pi_mcp.protocol.rpc_error_message(err)),
+    }
+}
+
+pub fn PersistentStdioClient.call_tool(
+    mut c: PersistentStdioClient,
+    tool_name: str,
+    args_json: str,
+) -> pi_mcp.types.CallToolResult needs { std.sys.Env, std.sys.Process } {
+    if ensure_connected(mut c) is .Err(msg) {
+        return pi_mcp.types.CallToolResult.error(msg)
+    }
+    let params = match pi_mcp.protocol.build_call_tool_params(tool_name, args_json) {
+        .Ok(p) => move p,
+        .Err(msg) => return pi_mcp.types.CallToolResult.error(msg),
+    }
+    let req_id = allocate_req_id(mut c)
+    let req = pi_mcp.protocol.build_rpc_request(req_id, "tools/call", .Some(move params))
+    match send_and_receive(mut c, req_id, req) {
+        .Ok(res_val) => pi_mcp.protocol.parse_call_tool_result(res_val),
+        .Err(err) => pi_mcp.types.CallToolResult.error(pi_mcp.protocol.rpc_error_message(err)),
+    }
+}
+
+pub fn PersistentStdioClient.list_resources(
+    mut c: PersistentStdioClient,
+) -> Result<Vec<pi_mcp.types.McpResource>, str> needs { std.sys.Env, std.sys.Process } {
+    ensure_connected(mut c)?
+    let req_id = allocate_req_id(mut c)
+    let req = pi_mcp.protocol.build_rpc_request(req_id, "resources/list", .Some("{}"))
+    match send_and_receive(mut c, req_id, req) {
+        .Ok(res_val) => .Ok(pi_mcp.protocol.parse_resources_list(c.server_name, res_val)),
+        .Err(.MethodNotFound(_)) => .Ok([]),
+        .Err(err) => .Err(pi_mcp.protocol.rpc_error_message(err)),
+    }
+}
+
+pub fn PersistentStdioClient.list_resource_templates(
+    mut c: PersistentStdioClient,
+) -> Result<Vec<pi_mcp.types.McpResourceTemplate>, str> needs { std.sys.Env, std.sys.Process } {
+    ensure_connected(mut c)?
+    let req_id = allocate_req_id(mut c)
+    let req = pi_mcp.protocol.build_rpc_request(req_id, "resources/templates/list", .Some("{}"))
+    match send_and_receive(mut c, req_id, req) {
+        .Ok(res_val) => .Ok(pi_mcp.protocol.parse_resource_templates_list(c.server_name, res_val)),
+        .Err(.MethodNotFound(_)) => .Ok([]),
+        .Err(err) => .Err(pi_mcp.protocol.rpc_error_message(err)),
+    }
+}
+
+pub fn PersistentStdioClient.read_resource(
+    mut c: PersistentStdioClient,
+    uri: str,
+) -> pi_mcp.types.ReadResourceResult needs { std.sys.Env, std.sys.Process } {
+    if ensure_connected(mut c) is .Err(msg) {
+        return pi_mcp.types.ReadResourceResult.error(c.server_name, uri, msg)
+    }
+    let params = match pi_mcp.protocol.build_read_resource_params(uri) {
+        .Ok(p) => move p,
+        .Err(msg) => return pi_mcp.types.ReadResourceResult.error(c.server_name, uri, msg),
+    }
+    let req_id = allocate_req_id(mut c)
+    let req = pi_mcp.protocol.build_rpc_request(req_id, "resources/read", .Some(move params))
+    match send_and_receive(mut c, req_id, req) {
+        .Ok(res_val) => pi_mcp.protocol.parse_read_resource_result(c.server_name, uri, res_val),
+        .Err(err) => pi_mcp.types.ReadResourceResult.error(
+            c.server_name,
+            uri,
+            pi_mcp.protocol.rpc_error_message(err),
+        ),
+    }
+}
+
+pub fn PersistentStdioClient.shutdown(move c: PersistentStdioClient) needs { std.sys.Process } {
+    let PersistentStdioClient { children, .. } = move c
+    children.drain_with(|move ch| {
+        stop_child(move ch)
+    })
+}
+
+fn drain_children(mut children: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    loop {
+        let ch = children.pop_linear() catch { std.NotFound { .. } => break }
+        stop_child(move ch)
+    }
+}
+
+fn ensure_connected(mut c: PersistentStdioClient) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    if c.state == .Ready && c.is_alive() {
+        return .Ok(())
+    }
+    c.reconnect()
+}
+
+fn allocate_req_id(mut c: PersistentStdioClient) -> u64 {
+    let id = c.next_req_id
+    c.next_req_id = c.next_req_id + 1u64
+    id
+}
+
+fn mark_failed(mut c: PersistentStdioClient, reason: str) needs { std.sys.Process } {
+    drain_children(mut c.children)
+    c.state = .Failed
+    c.last_error = .Some(reason.clone())
+}
+
+const MAX_READ_TIMEOUT_MS: u64 = 600_000u64
+
+pub fn timeout_ns_for(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        return DEFAULT_READ_TIMEOUT_NS
+    }
+    let capped = if timeout_ms > MAX_READ_TIMEOUT_MS { MAX_READ_TIMEOUT_MS } else { timeout_ms }
+    capped * 1_000_000u64
+}
+
+fn build_child_env(
+    env: [pi_mcp.types.McpSecretPair],
+) -> Option<Vec<str>> needs { std.sys.Env } {
+    if env.is_empty() {
+        return .None
+    }
+    let override_keys: Set<str> = Set.new<str>()
+    for kv in env {
+        let _ = override_keys.insert(kv.key.clone())
+    }
+    let env_list: Vec<str> = []
+    let raw_vars = std.sys.Env.vars_bytes()
+    for entry in raw_vars {
+        let key = std.text.from_utf8_slice(entry.key.view_of()) catch {
+            std.Malformed { .. } => continue,
+        }
+        let val = std.text.from_utf8_slice(entry.value.view_of()) catch {
+            std.Malformed { .. } => continue,
+        }
+        if key.is_empty() || key.contains("=") || key.contains("\0") || val.contains("\0") {
+            continue
+        }
+        if override_keys.contains(key) {
+            continue
+        }
+        let kv = ""
+        kv.push(key)
+        kv.push("=")
+        kv.push(val)
+        env_list.push(move kv)
+    }
+    for i in 0u64..env.len() {
+        let key = env[i].key
+        if key.is_empty() || key.contains("=") || key.contains("\0") {
+            continue
+        }
+        // Keep last-wins semantics when server config specifies duplicate keys.
+        let shadowed = for j in (i + 1u64)..env.len() {
+            if env[j].key == key {
+                break true
+            }
+        } else {
+            false
+        }
+        if shadowed {
+            continue
+        }
+        // Expose secret strictly at the OS spawn boundary.
+        let val = env[i].value.expose()
+        if val.contains("\0") {
+            continue
+        }
+        env_list.push("${key}=${val}")
+    }
+    .Some(move env_list)
+}
+
+fn spawn_child(
+    command: str,
+    args: [str],
+    env: [pi_mcp.types.McpSecretPair],
+    cwd: Option<str>,
+) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
+    let argv: Vec<str> = []
+    argv.push(command.clone())
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    if cwd is .Some(dir) {
+        cmd.cwd = dir.clone()
+    }
+    if build_child_env(env) is .Some(env_list) {
+        cmd.env = .Some(move env_list)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn stop_child(move ch: std.sys.IoChild) needs { std.sys.Process } {
+    ch.close_stdin()
+    let exited = try {
+        ch.wait_within(SHUTDOWN_GRACE_NS)?.is_some()
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exited {
+        let _ = try {
+            let _ = ch.close_exit()?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else {
+        ch.abort()
+    }
+}
+
+fn write_line_to_child(mut c: PersistentStdioClient, line: str) -> bool needs { std.sys.Process } {
+    let ch = c.children.pop_linear() catch { std.NotFound { .. } => return false }
+    let payload = line.clone()
+    payload.push("\n")
+    let wrote = try {
+        ch.write_all(std.bytes.of_str(payload).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if wrote {
+        c.children.push_linear(move ch)
+        true
+    } else {
+        stop_child(move ch)
+        c.state = .Disconnected
+        false
+    }
+}
+
+fn read_line_from_child(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> ReadLineResult {
+    loop {
+        let raw_view = buf.view_of()
+        let nl_pos: Option<u64> = .None
+        for i in 0u64..raw_view.len() {
+            if raw_view[i] == 10u8 {
+                nl_pos = .Some(i)
+                break
+            }
+        }
+        if nl_pos is .Some(idx) {
+            if idx > MAX_LINE_BYTES {
+                buf.clear()
+                return .LineTooLarge(MAX_LINE_BYTES)
+            }
+            let line_bytes: Vec<u8> = []
+            for j in 0u64..idx {
+                line_bytes.push(raw_view[j])
+            }
+            let rem: Vec<u8> = []
+            for j in (idx + 1u64)..raw_view.len() {
+                rem.push(raw_view[j])
+            }
+            buf.clear()
+            buf.push_bytes(rem.view_of())
+            let line_opt = try {
+                Option<str>.Some(std.text.from_utf8(line_bytes)?)
+            } catch {
+                std.Malformed { .. } => Option<str>.None,
+            }
+            if line_opt is .Some(line_str) {
+                let trimmed = line_str.trim()
+                if !trimmed.is_empty() {
+                    return .Line(move trimmed)
+                }
+            }
+            continue
+        }
+        if buf.len() > MAX_LINE_BYTES {
+            buf.clear()
+            return .LineTooLarge(MAX_LINE_BYTES)
+        }
+        let now_ns = std.perf.now_ns()
+        if now_ns >= deadline_ns {
+            return .TimedOut
+        }
+        let rem_ns = deadline_ns - now_ns
+        let read_res = try {
+            let n = child.read_stdout_within(mut buf, rem_ns)?
+            Result<u64, std.sys.IoKind>.Ok(n)
+        } catch {
+            std.sys.IoError { kind, .. } => Result<u64, std.sys.IoKind>.Err(kind),
+        }
+        match read_res {
+            .Ok(0u64) => return .Eof,
+            .Ok(_) => continue,
+            .Err(.TimedOut) => return .TimedOut,
+            .Err(.WouldBlock) => continue,
+            .Err(.Other { code }) if code == EINTR_CODE => continue,
+            .Err(_) => return .Eof,
+        }
+    }
+}
+
+fn send_and_receive(
+    mut c: PersistentStdioClient,
+    expected_id: u64,
+    req_json: str,
+) -> Result<std.json.Value, pi_mcp.protocol.RpcParseError> needs { std.sys.Process } {
+    if !write_line_to_child(mut c, req_json) {
+        return .Err(.RemoteError {
+            code: -32000i64,
+            message: "Failed to write JSON-RPC request to MCP server: ${c.server_name}",
+        })
+    }
+    let ch = c.children.pop_linear() catch {
+        std.NotFound { .. } => return .Err(.RemoteError {
+            code: -32000i64,
+            message: "MCP stdio child not running: ${c.server_name}",
+        }),
+    }
+    let deadline_ns = std.perf.now_ns() + timeout_ns_for(c.timeout_ms)
+    let skipped = 0u64
+    let matched_line: Option<str> = .None
+    let fail_reason = "No matching JSON-RPC response from MCP server: ${c.server_name}"
+    // Skip unsolicited server notifications and stale responses with mismatched IDs
+    // until a newline-terminated JSON-RPC response matching expected_id arrives.
+    while skipped < MAX_SKIPPED_MESSAGES {
+        skipped = skipped + 1u64
+        match read_line_from_child(mut ch, mut c.read_buf, deadline_ns) {
+            .Line(line) => {
+                if pi_mcp.protocol.response_matches_id(line, expected_id) {
+                    matched_line = .Some(move line)
+                    break
+                }
+            },
+            .TimedOut => {
+                fail_reason = "Timed out waiting for JSON-RPC response from MCP server: ${c.server_name}"
+                break
+            },
+            .LineTooLarge(cap) => {
+                fail_reason = "MCP stdio server response exceeded max line size (${cap} bytes): ${c.server_name}"
+                break
+            },
+            .Eof => {
+                fail_reason = "MCP stdio server closed stdout before sending matching response: ${c.server_name}"
+                break
+            },
+        }
+    }
+    match move matched_line {
+        .Some(line) => {
+            c.children.push_linear(move ch)
+            pi_mcp.protocol.parse_rpc_result(line)
+        },
+        .None => {
+            stop_child(move ch)
+            c.read_buf.clear()
+            c.state = .Disconnected
+            .Err(.RemoteError {
+                code: -32000i64,
+                message: move fail_reason,
+            })
+        },
+    }
+}

@@ -1,0 +1,582 @@
+// Streaming bounded output accumulator with UTF-8 holdback, incremental temp-file spilling, and 1 MiB head/tail reader.
+namespace pi_coding_agent.core.tools.output_accumulator
+
+pub const DISPLAY_MAX_LINES: u64 = 2000u64
+pub const DISPLAY_MAX_BYTES: u64 = 51200u64
+pub const STRUCTURED_OUTPUT_MAX_BYTES: u64 = 1048576u64
+
+pub struct OutputAccumulatorOptions {
+    pub max_lines: u64 = DISPLAY_MAX_LINES,
+    pub max_bytes: u64 = DISPLAY_MAX_BYTES,
+    pub temp_file_prefix: str = "bloodypi-output",
+    pub temp_dir_override: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub enum OutputFileState {
+    None,
+    Saved { path: str },
+    Failed { error: str },
+}
+
+pub struct OutputSnapshot {
+    pub truncation: pi_coding_agent.core.tools.truncate.TruncationResult,
+    pub total_raw_bytes: u64,
+    pub total_decoded_bytes: u64,
+    pub full_output_file: OutputFileState,
+}
+
+pub struct FullOutput {
+    pub content: str,
+    pub truncated: bool,
+    pub total_bytes: u64,
+    pub omitted_bytes: u64,
+    pub full_output_file: OutputFileState,
+}
+
+@derive(Copy, Eq, Show)
+enum SpillPhase {
+    None,
+    Open,
+    Saved,
+    Failed,
+}
+
+pub linear struct OutputAccumulator {
+    opts: OutputAccumulatorOptions,
+    max_rolling_bytes: u64,
+    pending_utf8: Vec<u8>,
+    raw_chunks: std.bytes.Bytes,
+    tail_text: str,
+    tail_trimmed: bool,
+    completed_lines: u64,
+    has_open_line: bool,
+    total_raw_bytes: u64,
+    total_decoded_bytes: u64,
+    spill_phase: SpillPhase,
+    spill_path: str,
+    spill_error: str,
+    spill_fd: Vec<std.os.Fd>,
+}
+
+pub fn OutputAccumulator.new(move opts: OutputAccumulatorOptions) -> OutputAccumulator {
+    let double_max = opts.max_bytes * 2u64
+    let rolling = if double_max > 0u64 { double_max } else { 1u64 }
+    OutputAccumulator {
+        opts: move opts,
+        max_rolling_bytes: rolling,
+        pending_utf8: [],
+        raw_chunks: std.bytes.Bytes.new(),
+        tail_text: "",
+        tail_trimmed: false,
+        completed_lines: 0u64,
+        has_open_line: false,
+        total_raw_bytes: 0u64,
+        total_decoded_bytes: 0u64,
+        spill_phase: .None,
+        spill_path: "",
+        spill_error: "",
+        spill_fd: Vec.new_linear<std.os.Fd>(),
+    }
+}
+
+pub fn OutputAccumulator.total_lines(acc: OutputAccumulator) -> u64 {
+    acc.completed_lines + (if acc.has_open_line { 1u64 } else { 0u64 })
+}
+
+pub fn OutputAccumulator.total_raw_bytes(acc: OutputAccumulator) -> u64 {
+    acc.total_raw_bytes
+}
+
+pub fn OutputAccumulator.total_decoded_bytes(acc: OutputAccumulator) -> u64 {
+    acc.total_decoded_bytes
+}
+
+pub fn OutputAccumulator.file_state(acc: OutputAccumulator) -> OutputFileState {
+    match acc.spill_phase {
+        .None => .None,
+        .Open => .Saved { path: acc.spill_path.clone() },
+        .Saved => .Saved { path: acc.spill_path.clone() },
+        .Failed => .Failed { error: acc.spill_error.clone() },
+    }
+}
+
+pub fn OutputAccumulator.append(
+    mut acc: OutputAccumulator,
+    chunk: [u8],
+) needs { std.sys.Env, std.sys.Fs } {
+    if chunk.len == 0u64 {
+        return
+    }
+    acc.total_raw_bytes += chunk.len
+
+    // Record raw bytes either in memory (pre-spill) or directly to the open spill fd.
+    match acc.spill_phase {
+        .None => {
+            acc.raw_chunks.push_bytes(chunk)
+        },
+        .Open => {
+            write_chunk_to_spill(mut acc, chunk)
+        },
+        .Saved => (),
+        .Failed => (),
+    }
+
+    // Stream-decode UTF-8 while holding any incomplete trailing 1..3-byte sequence for the next chunk.
+    let decoded = decode_streaming_chunk(mut acc.pending_utf8, chunk)
+    if !decoded.is_empty() {
+        ingest_decoded_text(mut acc, decoded)
+    }
+
+    if acc.spill_phase == .None && exceeds_display_limits(acc) {
+        begin_spill_file(mut acc)
+    }
+}
+
+pub fn OutputAccumulator.finish(mut acc: OutputAccumulator) needs { std.sys.Env, std.sys.Fs } {
+    if !acc.pending_utf8.is_empty() {
+        let trailing = std.text.from_utf8_lossy(acc.pending_utf8.view_of())
+        acc.pending_utf8.clear()
+        if !trailing.is_empty() {
+            ingest_decoded_text(mut acc, trailing)
+        }
+    }
+    if acc.spill_phase == .None && exceeds_display_limits(acc) {
+        begin_spill_file(mut acc)
+    }
+}
+
+pub fn OutputAccumulator.close_temp_file(mut acc: OutputAccumulator) needs { std.sys.Fs } {
+    if acc.spill_phase != .Open {
+        return
+    }
+    if acc.spill_fd.is_empty_linear() {
+        acc.spill_phase = .Saved
+        return
+    }
+    let fd = acc.spill_fd.pop_linear() catch {
+        std.NotFound { .. } => {
+            acc.spill_phase = .Saved
+            return
+        },
+    }
+    let closed_ok = true
+    let close_err = ""
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            closed_ok = false
+            close_err = std.text.show(kind)
+        },
+    }
+    if closed_ok {
+        acc.spill_phase = .Saved
+    } else {
+        acc.spill_phase = .Failed
+        acc.spill_error = move close_err
+    }
+}
+
+pub fn OutputAccumulator.snapshot(acc: OutputAccumulator) -> OutputSnapshot {
+    build_snapshot(acc)
+}
+
+pub fn OutputAccumulator.finalize_snapshot(
+    mut acc: OutputAccumulator,
+) -> OutputSnapshot needs { std.sys.Env, std.sys.Fs } {
+    acc.finish()
+    acc.close_temp_file()
+    acc.snapshot()
+}
+
+pub fn OutputAccumulator.read_full_output(
+    mut acc: OutputAccumulator,
+    max_bytes: u64,
+) -> FullOutput needs { std.sys.Env, std.sys.Fs } {
+    acc.finish()
+    acc.close_temp_file()
+
+    let cap = if max_bytes > 0u64 { max_bytes } else { 1u64 }
+    match acc.spill_phase {
+        .None => {
+            let full = std.text.from_utf8_lossy(acc.raw_chunks.view_of())
+            format_in_memory_full(move full, cap, .None)
+        },
+        .Saved => {
+            read_spilled_full_output(acc, cap)
+        },
+        .Open => {
+            read_spilled_full_output(acc, cap)
+        },
+        .Failed => {
+            format_failed_spill_fallback(acc, cap, acc.spill_error)
+        },
+    }
+}
+
+pub fn OutputAccumulator.close(move acc: OutputAccumulator) needs { std.sys.Fs } {
+    let OutputAccumulator { spill_fd, .. } = move acc
+    spill_fd.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+/// Returns how many trailing bytes (0..=3) form an incomplete UTF-8 sequence.
+pub fn held_utf8_len(bytes: [u8]) -> u64 {
+    let n = bytes.len
+    if n == 0u64 {
+        return 0u64
+    }
+    let continued = 0u64
+    let i = n
+    let fuel = 4u64
+    while fuel > 0u64 && i > 0u64 {
+        i -= 1u64
+        fuel -= 1u64
+        let b = bytes[i]
+        if (b & 0xC0u8) != 0x80u8 {
+            let needed = utf8_lead_len(b)
+            let avail = continued + 1u64
+            if needed > avail {
+                return avail
+            }
+            return 0u64
+        }
+        continued += 1u64
+    }
+    0u64
+}
+
+fn utf8_lead_len(b: u8) -> u64 {
+    if b >= 0xC2u8 && b <= 0xDFu8 {
+        return 2u64
+    }
+    if b >= 0xE0u8 && b <= 0xEFu8 {
+        return 3u64
+    }
+    if b >= 0xF0u8 && b <= 0xF4u8 {
+        return 4u64
+    }
+    0u64
+}
+
+fn decode_streaming_chunk(mut pending: Vec<u8>, chunk: [u8]) -> str {
+    let combined = std.bytes.Bytes.with_capacity(pending.len() + chunk.len)
+    if !pending.is_empty() {
+        combined.push_bytes(pending.view_of())
+        pending.clear()
+    }
+    combined.push_bytes(chunk)
+
+    let view = combined.view_of()
+    let held = held_utf8_len(view)
+    let ready_len = view.len - held
+
+    let i = ready_len
+    while i < view.len {
+        pending.push(view[i])
+        i += 1u64
+    }
+    if ready_len == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_lossy(view[0u64..ready_len])
+}
+
+fn ingest_decoded_text(mut acc: OutputAccumulator, decoded: str) {
+    let n = decoded.len()
+    acc.total_decoded_bytes += n
+    for i in 0u64..n {
+        if decoded.byte(i) == 10u8 {
+            acc.completed_lines += 1u64
+            acc.has_open_line = false
+        } else {
+            acc.has_open_line = true
+        }
+    }
+
+    acc.tail_text.push(decoded)
+    let trim_trigger = acc.max_rolling_bytes * 2u64
+    if acc.tail_text.len() > trim_trigger {
+        let cut = acc.tail_text.len() - acc.max_rolling_bytes
+        while cut < acc.tail_text.len() && (acc.tail_text.byte(cut) & 0xC0u8) == 0x80u8 {
+            cut += 1u64
+        }
+        acc.tail_text = acc.tail_text[cut..acc.tail_text.len()].clone()
+        acc.tail_trimmed = true
+    }
+}
+
+fn exceeds_display_limits(acc: OutputAccumulator) -> bool {
+    acc.total_raw_bytes > acc.opts.max_bytes
+        || acc.total_decoded_bytes > acc.opts.max_bytes
+        || acc.total_lines() > acc.opts.max_lines
+}
+
+fn build_spill_path(opts: OutputAccumulatorOptions) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = match opts.temp_dir_override {
+        .Some(d) => d.clone(),
+        .None => std.sys.temp_dir(),
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(opts.temp_file_prefix)
+    let path = ""
+    path.push(dir)
+    if !dir.ends_with("/") {
+        path.push("/")
+    }
+    path.push(opts.temp_file_prefix)
+    path.push("-")
+    path.push(std.text.show(pid))
+    path.push("-")
+    path.push(std.text.show(nonce))
+    path.push(".log")
+    path
+}
+
+fn begin_spill_file(mut acc: OutputAccumulator) needs { std.sys.Env, std.sys.Fs } {
+    let path = build_spill_path(acc.opts)
+    let open_res = try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        if !acc.raw_chunks.is_empty() {
+            std.sys.Fs.write_all(fd, acc.raw_chunks.view_of())?
+        }
+        acc.spill_fd.push_linear(move fd)
+        Result<(), str>.Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => Result<(), str>.Err(std.text.show(kind)),
+    }
+    acc.raw_chunks.clear()
+    match open_res {
+        .Ok(()) => {
+            acc.spill_path = move path
+            acc.spill_phase = .Open
+        },
+        .Err(err_msg) => {
+            acc.spill_error = move err_msg
+            acc.spill_phase = .Failed
+        },
+    }
+}
+
+fn write_chunk_to_spill(mut acc: OutputAccumulator, chunk: [u8]) needs { std.sys.Fs } {
+    if acc.spill_fd.is_empty_linear() {
+        return
+    }
+    let fd = acc.spill_fd.pop_linear() catch {
+        std.NotFound { .. } => return,
+    }
+    let write_err: Option<str> = .None
+    try {
+        std.sys.Fs.write_all(fd, chunk)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            write_err = .Some(std.text.show(kind))
+        },
+    }
+    if write_err is .Some(err_msg) {
+        std.sys.Fs.close_quiet(move fd)
+        acc.spill_phase = .Failed
+        acc.spill_error = move err_msg
+    } else {
+        acc.spill_fd.push_linear(move fd)
+    }
+}
+
+fn build_snapshot(acc: OutputAccumulator) -> OutputSnapshot {
+    let base = pi_coding_agent.core.tools.truncate.truncate_tail(
+        acc.tail_text,
+        acc.opts.max_lines,
+        acc.opts.max_bytes,
+    )
+    let true_lines = acc.total_lines()
+    let true_bytes = acc.total_decoded_bytes
+    let truncated = base.truncated || acc.tail_trimmed || true_lines > base.output_lines || true_bytes > base.output_bytes
+    let kind = if !truncated {
+        pi_coding_agent.core.tools.truncate.TruncatedBy.None
+    } else if base.kind() != .None {
+        base.kind()
+    } else if base.output_lines >= acc.opts.max_lines && base.output_bytes <= acc.opts.max_bytes {
+        pi_coding_agent.core.tools.truncate.TruncatedBy.Lines
+    } else {
+        pi_coding_agent.core.tools.truncate.TruncatedBy.Bytes
+    }
+    let trunc = pi_coding_agent.core.tools.truncate.TruncationResult {
+        content: move base.content,
+        truncated: truncated,
+        truncated_by: kind.as_opt_str(),
+        truncated_by_kind: kind,
+        total_lines: true_lines,
+        total_bytes: true_bytes,
+        output_lines: base.output_lines,
+        output_bytes: base.output_bytes,
+        last_line_partial: base.last_line_partial,
+        first_line_exceeds_limit: base.first_line_exceeds_limit,
+        max_lines: acc.opts.max_lines,
+        max_bytes: acc.opts.max_bytes,
+    }
+    OutputSnapshot {
+        truncation: move trunc,
+        total_raw_bytes: acc.total_raw_bytes,
+        total_decoded_bytes: true_bytes,
+        full_output_file: acc.file_state(),
+    }
+}
+
+fn format_in_memory_full(move full: str, max_bytes: u64, move file_state: OutputFileState) -> FullOutput {
+    let total = full.len()
+    if total <= max_bytes {
+        return FullOutput {
+            content: move full,
+            truncated: false,
+            total_bytes: total,
+            omitted_bytes: 0u64,
+            full_output_file: move file_state,
+        }
+    }
+    let head_cap = max_bytes / 2u64
+    let tail_cap = max_bytes - head_cap
+    let head_end = floor_utf8_boundary(full, head_cap)
+    let tail_start = ceil_utf8_boundary(full, total - tail_cap)
+    let omitted = if tail_start > head_end { tail_start - head_end } else { 0u64 }
+    let out = ""
+    out.push(full[0u64..head_end])
+    out.push("\n\n[... ")
+    out.push(std.text.show(omitted))
+    out.push(" bytes omitted ...]\n\n")
+    out.push(full[tail_start..total])
+    FullOutput {
+        content: move out,
+        truncated: true,
+        total_bytes: total,
+        omitted_bytes: omitted,
+        full_output_file: move file_state,
+    }
+}
+
+fn read_spilled_full_output(
+    acc: OutputAccumulator,
+    max_bytes: u64,
+) -> FullOutput needs { std.sys.Fs } {
+    let path = acc.spill_path.clone()
+    let read_res = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        if size <= max_bytes {
+            let content = if size == 0u64 {
+                ""
+            } else {
+                let raw = std.sys.Fs.read_exact_at(fd, 0u64, size)?
+                std.text.from_utf8_lossy(raw.view_of())
+            }
+            return FullOutput {
+                content: move content,
+                truncated: false,
+                total_bytes: size,
+                omitted_bytes: 0u64,
+                full_output_file: .Saved { path: move path },
+            }
+        }
+        let head_len = max_bytes / 2u64
+        let tail_len = max_bytes - head_len
+        let head_raw = if head_len > 0u64 {
+            std.sys.Fs.read_exact_at(fd, 0u64, head_len)?
+        } else {
+            []
+        }
+        let tail_raw = if tail_len > 0u64 {
+            std.sys.Fs.read_exact_at(fd, size - tail_len, tail_len)?
+        } else {
+            []
+        }
+
+        let head_view = head_raw.view_of()
+        let held_head = held_utf8_len(head_view)
+        let kept_head = head_view.len - held_head
+        let head_text = std.text.from_utf8_lossy(head_view[0u64..kept_head])
+
+        let tail_view = tail_raw.view_of()
+        let skip_tail = 0u64
+        while skip_tail < tail_view.len && (tail_view[skip_tail] & 0xC0u8) == 0x80u8 {
+            skip_tail += 1u64
+        }
+        let kept_tail = tail_view.len - skip_tail
+        let tail_text = std.text.from_utf8_lossy(tail_view[skip_tail..tail_view.len])
+
+        let omitted = if size >= kept_head + kept_tail {
+            size - kept_head - kept_tail
+        } else {
+            0u64
+        }
+        let combined = ""
+        combined.push(head_text)
+        combined.push("\n\n[... ")
+        combined.push(std.text.show(omitted))
+        combined.push(" bytes omitted ...]\n\n")
+        combined.push(tail_text)
+        return FullOutput {
+            content: move combined,
+            truncated: true,
+            total_bytes: size,
+            omitted_bytes: omitted,
+            full_output_file: .Saved { path: move path },
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => Result<(), str>.Err(std.text.show(kind)),
+    }
+    match read_res {
+        .Ok(()) => format_failed_spill_fallback(acc, max_bytes, "UnexpectedReadState"),
+        .Err(err_msg) => format_failed_spill_fallback(acc, max_bytes, err_msg),
+    }
+}
+
+fn format_failed_spill_fallback(
+    acc: OutputAccumulator,
+    max_bytes: u64,
+    error: str,
+) -> FullOutput {
+    let tail = acc.tail_text
+    let n = tail.len()
+    let kept = if n <= max_bytes {
+        tail.clone()
+    } else {
+        let start = ceil_utf8_boundary(tail, n - max_bytes)
+        tail[start..n].clone()
+    }
+    let omitted = if acc.total_decoded_bytes > kept.len() {
+        acc.total_decoded_bytes - kept.len()
+    } else {
+        0u64
+    }
+    let out = ""
+    if omitted > 0u64 {
+        out.push("[... ")
+        out.push(std.text.show(omitted))
+        out.push(" bytes omitted ...]\n\n")
+    }
+    out.push(kept)
+    FullOutput {
+        content: move out,
+        truncated: omitted > 0u64,
+        total_bytes: acc.total_decoded_bytes,
+        omitted_bytes: omitted,
+        full_output_file: .Failed { error: error.clone() },
+    }
+}
+
+fn floor_utf8_boundary(s: str, pos: u64) -> u64 {
+    let p = if pos < s.len() { pos } else { s.len() }
+    while p > 0u64 && (s.byte(p) & 0xC0u8) == 0x80u8 {
+        p -= 1u64
+    }
+    p
+}
+
+fn ceil_utf8_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = if pos < n { pos } else { n }
+    while p < n && (s.byte(p) & 0xC0u8) == 0x80u8 {
+        p += 1u64
+    }
+    p
+}

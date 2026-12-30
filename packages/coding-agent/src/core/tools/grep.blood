@@ -1,0 +1,546 @@
+// Content search tool supporting regex/literal matching, glob filtering, gitignore, cancellation, and bounded output.
+namespace pi_coding_agent.core.tools.grep
+
+pub struct Options {
+    pub path: Option<str> = .None,
+    pub glob: Option<str> = .None,
+    pub ignore_case: bool = false,
+    pub literal: bool = false,
+    pub context: u64 = 0u64,
+    pub limit: Option<u64> = .None,
+}
+
+const DEFAULT_LIMIT: u64 = 100u64
+
+pub fn input_schema() -> pi_schema.types.Schema {
+    let props: Vec<pi_schema.types.Property> = []
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "pattern",
+        pi_schema.builders.str_schema(),
+        "Search pattern (regex or literal string)",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "path",
+        pi_schema.builders.nullable(pi_schema.builders.str_schema()),
+        "Directory or file to search (default: current directory)",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "glob",
+        pi_schema.builders.nullable(pi_schema.builders.str_schema()),
+        "Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "ignoreCase",
+        pi_schema.builders.nullable(pi_schema.builders.bool_schema()),
+        "Case-insensitive search (default: false)",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "literal",
+        pi_schema.builders.nullable(pi_schema.builders.bool_schema()),
+        "Treat pattern as literal string instead of regex (default: false)",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "context",
+        pi_schema.builders.nullable(pi_schema.builders.num_schema()),
+        "Number of lines to show before and after each match (default: 0)",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "limit",
+        pi_schema.builders.nullable(pi_schema.builders.num_schema()),
+        "Maximum number of matches to return (default: 100)",
+    ))
+    let req: Vec<str> = ["pattern"]
+    pi_schema.builders.obj_schema(move props, move req, .Allow)
+}
+
+pub fn tool_spec() -> pi_ai.types.ToolSpec {
+    pi_ai.types.ToolSpec {
+        name: "grep",
+        description: "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars.",
+        parameters_schema_json: pi_schema.builders.to_json_schema(input_schema()),
+    }
+}
+
+pub fn execute_with_ctx(
+    pattern: str,
+    options: Options,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    run_grep(pattern, options, ctx.cwd) { ctx.is_cancelled() }
+}
+
+pub fn execute_json_with_ctx(
+    args_json: str,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    match parse_grep_args(args_json) {
+        .Ok((pattern, opts)) => execute_with_ctx(pattern, opts, ctx),
+        .Err(msg) => pi_coding_agent.core.tools.result.err_text(move msg),
+    }
+}
+
+pub fn execute(
+    pattern: str,
+    options: Options,
+    cwd: str,
+) -> pi_ai.types.ToolResult needs { std.sys.Env, std.sys.Fs } {
+    run_grep(pattern, options, cwd) { false }.into_tool_result()
+}
+
+pub fn execute_json(
+    args_json: str,
+    cwd: str,
+) -> pi_ai.types.ToolResult needs { std.sys.Env, std.sys.Fs } {
+    match parse_grep_args(args_json) {
+        .Ok((pattern, opts)) => execute(pattern, opts, cwd),
+        .Err(msg) => pi_coding_agent.core.tools.result.tool_result_error(move msg),
+    }
+}
+
+priv fn parse_grep_args(args_json: str) -> Result<(str, Options), str> {
+    let parsed = match pi_coding_agent.core.tools.result.parse_args_object(args_json) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(move msg),
+    }
+    let pattern = match pi_coding_agent.core.tools.result.require_str(parsed, "pattern") {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(move msg),
+    }
+    let opts = Options {
+        path: pi_coding_agent.core.tools.result.parse_opt_str(parsed, "path"),
+        glob: pi_coding_agent.core.tools.result.parse_opt_str(parsed, "glob"),
+        ignore_case: pi_coding_agent.core.tools.result.parse_opt_bool(parsed, "ignoreCase") ?? false,
+        literal: pi_coding_agent.core.tools.result.parse_opt_bool(parsed, "literal") ?? false,
+        context: pi_coding_agent.core.tools.result.parse_opt_u64(parsed, "context") ?? 0u64,
+        limit: pi_coding_agent.core.tools.result.parse_opt_u64(parsed, "limit"),
+    }
+    .Ok((move pattern, move opts))
+}
+
+priv fn resolve_target_path(
+    target: str,
+    cwd: str,
+) -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    let candidates = pi_coding_agent.core.tools.path_utils.read_candidates(target, cwd)
+    if pi_coding_agent.core.tools.path_utils.find_existing_file(candidates.view_of()) is .Some(found) {
+        return (found.display_path, found.abs_path)
+    }
+    (
+        pi_coding_agent.core.tools.path_utils.strip_file_url(target),
+        pi_coding_agent.core.tools.path_utils.resolve_to_cwd(target, cwd),
+    )
+}
+
+priv fn run_grep(
+    pattern: str,
+    options: Options,
+    cwd: str,
+    should_cancel: || -> bool from { should_cancel },
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Env, std.sys.Fs } {
+    if should_cancel() {
+        return pi_coding_agent.core.tools.result.err_text("Operation aborted")
+    }
+    if pattern.is_empty() {
+        return pi_coding_agent.core.tools.result.err_text("Pattern must not be empty")
+    }
+
+    let target = match options.path {
+        .Some(p) => if p.trim().is_empty() { "." } else { p },
+        .None => ".",
+    }
+    let (display_target, search_path) = resolve_target_path(target, cwd)
+
+    let stat = std.sys.Fs.stat(search_path) catch {
+        std.sys.IoError { .. } => {
+            let msg = "Path not found: "
+            msg.push(search_path)
+            return pi_coding_agent.core.tools.result.err_text(move msg)
+        },
+    }
+
+    let effective_limit = match options.limit {
+        .Some(l) => if l < 1u64 { 1u64 } else { l },
+        .None => DEFAULT_LIMIT,
+    }
+
+    let matcher = match compile_matcher(pattern, options) {
+        .Ok(m) => m,
+        .Err(msg) => return pi_coding_agent.core.tools.result.err_text(move msg),
+    }
+
+    let output_lines: Vec<str> = []
+    let total_matches = 0u64
+    let any_line_truncated = false
+    let match_limit_reached = false
+
+    if stat.kind == .File {
+        let (cnt, lt) = search_file(
+            search_path,
+            display_target,
+            matcher,
+            options.context,
+            effective_limit,
+            mut output_lines,
+        )
+        total_matches += cnt
+        if lt {
+            any_line_truncated = true
+        }
+        if total_matches >= effective_limit {
+            match_limit_reached = true
+        }
+    } else {
+        let glob_filter: Option<walk.Glob> = match options.glob {
+            .Some(g) => if g.trim().is_empty() { .None } else { .Some(walk.Glob.parse(g)) },
+            .None => .None,
+        }
+
+        let roots: Vec<std.path.OsPath> = []
+        roots.push(std.path.OsPath.from_str(search_path))
+        let walk_opts = walk.Options {
+            roots: move roots,
+            hidden: false,
+            no_ignore: false,
+            gitignore: .RepoOnly,
+            sorted: true,
+        }
+        let w = walk.Walk.new(move walk_opts)
+
+        while w.next() is .Some(entry) {
+            if should_cancel() {
+                return pi_coding_agent.core.tools.result.err_text("Operation aborted")
+            }
+            if entry.kind != .File {
+                continue
+            }
+            let rel = entry.rel.display_safe()
+            if rel.is_empty() {
+                continue
+            }
+            if glob_filter is .Some(gf) {
+                if !gf.matches(rel, .File) {
+                    continue
+                }
+            }
+            let remaining = effective_limit - total_matches
+            if remaining == 0u64 {
+                match_limit_reached = true
+                break
+            }
+            let (cnt, lt) = search_file(
+                entry.path.display_safe(),
+                rel,
+                matcher,
+                options.context,
+                remaining,
+                mut output_lines,
+            )
+            total_matches += cnt
+            if lt {
+                any_line_truncated = true
+            }
+            if total_matches >= effective_limit {
+                match_limit_reached = true
+                break
+            }
+        }
+    }
+
+    if total_matches == 0u64 {
+        let empty_details = format_details_json(0u64, false, false, .None)
+        return pi_coding_agent.core.tools.result.ok_with_details("No matches found", move empty_details)
+    }
+
+    let raw = join_lines(output_lines.view_of())
+    let trunc = pi_coding_agent.core.tools.truncate.truncate_head(
+        raw,
+        1000000u64,
+        pi_coding_agent.core.tools.truncate.MAX_BYTES,
+    )
+    let output = trunc.content.clone()
+
+    if match_limit_reached || trunc.truncated || any_line_truncated {
+        append_notices(
+            mut output,
+            effective_limit,
+            match_limit_reached,
+            trunc.truncated,
+            any_line_truncated,
+        )
+    }
+
+    let trunc_opt = if trunc.truncated {
+        Option<pi_coding_agent.core.tools.truncate.TruncationResult>.Some(move trunc)
+    } else {
+        Option<pi_coding_agent.core.tools.truncate.TruncationResult>.None
+    }
+    let details = format_details_json(total_matches, match_limit_reached, any_line_truncated, move trunc_opt)
+    pi_coding_agent.core.tools.result.ok_with_details(move output, move details)
+}
+
+priv fn compile_matcher(pattern: str, options: Options) -> Result<regex.Matcher, str> {
+    let pat_str = if options.literal { escape_regex_literal(pattern) } else { pattern.clone() }
+    let full_pat = if options.ignore_case {
+        let p = "(?i)"
+        p.push(pat_str)
+        p
+    } else {
+        move pat_str
+    }
+    let compiled = regex.Matcher.compile(full_pat, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return .Err("Invalid regex pattern: Refused"),
+    }
+    .Ok(move compiled)
+}
+
+priv fn escape_regex_literal(pat: str) -> str {
+    let n = pat.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let c = pat.byte(i)
+        if c == 46u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 || c == 124u8 || c == 94u8 || c == 36u8 || c == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(c)
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()),
+    }
+}
+
+const GREP_SNIFF_BYTES: u64 = 8192u64
+const GREP_MAX_FILE_BYTES: u64 = 52428800u64
+const GREP_READ_CHUNK_BYTES: u64 = 65536u64
+
+priv fn has_nul_byte(bytes: [u8]) -> bool {
+    let check_len = if bytes.len < GREP_SNIFF_BYTES { bytes.len } else { GREP_SNIFF_BYTES }
+    for i in 0u64..check_len {
+        if bytes[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_searchable_text_file(abs_path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(abs_path, .Read) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if st.kind != .File || st.len > GREP_MAX_FILE_BYTES {
+        return .None
+    }
+
+    let initial_cap = if st.len > 0u64 && st.len < GREP_SNIFF_BYTES { st.len } else { GREP_SNIFF_BYTES }
+    let raw = std.bytes.Bytes.with_capacity(initial_cap)
+    let hit_eof = false
+    while raw.len() < GREP_SNIFF_BYTES {
+        let want = GREP_SNIFF_BYTES - raw.len()
+        let n = std.sys.Fs.read_some_max(fd, mut raw, want) catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if n == 0u64 {
+            hit_eof = true
+            break
+        }
+    }
+    if has_nul_byte(raw.view_of()) {
+        return .None
+    }
+    if hit_eof {
+        return .Some(move raw)
+    }
+
+    while raw.len() < GREP_MAX_FILE_BYTES {
+        let rem = GREP_MAX_FILE_BYTES - raw.len()
+        let want = if rem < GREP_READ_CHUNK_BYTES { rem } else { GREP_READ_CHUNK_BYTES }
+        let n = std.sys.Fs.read_some_max(fd, mut raw, want) catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+    // Reject files that grew past GREP_MAX_FILE_BYTES while reading rather than silently truncating.
+    if raw.len() >= GREP_MAX_FILE_BYTES {
+        let probe = std.bytes.Bytes.with_capacity(1u64)
+        let extra = std.sys.Fs.read_some_max(fd, mut probe, 1u64) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if extra > 0u64 {
+            return .None
+        }
+    }
+    .Some(move raw)
+}
+
+priv fn split_lines_strip_cr(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if text.is_empty() {
+        return lines
+    }
+    let n = text.len()
+    let start = 0u64
+    for i in 0u64..n {
+        if text.byte(i) == 10u8 {
+            let end = if i > start && text.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            lines.push(text[start..end].clone())
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        let end = if n > start && text.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+        lines.push(text[start..end].clone())
+    }
+    lines
+}
+
+priv fn search_file(
+    abs_path: str,
+    display_path: str,
+    matcher: regex.Matcher,
+    context: u64,
+    remaining_limit: u64,
+    mut output_lines: Vec<str>,
+) -> (u64, bool) needs { std.sys.Fs } {
+    let .Some(raw) = read_searchable_text_file(abs_path) else {
+        return (0u64, false)
+    }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let lines = split_lines_strip_cr(text)
+    let n = lines.len()
+    if n == 0u64 {
+        return (0u64, false)
+    }
+
+    let match_indices: Vec<u64> = []
+    for i in 0u64..n {
+        let line_bytes = std.bytes.of_str(lines[i])
+        if matcher.is_match_bytes_at(line_bytes.view_of(), 0u64) {
+            if match_indices.len() >= remaining_limit {
+                break
+            }
+            match_indices.push(i)
+        }
+    }
+    if match_indices.is_empty() {
+        return (0u64, false)
+    }
+
+    let lines_truncated = false
+    let last_printed: Option<u64> = .None
+
+    for m_idx in match_indices {
+        let ctx_start = if m_idx >= context { m_idx - context } else { 0u64 }
+        let ctx_end = if context < n - 1u64 - m_idx { m_idx + context } else { n - 1u64 }
+
+        let start = match last_printed {
+            .Some(lp) => if ctx_start <= lp + 1u64 { lp + 1u64 } else { ctx_start },
+            .None => ctx_start,
+        }
+
+        for li in start..(ctx_end + 1u64) {
+            let (t_line, was_trunc) = pi_coding_agent.core.tools.truncate.truncate_line(
+                lines[li],
+                pi_coding_agent.core.tools.truncate.GREP_MAX_LINE_LENGTH,
+            )
+            if was_trunc {
+                lines_truncated = true
+            }
+            let is_match = for mi in match_indices {
+                if mi == li {
+                    break true
+                }
+            } else {
+                false
+            }
+            let row = ""
+            row.push(display_path)
+            if is_match {
+                row.push(":")
+                row.push(std.text.show(li + 1u64))
+                row.push(": ")
+            } else {
+                row.push("-")
+                row.push(std.text.show(li + 1u64))
+                row.push("- ")
+            }
+            row.push(t_line)
+            output_lines.push(move row)
+        }
+        last_printed = .Some(ctx_end)
+    }
+
+    (match_indices.len(), lines_truncated)
+}
+
+priv fn join_lines(lines: [str]) -> str {
+    let raw = ""
+    for i in 0u64..lines.len {
+        if i > 0u64 {
+            raw.push("\n")
+        }
+        raw.push(lines[i])
+    }
+    raw
+}
+
+priv fn append_notices(
+    mut output: str,
+    effective_limit: u64,
+    match_limit_reached: bool,
+    bytes_truncated: bool,
+    any_line_truncated: bool,
+) {
+    output.push("\n\n[")
+    let has_notice = false
+    if match_limit_reached {
+        output.push(std.text.show(effective_limit))
+        output.push(" matches limit reached. Use limit=")
+        output.push(std.text.show(effective_limit * 2u64))
+        output.push(" for more, or refine pattern")
+        has_notice = true
+    }
+    if bytes_truncated {
+        if has_notice {
+            output.push(". ")
+        }
+        output.push(pi_coding_agent.core.tools.truncate.format_size(pi_coding_agent.core.tools.truncate.MAX_BYTES))
+        output.push(" limit reached")
+        has_notice = true
+    }
+    if any_line_truncated {
+        if has_notice {
+            output.push(". ")
+        }
+        output.push("Some lines truncated to ")
+        output.push(std.text.show(pi_coding_agent.core.tools.truncate.GREP_MAX_LINE_LENGTH))
+        output.push(" chars. Use read tool to inspect full lines")
+    }
+    output.push("]")
+}
+
+priv fn format_details_json(
+    total_matches: u64,
+    match_limit_reached: bool,
+    lines_truncated: bool,
+    move trunc: Option<pi_coding_agent.core.tools.truncate.TruncationResult>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"totalMatches\":")
+    out.push_u64(total_matches)
+    out.push_str(",\"matchLimitReached\":")
+    out.push_str(if match_limit_reached { "true" } else { "false" })
+    out.push_str(",\"linesTruncated\":")
+    out.push_str(if lines_truncated { "true" } else { "false" })
+    if trunc is .Some(t) {
+        out.push_str(",\"truncation\":")
+        out.push_str(pi_coding_agent.core.tools.truncate.truncation_to_json(t))
+    }
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}

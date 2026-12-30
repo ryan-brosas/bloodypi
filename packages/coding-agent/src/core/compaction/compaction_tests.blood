@@ -1,0 +1,808 @@
+// Owns pure and real-filesystem tests for file-ops tracking, tool truncation, cut-point safety, compaction, and branch summarization.
+namespace pi_coding_agent.core.compaction.compaction_tests
+
+priv fn test_model() -> pi_ai.models.ModelSpec {
+    pi_ai.models.ModelSpec {
+        id: "claude-sonnet-test",
+        name: "Claude Sonnet Test",
+        api: .AnthropicMessages,
+        api_raw: "anthropic-messages",
+        provider: "anthropic",
+        base_url: "https://api.anthropic.com",
+        context_window: 100000u64,
+        max_tokens: 8192u64,
+    }
+}
+
+priv fn make_usage(
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    total: u64,
+) -> pi_ai.types.Usage {
+    pi_ai.types.Usage {
+        input: input,
+        output: output,
+        cache_read: cache_read,
+        cache_write: cache_write,
+        total_tokens: total,
+        cost: pi_ai.types.UsageCost {
+            input: 0.001,
+            output: 0.002,
+            total: 0.003,
+        },
+    }
+}
+
+priv fn make_tool_call_msg(calls: Vec<(str, str, str)>) -> pi_ai.types.Message {
+    let blocks: Vec<pi_ai.types.ContentBlock> = []
+    for c in calls {
+        blocks.push(.ToolCall {
+            id: c.0.clone(),
+            name: c.1.clone(),
+            arguments_json: c.2.clone(),
+        })
+    }
+    pi_ai.types.Message {
+        role: .Assistant,
+        content: move blocks,
+        stop_reason: .Some(.ToolUse),
+    }
+}
+
+priv fn make_tool_result_msg(call_id: str, tool_name: str, text: str, is_error: bool) -> pi_ai.types.Message {
+    let blocks: Vec<pi_ai.types.ContentBlock> = []
+    blocks.push(.Text { text: text.clone() })
+    pi_ai.types.Message {
+        role: .ToolResult,
+        content: move blocks,
+        tool_call_id: .Some(call_id.clone()),
+        tool_name: .Some(tool_name.clone()),
+        is_error: is_error,
+    }
+}
+
+priv fn make_entry(id: str, move kind: pi_coding_agent.core.session.SessionEntryKind) -> pi_coding_agent.core.session.SessionEntry {
+    pi_coding_agent.core.session.SessionEntry {
+        id: id.clone(),
+        parent_id: .None,
+        timestamp: "2026-01-01T00:00:00Z",
+        kind: move kind,
+    }
+}
+
+priv fn repeat_str(piece: str, count: u64) -> str {
+    let out = ""
+    for _ in 0u64..count {
+        out.push(piece)
+    }
+    out
+}
+
+test "file-ops extraction deduplicates read-vs-modified and carries forward across chained compactions" {
+    let ops = pi_coding_agent.core.compaction.file_ops.FileOperations.new()
+    let calls: Vec<(str, str, str)> = [
+        ("c1", "read", "{\"path\":\"src/z.blood\"}"),
+        ("c2", "read", "{\"file_path\":\"src/a.blood\"}"),
+        ("c3", "write", "{\"path\":\"src/new.blood\"}"),
+        ("c4", "edit", "{\"path\":\"src/a.blood\"}"),
+        ("c5", "bash", "{\"command\":\"ls\"}"),
+    ]
+    let msg = make_tool_call_msg(calls)
+    pi_coding_agent.core.compaction.file_ops.extract_file_ops_from_message(msg, mut ops)
+
+    let lists = pi_coding_agent.core.compaction.file_ops.compute_file_lists(ops)
+    assert lists.read_files == ["src/z.blood"]
+    assert lists.modified_files == ["src/a.blood", "src/new.blood"]
+
+    let details = pi_coding_agent.core.compaction.file_ops.file_lists_to_details_json(lists)
+    assert details == "{\"readFiles\":[\"src/z.blood\"],\"modifiedFiles\":[\"src/a.blood\",\"src/new.blood\"]}"
+
+    let xml = pi_coding_agent.core.compaction.file_ops.format_file_operations(lists)
+    assert xml == "<read-files>\nsrc/z.blood\n</read-files>\n\n<modified-files>\nsrc/a.blood\nsrc/new.blood\n</modified-files>"
+
+    // Chain into a second compaction where src/z.blood is later edited and src/b.blood is read.
+    let ops2 = pi_coding_agent.core.compaction.file_ops.FileOperations.new()
+    pi_coding_agent.core.compaction.file_ops.extract_file_ops_from_details_json(.Some(details), mut ops2)
+    let calls2: Vec<(str, str, str)> = [
+        ("c6", "edit", "{\"path\":\"src/z.blood\"}"),
+        ("c7", "read", "{\"path\":\"src/b.blood\"}"),
+    ]
+    pi_coding_agent.core.compaction.file_ops.extract_file_ops_from_message(make_tool_call_msg(calls2), mut ops2)
+
+    let lists2 = pi_coding_agent.core.compaction.file_ops.compute_file_lists(ops2)
+    assert lists2.read_files == ["src/b.blood"]
+    assert lists2.modified_files == ["src/a.blood", "src/new.blood", "src/z.blood"]
+
+    // Empty lists format cleanly to empty string and do not append trailing whitespace.
+    let empty_lists = pi_coding_agent.core.compaction.file_ops.FileLists {}
+    assert pi_coding_agent.core.compaction.file_ops.format_file_operations(empty_lists) == ""
+    assert pi_coding_agent.core.compaction.file_ops.append_file_operations_to_summary("  Summary body  ", empty_lists) == "Summary body"
+}
+
+test "serialize_conversation truncates tool results at 2000 UTF-8 chars and omits thinking blocks" {
+    let exact_2000 = repeat_str("x", 2000u64)
+    assert pi_coding_agent.core.compaction.summary.truncate_tool_result(exact_2000, pi_coding_agent.core.compaction.summary.TOOL_RESULT_MAX_CHARS) == exact_2000
+
+    let over_2500 = repeat_str("a", 2500u64)
+    let trunc_ascii = pi_coding_agent.core.compaction.summary.truncate_tool_result(over_2500, pi_coding_agent.core.compaction.summary.TOOL_RESULT_MAX_CHARS)
+    assert trunc_ascii.ends_with("\n[... 500 more characters truncated]")
+    assert trunc_ascii.starts_with(repeat_str("a", 2000u64))
+
+    // Multi-byte UTF-8 scalar boundary safety (each 2-byte UTF-8 char counts as 1 char).
+    let utf8_2010 = repeat_str("é", 2010u64)
+    let trunc_utf8 = pi_coding_agent.core.compaction.summary.truncate_tool_result(utf8_2010, pi_coding_agent.core.compaction.summary.TOOL_RESULT_MAX_CHARS)
+    assert trunc_utf8.ends_with("\n[... 10 more characters truncated]")
+    assert trunc_utf8.starts_with(repeat_str("é", 2000u64))
+
+    let assistant_blocks: Vec<pi_ai.types.ContentBlock> = [
+        .Thinking { thinking: "SECRET_INTERNAL_THOUGHT" },
+        .Text { text: "Checking file contents." },
+        .ToolCall { id: "t1", name: "read", arguments_json: "{\"path\":\"src/main.blood\"}" },
+    ]
+    let assistant_msg = pi_ai.types.Message {
+        role: .Assistant,
+        content: move assistant_blocks,
+    }
+    let tool_msg = make_tool_result_msg("t1", "read", repeat_str("b", 2300u64), true)
+    let msgs: Vec<pi_ai.types.Message> = [
+        pi_ai.types.text_message(.User, "Inspect main", 1i64),
+        move assistant_msg,
+        move tool_msg,
+    ]
+    let serialized = pi_coding_agent.core.compaction.summary.serialize_conversation(msgs.view_of())
+    assert serialized.contains("[User]: Inspect main")
+    assert serialized.contains("[Assistant]: Checking file contents.")
+    assert serialized.contains("[Assistant tool calls]: read({\"path\":\"src/main.blood\"})")
+    assert !serialized.contains("SECRET_INTERNAL_THOUGHT")
+    assert serialized.contains("[Tool result:read (error)]: ")
+    assert serialized.contains("[... 300 more characters truncated]")
+}
+
+test "find_cut_point never splits assistant tool calls from following tool results" {
+    // Case 1: threshold hits ToolResult -> must walk back to Assistant(ToolCall).
+    let e_user0 = make_entry("e0", .Message { message: pi_ai.types.text_message(.User, repeat_str("u", 80u64), 1i64) })
+    let e_call1 = make_entry("e1", .Message { message: make_tool_call_msg([("c1", "read", "{\"path\":\"a.blood\"}")]) })
+    let e_res2 = make_entry("e2", .Message { message: make_tool_result_msg("c1", "read", repeat_str("r", 200u64), false) })
+    let e_done3 = make_entry("e3", .Message { message: pi_ai.types.text_message(.Assistant, "ok", 4i64) })
+    let entries1: Vec<pi_coding_agent.core.session.SessionEntry> = [
+        e_user0.clone(),
+        e_call1.clone(),
+        e_res2.clone(),
+        e_done3.clone(),
+    ]
+    // keep_recent_tokens = 20 hits e2 (ToolResult, ~50 tokens); must walk back to e1 (Assistant ToolCall).
+    let cut1 = pi_coding_agent.core.compaction.engine.find_cut_point(entries1.view_of(), 20u64)
+    assert cut1 == .Some(1u64)
+
+    // Case 2: multi-tool call turn -> threshold on second ToolResult walks back past both ToolResults to Assistant.
+    let e_multi_call = make_entry("mc1", .Message {
+        message: make_tool_call_msg([
+            ("m1", "read", "{\"path\":\"a.blood\"}"),
+            ("m2", "read", "{\"path\":\"b.blood\"}"),
+        ]),
+    })
+    let e_multi_r1 = make_entry("mr1", .Message { message: make_tool_result_msg("m1", "read", "short", false) })
+    let e_multi_r2 = make_entry("mr2", .Message { message: make_tool_result_msg("m2", "read", repeat_str("z", 160u64), false) })
+    let entries2: Vec<pi_coding_agent.core.session.SessionEntry> = [
+        e_user0.clone(),
+        move e_multi_call,
+        move e_multi_r1,
+        move e_multi_r2,
+    ]
+    let cut2 = pi_coding_agent.core.compaction.engine.find_cut_point(entries2.view_of(), 10u64)
+    assert cut2 == .Some(1u64)
+
+    // Case 3: metadata entry interleaved between Assistant(ToolCall) and ToolResult -> never cuts on metadata.
+    let e_usage = make_entry("u1", .Usage {
+        kind: "aux",
+        provider: "anthropic",
+        model: "test",
+        usage: make_usage(10u64, 5u64, 0u64, 0u64, 15u64),
+    })
+    let entries3: Vec<pi_coding_agent.core.session.SessionEntry> = [
+        e_user0.clone(),
+        e_call1.clone(),
+        move e_usage,
+        e_res2.clone(),
+    ]
+    let cut3 = pi_coding_agent.core.compaction.engine.find_cut_point(entries3.view_of(), 10u64)
+    assert cut3 == .Some(1u64)
+
+    // Case 4: single unbreakable tool turn starting at index 0 -> returns None.
+    let entries4: Vec<pi_coding_agent.core.session.SessionEntry> = [
+        e_call1.clone(),
+        e_res2.clone(),
+    ]
+    assert pi_coding_agent.core.compaction.engine.find_cut_point(entries4.view_of(), 10u64) is .None
+}
+
+test "usage-based estimate_context_tokens and should_compact thresholds" {
+    let u_good = make_usage(40000u64, 2000u64, 8000u64, 1000u64, 51000u64)
+    assert pi_coding_agent.core.compaction.engine.calculate_context_tokens(u_good) == 51000u64
+
+    let u_sum_fallback = make_usage(1200u64, 300u64, 500u64, 100u64, 0u64)
+    assert pi_coding_agent.core.compaction.engine.calculate_context_tokens(u_sum_fallback) == 2100u64
+
+    let a_good = pi_ai.types.Message {
+        role: .Assistant,
+        content: [.Text { text: "reply" }],
+        stop_reason: .Some(.Stop),
+        usage: .Some(u_good),
+    }
+    let a_aborted = pi_ai.types.Message {
+        role: .Assistant,
+        content: [.Text { text: "partial" }],
+        stop_reason: .Some(.Aborted),
+        usage: .Some(make_usage(99999u64, 1u64, 0u64, 0u64, 100000u64)),
+    }
+    // Trailing user message has 40 bytes -> 10 estimated tokens, plus aborted partial (7 bytes -> 2 tokens).
+    let trailing_user = pi_ai.types.text_message(.User, repeat_str("t", 40u64), 3i64)
+    let msgs: Vec<pi_ai.types.Message> = [
+        pi_ai.types.text_message(.User, "earlier prompt", 1i64),
+        move a_good,
+        move a_aborted,
+        move trailing_user,
+    ]
+    let est = pi_coding_agent.core.compaction.engine.estimate_context_tokens(msgs.view_of())
+    assert est == 51012u64
+
+    let cfg = pi_coding_agent.core.settings.defaults.CompactionSettings {
+        enabled: true,
+        reserve_tokens: 16384u64,
+        keep_recent_tokens: 20000u64,
+    }
+    // Threshold is 100000 - 16384 = 83616.
+    assert !pi_coding_agent.core.compaction.engine.should_compact(83616u64, 100000u64, cfg)
+    assert pi_coding_agent.core.compaction.engine.should_compact(83617u64, 100000u64, cfg)
+
+    // Guard against disabled setting and reserve_tokens >= context_window.
+    let disabled = pi_coding_agent.core.settings.defaults.CompactionSettings {
+        enabled: false,
+        reserve_tokens: 16384u64,
+        keep_recent_tokens: 20000u64,
+    }
+    assert !pi_coding_agent.core.compaction.engine.should_compact(99999u64, 100000u64, disabled)
+    assert !pi_coding_agent.core.compaction.engine.should_compact(50000u64, 16384u64, cfg)
+    assert !pi_coding_agent.core.compaction.engine.should_compact(50000u64, 8000u64, cfg)
+}
+
+test "build_compaction_prompt formats fresh and incremental update prompts with all structured sections" {
+    let fresh = pi_coding_agent.core.compaction.summary.build_compaction_prompt(
+        pi_coding_agent.core.compaction.summary.CompactionPromptRequest {
+            serialized_conversation: "[User]: Build compaction",
+            previous_summary: .None,
+            custom_instructions: .Some("Highlight test coverage"),
+        },
+    )
+    assert fresh.contains("<conversation>\n[User]: Build compaction\n</conversation>")
+    assert !fresh.contains("<previous-summary>")
+    assert fresh.contains("## Goal")
+    assert fresh.contains("## Constraints & Preferences")
+    assert fresh.contains("## Progress")
+    assert fresh.contains("### Done")
+    assert fresh.contains("### In Progress")
+    assert fresh.contains("### Blocked")
+    assert fresh.contains("## Key Decisions")
+    assert fresh.contains("## Next Steps")
+    assert fresh.contains("## Critical Context")
+    assert fresh.contains("Additional focus: Highlight test coverage")
+
+    let incremental = pi_coding_agent.core.compaction.summary.build_compaction_prompt(
+        pi_coding_agent.core.compaction.summary.CompactionPromptRequest {
+            serialized_conversation: "[User]: Add branch summary",
+            previous_summary: .Some("## Goal\nEarlier checkpoint"),
+            custom_instructions: .None,
+        },
+    )
+    assert incremental.contains("<previous-summary>\n## Goal\nEarlier checkpoint\n</previous-summary>")
+    assert incremental.contains("<conversation>\n[User]: Add branch summary\n</conversation>")
+    assert incremental.contains("Update the existing structured summary above")
+    assert !incremental.contains("Additional focus:")
+}
+
+test "compact_session_with runs chained compactions with Redacted api_key, persists, and handles errors" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_compact")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let fp = std.path.join(tmp.path(), "compact.jsonl")
+        let sm = pi_coding_agent.core.session.SessionManager.create_with(pi_coding_agent.core.session.CreateOptions {
+            session_file: fp.clone(),
+            cwd: tmp.path(),
+            id: "compact-session-1",
+            timestamp: "2026-01-01T00:00:00Z",
+        })
+
+        let _e0 = sm.append_message(pi_ai.types.text_message(.User, repeat_str("a", 200u64), 1i64), "t1", 1u64)
+        let _e1 = sm.append_message(
+            make_tool_call_msg([
+                ("c1", "read", "{\"path\":\"src/alpha.blood\"}"),
+                ("c2", "write", "{\"path\":\"src/beta.blood\"}"),
+            ]),
+            "t2",
+            2u64,
+        )
+        let _e2 = sm.append_message(make_tool_result_msg("c1", "read", "alpha contents", false), "t3", 3u64)
+        let _e3 = sm.append_message(make_tool_result_msg("c2", "write", "written beta", false), "t4", 4u64)
+        let kept_1 = sm.append_message(pi_ai.types.text_message(.User, repeat_str("k", 200u64), 5i64), "t5", 5u64)
+        let _e5 = sm.append_message(pi_ai.types.text_message(.Assistant, "Ready for step 2", 6i64), "t6", 6u64)
+
+        let captured_prompts: Vec<str> = []
+        let captured_auth_paths: Vec<Option<str>> = []
+        let captured_secret_present: Vec<bool> = []
+        let events: Vec<str> = []
+
+        scope {
+            let tok = std.tasks.scope_token()
+            let req1 = pi_coding_agent.core.compaction.engine.CompactRequest {
+                model: test_model(),
+                api_key: .Some(std.Redacted.new("sk-secret-test-key")),
+                auth_path: .Some("/custom/auth.json"),
+                settings: pi_coding_agent.core.settings.defaults.CompactionSettings {
+                    enabled: true,
+                    reserve_tokens: 4096u64,
+                    keep_recent_tokens: 40u64,
+                },
+                custom_instructions: .Some("Keep file list accurate"),
+                reason: .Threshold,
+            }
+
+            let out1 = match pi_coding_agent.core.compaction.engine.compact_session_with(
+                mut sm,
+                req1,
+                tok,
+                { ev =>
+                    match ev {
+                        .AutoCompactionStart { reason } => events.push("start:${reason}"),
+                        .AutoCompactionEnd { summary, aborted, .. } => {
+                            let tag = if aborted { "aborted" } else if summary is .Some(_) { "ok" } else { "empty" }
+                            events.push("end:${tag}")
+                        },
+                        _ => (),
+                    }
+                },
+                { sreq, _c =>
+                    captured_prompts.push(sreq.user_prompt.clone())
+                    captured_auth_paths.push(sreq.auth_path.clone())
+                    let has_key = match sreq.api_key {
+                        .Some(sec) => sec.expose() == "sk-secret-test-key",
+                        .None => false,
+                    }
+                    captured_secret_present.push(has_key)
+                    pi_coding_agent.core.compaction.engine.SummarizerResponse {
+                        text: "## Goal\nCheckpoint 1",
+                        usage: .Some(make_usage(400u64, 90u64, 0u64, 0u64, 490u64)),
+                        stop_reason: .Stop,
+                    }
+                },
+            ) {
+                .Ok(o) => o,
+                .Err(e) => {
+                    assert "${e}" == ""
+                    return
+                },
+            }
+
+            assert out1.data.first_kept_entry_id == kept_1
+            assert out1.data.tokens_before > 0u64
+            assert out1.read_files == ["src/alpha.blood"]
+            assert out1.modified_files == ["src/beta.blood"]
+            assert out1.data.details_json == .Some("{\"readFiles\":[\"src/alpha.blood\"],\"modifiedFiles\":[\"src/beta.blood\"]}")
+            assert out1.data.summary.contains("## Goal\nCheckpoint 1")
+            assert out1.data.summary.contains("<read-files>\nsrc/alpha.blood\n</read-files>")
+            assert out1.data.summary.contains("<modified-files>\nsrc/beta.blood\n</modified-files>")
+            assert out1.data.usage is .Some(_)
+            assert events == ["start:threshold", "end:ok"]
+            assert captured_auth_paths == [.Some("/custom/auth.json")]
+            assert captured_secret_present == [true]
+            assert !captured_prompts[0u64].contains("<previous-summary>")
+
+            // Add another turn editing alpha.blood and reading gamma.blood, then run chained compaction #2.
+            let _e6 = sm.append_message(
+                make_tool_call_msg([
+                    ("c3", "edit", "{\"path\":\"src/alpha.blood\"}"),
+                    ("c4", "read", "{\"path\":\"src/gamma.blood\"}"),
+                ]),
+                "t7",
+                7u64,
+            )
+            let _e7 = sm.append_message(make_tool_result_msg("c3", "edit", "edited alpha", false), "t8", 8u64)
+            let _e8 = sm.append_message(make_tool_result_msg("c4", "read", "gamma contents", false), "t9", 9u64)
+            let kept_2 = sm.append_message(pi_ai.types.text_message(.User, repeat_str("n", 220u64), 10i64), "t10", 10u64)
+
+            let req2 = pi_coding_agent.core.compaction.engine.CompactRequest {
+                model: test_model(),
+                api_key: .None,
+                settings: pi_coding_agent.core.settings.defaults.CompactionSettings {
+                    enabled: true,
+                    reserve_tokens: 4096u64,
+                    keep_recent_tokens: 40u64,
+                },
+                reason: .Manual,
+            }
+            let out2 = match pi_coding_agent.core.compaction.engine.compact_session_with(
+                mut sm,
+                req2,
+                tok,
+                { _ev => () },
+                { sreq, _c =>
+                    captured_prompts.push(sreq.user_prompt.clone())
+                    pi_coding_agent.core.compaction.engine.SummarizerResponse {
+                        text: "## Goal\nCheckpoint 2",
+                        usage: .Some(make_usage(500u64, 110u64, 0u64, 0u64, 610u64)),
+                        stop_reason: .Stop,
+                    }
+                },
+            ) {
+                .Ok(o) => o,
+                .Err(e) => {
+                    assert "${e}" == ""
+                    return
+                },
+            }
+
+            assert out2.data.first_kept_entry_id == kept_2
+            assert out2.read_files == ["src/gamma.blood"]
+            assert out2.modified_files == ["src/alpha.blood", "src/beta.blood"]
+            assert captured_prompts.len() == 2u64
+            assert captured_prompts[1u64].contains("<previous-summary>")
+            assert captured_prompts[1u64].contains("## Goal\nCheckpoint 1")
+
+            // Reload from JSONL and verify reconstructed context has Checkpoint 2 + kept_2 only.
+            let reloaded = match pi_coding_agent.core.session.SessionManager.open_file_strict(fp, tmp.path()) {
+                .Ok(r) => r,
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            let ctx = reloaded.build_session_context()
+            assert ctx.messages.len() == 2u64
+            assert pi_ai.types.message_plain_text(ctx.messages[0u64]).contains("## Goal\nCheckpoint 2")
+            assert pi_ai.types.message_plain_text(ctx.messages[0u64]).contains("<modified-files>\nsrc/alpha.blood\nsrc/beta.blood\n</modified-files>")
+            assert pi_ai.types.message_plain_text(ctx.messages[1u64]) == repeat_str("n", 220u64)
+
+            // Error paths: ModelError, EmptySummary, Aborted, and NothingToCompact.
+            let _e11 = sm.append_message(pi_ai.types.text_message(.User, repeat_str("x", 220u64), 11i64), "t11", 11u64)
+            let err_req = pi_coding_agent.core.compaction.engine.CompactRequest {
+                model: test_model(),
+                settings: pi_coding_agent.core.settings.defaults.CompactionSettings {
+                    enabled: true,
+                    reserve_tokens: 4096u64,
+                    keep_recent_tokens: 40u64,
+                },
+                reason: .Overflow,
+            }
+            let model_err = pi_coding_agent.core.compaction.engine.compact_session_with(
+                mut sm,
+                err_req.clone(),
+                tok,
+                { _ev => () },
+                { _sreq, _c => pi_coding_agent.core.compaction.engine.SummarizerResponse {
+                    text: "",
+                    stop_reason: .Error,
+                    error_message: .Some("rate limited"),
+                } },
+            )
+            assert model_err is .Err(.ModelError { .. })
+
+            let empty_err = pi_coding_agent.core.compaction.engine.compact_session_with(
+                mut sm,
+                err_req.clone(),
+                tok,
+                { _ev => () },
+                { _sreq, _c => pi_coding_agent.core.compaction.engine.SummarizerResponse {
+                    text: "   ",
+                    stop_reason: .Stop,
+                } },
+            )
+            assert empty_err is .Err(.EmptySummary)
+
+            let abort_err = pi_coding_agent.core.compaction.engine.compact_session_with(
+                mut sm,
+                err_req.clone(),
+                tok,
+                { _ev => () },
+                { _sreq, _c => pi_coding_agent.core.compaction.engine.SummarizerResponse {
+                    text: "partial",
+                    stop_reason: .Aborted,
+                } },
+            )
+            assert abort_err is .Err(.Aborted)
+
+            let empty_sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "empty-1", "t0")
+            let nothing_err = pi_coding_agent.core.compaction.engine.compact_session_with(
+                mut empty_sm,
+                err_req,
+                tok,
+                { _ev => () },
+                { _sreq, _c => pi_coding_agent.core.compaction.engine.SummarizerResponse { text: "unused" } },
+            )
+            assert nothing_err is .Err(.NothingToCompact)
+        }
+    }
+}
+
+test "branch summarization collects abandoned branch segment, tracks file ops, and wires into branch_with_summary" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_branch_sum")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let fp = std.path.join(tmp.path(), "branch.jsonl")
+        let sm = pi_coding_agent.core.session.SessionManager.create_with(pi_coding_agent.core.session.CreateOptions {
+            session_file: fp.clone(),
+            cwd: tmp.path(),
+            id: "branch-session-1",
+            timestamp: "2026-01-01T00:00:00Z",
+        })
+
+        // Shared trunk: root1 -> shared2.
+        let root1 = sm.append_message(pi_ai.types.text_message(.User, "Start project", 1i64), "t1", 1u64)
+        let shared2 = sm.append_message(pi_ai.types.text_message(.Assistant, "Initialized", 2i64), "t2", 2u64)
+
+        // Abandoned branch A: a3 -> a4 -> a5 (reads doc.md, edits engine.blood).
+        let a3 = sm.append_message(pi_ai.types.text_message(.User, "Try approach A", 3i64), "t3", 3u64)
+        let a4 = sm.append_message(
+            make_tool_call_msg([
+                ("bc1", "read", "{\"path\":\"docs/design.md\"}"),
+                ("bc2", "edit", "{\"path\":\"src/engine.blood\"}"),
+            ]),
+            "t4",
+            4u64,
+        )
+        let a5 = sm.append_message(make_tool_result_msg("bc2", "edit", "updated engine", false), "t5", 5u64)
+
+        // Sibling branch B from shared2: b6.
+        assert sm.branch_to(shared2)
+        let b6 = sm.append_message(pi_ai.types.text_message(.User, "Switch to approach B", 6i64), "t6", 6u64)
+
+        // Prepare abandoned branch A relative to sibling B (common ancestor must be shared2).
+        let prep_sibling = pi_coding_agent.core.compaction.branch_summary.prepare_branch_entries(sm, a5, .Some(b6.clone()))
+        assert prep_sibling.common_ancestor_id == .Some(shared2.clone())
+        assert prep_sibling.entries.len() == 3u64
+        assert prep_sibling.entries[0u64].id == a3
+        assert prep_sibling.entries[1u64].id == a4
+        assert prep_sibling.entries[2u64].id == a5
+        assert prep_sibling.file_lists.read_files == ["docs/design.md"]
+        assert prep_sibling.file_lists.modified_files == ["src/engine.blood"]
+
+        // Prepare relative to root (.None) collects full path [root1, shared2, a3, a4, a5].
+        let prep_root = pi_coding_agent.core.compaction.branch_summary.prepare_branch_entries(sm, a5, .None)
+        assert prep_root.common_ancestor_id is .None
+        assert prep_root.entries.len() == 5u64
+        assert prep_root.entries[0u64].id == root1
+
+        // Same-entry branch has nothing abandoned.
+        let prep_same = pi_coding_agent.core.compaction.branch_summary.prepare_branch_entries(sm, shared2, .Some(shared2.clone()))
+        assert prep_same.entries.is_empty()
+
+        // Generate branch summary with Redacted api_key and deterministic summarizer, then append via branch_with_summary.
+        scope {
+            let tok = std.tasks.scope_token()
+            let captured_user_prompt = ""
+            let saw_redacted_key = false
+            let req = pi_coding_agent.core.compaction.branch_summary.BranchSummaryRequest {
+                from_id: a5.clone(),
+                to_id: .Some(b6.clone()),
+                model: test_model(),
+                api_key: .Some(std.Redacted.new("sk-branch-secret")),
+                reserve_tokens: 4096u64,
+                custom_instructions: .Some("Note why approach A was abandoned"),
+            }
+            let outcome = match pi_coding_agent.core.compaction.branch_summary.generate_branch_summary_with(
+                sm,
+                req,
+                tok,
+                { sreq, _c =>
+                    captured_user_prompt = sreq.user_prompt.clone()
+                    saw_redacted_key = match sreq.api_key {
+                        .Some(sec) => sec.expose() == "sk-branch-secret",
+                        .None => false,
+                    }
+                    pi_coding_agent.core.compaction.engine.SummarizerResponse {
+                        text: "## Goal\nTried approach A and found a simpler path.",
+                        usage: .Some(make_usage(300u64, 70u64, 0u64, 0u64, 370u64)),
+                        stop_reason: .Stop,
+                    }
+                },
+            ) {
+                .Ok(o) => o,
+                .Err(e) => {
+                    assert "${e}" == ""
+                    return
+                },
+            }
+
+            assert saw_redacted_key
+            assert captured_user_prompt.contains("Try approach A")
+            assert !captured_user_prompt.contains("Start project")
+            assert captured_user_prompt.contains("Additional focus: Note why approach A was abandoned")
+            assert outcome.common_ancestor_id == .Some(shared2.clone())
+            assert outcome.data.from_id == a5
+            assert outcome.data.summary.contains("Tried approach A")
+            assert outcome.data.summary.contains("<read-files>\ndocs/design.md\n</read-files>")
+            assert outcome.data.summary.contains("<modified-files>\nsrc/engine.blood\n</modified-files>")
+            assert outcome.data.details_json == .Some("{\"readFiles\":[\"docs/design.md\"],\"modifiedFiles\":[\"src/engine.blood\"]}")
+            assert outcome.data.usage is .Some(_)
+
+            // Feed directly into SessionManager.branch_with_summary, persist, and reload.
+            let bs_id = match sm.branch_with_summary(.Some(b6.clone()), outcome.data.clone(), "t7", 7u64) {
+                .Ok(id) => id,
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            assert !bs_id.is_empty()
+            sm.save()?
+
+            let reloaded = match pi_coding_agent.core.session.SessionManager.open_file_strict(fp, tmp.path()) {
+                .Ok(r) => r,
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            let ctx = reloaded.build_session_context()
+            // Context on branch B: root1, shared2, b6, BranchSummary(from a5).
+            assert ctx.messages.len() == 4u64
+            let last_text = pi_ai.types.message_plain_text(ctx.messages[3u64])
+            assert last_text.contains("[Branch Summary]")
+            assert last_text.contains("Tried approach A")
+            assert last_text.contains("<modified-files>\nsrc/engine.blood\n</modified-files>")
+        }
+    }
+}
+
+test "branch summarization honors prior compaction and context edits on the abandoned branch" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory("/repo", "branch-compact-1", "t0")
+        let trunk = sm.append_message(pi_ai.types.text_message(.User, "Base task", 1i64), "t1", 1u64)
+
+        // Abandoned branch with an old dropped message, a compaction with details_json, and a post-compaction edit.
+        let _old = sm.append_message(pi_ai.types.text_message(.User, "ANCIENT_PRE_COMPACTION_TEXT", 2i64), "t2", 2u64)
+        let kept = sm.append_message(pi_ai.types.text_message(.User, "Kept after branch compaction", 3i64), "t3", 3u64)
+        let _comp = sm.append_compaction(
+            pi_coding_agent.core.session.CompactionEntryData {
+                summary: "Prior abandoned-branch checkpoint",
+                first_kept_entry_id: kept.clone(),
+                tokens_before: 1200u64,
+                details_json: .Some("{\"readFiles\":[\"src/old_read.blood\",\"src/promoted.blood\"],\"modifiedFiles\":[\"src/prior_mod.blood\"]}"),
+            },
+            "t4",
+            4u64,
+        )
+        let drop_me = sm.append_message(pi_ai.types.text_message(.User, "OMITTED_SECRET_MSG", 5i64), "t5", 5u64)
+        let _edit_drop = sm.append_entry(
+            .ContextEdit { target_id: drop_me, replacement_content_json: .None },
+            "t6",
+            6u64,
+        )
+        let leaf_a = sm.append_message(
+            make_tool_call_msg([("pc1", "edit", "{\"path\":\"src/promoted.blood\"}")]),
+            "t7",
+            7u64,
+        )
+
+        scope {
+            let tok = std.tasks.scope_token()
+            let captured = ""
+            let req = pi_coding_agent.core.compaction.branch_summary.BranchSummaryRequest {
+                from_id: leaf_a.clone(),
+                to_id: .Some(trunk.clone()),
+                model: test_model(),
+            }
+            let out = match pi_coding_agent.core.compaction.branch_summary.generate_branch_summary_with(
+                sm,
+                req,
+                tok,
+                { sreq, _c =>
+                    captured = sreq.user_prompt.clone()
+                    pi_coding_agent.core.compaction.engine.SummarizerResponse {
+                        text: "## Goal\nConsolidated compacted branch",
+                    }
+                },
+            ) {
+                .Ok(o) => o,
+                .Err(e) => {
+                    assert "${e}" == ""
+                    return
+                },
+            }
+
+            assert captured.contains("Prior abandoned-branch checkpoint")
+            assert captured.contains("Kept after branch compaction")
+            assert !captured.contains("ANCIENT_PRE_COMPACTION_TEXT")
+            assert !captured.contains("OMITTED_SECRET_MSG")
+            assert out.read_files == ["src/old_read.blood"]
+            assert out.modified_files == ["src/prior_mod.blood", "src/promoted.blood"]
+        }
+    }
+}
+
+test "branch summarization preserves abandoned turns before compaction when first_kept_entry_id is at or before common ancestor" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory("/repo", "branch-compact-anc", "t0")
+        let root1 = sm.append_message(pi_ai.types.text_message(.User, "SHARED_ROOT_MSG", 1i64), "t1", 1u64)
+        let shared2 = sm.append_message(pi_ai.types.text_message(.Assistant, "SHARED_ANCESTOR_MSG", 2i64), "t2", 2u64)
+
+        // Abandoned branch A1: compaction's first_kept_entry_id lies strictly BEFORE common_ancestor (root1).
+        let _a1_pre = sm.append_message(pi_ai.types.text_message(.User, "ABANDONED_BEFORE_COMPACTION_1", 3i64), "t3", 3u64)
+        let _a1_comp = sm.append_compaction(
+            pi_coding_agent.core.session.CompactionEntryData {
+                summary: "Checkpoint A1",
+                first_kept_entry_id: root1.clone(),
+                tokens_before: 800u64,
+            },
+            "t4",
+            4u64,
+        )
+        let a1_leaf = sm.append_message(pi_ai.types.text_message(.User, "ABANDONED_AFTER_COMPACTION_1", 5i64), "t5", 5u64)
+
+        // Abandoned branch A2 from shared2: compaction's first_kept_entry_id EQUALS common_ancestor (shared2).
+        assert sm.branch_to(shared2)
+        let _a2_pre = sm.append_message(pi_ai.types.text_message(.User, "ABANDONED_BEFORE_COMPACTION_2", 6i64), "t6", 6u64)
+        let _a2_comp = sm.append_compaction(
+            pi_coding_agent.core.session.CompactionEntryData {
+                summary: "Checkpoint A2",
+                first_kept_entry_id: shared2.clone(),
+                tokens_before: 900u64,
+            },
+            "t7",
+            7u64,
+        )
+        let a2_leaf = sm.append_message(pi_ai.types.text_message(.User, "ABANDONED_AFTER_COMPACTION_2", 8i64), "t8", 8u64)
+
+        // Sibling destination branch B from shared2.
+        assert sm.branch_to(shared2)
+        let b_leaf = sm.append_message(pi_ai.types.text_message(.User, "DEST_BRANCH_TURN", 9i64), "t9", 9u64)
+
+        scope {
+            let tok = std.tasks.scope_token()
+
+            let captured1 = ""
+            let res1 = pi_coding_agent.core.compaction.branch_summary.generate_branch_summary_with(
+                sm,
+                pi_coding_agent.core.compaction.branch_summary.BranchSummaryRequest {
+                    from_id: a1_leaf,
+                    to_id: .Some(b_leaf.clone()),
+                    model: test_model(),
+                },
+                tok,
+                { sreq, _c =>
+                    captured1 = sreq.user_prompt.clone()
+                    pi_coding_agent.core.compaction.engine.SummarizerResponse { text: "## Goal\nBranch A1 summary" }
+                },
+            )
+            assert res1 is .Ok(_)
+            assert captured1.contains("Checkpoint A1")
+            assert captured1.contains("ABANDONED_BEFORE_COMPACTION_1")
+            assert captured1.contains("ABANDONED_AFTER_COMPACTION_1")
+            assert !captured1.contains("SHARED_ROOT_MSG")
+            assert !captured1.contains("SHARED_ANCESTOR_MSG")
+
+            let captured2 = ""
+            let res2 = pi_coding_agent.core.compaction.branch_summary.generate_branch_summary_with(
+                sm,
+                pi_coding_agent.core.compaction.branch_summary.BranchSummaryRequest {
+                    from_id: a2_leaf,
+                    to_id: .Some(b_leaf),
+                    model: test_model(),
+                },
+                tok,
+                { sreq, _c =>
+                    captured2 = sreq.user_prompt.clone()
+                    pi_coding_agent.core.compaction.engine.SummarizerResponse { text: "## Goal\nBranch A2 summary" }
+                },
+            )
+            assert res2 is .Ok(_)
+            assert captured2.contains("Checkpoint A2")
+            assert captured2.contains("ABANDONED_BEFORE_COMPACTION_2")
+            assert captured2.contains("ABANDONED_AFTER_COMPACTION_2")
+            assert !captured2.contains("SHARED_ROOT_MSG")
+            assert !captured2.contains("SHARED_ANCESTOR_MSG")
+        }
+    }
+}

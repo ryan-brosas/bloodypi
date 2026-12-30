@@ -1,0 +1,511 @@
+// Codemode script and pipeline executor wiring CodemodeHostBridge, LiveWorkerGate, MCP namespaces, and prompt discovery.
+namespace pi_coding_agent.core.tools.bloodmode.exec
+
+pub struct EnvSnapshot {
+    pub vars: Map<str, str> = Map.new<str, str>(),
+}
+
+pub fn capture_env_snapshot() -> EnvSnapshot needs { std.sys.Env } {
+    let vars: Map<str, str> = Map.new()
+    for entry in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_slice(entry.key.view_of()) catch { std.Malformed { .. } => continue }
+        let val = std.text.from_utf8_slice(entry.value.view_of()) catch { std.Malformed { .. } => continue }
+        vars.insert(move key, move val)
+    }
+    EnvSnapshot { vars: move vars }
+}
+
+/// Immutable, thread-safe `std.sys.Env` layer backed by a caller-captured snapshot for parallel shareable workers.
+pub layer SnapshotEnv(snap: EnvSnapshot): std.sys.Env {
+    fn var(name: str) -> Option<str> { snap.vars.lookup(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        match snap.vars.lookup(name) {
+            .Some(v) => .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v))),
+            .None => .None,
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out: Vec<std.sys.EnvEntryBytes> = []
+        for k in snap.vars.keys() {
+            if snap.vars.lookup(k) is .Some(v) {
+                out.push(std.sys.EnvEntryBytes {
+                    key: std.bytes.Bytes.from_vec(std.bytes.of_str(k)),
+                    value: std.bytes.Bytes.from_vec(std.bytes.of_str(v)),
+                })
+            }
+        }
+        out
+    }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "localhost" }
+}
+
+pub struct CodemodeRunRequest {
+    pub script: str,
+    pub cwd: str,
+    pub state_dir: str,
+    pub self_exe: str,
+    pub tool_ctx: pi_coding_agent.core.tools.context.ToolContext,
+    pub enabled_specs: Vec<pi_ai.types.ToolSpec> = [],
+    pub mcp_tools: Vec<pi_coding_agent.core.mcp.runtime.McpRuntimeTool> = [],
+    pub mcp_namespaces: Vec<pi_coding_agent.core.mcp.namespaces.NamespaceRecord> = [],
+    pub initial_store: Map<str, str> = Map.new<str, str>(),
+    pub default_max_output_tokens: u64 = pi_bloodmode.source.DEFAULT_MAX_OUTPUT_TOKENS,
+    pub default_timeout_ms: Option<u64> = .None,
+    pub max_calls: Option<u64> = .None,
+    pub format: pi_coding_agent.core.tools.bloodmode.output.OutputRenderFormat = .Codemode,
+    pub max_output_chars: u64 = pi_bloodmode.budget.MAX_OUTPUT_CHARS,
+    pub temp_dir: Option<str> = .None,
+}
+
+pub struct CodemodeRunOutcome {
+    pub tool_result: pi_coding_agent.core.tools.result.ToolExecutionResult,
+    pub exec_result: pi_bloodmode.sandbox.CodemodeExecResult,
+}
+
+pub struct CodemodePromptRequest {
+    pub mode: pi_coding_agent.core.settings.defaults.CodemodeMode = .On,
+    pub inline_budget: u64 = 0u64,
+    pub builtin_specs: Vec<pi_ai.types.ToolSpec> = [],
+    pub mcp_tools: Vec<pi_coding_agent.core.mcp.runtime.McpRuntimeTool> = [],
+    pub mcp_namespaces: Vec<pi_coding_agent.core.mcp.namespaces.NamespaceRecord> = [],
+    pub direct_hidden_names: Vec<str> = [],
+}
+
+pub shareable service McpBridge default NullMcpBridge {
+    fn call_mcp_tool(qualified_name: str, args_json: str, cancel: std.tasks.CancelToken) -> Option<pi_mcp.types.CallToolResult>
+    fn wait_namespace(ns: str, timeout_ms: u64, cancel: std.tasks.CancelToken) -> Result<(), str>
+    fn current_mcp_tools() -> Vec<pi_coding_agent.core.mcp.runtime.McpRuntimeTool>
+    fn current_mcp_namespaces() -> Vec<pi_coding_agent.core.mcp.namespaces.NamespaceRecord>
+}
+
+pub layer NullMcpBridge: McpBridge {
+    fn call_mcp_tool(_q: str, _a: str, _c: std.tasks.CancelToken) -> Option<pi_mcp.types.CallToolResult> { .None }
+    fn wait_namespace(_ns: str, _t: u64, _c: std.tasks.CancelToken) -> Result<(), str> { .Err("MCP runtime is not attached") }
+    fn current_mcp_tools() -> Vec<pi_coding_agent.core.mcp.runtime.McpRuntimeTool> { [] }
+    fn current_mcp_namespaces() -> Vec<pi_coding_agent.core.mcp.namespaces.NamespaceRecord> { [] }
+}
+
+pub layer NamespaceRegistryMcpBridge(
+    reg: pi_coding_agent.core.mcp.namespaces.NamespaceRegistry,
+): McpBridge needs { std.sys.Clock, std.tasks.Tasks } {
+    fn call_mcp_tool(_q: str, _a: str, _c: std.tasks.CancelToken) -> Option<pi_mcp.types.CallToolResult> { .None }
+    fn wait_namespace(ns: str, timeout_ms: u64, cancel: std.tasks.CancelToken) -> Result<(), str> {
+        map_wait_outcome(reg.wait_for_namespace(ns, timeout_ms, cancel))
+    }
+    fn current_mcp_tools() -> Vec<pi_coding_agent.core.mcp.runtime.McpRuntimeTool> { [] }
+    fn current_mcp_namespaces() -> Vec<pi_coding_agent.core.mcp.namespaces.NamespaceRecord> { reg.list() }
+}
+
+pub fn execute_codemode_with_services(
+    req: CodemodeRunRequest,
+) -> CodemodeRunOutcome needs {
+    McpBridge,
+    pi_bloodmode.models_bridge.ModelBridge,
+    pi_bloodmode.workers.WorkerGate,
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    let fallback_cancel = std.tasks.CancelSource.new()
+    defer fallback_cancel.close()
+    let cancel_tok = req.tool_ctx.cancel_token ?? fallback_cancel.token()
+    let catalog = build_discovery_catalog(req.enabled_specs.view_of(), req.mcp_tools.view_of(), req.mcp_namespaces.view_of())
+    let temp_dir = req.temp_dir.clone() ?? std.path.join(req.state_dir, "tmp")
+    let opts = pi_bloodmode.sandbox.CodemodeExecOptions {
+        catalog: move catalog,
+        initial_store: clone_str_map(req.initial_store),
+        default_max_output_tokens: req.default_max_output_tokens,
+        default_timeout_ms: req.default_timeout_ms,
+        temp_dir: .Some(move temp_dir),
+        run_nonce: "${std.sys.Clock.now()}",
+        cancel: cancel_tok,
+        mesh_path: .Some(std.path.join(req.state_dir, "mesh.json")),
+        db_path: .Some(std.path.join(req.state_dir, "index.sqlite")),
+        task_store_dir: .Some(std.path.join(req.state_dir, "tasks")),
+        task_wal_dir: .Some(std.path.join(req.state_dir, "wal")),
+        self_exe: req.self_exe.clone(),
+    }
+    let env_snap = capture_env_snapshot()
+    let bridge_state = std.sync.Shared.new_mutex(make_bridge_state(req, move env_snap))
+    defer std.sync.Shared.release_mutex(move bridge_state)
+
+    let exec_res = provide {
+        CodingAgentCodemodeBridge(bridge_state),
+    } {
+        pi_bloodmode.sandbox.execute_codemode_script(req.script, opts)
+    }
+    let tool_res = pi_coding_agent.core.tools.bloodmode.output.codemode_result_to_tool_result(exec_res, req.format, req.max_output_chars)
+    CodemodeRunOutcome { tool_result: move tool_res, exec_result: move exec_res }
+}
+
+const DEFAULT_LUA_STEPS_PER_CALL: u64 = 1000u64
+const MIN_LUA_STEPS: u64 = 10_000u64
+
+/// Executes a Lua script through the legacy non-`Tasks` `ToolBridge` for standalone `execute_json` callers.
+pub fn execute_legacy_lua_script(
+    req: CodemodeRunRequest,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let max_calls = req.max_calls ?? 32u64
+    let vm_steps = if max_calls > std.u64.MAX / DEFAULT_LUA_STEPS_PER_CALL {
+        std.u64.MAX
+    } else {
+        max_calls * DEFAULT_LUA_STEPS_PER_CALL
+    }
+    let limits = pi_bloodmode.budget.SandboxLimits {
+        max_steps: if vm_steps < MIN_LUA_STEPS { MIN_LUA_STEPS } else { vm_steps },
+        max_output_chars: req.max_output_chars,
+        max_output_items: pi_bloodmode.budget.MAX_OUTPUT_ITEMS,
+    }
+    let sb = pi_bloodmode.sandbox.BloodmodeSandbox.with_persistence(
+        clone_specs(req.enabled_specs.view_of()),
+        limits,
+        .Some(std.path.join(req.state_dir, "mesh.json")),
+        .Some(std.path.join(req.state_dir, "index.sqlite")),
+        .None,
+    )
+    sb.with_tasks(std.path.join(req.state_dir, "tasks"), std.path.join(req.state_dir, "wal"), req.self_exe)
+    let enabled_names: Vec<str> = []
+    for s in req.enabled_specs { enabled_names.push(s.name.clone()) }
+    let calls_used = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move calls_used)
+    let out = provide { LegacyToolBridge(req.cwd.clone(), enabled_names, calls_used, max_calls) } {
+        sb.execute_lua_with_bridge(req.script)
+    }
+    pi_coding_agent.core.tools.bloodmode.output.sandbox_output_to_tool_result(out, req.format, req.max_output_chars)
+}
+
+priv layer LegacyToolBridge(
+    cwd: str,
+    enabled_names: Vec<str>,
+    calls_used: std.sync.Shared<std.sync.Mutex<u64>>,
+    max_calls: u64,
+): pi_bloodmode.sandbox.ToolBridge needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn call_tool(tool_name: str, args_json: str) -> str {
+        if pi_bloodmode.workers.is_recursive_codemode_tool(tool_name) {
+            return "{\"is_error\":true,\"text\":\"bloodmode self-recursion blocked: ${tool_name}\"}"
+        }
+        let allowed = std.sync.Shared.with_mutex(calls_used) { mut count =>
+            if count >= max_calls {
+                false
+            } else {
+                count += 1u64
+                true
+            }
+        }
+        if !allowed {
+            return "{\"is_error\":true,\"text\":\"max_calls exceeded (${max_calls})\"}"
+        }
+        let target = std.text.ascii_lower_str(tool_name)
+        let canonical_opt: Option<str> = .None
+        for name in enabled_names {
+            if std.text.ascii_lower_str(name) == target {
+                canonical_opt = .Some(name.clone())
+                break
+            }
+        }
+        let .Some(canonical) = canonical_opt else {
+            return "{\"is_error\":true,\"text\":${std.json.encode("Tool is disabled: ${tool_name}")}}"
+        }
+        let res = pi_coding_agent.core.tools.registry.execute_tool(canonical, args_json, cwd)
+        let txt = extract_result_text(res)
+        let err_s = if res.is_error { "true" } else { "false" }
+        "{\"is_error\":${err_s},\"text\":${std.json.encode(txt)}}"
+    }
+}
+
+pub fn execute_pipeline_steps(
+    steps_val: std.json.Value,
+    req: CodemodeRunRequest,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let steps = match parse_pipeline_steps(steps_val) {
+        .Ok(s) => move s,
+        .Err(msg) => return pi_coding_agent.core.tools.result.err_text(move msg),
+    }
+    let limits = pi_bloodmode.budget.SandboxLimits {
+        max_steps: req.max_calls ?? 32u64,
+        max_output_chars: req.max_output_chars,
+        max_output_items: pi_bloodmode.budget.MAX_OUTPUT_ITEMS,
+    }
+    let sb = pi_bloodmode.sandbox.BloodmodeSandbox.with_persistence(
+        clone_specs(req.enabled_specs.view_of()),
+        limits,
+        .Some(std.path.join(req.state_dir, "mesh.json")),
+        .Some(std.path.join(req.state_dir, "index.sqlite")),
+        .None,
+    )
+    let eff_cwd = req.cwd.clone()
+    let out = sb.execute_pipeline(steps.view_of(), |tool_name, step_args| {
+        if pi_bloodmode.workers.is_recursive_codemode_tool(tool_name) {
+            return .Err("bloodmode self-recursion blocked: ${tool_name}")
+        }
+        let res = pi_coding_agent.core.tools.registry.execute_tool(tool_name, step_args, eff_cwd)
+        let txt = extract_result_text(res)
+        if res.is_error { .Err(txt) } else { .Ok(txt) }
+    })
+    pi_coding_agent.core.tools.bloodmode.output.sandbox_output_to_tool_result(out, req.format, req.max_output_chars)
+}
+
+pub fn build_discovery_catalog(
+    builtin_specs: [pi_ai.types.ToolSpec],
+    mcp_tools: [pi_coding_agent.core.mcp.runtime.McpRuntimeTool],
+    mcp_namespaces: [pi_coding_agent.core.mcp.namespaces.NamespaceRecord],
+) -> pi_bloodmode.discovery.DiscoveryCatalog {
+    let tools: Vec<pi_bloodmode.discovery.DiscoveryTool> = []
+    for s in builtin_specs {
+        if pi_bloodmode.workers.is_recursive_codemode_tool(s.name) { continue }
+        let guidelines = if s.name == "bash" { pi_coding_agent.core.tools.bash.prompt_guidelines() } else { [] }
+        tools.push(pi_bloodmode.discovery.DiscoveryTool {
+            name: s.name.clone(),
+            description: s.description.clone(),
+            input_schema_json: s.parameters_schema_json.clone(),
+            output_schema_json: s.output_schema_json.clone(),
+            ns: .None,
+            guidelines: move guidelines,
+        })
+    }
+    for t in mcp_tools {
+        if t.exposure == .Hidden { continue }
+        tools.push(pi_bloodmode.discovery.DiscoveryTool {
+            name: t.qualified_name.clone(),
+            description: t.description.clone(),
+            input_schema_json: t.input_schema_json.clone(),
+            output_schema_json: t.output_schema_json.clone(),
+            ns: .Some("mcp__${t.server_name}"),
+        })
+    }
+    let namespaces: Vec<pi_bloodmode.discovery.DiscoveryNamespace> = []
+    for rec in mcp_namespaces {
+        if rec.exposure == .Hidden { continue }
+        let aliases: Vec<str> = []
+        for a in rec.aliases { aliases.push(a.clone()) }
+        namespaces.push(pi_bloodmode.discovery.DiscoveryNamespace {
+            name: rec.name.clone(),
+            description: rec.description.clone(),
+            instructions: rec.instructions.clone(),
+            aliases: move aliases,
+            pending: rec.state is .Connecting,
+        })
+    }
+    pi_bloodmode.discovery.DiscoveryCatalog { tools: move tools, namespaces: move namespaces }
+}
+
+pub fn render_codemode_prompt_section(req: CodemodePromptRequest) -> Option<str> {
+    if req.mode == .Off { return .None }
+    let catalog = build_discovery_catalog(req.builtin_specs.view_of(), req.mcp_tools.view_of(), req.mcp_namespaces.view_of())
+    let forced: Vec<str> = []
+    if req.mode == .Only {
+        for s in req.builtin_specs {
+            if !pi_bloodmode.workers.is_recursive_codemode_tool(s.name) { forced.push(s.name.clone()) }
+        }
+    }
+    for name in req.direct_hidden_names { forced.push(name.clone()) }
+    pi_bloodmode.discovery.codemode_section(catalog, req.inline_budget, forced.view_of())
+}
+
+pub fn render_offered_tools_line(catalog: pi_bloodmode.discovery.DiscoveryCatalog) -> Option<str> {
+    pi_bloodmode.discovery.offered_tools_line(catalog.tools.view_of())
+}
+
+priv fn map_wait_outcome(outcome: pi_coding_agent.core.mcp.namespaces.NamespaceWaitOutcome) -> Result<(), str> {
+    match outcome {
+        .Ready(_) => .Ok(()),
+        .NeedsAuth { name } => .Err("MCP namespace '${name}' requires authentication"),
+        .Failed { name, reason } => .Err("MCP namespace '${name}' failed to connect: ${reason}"),
+        .Closed { name } => .Err("MCP namespace '${name}' is closed"),
+        .TimedOut { name, waited_ms } => .Err("Timed out waiting ${waited_ms}ms for MCP namespace '${name}'"),
+        .Cancelled { name } => .Err("Cancelled while waiting for MCP namespace '${name}'"),
+        .NotFound(q) => .Err("Unknown MCP namespace: ${q}"),
+        .Ambiguous { query, .. } => .Err("Ambiguous MCP namespace: ${query}"),
+    }
+}
+
+priv struct BridgeCallState {
+    priv calls_used: u64,
+    priv max_calls: Option<u64>,
+    priv builtin_specs: Vec<pi_ai.types.ToolSpec>,
+    priv cwd: str,
+    priv runtime_cfg: pi_coding_agent.core.tools.context.ToolRuntimeConfig,
+    priv session_meta: pi_coding_agent.core.tools.context.SessionEnvMeta,
+    priv env_snap: EnvSnapshot,
+}
+
+priv layer CodingAgentCodemodeBridge(
+    state: std.sync.Shared<std.sync.Mutex<BridgeCallState>>,
+): pi_bloodmode.sandbox.CodemodeHostBridge needs {
+    McpBridge,
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    fn call_tool(name: str, args_json: str, cancel: std.tasks.CancelToken) -> pi_bloodmode.sandbox.ToolCallReturn {
+        if pi_bloodmode.workers.is_recursive_codemode_tool(name) {
+            return pi_bloodmode.sandbox.ToolCallReturn { ok: false, text: "bloodmode self-recursion blocked: ${name}" }
+        }
+        if cancel.is_cancelled() {
+            return pi_bloodmode.sandbox.ToolCallReturn { ok: false, text: "Tool call cancelled: ${name}" }
+        }
+        let gate = std.sync.Shared.with_mutex(state) { mut st =>
+            if st.max_calls is .Some(limit) && st.calls_used >= limit {
+                return Result<(Option<str>, pi_coding_agent.core.tools.context.ToolContext, EnvSnapshot), str>.Err("max_calls exceeded (${limit})")
+            }
+            st.calls_used += 1u64
+            let canonical = resolve_enabled_builtin(st.builtin_specs.view_of(), name)
+            let ctx = pi_coding_agent.core.tools.context.ToolContext.from_runtime(st.cwd, st.runtime_cfg, st.session_meta, .None)
+            let snap = EnvSnapshot { vars: clone_str_map(st.env_snap.vars) }
+            Result<(Option<str>, pi_coding_agent.core.tools.context.ToolContext, EnvSnapshot), str>.Ok((canonical, move ctx, move snap))
+        }
+        let (builtin_opt, call_ctx, env_snap) = match gate {
+            .Ok(triple) => move triple,
+            .Err(msg) => return pi_bloodmode.sandbox.ToolCallReturn { ok: false, text: move msg },
+        }
+        call_ctx.cancel_token = .Some(cancel)
+        if McpBridge.call_mcp_tool(name, args_json, cancel) is .Some(mcp_res) {
+            let txt = extract_result_text(mcp_res.to_tool_result())
+            return pi_bloodmode.sandbox.ToolCallReturn {
+                ok: !mcp_res.is_error,
+                text: move txt,
+                structured_json: if mcp_res.is_error { .None } else { .Some(mcp_res.to_json()) },
+            }
+        }
+        let .Some(canonical) = builtin_opt else {
+            return pi_bloodmode.sandbox.ToolCallReturn { ok: false, text: "Tool is disabled or unknown: ${name}" }
+        }
+        provide { SnapshotEnv(env_snap) } {
+            invoke_builtin_tool(canonical, args_json, call_ctx)
+        }
+    }
+
+    fn wait_pending_namespace(ns: str, timeout_ms: u64, cancel: std.tasks.CancelToken) -> Result<(), str> {
+        McpBridge.wait_namespace(ns, timeout_ms, cancel)
+    }
+
+    fn refresh_catalog() -> pi_bloodmode.discovery.DiscoveryCatalog {
+        let builtins = std.sync.Shared.with_mutex(state) { st => clone_specs(st.builtin_specs.view_of()) }
+        let mcp_tools = McpBridge.current_mcp_tools()
+        let mcp_ns = McpBridge.current_mcp_namespaces()
+        build_discovery_catalog(builtins.view_of(), mcp_tools.view_of(), mcp_ns.view_of())
+    }
+}
+
+fn invoke_builtin_tool(
+    name: str,
+    args_json: str,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+) -> pi_bloodmode.sandbox.ToolCallReturn needs {
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    let res = if name == "read" { pi_coding_agent.core.tools.read.execute_read_with_ctx(args_json, ctx) }
+        else if name == "bash" { pi_coding_agent.core.tools.bash.execute_json_with_ctx(args_json, ctx).into_tool_result() }
+        else if name == "edit" { pi_coding_agent.core.tools.edit.execute_json_with_ctx(args_json, ctx).into_tool_result() }
+        else if name == "write" { pi_coding_agent.core.tools.write.execute_json_with_ctx(args_json, ctx).into_tool_result() }
+        else if name == "grep" { pi_coding_agent.core.tools.grep.execute_json_with_ctx(args_json, ctx).into_tool_result() }
+        else if name == "find" { pi_coding_agent.core.tools.find.execute_json_with_ctx(args_json, ctx).into_tool_result() }
+        else if name == "ls" { pi_coding_agent.core.tools.ls.execute_json_with_ctx(args_json, ctx).into_tool_result() }
+        else { pi_coding_agent.core.tools.registry.execute_tool(name, args_json, ctx.cwd) }
+    let txt = extract_result_text(res)
+    // Codemode contract: bash returns structured { output, exit_code, ... } even on non-zero exit.
+    let ok = if name == "bash" && res.structured_content_json is .Some(_) { true } else { !res.is_error }
+    pi_bloodmode.sandbox.ToolCallReturn { ok: ok, text: move txt, structured_json: res.structured_content_json.clone() }
+}
+
+fn make_bridge_state(req: CodemodeRunRequest, move env_snap: EnvSnapshot) -> BridgeCallState {
+    BridgeCallState {
+        calls_used: 0u64,
+        max_calls: req.max_calls,
+        builtin_specs: clone_specs(req.enabled_specs.view_of()),
+        cwd: req.tool_ctx.cwd.clone(),
+        runtime_cfg: pi_coding_agent.core.tools.context.ToolRuntimeConfig {
+            shell: pi_coding_agent.core.tools.context.ShellSettings {
+                shell_path: req.tool_ctx.shell.shell_path.clone(),
+                command_prefix: req.tool_ctx.shell.command_prefix.clone(),
+                expose_session_env: req.tool_ctx.shell.expose_session_env,
+            },
+            image_resize: req.tool_ctx.image_resize,
+            model_supports_images: req.tool_ctx.model_supports_images,
+            mutation_queue: pi_coding_agent.core.tools.context.MutationQueueHandle {
+                scope_id: req.tool_ctx.mutation_queue.scope_id.clone(),
+            },
+        },
+        session_meta: pi_coding_agent.core.tools.context.SessionEnvMeta {
+            session_id: req.tool_ctx.session.session_id.clone(),
+            session_file: req.tool_ctx.session.session_file.clone(),
+            provider: req.tool_ctx.session.provider.clone(),
+            model: req.tool_ctx.session.model.clone(),
+            reasoning_level: req.tool_ctx.session.reasoning_level.clone(),
+        },
+        env_snap: move env_snap,
+    }
+}
+
+fn parse_pipeline_steps(steps_val: std.json.Value) -> Result<Vec<pi_bloodmode.sandbox.SandboxStep>, str> {
+    let .List { items } = steps_val else { return .Err("bloodmode 'steps' must be an array") }
+    let steps: Vec<pi_bloodmode.sandbox.SandboxStep> = []
+    for i in 0u64..items.len() {
+        let item = items.get(i)
+        let tool_name = pi_ai.json_str(item, "tool") ?? ""
+        if tool_name.is_empty() { return .Err("bloodmode step at index ${i} is missing 'tool'") }
+        let step_args = match item.get_view("args") {
+            .Some(av) => match av.as_str() {
+                .Some(s) => s.clone(),
+                .None => std.json.Value.encode(av),
+            },
+            .None => "{}",
+        }
+        steps.push(pi_bloodmode.sandbox.SandboxStep { tool_name: move tool_name, args_json: move step_args })
+    }
+    .Ok(move steps)
+}
+
+fn resolve_enabled_builtin(specs: [pi_ai.types.ToolSpec], name: str) -> Option<str> {
+    let target = std.text.ascii_lower_str(name)
+    for s in specs {
+        if std.text.ascii_lower_str(s.name) == target { return .Some(s.name.clone()) }
+    }
+    .None
+}
+
+fn extract_result_text(res: pi_ai.types.ToolResult) -> str {
+    let parts: Vec<str> = []
+    for blk in res.content {
+        match blk {
+            .Text { text } => parts.push(text.clone()),
+            .Image { mime_type, .. } => parts.push("[image:${mime_type}]"),
+            _ => (),
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+fn clone_specs(specs: [pi_ai.types.ToolSpec]) -> Vec<pi_ai.types.ToolSpec> {
+    let out: Vec<pi_ai.types.ToolSpec> = []
+    for s in specs {
+        out.push(pi_ai.types.ToolSpec {
+            name: s.name.clone(),
+            description: s.description.clone(),
+            parameters_schema_json: s.parameters_schema_json.clone(),
+            output_schema_json: s.output_schema_json.clone(),
+        })
+    }
+    out
+}
+
+fn clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in m.keys() {
+        let val_opt: Option<str> = try { .Some(m.get(k)?.clone()) } catch { std.NotFound => .None }
+        if val_opt is .Some(v) { out.insert(k.clone(), move v) }
+    }
+    out
+}

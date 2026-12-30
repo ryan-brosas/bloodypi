@@ -1,19 +1,24 @@
 # CLI and interactive TUI
 
-`bloodypi` provides a non-interactive CLI for scripts and pipelines, a JSON event stream mode, an RPC mode, and an interactive terminal UI.
+`bloodypi` provides a non-interactive CLI for scripts and pipelines, a JSON event stream mode, a 35-command NDJSON RPC mode, 12 built-in coding tools, and an interactive terminal UI.
 
 ## Subcommands
 
-Run subcommands before any prompt text or `@file` arguments:
+Run subcommands before any prompt text or `@file` arguments (`packages/coding-agent/src/cli/`):
 
-- `bloodypi auth <status|check|login|logout>`: Inspect or manage provider credentials.
-- `bloodypi mcp <list|status>`: Inspect global and project MCP server definitions.
+- `bloodypi auth <status|check|login|logout>`: Inspect or manage provider credentials (`std.Redacted` storage and `auth_guidance` hints).
+- `bloodypi mcp <list|status|tools [server]|call <qualified_name> [args_json]|resources [server]>`: Inspect trust-gated MCP servers, list tools or resources, or call a qualified tool directly.
 - `bloodypi install <source> [-l|--local]`: Add a package to `settings.json` and clone git sources into `~/.bloodypi/agent/git/`.
 - `bloodypi remove <source> [-l|--local]` (or `bloodypi uninstall`): Remove a package from `settings.json`.
 - `bloodypi update [source...]`: Pull fast-forward updates for installed git packages.
 - `bloodypi list`: List globally and locally installed packages.
-- `bloodypi config`: Print active configuration paths and settings.
+- `bloodypi config [show|trust <status|allow|deny|clear> [path]|doctor]`: Print active configuration paths and settings, manage ancestor-walk project trust entries in `trust.json`, or run diagnostics.
+- `bloodypi schemas <list|print|generate|check>`: Print, generate, or drift-check the JSON Schemas for `settings.json`, `keybindings.json`, `mcp.json`, `models.json`, and themes. Committed copies live in `packages/coding-agent/schemas/`; point `"$schema"` at one for editor completion.
 - `bloodypi doctor`: Check Linux, Wayland clipboard, `$EDITOR`, CLI tools, and `~/.bloodypi/agent` health.
+- `bloodypi bloodmode <eval|mesh|declarations|memory|actors|tasks> [options]`: Execute Lua 5.1 scripts or inspect the persistent bloodmode runtime.
+- `bloodypi jobs <start|list|status|tail|wait|stop|close|serve> [options]`: Manage background OS jobs and batch supervisors (`pi_jobs`).
+- `bloodypi map <sketch|focus|dwell|impact|bend|sync|status> [options]`: Run foveated repository cartography (`pi_repomap`).
+- `bloodypi review [options]`: Run structural diff review, boundary policy checks, and pre-commit hook installation (`pi_review`).
 
 ## CLI flags
 
@@ -22,14 +27,14 @@ Options support both `--flag value` and `--flag=value` syntax. Use `--` to stop 
 | Flag | Description |
 | --- | --- |
 | `--provider <name>` | Provider to search for `--model`. |
-| `--model <pattern>` | Model ID, `provider/id`, or `pattern:<thinking>`. |
-| `--api-key <key>` | Explicit API key overriding environment variables and `auth.json`. |
+| `--model <pattern>` | Model ID, `provider/id`, virtual model alias, or `pattern:<thinking>`. |
+| `--api-key <key>` | Explicit API key (sealed in `std.Redacted<str>`) overriding environment variables and `auth.json`. |
 | `--system-prompt <text\|path>` | Override the default coding assistant system prompt. |
 | `--append-system-prompt <text\|path>` | Append text or file contents to the system prompt (repeatable). |
 | `--mode <mode>` | Output mode: `text` (default), `json`, or `rpc`. |
 | `-p`, `--print` | Run non-interactively, print the response, and exit. |
 | `-c`, `--continue` | Continue the most recent session for the current directory. |
-| `-r`, `--resume` | Open the session picker to resume a previous session. |
+| `-r`, `--resume` | Open the session picker to resume a previous session. Interactive mode only; print, JSON, and RPC modes exit with an error. |
 | `--session <path\|id>` | Open a session by file path or full or partial ID. |
 | `--session-id <id>` | Use or create a session with a specific ID. |
 | `--fork <path\|id>` | Fork an existing session into the current directory. |
@@ -39,7 +44,7 @@ Options support both `--flag value` and `--flag=value` syntax. Use `--` to stop 
 | `-n`, `--name <name>` | Set the session display name. |
 | `--models <patterns>` | Comma-separated model patterns for `Ctrl+P` cycling. |
 | `-nt`, `--no-tools` | Disable all tools by default. |
-| `-nbt`, `--no-builtin-tools` | Disable built-in tools (`read`, `edit`, `write`, `bash`, `grep`, `find`, `ls`). |
+| `-nbt`, `--no-builtin-tools` | Disable built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `tool_search`, `bloodmode`, `jobs`, `map`, `review`). |
 | `-t`, `--tools <tools>` | Comma-separated tool allowlist or `+name`/`-name` modifiers. |
 | `-xt`, `--exclude-tools <tools>` | Comma-separated tool denylist. |
 | `--thinking <level>` | Initial thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
@@ -55,11 +60,13 @@ Options support both `--flag value` and `--flag=value` syntax. Use `--` to stop 
 | `--no-themes` | Disable theme discovery. |
 | `-nc`, `--no-context-files` | Disable `AGENTS.md` and `CLAUDE.md` discovery. |
 | `--export <file> [output]` | Export a JSONL session file to HTML and exit. |
-| `--list-models [search]` | List models from authenticated providers, filtered by an optional search string. |
+| `--list-models [search]` | List chat and virtual models from authenticated providers, filtered by an optional search string. |
 | `--verbose` | Print verbose startup diagnostics. |
 | `--tui-mode <mode>` | TUI mode: `fullscreen` (default) or `regular`. |
-| `-a`, `--approve` | Trust project-local `.bloodypi/` configuration for the current directory. |
-| `-na`, `--no-approve` | Ignore trust-gated project-local configuration. |
+| `--codemode-mode <mode>` | Codemode tool mode: `off`, `on` (default), or `only`. |
+| `--codemode-inline-budget <n>` | Inline byte budget for codemode responses. |
+| `-a`, `--approve` | Trust project-local `.bloodypi/` and `.mcp.json` configuration for the current run. |
+| `-na`, `--no-approve` | Ignore trust-gated project-local configuration for the current run. |
 | `--offline` | Disable automatic network operations such as catalog refresh. |
 | `--doctor` | Run environment diagnostics and exit. |
 | `-l`, `--local` | Scope `install` or `remove` to `.bloodypi/settings.json`. |
@@ -68,15 +75,34 @@ Options support both `--flag value` and `--flag=value` syntax. Use `--` to stop 
 
 You cannot combine `--fork` with `--session`, `--continue`, `--resume`, or `--no-session`. You cannot combine `--session-id` with `--session`, `--continue`, or `--resume`, or combine `--approve` with `--no-approve`.
 
+## Built-in tools
+
+`packages/coding-agent/src/core/tools/` provides 12 built-in tools registered in `ToolRegistry` and `ToolCatalog` with single-source `pi_schema` input and output schemas:
+
+| Tool | Behavior and guarantees |
+| --- | --- |
+| `read` | Streaming `64 KiB` chunked line reader (`offset`, `limit`) with bounded output; sniffs image magic bytes (`PNG`, `JPEG`, `GIF`, `WebP`, `BMP`) in pure Blood (`image_process.blood`), applies JPEG and WebP EXIF orientation transforms, converts BMP, resizes large images with Lanczos resampling (default `2000x2000`, `4.5 MiB` base64 cap), and emits native image blocks. |
+| `edit` | Applies one or more atomic text replacements (`edits: [{oldText, newText}]`) against the original file (`edit_diff.blood`), preserves UTF-8 BOM and CRLF line endings, serializes concurrent mutations per canonical file path through `FileMutationQueue`, and returns structured unified diffs. |
+| `write` | Creates missing parent directories, checks cancellation, and serializes writes through `FileMutationQueue`. |
+| `bash` | Runs commands in an isolated process group with cancellation and optional `timeout`, streams output through `OutputAccumulator` with UTF-8 boundary holdback, spills full output to a temp file when exceeding display bounds (`2,000` lines / `50 KiB`), and returns up to `1 MiB` (`1,048,576` B) of head/tail structured JSON output plus `full_output_path`. |
+| `grep` | Regex and literal content search with glob filtering, gitignore support, cancellation, and bounded output. |
+| `find` | Glob-based file discovery with gitignore support, cancellation, and bounded output. |
+| `ls` | Case-insensitive sorted directory listing including dotfiles, with cancellation and bounded output. |
+| `tool_search` | BM25 and fuzzy discovery over deferred built-in and MCP tools; activates matching tools in `ToolCatalog` so their full schemas appear on the next turn. |
+| `bloodmode` | Sandboxed Lua 5.1 codemode execution, `models.*` calls, branch-scoped `store`/`load`, CAS mesh, SQLite index, actors, memory, and detached tasks. See [packages-mcp-codemode.md](packages-mcp-codemode.md). |
+| `jobs` | Background OS job runner and 1 MiB stream spooler. See [packages-jobs.md](packages-jobs.md). |
+| `map` | Foveated repository cartography and impact analysis. See [packages-repomap.md](packages-repomap.md). |
+| `review` | Structural diff review and architectural boundary policy gating. See [packages-review.md](packages-review.md). |
+
 ## Print, JSON, and RPC modes
 
-- **Text print mode (`-p` / `--print` or `--mode text`):** Reads piped `stdin`, `@file` attachments, and positional prompt arguments, runs the agent turn, writes the final assistant text to `stdout`, and exits.
+- **Text print mode (`-p` / `--print` or `--mode text`):** Reads piped `stdin`, `@file` attachments (text is wrapped in `<file name=...>` blocks, supported images are resized and sent as image blocks), and positional prompt arguments, runs the agent turn, writes the final assistant text to `stdout`, and exits.
 - **JSON mode (`--mode json`):** Emits the session header JSON line followed by one JSON line per `AgentEvent` on `stdout`.
-- **RPC mode (`--mode rpc`):** Reads newline-delimited JSON commands from `stdin` and writes JSON responses and events to `stdout`. See [sessions-and-rpc.md](sessions-and-rpc.md) for the command list.
+- **RPC mode (`--mode rpc`):** Reads newline-delimited JSON commands from `stdin` and writes JSON responses and events to `stdout`. See [sessions-and-rpc.md](sessions-and-rpc.md) for all 35 commands.
 
 ## Interactive TUI layout
 
-The interactive TUI renders in alternate-screen mode (`fullscreen` by default) with mouse tracking and Kitty keyboard protocol enabled:
+The interactive TUI renders in alternate-screen mode (`fullscreen` by default) with mouse tracking and Kitty keyboard protocol enabled, bridged to `SessionRuntime` through `packages/coding-agent/src/modes/interactive/`:
 
 1. **History viewport:** Scrollable list of user messages, assistant markdown responses, collapsible thinking blocks, syntax-highlighted code blocks, tool calls, diffs, and bash output. When empty and `quietStartup` is false, it shows the startup banner.
 2. **Search bar (optional):** Appears between the history viewport and the editor when `Ctrl+F` is active, showing match count and index.

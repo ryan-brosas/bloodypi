@@ -75,5 +75,5 @@ Do not duplicate subsystem details here. Start at [docs/README.md](docs/README.m
 
 - [docs/README.md](docs/README.md) — Task-routed doc hub (`ai`, `tools`, `tui`, `durable`, `chord`, `coding-agent`, `evals`)
 - [docs/process.md](docs/process.md) — Docs-with-code maintenance and API review rules
-- [docs/slices.md](docs/slices.md) — 12-package vertical slice map and carry-over ledger
+- [docs/slices.md](docs/slices.md) — 15-package vertical slice map and carry-over ledger
 - [docs/benchmarks.md](docs/benchmarks.md) — `./bloodypi` vs `pi` benchmark methodology and results

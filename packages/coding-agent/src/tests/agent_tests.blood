@@ -1,0 +1,1177 @@
+// Integration tests driving SessionRuntime against a loopback SSE server: tool-call loops, steering, abort, compaction, and MCP round-trips.
+namespace pi_coding_agent.tests.agent_tests
+
+priv fn make_test_runtime(
+    cwd: str,
+    agent_dir: str,
+    model: pi_ai.models.ModelSpec,
+    move sm: pi_coding_agent.core.session.SessionManager,
+    builtin_mode: pi_coding_agent.core.tools.context.BuiltinMode,
+    custom_prompt: Option<str>,
+) -> pi_coding_agent.core.runtime.session_runtime.SessionRuntime needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    pi_coding_agent.core.runtime.create_session_runtime(
+        pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+            init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                cwd: cwd.clone(),
+                agent_dir: .Some(agent_dir.clone()),
+                explicit_api_key: .Some(std.Redacted.new("sk-test")),
+                trust_override: .ForceUntrusted,
+                mcp_startup: .Disabled,
+            },
+            custom_system_prompt: custom_prompt.clone(),
+            builtin_mode: builtin_mode,
+            persist_session: false,
+            initial_session: .Some(move sm),
+            explicit_model: .Some(model.clone()),
+        },
+    )
+}
+
+fn make_test_model(base_url: str) -> pi_ai.models.ModelSpec {
+    pi_ai.models.ModelSpec {
+        id: "gpt-4o",
+        name: "GPT-4o Test",
+        api: .OpenAICompletions,
+        api_raw: "openai-completions",
+        provider: "openai",
+        base_url: base_url.clone(),
+        reasoning: false,
+        context_window: 128000u64,
+        max_tokens: 4096u64,
+    }
+}
+
+fn serve_sse_sequence(
+    listener: std.os.Fd,
+    responses: [str],
+) needs { std.sys.Net } {
+    for sse_body in responses {
+        let accepted = try {
+            let c = std.sys.Net.accept(listener)?
+            Option<std.os.Fd>.Some(move c)
+        } catch {
+            std.sys.IoError { .. } => Option<std.os.Fd>.None,
+        }
+        match move accepted {
+            .Some(conn) => {
+                defer std.sys.Net.close_quiet(move conn)
+                let req_buf = std.bytes.Bytes.new()
+                let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                let _head_sent = try {
+                    let _ = std.sys.Net.send(conn, head)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _body_sent = try {
+                    let _ = std.sys.Net.send(conn, sse_body)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+test "multi-turn tool-call loop against loopback SSE server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let tmp = std.r#test.TempDir.with_prefix("pi_agent_loop")?
+    defer {
+        let _closed = try {
+            tmp.close()?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    let out_file = std.path.join(tmp.path(), "hello.txt")
+    let out_file_json = std.json.encode(out_file)
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let args_raw = "{\"path\":${out_file_json},\"content\":\"hi bloodypi\"}"
+    let args_json_str = std.json.encode(args_raw)
+    let turn1_sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"write\",\"arguments\":${args_json_str}}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let turn2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Wrote file successfully.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\ndata: [DONE]\n\n"
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let server_task = fork {
+            let resps = [turn1_sse.clone(), turn2_sse.clone()]
+            serve_sse_sequence(listener, resps)
+        }
+
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "sess-1", "0")
+
+        let saw_tool_start = false
+        let saw_tool_end = false
+        let cancel = std.tasks.scope_token()
+
+        let (new_msgs, all_msgs) = provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.memory.MemoryTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let session = make_test_runtime(
+                tmp.path(),
+                tmp.path(),
+                make_test_model("http://127.0.0.1:${port}/v1"),
+                move sm,
+                .Enabled,
+                .Some("You are helpful."),
+            )
+            defer session.shutdown()
+            let out = session.prompt_with_images("Write hello.txt", [], cancel, |ev| {
+                match ev {
+                    .ToolExecutionStart { tool_name, .. } => {
+                        if tool_name == "write" { saw_tool_start = true }
+                    },
+                    .ToolExecutionEnd { tool_name, is_error, .. } => {
+                        if tool_name == "write" && !is_error { saw_tool_end = true }
+                    },
+                    _ => (),
+                }
+            })
+            let spans = pi_telemetry.memory.MemoryControl.settled_spans()
+            let saw_prompt_span = false
+            let saw_tool_span = false
+            for sp in spans {
+                if sp.name == "agent.prompt" && sp.status is .Ok {
+                    saw_prompt_span = true
+                }
+                if sp.name == "tool.write" && sp.status is .Ok {
+                    saw_tool_span = true
+                }
+            }
+            assert saw_prompt_span
+            assert saw_tool_span
+            (out, session.messages())
+        }
+        server_task.join()?
+
+        assert saw_tool_start
+        assert saw_tool_end
+        assert new_msgs.len() == 4u64
+        assert std.sys.Fs.read_text(out_file)? == "hi bloodypi"
+        assert all_msgs.len() == 4u64
+        assert pi_ai.types.message_plain_text(all_msgs[3u64]) == "Wrote file successfully."
+    }
+    }
+}
+
+test "steering and follow-up queues drive extra turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let r1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Turn 1\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let r2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Turn 2 steered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let r3 = "data: {\"choices\":[{\"delta\":{\"content\":\"Turn 3 followup\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let tmp = std.r#test.TempDir.with_prefix("pi_agent_queues")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let server_task = fork {
+            let resps = [r1.clone(), r2.clone(), r3.clone()]
+            serve_sse_sequence(listener, resps)
+        }
+
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "sess-2", "0")
+
+        let cancel = std.tasks.scope_token()
+        let new_msgs = provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.noop.NoopTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let session = make_test_runtime(
+                tmp.path(),
+                tmp.path(),
+                make_test_model("http://127.0.0.1:${port}/v1"),
+                move sm,
+                .NoTools,
+                .None,
+            )
+            defer session.shutdown()
+            session.steer("Steer now")
+            session.follow_up("Follow up later")
+            session.prompt_with_images("Initial", [], cancel, |_ev| ())
+        }
+        server_task.join()?
+
+        assert new_msgs.len() == 6u64
+        assert pi_ai.types.message_plain_text(new_msgs[1u64]) == "Turn 1"
+        assert pi_ai.types.message_plain_text(new_msgs[3u64]) == "Turn 2 steered"
+        assert pi_ai.types.message_plain_text(new_msgs[5u64]) == "Turn 3 followup"
+    }
+    }
+}
+
+test "abort via CancelToken stops loop cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let tmp = std.r#test.TempDir.with_prefix("pi_agent_abort")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "sess-abort", "0")
+
+        let cancel = std.tasks.scope_token()
+        cancel.cancel()
+        let settled_aborted = false
+
+        let new_msgs = provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.noop.NoopTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let session = make_test_runtime(
+                tmp.path(),
+                tmp.path(),
+                make_test_model("http://127.0.0.1:1/v1"),
+                move sm,
+                .NoTools,
+                .None,
+            )
+            defer session.shutdown()
+            session.prompt_with_images("Hello", [], cancel, |ev| {
+                if ev is .AgentSettled { aborted } {
+                    settled_aborted = aborted
+                }
+            })
+        }
+
+        assert settled_aborted
+        assert new_msgs.len() == 1u64
+    }
+    }
+}
+
+test "compaction summarizes older messages and appends Compaction entry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let sum_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Summary of earlier turns.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let tmp = std.r#test.TempDir.with_prefix("pi_agent_comp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let server_task = fork {
+            let resps = [sum_sse.clone()]
+            serve_sse_sequence(listener, resps)
+        }
+
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "sess-comp", "0")
+        let _ = sm.append_message(pi_ai.types.text_message(.User, "Old question with many words to exceed ten tokens easily.", 1i64), "1", 1u64)
+        let _ = sm.append_message(pi_ai.types.text_message(.Assistant, "Old answer with many words to exceed ten tokens easily.", 2i64), "2", 2u64)
+        let _ = sm.append_message(pi_ai.types.text_message(.User, "Recent question with enough words to be kept.", 3i64), "3", 3u64)
+
+        let saw_summary = false
+        let cancel = std.tasks.scope_token()
+        let (ok, msgs) = provide { http.Client.Reactor(reactor_cfg) } {
+            let session = make_test_runtime(
+                tmp.path(),
+                tmp.path(),
+                make_test_model("http://127.0.0.1:${port}/v1"),
+                move sm,
+                .NoTools,
+                .None,
+            )
+            defer session.shutdown()
+            session.services.settings.effective.compaction.keep_recent_tokens = 10u64
+            let res = session.compact(.None, cancel, |ev| {
+                if ev is .AutoCompactionEnd { summary, .. } {
+                    if summary is .Some(s) {
+                        if s.contains("Summary of earlier turns.") {
+                            saw_summary = true
+                        }
+                    }
+                }
+            })
+            (res is .Ok(_), session.messages())
+        }
+        server_task.join()?
+
+        assert ok
+        assert saw_summary
+        assert msgs.len() < 3u64
+        assert pi_ai.types.message_plain_text(msgs[0u64]).contains("Summary of earlier turns.")
+    }
+    }
+}
+
+test "mock stdio MCP server round-trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let tmp = std.r#test.TempDir.with_prefix("pi_agent_mcp")?
+    defer {
+        let _closed = try {
+            tmp.close()?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    let script_path = std.path.join(tmp.path(), "mock_mcp.sh")
+    let script = """
+        #!/bin/sh
+        while IFS= read -r line; do
+          id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+          case "$$line" in
+            *'"method":"initialize"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1.0"}}}\\n' "$$id"
+              ;;
+            *'"method":"tools/list"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]}}\\n' "$$id"
+              ;;
+            *'"method":"tools/call"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"mcp-echo-ok"}],"isError":false}}\\n' "$$id"
+              ;;
+          esac
+        done
+        """
+    std.sys.write_text(script_path, script)?
+
+    let dot_bloodypi = std.path.join(tmp.path(), ".bloodypi")
+    std.sys.Fs.make_dir_all(dot_bloodypi)?
+    let mcp_json_path = std.path.join(dot_bloodypi, "mcp.json")
+    let sp_json = std.json.encode(script_path)
+    let mcp_json = "{\"mcpServers\":{\"mock\":{\"command\":\"/bin/sh\",\"args\":[${sp_json}]}}}"
+    std.sys.write_text(mcp_json_path, mcp_json)?
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    provide { http.Client.Reactor(reactor_cfg) } {
+        let mcp = pi_mcp.client.McpManager.load_and_connect(tmp.path(), true)
+        let specs = mcp.specs()
+        assert specs.len() >= 1u64
+        assert mcp.has_tool("mcp__mock__echo")
+
+        let res = mcp.call_tool("mcp__mock__echo", "{\"text\":\"hello\"}")
+        assert !res.is_error
+        assert res.content.len() == 1u64
+        if res.content[0u64] is .Text { text, .. } {
+            assert text == "mcp-echo-ok"
+        } else {
+            assert false
+        }
+        mcp.shutdown()
+    }
+    }
+}
+
+test "event lifecycle ordering and real Unix ms and RFC 3339 timestamps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello!\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let tmp = std.r#test.TempDir.with_prefix("pi_agent_order")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let server_task = fork {
+            let resps = [sse.clone()]
+            serve_sse_sequence(listener, resps)
+        }
+
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "sess-order", "2026-01-01T00:00:00Z")
+
+        let events: Vec<str> = []
+        let msg_timestamps: Vec<i64> = []
+        let settled_aborted = false
+        let cancel = std.tasks.scope_token()
+
+        let new_msgs = provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.noop.NoopTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let session = make_test_runtime(
+                tmp.path(),
+                tmp.path(),
+                make_test_model("http://127.0.0.1:${port}/v1"),
+                move sm,
+                .NoTools,
+                .None,
+            )
+            defer session.shutdown()
+            let produced = session.prompt_with_images("Hi", [], cancel, |ev| {
+                match ev {
+                    .AgentStart => events.push("agent_start"),
+                    .TurnStart => events.push("turn_start"),
+                    .MessageStart { message } => {
+                        events.push("message_start")
+                        msg_timestamps.push(message.timestamp)
+                    },
+                    .MessageEnd { message } => {
+                        events.push("message_end")
+                        msg_timestamps.push(message.timestamp)
+                    },
+                    .TurnEnd { .. } => events.push("turn_end"),
+                    .AgentEnd { .. } => events.push("agent_end"),
+                    .AgentSettled { aborted } => {
+                        settled_aborted = aborted
+                        events.push("agent_settled")
+                    },
+                    _ => (),
+                }
+            })
+
+            // Test set_model, set_thinking_level, set_session_name, and branch_to
+            let leaf_before = session.session.leaf_id.clone() ?? ""
+            session.set_thinking_level(.High)
+            session.set_model(make_test_model("http://127.0.0.1:${port}/v1"))
+            session.set_session_name("My Test Session")
+
+            let entries = session.session.entries.view_of()
+            let saw_thinking_ts = false
+            let saw_model_ts = false
+            let saw_session_name = false
+            for e in entries {
+                match e.kind {
+                    .ThinkingLevelChange { .. } => {
+                        assert e.timestamp.contains("T") && e.timestamp.ends_with("Z")
+                        saw_thinking_ts = true
+                    },
+                    .ModelChange { .. } => {
+                        assert e.timestamp.contains("T") && e.timestamp.ends_with("Z")
+                        saw_model_ts = true
+                    },
+                    .SessionInfo { name } => {
+                        assert name == .Some("My Test Session")
+                        assert e.timestamp.contains("T") && e.timestamp.ends_with("Z")
+                        saw_session_name = true
+                    },
+                    _ => (),
+                }
+            }
+            assert saw_thinking_ts
+            assert saw_model_ts
+            assert saw_session_name
+
+            assert !leaf_before.is_empty()
+            assert session.branch_to(leaf_before, .SkipSummary, .None, cancel) is .Ok(_)
+            assert session.session.leaf_id == .Some(leaf_before)
+            assert session.branch_to("nonexistent-id", .SkipSummary, .None, cancel) is .Err(_)
+            produced
+        }
+        server_task.join()?
+
+        assert !settled_aborted
+
+        assert new_msgs.len() == 2u64
+        assert events.len() >= 4u64
+        assert events[0u64] == "agent_start"
+        assert events[events.len() - 2u64] == "agent_end"
+        assert events[events.len() - 1u64] == "agent_settled"
+
+        let settled_count = 0u64
+        let end_idx: Option<u64> = .None
+        let settled_idx: Option<u64> = .None
+        for i in 0u64..events.len() {
+            if events[i] == "agent_end" {
+                end_idx = .Some(i)
+            }
+            if events[i] == "agent_settled" {
+                settled_count = settled_count + 1u64
+                settled_idx = .Some(i)
+            }
+        }
+        assert settled_count == 1u64
+        if end_idx is .Some(ei) {
+            if settled_idx is .Some(si) {
+                assert ei < si
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // User message and assistant placeholder timestamps from loop/SessionRuntime
+        // must be real Unix epoch ms (> 2023-11-14).
+        assert msg_timestamps.len() >= 2u64
+        assert msg_timestamps[0u64] > 1_700_000_000_000i64
+        assert new_msgs[0u64].timestamp > 1_700_000_000_000i64
+    }
+    }
+}
+
+fn make_responses_test_model(base_url: str) -> pi_ai.models.ModelSpec {
+    pi_ai.models.ModelSpec {
+        id: "gpt-5.2-codex",
+        name: "GPT-5.2 Codex Test",
+        api: .OpenAIResponses,
+        api_raw: "openai-responses",
+        provider: "openai",
+        base_url: base_url.clone(),
+        reasoning: false,
+        context_window: 128000u64,
+        max_tokens: 4096u64,
+    }
+}
+
+fn responses_tool_call_sse(call_id: str, tool_name: str, args_raw: str) -> str {
+    let cid_json = std.json.encode(call_id)
+    let name_json = std.json.encode(tool_name)
+    let args_json_str = std.json.encode(args_raw)
+    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":${cid_json},\"name\":${name_json}}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":${args_json_str}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+}
+
+fn responses_text_sse(text: str) -> str {
+    let text_json = std.json.encode(text)
+    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":${text_json}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+}
+
+fn parse_http_content_length(headers: str) -> u64 {
+    let lines = headers.split("\r\n")
+    for line in lines {
+        if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+            let val_str = line[15u64..line.len()].trim()
+            let parsed = try { std.num.parse_u64(val_str)? } catch {
+                std.Malformed => 0u64,
+                std.Overflow => 0u64,
+            }
+            if parsed > 0u64 {
+                return parsed
+            }
+        }
+    }
+    0u64
+}
+
+fn read_http_request(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let acc = ""
+    let loops = 0u64
+    while loops < 64u64 {
+        loops = loops + 1u64
+        let chunk = std.bytes.Bytes.new()
+        let n = try { std.sys.Net.recv(conn, mut chunk)? } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        acc.push(pi_ai.bytes_to_str_lossy(move chunk))
+        let hdr_opt: Option<u64> = try { .Some(acc.find("\r\n\r\n")?) } catch { std.NotFound { .. } => .None }
+        if hdr_opt is .Some(hdr_end) {
+            let body_start = hdr_end + 4u64
+            let content_len = parse_http_content_length(acc[0u64..hdr_end])
+            if acc.len() >= body_start + content_len {
+                break
+            }
+        }
+    }
+    acc
+}
+
+fn serve_responses_sequence_and_capture(
+    listener: std.os.Fd,
+    responses: [str],
+) -> Vec<str> needs { std.sys.Net } {
+    let captured: Vec<str> = []
+    for sse_body in responses {
+        let accepted = try {
+            let c = std.sys.Net.accept(listener)?
+            Option<std.os.Fd>.Some(move c)
+        } catch {
+            std.sys.IoError { .. } => Option<std.os.Fd>.None,
+        }
+        match move accepted {
+            .Some(conn) => {
+                defer std.sys.Net.close_quiet(move conn)
+                let req = read_http_request(conn)
+                captured.push(move req)
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                let _head_sent = try {
+                    let _ = std.sys.Net.send(conn, head)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _body_sent = try {
+                    let _ = std.sys.Net.send(conn, sse_body)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            },
+            .None => (),
+        }
+    }
+    captured
+}
+
+test "end-to-end 7-tool loop against loopback OpenAI Responses SSE server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let tmp = std.r#test.TempDir.with_prefix("pi_agent_7tools")?
+    defer {
+        let _closed = try {
+            tmp.close()?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    let notes_path = std.path.join(tmp.path(), "sub/notes.txt")
+    let notes_json = std.json.encode(notes_path)
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 16 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let s1 = responses_tool_call_sse("fc_write", "write", "{\"path\":${notes_json},\"content\":\"alpha\\nbeta\\ngamma\\n\"}")
+    let s2 = responses_tool_call_sse("fc_read", "read", "{\"path\":${notes_json},\"offset\":null,\"limit\":2}")
+    let s3 = responses_tool_call_sse("fc_edit", "edit", "{\"path\":${notes_json},\"oldText\":\"beta\",\"newText\":\"BETA_UPDATED\",\"edits\":null}")
+    let s4 = responses_tool_call_sse("fc_grep", "grep", "{\"pattern\":\"BETA_UPDATED\",\"path\":null,\"glob\":\"*.txt\",\"ignoreCase\":false,\"literal\":true,\"context\":null,\"limit\":null}")
+    let s5 = responses_tool_call_sse("fc_find", "find", "{\"pattern\":\"**/*.txt\",\"path\":null,\"limit\":null}")
+    let s6 = responses_tool_call_sse("fc_ls", "ls", "{\"path\":null,\"limit\":null}")
+    let s7 = responses_tool_call_sse("fc_bash", "bash", "{\"command\":\"cat sub/notes.txt\",\"timeout\":null}")
+    let s8 = responses_text_sse("All 7 tools verified.")
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let server_task = fork {
+            let resps = [s1.clone(), s2.clone(), s3.clone(), s4.clone(), s5.clone(), s6.clone(), s7.clone(), s8.clone()]
+            serve_responses_sequence_and_capture(listener, resps)
+        }
+
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "sess-7tools", "0")
+
+        let ok_tools: Vec<str> = []
+        let cancel = std.tasks.scope_token()
+
+        let all_msgs = provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.noop.NoopTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let session = make_test_runtime(
+                tmp.path(),
+                tmp.path(),
+                make_responses_test_model("http://127.0.0.1:${port}/v1"),
+                move sm,
+                .Enabled,
+                .Some("You are helpful."),
+            )
+            defer session.shutdown()
+            let _ = session.prompt_with_images("Run all 7 tools", [], cancel, |ev| {
+                match ev {
+                    .ToolExecutionEnd { tool_name, is_error, .. } => {
+                        if !is_error {
+                            ok_tools.push(tool_name.clone())
+                        }
+                    },
+                    _ => (),
+                }
+            })
+            session.messages()
+        }
+        let captured_reqs = server_task.join()?
+
+        assert ok_tools.len() == 7u64
+        assert captured_reqs.len() == 8u64
+
+        let final_req = captured_reqs[7u64]
+        let body_pos = try { final_req.find("\r\n\r\n")? } catch { std.NotFound { .. } => 0u64 }
+        assert body_pos > 0u64
+        let req_body = final_req[(body_pos + 4u64)..final_req.len()]
+        let req_doc = pi_ai.parse_json_obj(req_body)
+        assert req_doc is .Some(_)
+
+        let saw_write = false
+        let saw_read = false
+        let saw_edit = false
+        let saw_grep = false
+        let saw_find = false
+        let saw_ls = false
+        let saw_bash = false
+
+        if req_doc is .Some(doc) {
+            if doc.get_view("input") is .Some(inp) {
+                for i in 0u64..inp.len() {
+                    if inp.at_view(i) is .Some(item) {
+                        let kind = pi_ai.json_str(item, "type") ?? ""
+                        if kind == "function_call_output" {
+                            let cid = pi_ai.json_str(item, "call_id") ?? ""
+                            let out = pi_ai.json_str(item, "output") ?? ""
+                            if cid == "fc_write" {
+                                assert out.contains("Successfully wrote")
+                                saw_write = true
+                            } else if cid == "fc_read" {
+                                assert out.contains("alpha")
+                                assert out.contains("beta")
+                                assert !out.contains("gamma")
+                                saw_read = true
+                            } else if cid == "fc_edit" {
+                                assert out.contains("Successfully replaced")
+                                saw_edit = true
+                            } else if cid == "fc_grep" {
+                                assert out.contains("BETA_UPDATED")
+                                assert out.contains("notes.txt")
+                                saw_grep = true
+                            } else if cid == "fc_find" {
+                                assert out.contains("notes.txt")
+                                saw_find = true
+                            } else if cid == "fc_ls" {
+                                assert out.contains("sub")
+                                saw_ls = true
+                            } else if cid == "fc_bash" {
+                                assert out.contains("alpha")
+                                assert out.contains("BETA_UPDATED")
+                                saw_bash = true
+                            }
+                        }
+                    }
+                }
+            } else {
+                assert false
+            }
+        }
+
+        assert saw_write
+        assert saw_read
+        assert saw_edit
+        assert saw_grep
+        assert saw_find
+        assert saw_ls
+        assert saw_bash
+
+        assert std.sys.Fs.read_text(notes_path)? == "alpha\nBETA_UPDATED\ngamma\n"
+        assert pi_ai.types.message_plain_text(all_msgs[all_msgs.len() - 1u64]) == "All 7 tools verified."
+    }
+    }
+}
+
+test "AgentSession executes bloodmode tool via loopback SSE with Lua call_tool and mesh_put/mesh_get" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let tmp = std.r#test.TempDir.with_prefix("pi_agent_bm_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let bm_note_path = std.path.join(tmp.path(), "bm_note.txt")
+    let lua_script = "call_tool('write', '{\"path\":\"bm_note.txt\",\"content\":\"lua_written\"}'); local rd = call_tool('read', '{\"path\":\"bm_note.txt\"}'); mesh_put('agent_k', '{\"status\":\"ok\"}'); local mg = mesh_get('agent_k'); return rd .. '|' .. mg"
+    let bm_args_obj = "{\"script\":${std.json.encode(lua_script)}}"
+    let bm_args_str = std.json.encode(bm_args_obj)
+
+    let turn1_sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_bm_1\",\"function\":{\"name\":\"bloodmode\",\"arguments\":${bm_args_str}}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let turn2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Bloodmode verified.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\ndata: [DONE]\n\n"
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let server_task = fork {
+            let resps = [turn1_sse.clone(), turn2_sse.clone()]
+            serve_sse_sequence(listener, resps)
+        }
+
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "sess-bm", "0")
+
+        let saw_bm_ok = false
+        let cancel = std.tasks.scope_token()
+
+        let all_msgs = provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.noop.NoopTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let session = make_test_runtime(
+                tmp.path(),
+                tmp.path(),
+                make_test_model("http://127.0.0.1:${port}/v1"),
+                move sm,
+                .Enabled,
+                .Some("You are helpful."),
+            )
+            defer session.shutdown()
+            let _ = session.prompt_with_images("Run bloodmode", [], cancel, |ev| {
+                match ev {
+                    .ToolExecutionEnd { tool_name, is_error, .. } => {
+                        if tool_name == "bloodmode" && !is_error {
+                            saw_bm_ok = true
+                        }
+                    },
+                    _ => (),
+                }
+            })
+            session.messages()
+        }
+        let _captured = server_task.join()?
+
+        assert saw_bm_ok
+        assert std.sys.Fs.read_text(bm_note_path)? == "lua_written"
+        let mesh_path = std.path.join(tmp.path(), ".bloodypi/runtime/mesh.json")
+        assert std.sys.Fs.exists(mesh_path) ?? false
+        assert pi_ai.types.message_plain_text(all_msgs[all_msgs.len() - 1u64]) == "Bloodmode verified."
+    }
+    }
+}
+
+test "AgentSession executes jobs tool via loopback SSE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let tmp = std.r#test.TempDir.with_prefix("pi_agent_jobs_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let jobs_args_obj = "{\"action\":\"start\",\"id\":\"sse-job-1\",\"command\":\"echo sse_job_ok\",\"wait\":true}"
+    let jobs_args_str = std.json.encode(jobs_args_obj)
+
+    let turn1_sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_jobs_1\",\"function\":{\"name\":\"jobs\",\"arguments\":${jobs_args_str}}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let turn2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Jobs verified.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\ndata: [DONE]\n\n"
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let server_task = fork {
+            let resps = [turn1_sse.clone(), turn2_sse.clone()]
+            serve_sse_sequence(listener, resps)
+        }
+
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "sess-jobs", "0")
+
+        let saw_jobs_ok = false
+        let cancel = std.tasks.scope_token()
+
+        let all_msgs = provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.noop.NoopTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let session = make_test_runtime(
+                tmp.path(),
+                tmp.path(),
+                make_test_model("http://127.0.0.1:${port}/v1"),
+                move sm,
+                .Enabled,
+                .Some("You are helpful."),
+            )
+            defer session.shutdown()
+            let _ = session.prompt_with_images("Run jobs", [], cancel, |ev| {
+                match ev {
+                    .ToolExecutionEnd { tool_name, is_error, .. } => {
+                        if tool_name == "jobs" && !is_error {
+                            saw_jobs_ok = true
+                        }
+                    },
+                    _ => (),
+                }
+            })
+            session.messages()
+        }
+        let _captured = server_task.join()?
+
+        assert saw_jobs_ok
+        let receipt_path = std.path.join(tmp.path(), ".bloodypi/runtime/jobs/sse-job-1/receipt.json")
+        assert std.sys.Fs.exists(receipt_path) ?? false
+        assert pi_ai.types.message_plain_text(all_msgs[all_msgs.len() - 1u64]) == "Jobs verified."
+    }
+    }
+}
+
+test "AgentSession executes map tool via loopback SSE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let tmp = std.r#test.TempDir.with_prefix("pi_agent_map_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let src_dir = std.path.join(tmp.path(), "src")
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(
+        std.path.join(src_dir, "entry.blood"),
+        "namespace sse.entry\n\npub fn start_engine() {\n    ()\n}\n",
+    )?
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let map_args_obj = "{\"mode\":\"focus\",\"query\":\"start_engine\",\"budget\":512}"
+    let map_args_str = std.json.encode(map_args_obj)
+
+    let turn1_sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_map_1\",\"function\":{\"name\":\"map\",\"arguments\":${map_args_str}}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let turn2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Map verified.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\ndata: [DONE]\n\n"
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let server_task = fork {
+            let resps = [turn1_sse.clone(), turn2_sse.clone()]
+            serve_sse_sequence(listener, resps)
+        }
+
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "sess-map", "0")
+
+        let saw_map_ok = false
+        let cancel = std.tasks.scope_token()
+
+        let all_msgs = provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.noop.NoopTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let session = make_test_runtime(
+                tmp.path(),
+                tmp.path(),
+                make_test_model("http://127.0.0.1:${port}/v1"),
+                move sm,
+                .Enabled,
+                .Some("You are helpful."),
+            )
+            defer session.shutdown()
+            let _ = session.prompt_with_images("Run map", [], cancel, |ev| {
+                match ev {
+                    .ToolExecutionEnd { tool_name, is_error, .. } => {
+                        if tool_name == "map" && !is_error {
+                            saw_map_ok = true
+                        }
+                    },
+                    _ => (),
+                }
+            })
+            session.messages()
+        }
+        let _captured = server_task.join()?
+
+        assert saw_map_ok
+        assert pi_ai.types.message_plain_text(all_msgs[all_msgs.len() - 1u64]) == "Map verified."
+    }
+    }
+}
+
+fn agent_run_git(cwd: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .None,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status == (std.sys.Exit.Code { code: 0u8 })
+}
+
+test "agent session executes review tool via loopback SSE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let tmp = std.r#test.TempDir.with_prefix("pi_agent_review_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    assert agent_run_git(tmp.path(), ["init"])
+    assert agent_run_git(tmp.path(), ["config", "user.email", "test@example.com"])
+    assert agent_run_git(tmp.path(), ["config", "user.name", "Test User"])
+    let src_dir = std.path.join(tmp.path(), "src")
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(
+        std.path.join(src_dir, "engine.blood"),
+        "namespace demo.engine\n\npub fn start_engine() {\n    ()\n}\n",
+    )?
+    assert agent_run_git(tmp.path(), ["add", "."])
+    assert agent_run_git(tmp.path(), ["commit", "-m", "init"])
+    std.sys.write_text(
+        std.path.join(src_dir, "engine.blood"),
+        "namespace demo.engine\n\npub fn start_engine(verbose: bool) {\n    if verbose { () }\n}\n",
+    )?
+    assert agent_run_git(tmp.path(), ["add", "src/engine.blood"])
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let review_args_obj = "{\"target\":\"staged\",\"budget\":512}"
+    let review_args_str = std.json.encode(review_args_obj)
+
+    let turn1_sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_review_1\",\"function\":{\"name\":\"review\",\"arguments\":${review_args_str}}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let turn2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Review verified.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\ndata: [DONE]\n\n"
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let server_task = fork {
+            let resps = [turn1_sse.clone(), turn2_sse.clone()]
+            serve_sse_sequence(listener, resps)
+        }
+
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "sess-review", "0")
+
+        let saw_review_ok = false
+        let cancel = std.tasks.scope_token()
+
+        let all_msgs = provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.noop.NoopTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let session = make_test_runtime(
+                tmp.path(),
+                tmp.path(),
+                make_test_model("http://127.0.0.1:${port}/v1"),
+                move sm,
+                .Enabled,
+                .Some("You are helpful."),
+            )
+            defer session.shutdown()
+            let _ = session.prompt_with_images("Run review", [], cancel, |ev| {
+                match ev {
+                    .ToolExecutionEnd { tool_name, is_error, .. } => {
+                        if tool_name == "review" && !is_error {
+                            saw_review_ok = true
+                        }
+                    },
+                    _ => (),
+                }
+            })
+            session.messages()
+        }
+        let _captured = server_task.join()?
+
+        assert saw_review_ok
+        assert pi_ai.types.message_plain_text(all_msgs[all_msgs.len() - 1u64]) == "Review verified."
+    }
+    }
+}
+
+test "AgentSession executes bloodmode memory_put, memory_get, and actor_list via loopback SSE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let tmp = std.r#test.TempDir.with_prefix("pi_agent_bm_rt_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let put_args_str = std.json.encode("{\"action\":\"memory_put\",\"key\":\"sess-fact\",\"body\":\"bloodmode runtime wired\",\"tags\":[\"runtime\"]}")
+    let get_args_str = std.json.encode("{\"action\":\"memory_get\",\"key\":\"sess-fact\"}")
+    let list_args_str = std.json.encode("{\"action\":\"actor_list\"}")
+
+    let turn1_sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_bm_m1\",\"function\":{\"name\":\"bloodmode\",\"arguments\":${put_args_str}}},{\"index\":1,\"id\":\"call_bm_m2\",\"function\":{\"name\":\"bloodmode\",\"arguments\":${get_args_str}}},{\"index\":2,\"id\":\"call_bm_a1\",\"function\":{\"name\":\"bloodmode\",\"arguments\":${list_args_str}}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let turn2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Runtime memory and actors verified.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\ndata: [DONE]\n\n"
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let server_task = fork {
+            let resps = [turn1_sse.clone(), turn2_sse.clone()]
+            serve_sse_sequence(listener, resps)
+        }
+
+        let sm = pi_coding_agent.core.session.SessionManager.in_memory(tmp.path(), "sess-bm-rt", "0")
+
+        let ok_count = 0u64
+        let cancel = std.tasks.scope_token()
+
+        let all_msgs = provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.noop.NoopTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let session = make_test_runtime(
+                tmp.path(),
+                tmp.path(),
+                make_test_model("http://127.0.0.1:${port}/v1"),
+                move sm,
+                .Enabled,
+                .Some("You are helpful."),
+            )
+            defer session.shutdown()
+            let _ = session.prompt_with_images("Test bloodmode runtime", [], cancel, |ev| {
+                match ev {
+                    .ToolExecutionEnd { tool_name, is_error, .. } => {
+                        if tool_name == "bloodmode" && !is_error {
+                            ok_count += 1u64
+                        }
+                    },
+                    _ => (),
+                }
+            })
+            session.messages()
+        }
+        let _captured = server_task.join()?
+
+        assert ok_count == 3u64
+        assert pi_ai.types.message_plain_text(all_msgs[all_msgs.len() - 1u64]) == "Runtime memory and actors verified."
+    }
+    }
+}

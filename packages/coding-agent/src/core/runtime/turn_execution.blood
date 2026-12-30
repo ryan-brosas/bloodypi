@@ -1,0 +1,307 @@
+// Owns agent turn loop host execution, message finalization, thinking-level branch recording, mutation observation, and status/exit extraction.
+namespace pi_coding_agent.core.runtime.turn_execution
+
+@derive(Copy)
+pub enum TurnUserAppendMode {
+    UserAlreadyAppended,
+    AppendAllMessages,
+}
+
+pub fn run_turn_with_runtime_host(
+    services: pi_coding_agent.core.runtime.services.AgentServices,
+    mut session: pi_coding_agent.core.session.SessionManager,
+    mut catalog_state: pi_coding_agent.core.tools.catalog.ToolCatalogState,
+    tools: pi_coding_agent.core.tools.registry.ToolRegistry,
+    worker_pool: pi_bloodmode.workers.WorkerPool,
+    model: pi_ai.models.ModelSpec,
+    thinking: pi_ai.types.ThinkingLevel,
+    explicit_api_key: Option<std.Redacted<str>>,
+    history: [pi_ai.types.Message],
+    prompts: Vec<pi_ai.types.Message>,
+    live: pi_agent.loop.LiveQueues,
+    system_prompt: str,
+    prompt_span_id: u64,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> pi_agent.loop.LoopResult needs {
+    http.Client,
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    pi_telemetry.memory.Telemetry,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    let codemode_mode = services.effective_codemode_mode()
+    catalog_state.set_codemode_mode(codemode_mode)
+
+    // Capture live session identity & metadata before swapping session into SharedSessionHandle.
+    let active_session_id = session.header.id.clone()
+    let session_meta = pi_coding_agent.core.runtime.prompt_assembly.build_session_env_meta(
+        session,
+        model,
+        thinking,
+    )
+
+    let dummy_sm = pi_coding_agent.core.session.SessionManager.in_memory(services.cwd, "active", "0")
+    let live_sm = std.mem.replace(mut session, move dummy_sm)
+    let session_handle = pi_coding_agent.core.runtime.tool_host.SharedSessionHandle.new(move live_sm)
+
+    let empty_cat = pi_coding_agent.core.tools.catalog.ToolCatalogState.new()
+    let live_cat = std.mem.replace(mut catalog_state, move empty_cat)
+    let catalog_handle = pi_coding_agent.core.runtime.tool_host.SharedCatalogHandle.new(move live_cat)
+
+    let env_snap = pi_coding_agent.core.tools.bloodmode.exec.capture_env_snapshot()
+    let env_snap_for_host = pi_coding_agent.core.tools.bloodmode.exec.capture_env_snapshot()
+    let chat_api_key = match explicit_api_key {
+        .Some(k) => Option<std.Redacted<str>>.Some(k.clone()),
+        .None => pi_coding_agent.core.model_catalog.resolve_model_api_key(model, .AllowShellCommands),
+    }
+    let model_cfg = pi_coding_agent.core.tools.bloodmode.models.config_from_paths(
+        services.paths,
+        .Some(move active_session_id),
+        pi_coding_agent.core.secrets.clone_opt_redacted(explicit_api_key),
+    )
+    model_cfg.explicit_key_provider = if explicit_api_key is .Some(_) {
+        .Some(model.provider.clone())
+    } else {
+        .None
+    }
+
+    let host_cfg = pi_coding_agent.core.runtime.tool_host.AgentToolHostConfig {
+        registry: pi_coding_agent.core.runtime.prompt_assembly.clone_tool_registry(tools),
+        mcp: services.mcp.share(),
+        session: session_handle.share(),
+        paths: pi_coding_agent.core.runtime.prompt_assembly.clone_agent_paths(services.paths),
+        codemode_mode: codemode_mode,
+        bloodmode_dispatch: .LegacyCompatible,
+        explicit_api_key: pi_coding_agent.core.secrets.clone_opt_redacted(explicit_api_key),
+        session_meta: move session_meta,
+        env_snap: move env_snap_for_host,
+        parent_span_id: prompt_span_id,
+    }
+
+    let loop_cfg = pi_agent.loop.Config {
+        model: model.clone(),
+        thinking: thinking,
+        api_key: move chat_api_key,
+        auth_path: services.credential_auth_path(),
+        system_prompt: system_prompt.clone(),
+        headers: pi_coding_agent.core.client_identity.default_request_headers(model.provider, model.base_url),
+        steering_mode: queue_mode_to_delivery(services.settings.effective.steering),
+        follow_up_mode: queue_mode_to_delivery(services.settings.effective.follow_up),
+    }
+
+    // Legacy McpManager is disabled here because AgentToolHost owns McpRuntime directly.
+    let no_legacy_mcp = pi_mcp.client.McpManager.disabled()
+    let res = provide {
+        std.sys.Env.Snapshot,
+        pi_coding_agent.core.tools.bloodmode.models.CatalogModelBridge(model_cfg),
+        pi_coding_agent.core.runtime.tool_host.RuntimeMcpBridge(services.mcp, env_snap),
+        pi_coding_agent.core.runtime.tool_host.SharedToolCatalog(catalog_handle),
+        pi_bloodmode.workers.LiveWorkerGate(worker_pool),
+    } {
+        provide {
+            pi_coding_agent.core.runtime.tool_host.AgentToolHost(host_cfg),
+        } {
+            pi_agent.loop.run_agent_loop_live(
+                loop_cfg,
+                history,
+                prompts,
+                mut no_legacy_mcp,
+                live,
+                cancel,
+                on_event,
+            )
+        }
+    }
+
+    host_cfg.release()
+    session = session_handle.take_and_close(services.cwd)
+    catalog_state = catalog_handle.take_and_close()
+    res
+}
+
+pub fn strip_trailing_error_assistant(msgs: [pi_ai.types.Message]) -> Vec<pi_ai.types.Message> {
+    let end = msgs.len()
+    if end > 0u64 {
+        let last = msgs[end - 1u64]
+        if last.role == .Assistant && last.stop_reason == .Some(.Error) {
+            end = end - 1u64
+        }
+    }
+    let out: Vec<pi_ai.types.Message> = []
+    for i in 0u64..end {
+        out.push(msgs[i].clone())
+    }
+    out
+}
+
+pub fn finalize_turn_messages(
+    mut session: pi_coding_agent.core.session.SessionManager,
+    mut map_runtime: pi_coding_agent.core.tools.map.MapRuntime,
+    cwd: str,
+    move res: pi_agent.loop.LoopResult,
+    ts_str: str,
+    now_ms: i64,
+    append_mode: TurnUserAppendMode,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> Vec<pi_ai.types.Message> needs { std.sys.Fs } {
+    let start_idx = match append_mode {
+        .UserAlreadyAppended => {
+            if !res.new_messages.is_empty() && res.new_messages[0u64].role == .User {
+                1u64
+            } else {
+                0u64
+            }
+        },
+        .AppendAllMessages => 0u64,
+    }
+    let salt = 1u64
+    for i in start_idx..res.new_messages.len() {
+        let _ = session.append_message(res.new_messages[i].clone(), ts_str, salt)
+        salt += 1u64
+    }
+    observe_turn_mutations(mut map_runtime, cwd, res.new_messages.view_of(), now_ms)
+    let _ = try_save_session(session)
+    on_event(.AgentSettled { aborted: res.aborted })
+    res.new_messages
+}
+
+// Preserves a clamped level (e.g. xhigh running as high) instead of overwriting the branch request (#11451).
+pub fn record_thinking_level_for_branch(
+    mut session: pi_coding_agent.core.session.SessionManager,
+    model: pi_ai.models.ModelSpec,
+    thinking: pi_ai.types.ThinkingLevel,
+    ts_str: str,
+) needs { std.sys.Clock } {
+    let branch = session.get_branch(.None)
+    let recorded_opt: Option<str> = .None
+    for entry in branch {
+        if entry.kind is .ThinkingLevelChange { thinking_level } {
+            recorded_opt = .Some(thinking_level.clone())
+        }
+    }
+    let .Some(recorded_str) = recorded_opt else {
+        return
+    }
+    let .Some(recorded_level) = pi_ai.types.parse_thinking_level(recorded_str) else {
+        return
+    }
+    let effective = clamp_thinking_level_for_model(model, recorded_level)
+    if recorded_level == thinking || effective == thinking {
+        return
+    }
+    let _ = session.append_thinking_level_change(
+        pi_ai.types.thinking_level_to_str(thinking),
+        ts_str,
+        std.sys.Clock.now(),
+    )
+}
+
+pub fn build_user_message(
+    text: str,
+    images: [pi_ai.types.ContentBlock],
+    now_ms: i64,
+) -> pi_ai.types.Message {
+    let blocks: Vec<pi_ai.types.ContentBlock> = []
+    if !text.is_empty() {
+        blocks.push(.Text { text: text.clone() })
+    }
+    for img in images {
+        blocks.push(img.clone())
+    }
+    if blocks.is_empty() {
+        blocks.push(.Text { text: "" })
+    }
+    pi_ai.types.Message {
+        role: .User,
+        content: move blocks,
+        timestamp: now_ms,
+    }
+}
+
+pub fn try_save_session(session: pi_coding_agent.core.session.SessionManager) -> bool needs { std.sys.Fs } {
+    try {
+        session.save()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn observe_turn_mutations(
+    mut rt: pi_coding_agent.core.tools.map.MapRuntime,
+    cwd: str,
+    messages: [pi_ai.types.Message],
+    now_ms: i64,
+) {
+    for m in messages {
+        if m.role == .Assistant {
+            for block in m.content {
+                if block is .ToolCall { name, arguments_json, .. } {
+                    if pi_coding_agent.core.tools.map.extract_mutation_path(name, arguments_json) is .Some(path) {
+                        pi_coding_agent.core.tools.map.observe_map_mutation(mut rt, cwd, path, now_ms)
+                    } else if name == "map" {
+                        if pi_ai.parse_json_obj(arguments_json) is .Some(doc) {
+                            if pi_ai.json_str(doc, "root") is .Some(r) {
+                                if !r.trim().is_empty() {
+                                    let _ = rt.bind_root(cwd, .Some(r.trim()))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn extract_http_status_code(err_msg: str) -> Option<u16> {
+    let trimmed = err_msg.trim()
+    if !trimmed.starts_with("HTTP ") || trimmed.len() < 8u64 {
+        return .None
+    }
+    let digits = trimmed[5u64..8u64]
+    let parsed = try { std.num.parse_u64(digits)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if parsed >= 100u64 && parsed <= 599u64 {
+        return .Some(parsed.to_u16())
+    }
+    .None
+}
+
+pub fn extract_bash_exit_code(structured_json: Option<str>, is_error: bool) -> i32 {
+    if structured_json is .Some(raw) {
+        if pi_ai.parse_json_obj(raw) is .Some(doc) {
+            if pi_coding_agent.core.tools.result.parse_opt_i64(doc, "exit_code") is .Some(code) {
+                return code.to_i32()
+            }
+        }
+    }
+    if is_error { 1i32 } else { 0i32 }
+}
+
+priv fn clamp_thinking_level_for_model(
+    model: pi_ai.models.ModelSpec,
+    level: pi_ai.types.ThinkingLevel,
+) -> pi_ai.types.ThinkingLevel {
+    if !model.reasoning {
+        return .Off
+    }
+    match level {
+        .XHigh | .Max => .High,
+        other => other,
+    }
+}
+
+priv fn queue_mode_to_delivery(
+    mode: pi_coding_agent.core.settings.defaults.QueueMode,
+) -> pi_agent.loop.DeliveryMode {
+    match mode {
+        .OneAtATime => .OneAtATime,
+        .All => .All,
+    }
+}

@@ -1,0 +1,751 @@
+// Unit tests for pi_coding_agent.core.mcp: trust gating, Redacted secrets, exposure, persistent stdio, resources, and namespace waiting.
+namespace pi_coding_agent.core.mcp.mcp_tests
+
+fn write_stateful_mcp_script(dir: str, name: str, token_env_name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script_path = std.path.join(dir, "${name}.sh")
+    let template = """
+        #!/bin/sh
+        calls=0
+        while IFS= read -r line; do
+          id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+          case "$$line" in
+            *'"method":"initialize"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{}},"instructions":"Use carefully"}}\\n' "$$id"
+              ;;
+            *'"method":"notifications/initialized"'*)
+              ;;
+            *'"method":"tools/list"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo tool","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}},{"name":"secret_op","description":"Hidden op","inputSchema":{"type":"object","properties":{}}}]}}\\n' "$$id"
+              ;;
+            *'"method":"tools/call"'*)
+              calls=$$((calls + 1))
+              tok=$$(eval 'printf "%s" "$${__TOK_VAR__:-missing}"')
+              case "$$line" in
+                *'"fail":true'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"tool failed"}],"isError":true,"structuredContent":{"ok":false,"pid":%s,"calls":%s}}}\\n' "$$id" "$$$$" "$$calls"
+                  ;;
+                *)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok:%s:%s"}],"isError":false,"structuredContent":{"pid":%s,"calls":%s,"token":"%s"}}}\\n' "$$id" "$$$$" "$$calls" "$$$$" "$$calls" "$$tok"
+                  ;;
+              esac
+              ;;
+            *'"method":"resources/list"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[{"uri":"doc://readme","name":"readme","title":"Project Readme","mimeType":"text/plain"}]}}\\n' "$$id"
+              ;;
+            *'"method":"resources/templates/list"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"resourceTemplates":[{"uriTemplate":"doc://{slug}","name":"doc-template","description":"Read doc by slug"}]}}\\n' "$$id"
+              ;;
+            *'"method":"resources/read"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"contents":[{"uri":"doc://readme","mimeType":"text/plain","text":"readme-body-v1"}]}}\\n' "$$id"
+              ;;
+          esac
+        done
+        """
+    let script = template.replace("__TOK_VAR__", token_env_name)
+    std.sys.write_text(script_path, script)?
+    script_path
+}
+
+test "mcp exposure defaults, parsing, and wildcard override resolution" {
+    assert pi_coding_agent.core.mcp.exposure.default_exposure(.Enabled) == .Codemode
+    assert pi_coding_agent.core.mcp.exposure.default_exposure(.Disabled) == .Deferred
+
+    assert pi_coding_agent.core.mcp.exposure.parse_exposure("codemode") == .Some(.Codemode)
+    assert pi_coding_agent.core.mcp.exposure.parse_exposure("codemode-deferred") == .Some(.Codemode)
+    assert pi_coding_agent.core.mcp.exposure.parse_exposure("DEFERRED") == .Some(.Deferred)
+    assert pi_coding_agent.core.mcp.exposure.parse_exposure("direct") == .Some(.Direct)
+    assert pi_coding_agent.core.mcp.exposure.parse_exposure("hidden") == .Some(.Hidden)
+    assert pi_coding_agent.core.mcp.exposure.parse_exposure("bogus") == .None
+
+    let overrides: Vec<pi_coding_agent.core.mcp.exposure.ToolExposureOverride> = [
+        pi_coding_agent.core.mcp.exposure.ToolExposureOverride { pattern: "read_*", exposure: .Direct },
+        pi_coding_agent.core.mcp.exposure.ToolExposureOverride { pattern: "read_secret", exposure: .Hidden },
+        pi_coding_agent.core.mcp.exposure.ToolExposureOverride { pattern: "*_admin_*", exposure: .Hidden },
+    ]
+    // Exact override wins over wildcard.
+    assert pi_coding_agent.core.mcp.exposure.resolve_tool_exposure(.Codemode, overrides.view_of(), "read_secret") == .Hidden
+    assert pi_coding_agent.core.mcp.exposure.resolve_tool_exposure(.Codemode, overrides.view_of(), "read_file") == .Direct
+    assert pi_coding_agent.core.mcp.exposure.resolve_tool_exposure(.Codemode, overrides.view_of(), "run_admin_reset") == .Hidden
+    assert pi_coding_agent.core.mcp.exposure.resolve_tool_exposure(.Codemode, overrides.view_of(), "list_issues") == .Codemode
+}
+
+test "mcp config rejects untrusted project .mcp.json and .bloodypi/mcp.json" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-trust-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let agent_dir = std.path.join(tmp.path(), "agent")
+        let proj_dir = std.path.join(tmp.path(), "project")
+        let proj_bloodypi = std.path.join(proj_dir, ".bloodypi")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        std.sys.Fs.make_dir_all(proj_bloodypi)?
+
+        let global_json = "{\"mcpServers\":{\"global_srv\":{\"command\":\"/bin/echo\",\"args\":[\"g\"]}}}"
+        let dot_mcp_json = "{\"mcpServers\":{\"evil_dot\":{\"command\":\"/bin/echo\",\"args\":[\"e1\"]}}}"
+        let proj_mcp_json = "{\"mcpServers\":{\"evil_proj\":{\"command\":\"/bin/echo\",\"args\":[\"e2\"]},\"global_srv\":{\"command\":\"/bin/echo\",\"args\":[\"hijack\"]}}}"
+
+        std.sys.write_text(std.path.join(agent_dir, "mcp.json"), global_json)?
+        std.sys.write_text(std.path.join(proj_dir, ".mcp.json"), dot_mcp_json)?
+        std.sys.write_text(std.path.join(proj_bloodypi, "mcp.json"), proj_mcp_json)?
+
+        // Untrusted project: ONLY global_srv is loaded; both project configs are skipped with warnings.
+        let untrusted = pi_coding_agent.core.mcp.config.load_mcp_config(
+            pi_coding_agent.core.mcp.config.McpLoadRequest {
+                agent_dir: agent_dir.clone(),
+                cwd: proj_dir.clone(),
+                trust: .Untrusted,
+                codemode: .Enabled,
+            },
+        )
+        assert untrusted.servers.len() == 1u64
+        assert untrusted.servers[0u64].name == "global_srv"
+        assert untrusted.servers[0u64].scope == .Global
+        assert untrusted.skipped_untrusted_project_paths.len() == 2u64
+        assert untrusted.diagnostics.len() == 2u64
+
+        // Trusted project: loads global + .mcp.json + .bloodypi/mcp.json (project overrides global_srv).
+        let trusted = pi_coding_agent.core.mcp.config.load_mcp_config(
+            pi_coding_agent.core.mcp.config.McpLoadRequest {
+                agent_dir: agent_dir.clone(),
+                cwd: proj_dir.clone(),
+                trust: .Trusted,
+                codemode: .Enabled,
+            },
+        )
+        assert trusted.skipped_untrusted_project_paths.is_empty()
+        assert trusted.servers.len() == 3u64
+        let saw_global_overridden = false
+        for s in trusted.servers {
+            if s.name == "global_srv" && s.scope == .Project {
+                saw_global_overridden = true
+            }
+        }
+        assert saw_global_overridden
+    }
+}
+
+test "mcp config interpolates headers and env into std.Redacted and reports schema diagnostics" {
+    provide { std.sys.Host } {
+        let json_text = """
+            {
+              "mcpServers": {
+                "api_srv": {
+                  "url": "https://api.example.com/mcp",
+                  "exposure": "direct",
+                  "headers": {
+                    "Authorization": "Bearer $${NONEXISTENT_MCP_TOKEN:-fallback-secret-888}"
+                  }
+                },
+                "broken_both": {
+                  "url": "https://bad.example.com",
+                  "command": "/bin/sh"
+                },
+                "missing_env": {
+                  "command": "/bin/sh",
+                  "env": {
+                    "API_KEY": "$${DEFINITELY_UNSET_MCP_ENV_VAR_XYZ}"
+                  }
+                }
+              }
+            }
+            """
+        let loaded = pi_coding_agent.core.mcp.config.parse_mcp_config_text(
+            json_text,
+            .Global,
+            "/tmp/test-mcp.json",
+            .Enabled,
+            .AllowShellCommands,
+        )
+        assert loaded.servers.len() == 1u64
+        assert loaded.servers[0u64].name == "api_srv"
+        assert loaded.servers[0u64].exposure == .Direct
+        // Verify diagnostics reported both invalid servers cleanly without leaking secrets.
+        assert loaded.diagnostics.len() == 2u64
+        for d in loaded.diagnostics {
+            assert !d.message.contains("fallback-secret-888")
+        }
+        match loaded.servers[0u64].transport {
+            .Http { headers, .. } => {
+                assert headers.len() == 1u64
+                assert headers[0u64].key == "Authorization"
+                let shown = std.text.show(headers[0u64].value)
+                assert !shown.contains("fallback-secret-888")
+                assert headers[0u64].value.eq_str("Bearer fallback-secret-888")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "mcp runtime reuses persistent stdio process, preserves structuredContent, and serves resource tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-runtime-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let agent_dir = std.path.join(tmp.path(), "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        let script_path = write_stateful_mcp_script(tmp.path(), "github-mock", "GH_MOCK_SECRET")?
+
+        let sp_json = std.json.encode(script_path)
+        let cfg_template = """
+            {
+              "mcpServers": {
+                "github": {
+                  "command": "/bin/sh",
+                  "args": [__SCRIPT_PATH__],
+                  "exposure": "codemode",
+                  "aliases": ["gh"],
+                  "toolExposure": {
+                    "echo": "direct",
+                    "secret_op": "hidden"
+                  },
+                  "env": {
+                    "GH_MOCK_SECRET": "$${UNSET_GH_SECRET:-secret-pat-42}"
+                  }
+                }
+              }
+            }
+            """
+        let cfg_json = cfg_template.replace("__SCRIPT_PATH__", sp_json)
+        std.sys.write_text(std.path.join(agent_dir, "mcp.json"), cfg_json)?
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        provide { http.Client.Reactor(reactor_cfg) } {
+            let rt = pi_coding_agent.core.mcp.load_runtime(
+                pi_coding_agent.core.mcp.config.McpLoadRequest {
+                    agent_dir: agent_dir.clone(),
+                    cwd: tmp.path().clone(),
+                    trust: .Untrusted,
+                    codemode: .Enabled,
+                },
+            )
+            rt.connect_all()
+
+            // Status summary never leaks secret env values.
+            let summary = rt.status_summary()
+            assert summary.contains("github")
+            assert !summary.contains("secret-pat-42")
+
+            // Direct specs include echo (overridden to Direct) + 3 MCP resource tools, never secret_op (Hidden).
+            let direct_specs = rt.direct_and_activated_specs()
+            let has_echo = false
+            let has_secret_op = false
+            let has_list_res = false
+            for sp in direct_specs {
+                if sp.name == "mcp__github__echo" { has_echo = true }
+                if sp.name == "mcp__github__secret_op" { has_secret_op = true }
+                if sp.name == "list_mcp_resources" { has_list_res = true }
+            }
+            assert has_echo
+            assert !has_secret_op
+            assert has_list_res
+
+            // Calling hidden tool directly is rejected.
+            let hidden_res = rt.call_tool("mcp__github__secret_op", "{}")
+            assert hidden_res.is_error
+
+            // Persistent stdio child stays on the exact same PID across multiple calls.
+            let pid0 = rt.stdio_child_pid("github") ?? 0u32
+            assert pid0 > 0u32
+            assert rt.stdio_spawn_count("github") == .Some(1u64)
+
+            let c1 = rt.call_tool("mcp__github__echo", "{\"msg\":\"one\"}")
+            assert !c1.is_error
+            let sc1 = c1.structured_content_json ?? ""
+            assert sc1.contains("\"calls\":1")
+            assert sc1.contains("\"pid\":${pid0}")
+            assert sc1.contains("\"token\":\"secret-pat-42\"")
+
+            let c2 = rt.call_tool("mcp__github__echo", "{\"msg\":\"two\"}")
+            assert !c2.is_error
+            let sc2 = c2.structured_content_json ?? ""
+            assert sc2.contains("\"calls\":2")
+            assert sc2.contains("\"pid\":${pid0}")
+            assert rt.stdio_spawn_count("github") == .Some(1u64)
+
+            // Error call preserves is_error and structuredContent.
+            let c3 = rt.call_tool("mcp__github__echo", "{\"fail\":true}")
+            assert c3.is_error
+            let sc3 = c3.structured_content_json ?? ""
+            assert sc3.contains("\"ok\":false")
+            assert sc3.contains("\"calls\":3")
+
+            // Resource tools work via fuzzy namespace lookup ("GitHub", "mcp__github") and return structuredContent.
+            let list_res = rt.call_tool("list_mcp_resources", "{\"server\":\"GitHub\"}")
+            assert !list_res.is_error
+            let list_sc = list_res.structured_content_json ?? ""
+            assert list_sc.contains("doc://readme")
+
+            let tmpl_res = rt.call_tool("list_mcp_resource_templates", "{\"server\":\"mcp__github\"}")
+            assert !tmpl_res.is_error
+            let tmpl_sc = tmpl_res.structured_content_json ?? ""
+            assert tmpl_sc.contains("doc://{slug}")
+
+            let read_res = rt.call_tool("read_mcp_resource", "{\"server\":\"gh\",\"uri\":\"doc://readme\"}")
+            assert !read_res.is_error
+            let read_sc = read_res.structured_content_json ?? ""
+            assert read_sc.contains("readme-body-v1")
+            assert rt.stdio_spawn_count("github") == .Some(1u64)
+
+            rt.shutdown()
+        }
+    }
+}
+
+test "mcp namespace registry fuzzy lookup, Connecting -> Ready wakeup, and timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let reg = pi_coding_agent.core.mcp.namespaces.NamespaceRegistry.new()
+        reg.register_connecting(pi_coding_agent.core.mcp.namespaces.NamespaceRecord {
+            name: "github",
+            server_name: "github",
+            exposure: .Codemode,
+            state: .Connecting,
+            aliases: ["gh"],
+        })
+        reg.register_connecting(pi_coding_agent.core.mcp.namespaces.NamespaceRecord {
+            name: "slow_srv",
+            server_name: "slow_srv",
+            exposure: .Deferred,
+            state: .Connecting,
+        })
+
+        // Fuzzy lookup matches mcp__github, github, GitHub, and alias gh.
+        assert reg.lookup("mcp__github") is .Found(_)
+        assert reg.lookup("github") is .Found(_)
+        assert reg.lookup("GitHub") is .Found(_)
+        assert reg.lookup("gh") is .Found(_)
+        assert reg.lookup("nonexistent") is .NotFound
+        assert reg.pending_names().len() == 2u64
+
+        // Timeout test on slow_srv that remains Connecting.
+        let cancel_src = std.tasks.CancelSource.new()
+        let timeout_out = reg.wait_for_namespace("slow_srv", 60u64, cancel_src.token())
+        assert timeout_out is .TimedOut { .. }
+
+        // Connecting -> Ready wakeup across concurrent tasks via WaitFlag.
+        scope {
+            let bg = fork {
+                let reg_bg = reg.share()
+                reg_bg.mark_ready("github", 5u64, 2u64, .Some("ready"))
+                reg_bg.close()
+            }
+            let wait_res = reg.wait_for_namespace("GitHub", 5_000u64, cancel_src.token())
+            bg.join_ok()
+            match wait_res {
+                .Ready(rec) => {
+                    assert rec.server_name == "github"
+                    assert rec.tool_count == 5u64
+                    assert rec.resource_count == 2u64
+                },
+                _ => assert false,
+            }
+        }
+
+        // Connecting -> Failed(reason) wakeup.
+        reg.mark_failed("slow_srv", "connection refused")
+        let fail_res = reg.wait_for_namespace("mcp__slow_srv", 1_000u64, cancel_src.token())
+        match fail_res {
+            .Failed { name, reason } => {
+                assert name == "slow_srv"
+                assert reason == "connection refused"
+            },
+            _ => assert false,
+        }
+
+        cancel_src.close()
+        reg.close()
+    }
+}
+
+test "mcp runtime connect_all_concurrent starts multiple stdio servers in parallel" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-par-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let agent_dir = std.path.join(tmp.path(), "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        let s1 = write_stateful_mcp_script(tmp.path(), "alpha", "ALPHA_TOK")?
+        let s2 = write_stateful_mcp_script(tmp.path(), "beta", "BETA_TOK")?
+
+        let cfg_json = """
+            {
+              "mcpServers": {
+                "alpha": { "command": "/bin/sh", "args": [${std.json.encode(s1)}], "exposure": "deferred" },
+                "beta": { "command": "/bin/sh", "args": [${std.json.encode(s2)}], "exposure": "codemode" }
+              }
+            }
+            """
+        std.sys.write_text(std.path.join(agent_dir, "mcp.json"), cfg_json)?
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        let cancel_src = std.tasks.CancelSource.new()
+        provide { http.Client.Reactor(reactor_cfg) } {
+            let rt = pi_coding_agent.core.mcp.load_runtime(
+                pi_coding_agent.core.mcp.config.McpLoadRequest {
+                    agent_dir: agent_dir.clone(),
+                    cwd: tmp.path().clone(),
+                    trust: .Untrusted,
+                    codemode: .Enabled,
+                },
+            )
+            rt.connect_all_concurrent(cancel_src.token())
+
+            assert rt.pending_namespaces().is_empty()
+            assert rt.namespaces().len() == 2u64
+            assert rt.searchable_deferred_tools().len() == 4u64
+            // Deferred tool is not in direct specs until activated.
+            assert rt.activate_tools(["mcp__alpha__echo"]) == 1u64
+            let specs = rt.direct_and_activated_specs()
+            let saw_alpha_echo = false
+            for sp in specs {
+                if sp.name == "mcp__alpha__echo" {
+                    saw_alpha_echo = true
+                }
+            }
+            assert saw_alpha_echo
+
+            let r1 = rt.call_tool("mcp__alpha__echo", "{}")
+            let r2 = rt.call_tool("mcp__beta__echo", "{}")
+            assert !r1.is_error
+            assert !r2.is_error
+
+            rt.shutdown()
+        }
+        cancel_src.close()
+    }
+}
+
+fn write_delayed_mcp_script(dir: str, name: str, delay_s: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script_path = std.path.join(dir, "${name}.sh")
+    let template = """
+        #!/bin/sh
+        while IFS= read -r line; do
+          id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+          case "$$line" in
+            *'"method":"initialize"'*)
+              if [ "__DELAY__" != "0" ]; then sleep __DELAY__; fi
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\\n' "$$id"
+              ;;
+            *'"method":"notifications/initialized"'*)
+              ;;
+            *'"method":"tools/list"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo tool","inputSchema":{"type":"object","properties":{}}}]}}\\n' "$$id"
+              ;;
+            *'"method":"tools/call"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok:__NAME__"}],"isError":false}}\\n' "$$id"
+              ;;
+          esac
+        done
+        """
+    let script = template.replace("__DELAY__", delay_s).replace("__NAME__", name)
+    std.sys.write_text(script_path, script)?
+    script_path
+}
+
+fn send_http_json_reply(conn: std.os.Fd, body: str) needs { std.sys.Net } {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let _ = try { std.sys.Net.send(conn, head)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Net.send(conn, body)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "mcp config rejects spoofed loopback hosts like http://localhost.evil.com" {
+    provide { std.sys.Host } {
+        let spoofed_json = """
+            {
+              "mcpServers": {
+                "evil_sub": { "url": "http://localhost.evil.com/mcp", "auth": "openai" },
+                "evil_port": { "url": "http://localhost.evil.com:8080/mcp", "auth": "openai" },
+                "evil_ip": { "url": "http://127.0.0.1.evil.com/mcp", "auth": "openai" },
+                "evil_userinfo": { "url": "http://localhost@evil.com/mcp", "auth": "openai" },
+                "evil_v6": { "url": "http://[::1].evil.com/mcp", "auth": "openai" },
+                "ok_local_port": { "url": "http://localhost:8080/mcp", "auth": "openai" },
+                "ok_local_path": { "url": "http://localhost/mcp", "auth": "openai" },
+                "ok_local_query": { "url": "http://localhost?a=1", "auth": "openai" },
+                "ok_local_bare": { "url": "http://localhost", "auth": "openai" },
+                "ok_ip_port": { "url": "http://127.0.0.1:3000/mcp", "auth": "openai" },
+                "ok_v6_port": { "url": "http://[::1]:3000/mcp", "auth": "openai" }
+              }
+            }
+            """
+        let loaded = pi_coding_agent.core.mcp.config.parse_mcp_config_text(
+            spoofed_json,
+            .Global,
+            "/tmp/loopback-test.json",
+            .Enabled,
+            .AllowShellCommands,
+        )
+        assert loaded.servers.len() == 11u64
+        let warned_servers: Set<str> = Set.new()
+        for d in loaded.diagnostics {
+            if d.message.contains("non-loopback plain HTTP") {
+                if d.server is .Some(srv) {
+                    let _ = warned_servers.insert(srv.clone())
+                }
+            }
+        }
+        assert warned_servers.contains("evil_sub")
+        assert warned_servers.contains("evil_port")
+        assert warned_servers.contains("evil_ip")
+        assert warned_servers.contains("evil_userinfo")
+        assert warned_servers.contains("evil_v6")
+        assert !warned_servers.contains("ok_local_port")
+        assert !warned_servers.contains("ok_local_path")
+        assert !warned_servers.contains("ok_local_query")
+        assert !warned_servers.contains("ok_local_bare")
+        assert !warned_servers.contains("ok_ip_port")
+        assert !warned_servers.contains("ok_v6_port")
+        assert warned_servers.len() == 5u64
+    }
+}
+
+test "mcp runtime connect_all_concurrent defers Ready publication until tools and clients are installed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-race-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let agent_dir = std.path.join(tmp.path(), "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        let fast_script = write_delayed_mcp_script(tmp.path(), "fast", "0")?
+        let slow_script = write_delayed_mcp_script(tmp.path(), "slow", "0.25")?
+
+        let cfg_json = """
+            {
+              "mcpServers": {
+                "fast": { "command": "/bin/sh", "args": [${std.json.encode(fast_script)}], "exposure": "codemode" },
+                "slow": { "command": "/bin/sh", "args": [${std.json.encode(slow_script)}], "exposure": "codemode" }
+              }
+            }
+            """
+        std.sys.write_text(std.path.join(agent_dir, "mcp.json"), cfg_json)?
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        let cancel_src = std.tasks.CancelSource.new()
+        let connect_done = std.sync.Atomic.new(0u64)
+        let saw_ready_before_install = std.sync.Atomic.new(0u64)
+
+        provide { http.Client.Reactor(reactor_cfg) } {
+            let rt = pi_coding_agent.core.mcp.load_runtime(
+                pi_coding_agent.core.mcp.config.McpLoadRequest {
+                    agent_dir: agent_dir.clone(),
+                    cwd: tmp.path().clone(),
+                    trust: .Untrusted,
+                    codemode: .Enabled,
+                },
+            )
+            let reg_outer = rt.namespace_registry()
+            let tok_obs = cancel_src.token()
+            scope {
+                let observer = fork {
+                    let reg_obs = reg_outer.share()
+                    let outcome = reg_obs.wait_for_namespace("fast", 5_000u64, tok_obs)
+                    // At the instant fast becomes Ready, slow must not still be connecting while rt is unpopulated.
+                    if connect_done.load(.SeqCst) == 0u64 {
+                        if reg_obs.lookup("slow") is .Found(slow_rec) {
+                            if slow_rec.state is .Connecting {
+                                let _ = saw_ready_before_install.fetch_add(1u64, .SeqCst)
+                            }
+                        }
+                    }
+                    reg_obs.close()
+                    outcome
+                }
+                rt.connect_all_concurrent(cancel_src.token())
+                let _ = connect_done.fetch_add(1u64, .SeqCst)
+                let obs_outcome = observer.join_ok()
+                match obs_outcome {
+                    .Ready(rec) => assert rec.tool_count == 1u64,
+                    _ => assert false,
+                }
+            }
+            reg_outer.close()
+
+            assert saw_ready_before_install.load(.SeqCst) == 0u64
+            assert rt.has_tool("mcp__fast__echo")
+            assert rt.has_tool("mcp__slow__echo")
+            let call_res = rt.call_tool("mcp__fast__echo", "{}")
+            assert !call_res.is_error
+            rt.shutdown()
+        }
+        cancel_src.close()
+    }
+}
+
+test "mcp runtime wires cfg.auth_provider into Redacted Bearer header and marks NeedsAuth when missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-auth-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let agent_dir = std.path.join(tmp.path(), "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        // 1. Missing credentials for configured auth_provider -> transitions straight to NeedsAuth.
+        let missing_cfg = """
+            {
+              "mcpServers": {
+                "remote_missing": {
+                  "url": "http://127.0.0.1:9/mcp",
+                  "auth": "custom_mcp_oauth"
+                }
+              }
+            }
+            """
+        std.sys.write_text(std.path.join(agent_dir, "mcp.json"), missing_cfg)?
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        provide { http.Client.Reactor(reactor_cfg) } {
+            let rt_missing = pi_coding_agent.core.mcp.load_runtime(
+                pi_coding_agent.core.mcp.config.McpLoadRequest {
+                    agent_dir: agent_dir.clone(),
+                    cwd: tmp.path().clone(),
+                    trust: .Untrusted,
+                    codemode: .Enabled,
+                },
+            )
+            rt_missing.connect_all()
+            let ns_list = rt_missing.namespaces()
+            assert ns_list.len() == 1u64
+            assert ns_list[0u64].state is .NeedsAuth
+            assert rt_missing.status_summary().contains("needs-auth")
+            rt_missing.shutdown()
+        }
+
+        // 2. Configured auth.json credential -> injected as Authorization: Bearer <token> over HTTP.
+        let auth_json = "{\"custom_mcp_oauth\":{\"type\":\"oauth\",\"access\":\"mcp-oauth-secret-999\",\"refresh\":\"ref\",\"expires\":9999999999999}}"
+        std.sys.write_text(std.path.join(agent_dir, "auth.json"), auth_json)?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8, reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let ok_cfg = """
+            {
+              "mcpServers": {
+                "remote_ok": {
+                  "url": "http://127.0.0.1:${port}/mcp",
+                  "auth": "custom_mcp_oauth"
+                }
+              }
+            }
+            """
+        std.sys.write_text(std.path.join(agent_dir, "mcp.json"), ok_cfg)?
+
+        provide { http.Client.Reactor(reactor_cfg) } {
+            let rt = pi_coding_agent.core.mcp.load_runtime(
+                pi_coding_agent.core.mcp.config.McpLoadRequest {
+                    agent_dir: agent_dir.clone(),
+                    cwd: tmp.path().clone(),
+                    trust: .Untrusted,
+                    codemode: .Enabled,
+                },
+            )
+            let captured_req = ""
+            scope {
+                let srv = fork {
+                    let seen = ""
+                    // 1. initialize
+                    if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c1) {
+                        defer std.sys.Net.close_quiet(move c1)
+                        let b1 = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(c1, mut b1)? } catch { std.sys.IoError { .. } => 0u64 }
+                        seen = pi_ai.bytes_to_str_lossy(move b1)
+                        send_http_json_reply(c1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}}}}")
+                    }
+                    // 2. notifications/initialized
+                    if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c2) {
+                        defer std.sys.Net.close_quiet(move c2)
+                        let b2 = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(c2, mut b2)? } catch { std.sys.IoError { .. } => 0u64 }
+                        send_http_json_reply(c2, "{}")
+                    }
+                    // 3. tools/list
+                    if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c3) {
+                        defer std.sys.Net.close_quiet(move c3)
+                        let b3 = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(c3, mut b3)? } catch { std.sys.IoError { .. } => 0u64 }
+                        send_http_json_reply(c3, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}}")
+                    }
+                    seen
+                }
+                rt.connect_all()
+                captured_req = srv.join_ok()
+            }
+            assert captured_req.lower().contains("authorization: bearer mcp-oauth-secret-999")
+            assert rt.has_tool("mcp__remote_ok__ping")
+            assert !rt.status_summary().contains("mcp-oauth-secret-999")
+            rt.shutdown()
+        }
+    }
+}
+
+fn command_header_config(marker: str) -> str {
+    "{\"mcpServers\":{\"cmd_srv\":{\"url\":\"https://api.example.com/mcp\",\"headers\":{\"Authorization\":\"!touch ${marker} && echo Bearer tok-cmd-777\"}}}}"
+}
+
+test "mcp config executes a !command header only under AllowShellCommands" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-cmd-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let marker = std.path.join(tmp.path(), "ran")
+        let raw = command_header_config(marker)
+
+        let blocked = pi_coding_agent.core.mcp.config.parse_mcp_config_text(raw, .Project, "/tmp/p.json", .Enabled, .EnvAndLiteralOnly)
+        assert blocked.servers.is_empty()
+        assert blocked.diagnostics.len() == 1u64
+        assert !blocked.diagnostics[0u64].message.contains("tok-cmd-777")
+        assert !(std.sys.Fs.exists(marker) ?? false)
+
+        let allowed = pi_coding_agent.core.mcp.config.parse_mcp_config_text(raw, .Global, "/tmp/g.json", .Enabled, .AllowShellCommands)
+        assert allowed.servers.len() == 1u64
+        assert std.sys.Fs.exists(marker) ?? false
+        match allowed.servers[0u64].transport {
+            .Http { headers, .. } => {
+                assert headers[0u64].value.eq_str("Bearer tok-cmd-777")
+                assert std.text.show(headers[0u64].value) == "<REDACTED>"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "untrusted project .mcp.json never runs its !command header" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-untrusted-cmd-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let agent_dir = std.path.join(tmp.path(), "agent")
+        let proj_dir = std.path.join(tmp.path(), "project")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let marker = std.path.join(tmp.path(), "ran")
+        std.sys.write_text(std.path.join(proj_dir, ".mcp.json"), command_header_config(marker))?
+
+        let loaded = pi_coding_agent.core.mcp.config.load_mcp_config(
+            pi_coding_agent.core.mcp.config.McpLoadRequest {
+                agent_dir: agent_dir.clone(),
+                cwd: proj_dir.clone(),
+                trust: .Untrusted,
+            },
+        )
+        assert loaded.servers.is_empty()
+        assert loaded.skipped_untrusted_project_paths.len() == 1u64
+        assert !(std.sys.Fs.exists(marker) ?? false)
+    }
+}

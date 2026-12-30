@@ -1,0 +1,469 @@
+// Unit tests for pi_mcp persistent stdio transport, Redacted credentials, protocol decoding, and resources.
+namespace pi_mcp.tests
+
+fn write_mock_mcp_script(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script_path = std.path.join(dir, "mock-mcp.sh")
+    let script = """
+        #!/bin/sh
+        count=0
+        while IFS= read -r line; do
+          id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+          case "$$line" in
+            *'"method":"initialize"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{}},"instructions":"Mock instructions"}}\\n' "$$id"
+              ;;
+            *'"method":"notifications/initialized"'*)
+              ;;
+            *'"method":"tools/list"'*)
+              printf '{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"ignored"}}\\n'
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping","description":"Returns pid and count","inputSchema":{"type":"object","properties":{"fail":{"type":"boolean"}}}}]}}\\n' "$$id"
+              ;;
+            *'"method":"tools/call"'*)
+              count=$$((count + 1))
+              case "$$line" in
+                *'"fail":true'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"boom"}],"isError":true,"structuredContent":{"ok":false,"pid":%s,"count":%s}}}\\n' "$$id" "$$$$" "$$count"
+                  ;;
+                *)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"pong:%s:%s:%s"}],"isError":false,"structuredContent":{"pid":%s,"count":%s,"tokenSeen":"%s"}}}\\n' "$$id" "$$$$" "$$count" "$${MCP_SECRET_TOKEN:-none}" "$$$$" "$$count" "$${MCP_SECRET_TOKEN:-none}"
+                  ;;
+              esac
+              ;;
+            *'"method":"resources/list"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[{"uri":"memo://welcome","name":"welcome","title":"Welcome","mimeType":"text/plain"}]}}\\n' "$$id"
+              ;;
+            *'"method":"resources/templates/list"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\\n' "$$id"
+              ;;
+            *'"method":"resources/read"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"contents":[{"uri":"memo://welcome","mimeType":"text/plain","text":"hello-resource"}]}}\\n' "$$id"
+              ;;
+          esac
+        done
+        """
+    std.sys.write_text(script_path, script)?
+    script_path
+}
+
+test "pi_mcp Redacted secret pair hides secret value in show and json" {
+    let secret = std.Redacted.new("super-secret-token-999")
+    let shown = std.text.show(secret)
+    let encoded = std.json.encode(secret)
+    assert !shown.contains("super-secret-token-999")
+    assert !encoded.contains("super-secret-token-999")
+    assert secret.eq_str("super-secret-token-999")
+
+    let pair = pi_mcp.types.McpSecretPair {
+        key: "Authorization",
+        value: move secret,
+    }
+    let copied = pi_mcp.types.clone_secret_pair(pair)
+    assert copied.key == "Authorization"
+    assert copied.value.eq_str("super-secret-token-999")
+}
+
+test "pi_mcp persistent stdio reuses one child process across tools and resources" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-stdio-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let script_path = write_mock_mcp_script(tmp.path())?
+
+        let env_pairs: Vec<pi_mcp.types.McpSecretPair> = []
+        env_pairs.push(pi_mcp.types.McpSecretPair {
+            key: "MCP_SECRET_TOKEN",
+            value: std.Redacted.new("tok-xyz-123"),
+        })
+        let spec = pi_mcp.stdio_client.StdioConnectSpec {
+            server_name: "mock",
+            command: "/bin/sh",
+            args: [script_path],
+            env: move env_pairs,
+            cwd: .Some(tmp.path().clone()),
+            timeout_ms: 5_000u64,
+        }
+        let client = match pi_mcp.stdio_client.PersistentStdioClient.connect(move spec) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert client.state() == .Ready
+        assert client.spawn_count() == 1u64
+        let pid0 = client.child_pid() ?? 0u32
+        assert pid0 > 0u32
+        let caps = client.capabilities()
+        assert caps.resources
+        assert caps.instructions == .Some("Mock instructions")
+
+        let tools = match client.list_tools() {
+            .Ok(ts) => move ts,
+            .Err(_) => {
+                client.shutdown()
+                assert false
+                return
+            },
+        }
+        assert tools.len() == 1u64
+        assert tools[0u64].qualified_name == "mcp__mock__ping"
+
+        // First call increments persistent server count to 1 and sees secret env.
+        let r1 = client.call_tool("ping", "{}")
+        assert !r1.is_error
+        assert r1.structured_content_json is .Some(_)
+        let sc1 = r1.structured_content_json ?? ""
+        assert sc1.contains("\"count\":1")
+        assert sc1.contains("\"tokenSeen\":\"tok-xyz-123\"")
+        assert sc1.contains("\"pid\":${pid0}")
+
+        // Second call hits the exact same child process (count == 2, same PID, spawn_count still 1).
+        let r2 = client.call_tool("ping", "{}")
+        assert !r2.is_error
+        let sc2 = r2.structured_content_json ?? ""
+        assert sc2.contains("\"count\":2")
+        assert sc2.contains("\"pid\":${pid0}")
+        assert client.spawn_count() == 1u64
+        assert client.child_pid() == .Some(pid0)
+
+        // Error tool call preserves is_error = true AND structuredContent.
+        let r3 = client.call_tool("ping", "{\"fail\":true}")
+        assert r3.is_error
+        let sc3 = r3.structured_content_json ?? ""
+        assert sc3.contains("\"ok\":false")
+        assert sc3.contains("\"count\":3")
+
+        // Resource listing, -32601 templates fallback, and resource reading reuse the same process.
+        let resources = match client.list_resources() {
+            .Ok(rs) => move rs,
+            .Err(_) => {
+                client.shutdown()
+                assert false
+                return
+            },
+        }
+        assert resources.len() == 1u64
+        assert resources[0u64].uri == "memo://welcome"
+
+        let templates = match client.list_resource_templates() {
+            .Ok(ts) => move ts,
+            .Err(_) => {
+                client.shutdown()
+                assert false
+                return
+            },
+        }
+        assert templates.is_empty()
+
+        let read_res = client.read_resource("memo://welcome")
+        assert !read_res.is_error
+        assert read_res.contents.len() == 1u64
+        assert read_res.contents[0u64].text == .Some("hello-resource")
+        assert client.spawn_count() == 1u64
+
+        client.shutdown()
+    }
+}
+
+test "pi_mcp protocol parses structuredContent and isError cleanly" {
+    let raw = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false,\"structuredContent\":{\"items\":[1,2,3]}}}"
+    assert pi_mcp.protocol.response_matches_id(raw, 7u64)
+    assert !pi_mcp.protocol.response_matches_id(raw, 8u64)
+    let val = match pi_mcp.protocol.parse_rpc_result(raw) {
+        .Ok(v) => move v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let res = pi_mcp.protocol.parse_call_tool_result(val)
+    assert !res.is_error
+    let sc = res.structured_content_json ?? ""
+    assert sc.contains("[1,2,3]")
+    let wire = res.to_json()
+    assert wire.contains("\"structuredContent\"")
+    assert wire.contains("\"isError\":false")
+}
+
+test "pi_mcp stdio spawn_child preserves host PATH and overlays server env" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-env-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let script_path = std.path.join(tmp.path(), "env-mcp.sh")
+        let script = """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+              case "$$line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\\n' "$$id"
+                  ;;
+                *'"method":"notifications/initialized"'*)
+                  ;;
+                *'"method":"tools/call"'*)
+                  has_path="no"
+                  if [ -n "$$PATH" ]; then has_path="yes"; fi
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"path=%s,secret=%s,dup=%s"}],"isError":false,"structuredContent":{"hasPath":"%s","secret":"%s","dup":"%s"}}}\\n' "$$id" "$$has_path" "$${MCP_OVERLAY_SECRET:-missing}" "$${MCP_DUP_KEY:-missing}" "$$has_path" "$${MCP_OVERLAY_SECRET:-missing}" "$${MCP_DUP_KEY:-missing}"
+                  ;;
+              esac
+            done
+            """
+        std.sys.write_text(script_path, script)?
+
+        let env_pairs: Vec<pi_mcp.types.McpSecretPair> = [
+            pi_mcp.types.McpSecretPair {
+                key: "MCP_OVERLAY_SECRET",
+                value: std.Redacted.new("secret-42"),
+            },
+            pi_mcp.types.McpSecretPair {
+                key: "MCP_DUP_KEY",
+                value: std.Redacted.new("first"),
+            },
+            pi_mcp.types.McpSecretPair {
+                key: "MCP_DUP_KEY",
+                value: std.Redacted.new("second"),
+            },
+        ]
+        let spec = pi_mcp.stdio_client.StdioConnectSpec {
+            server_name: "envcheck",
+            command: "/bin/sh",
+            args: [script_path],
+            env: move env_pairs,
+            cwd: .Some(tmp.path().clone()),
+            timeout_ms: 5_000u64,
+        }
+        let client = match pi_mcp.stdio_client.PersistentStdioClient.connect(move spec) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let res = client.call_tool("check_env", "{}")
+        client.shutdown()
+        assert !res.is_error
+        let sc = res.structured_content_json ?? ""
+        assert sc.contains("\"hasPath\":\"yes\"")
+        assert sc.contains("\"secret\":\"secret-42\"")
+        assert sc.contains("\"dup\":\"second\"")
+    }
+}
+
+test "pi_mcp stdio handles >200 chunked writes, rejects mismatched JSON-RPC ids, and enforces overall deadline" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-frame-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let script_path = std.path.join(tmp.path(), "frame-mcp.sh")
+        let script = """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+              case "$$line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\\n' "$$id"
+                  ;;
+                *'"method":"notifications/initialized"'*)
+                  ;;
+                *'"name":"mismatch"'*)
+                  # Emit a stale response with wrong id first, then the matching response.
+                  printf '{"jsonrpc":"2.0","id":9999,"result":{"content":[{"type":"text","text":"STALE_WRONG_ID"}],"isError":false}}\\n'
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"MATCHED_ID_%s"}],"isError":false}}\\n' "$$id" "$$id"
+                  ;;
+                *'"name":"chunked"'*)
+                  # Emit >220 separate chunks before terminating newline.
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"' "$$id"
+                  i=0
+                  while [ "$$i" -lt 230 ]; do
+                    printf 'x'
+                    i=$$((i + 1))
+                  done
+                  printf '"}],"isError":false}}\\n'
+                  ;;
+                *'"name":"slow_partial"'*)
+                  # Trickle bytes without newline longer than timeout_ms; must time out without returning partial line.
+                  printf '{"jsonrpc":"2.0","id":%s,"result":' "$$id"
+                  sleep 0.15
+                  printf '{"content":['
+                  sleep 0.15
+                  printf '{"type":"text","text":"late"}]}'
+                  sleep 0.4
+                  printf '\\n'
+                  ;;
+              esac
+            done
+            """
+        std.sys.write_text(script_path, script)?
+
+        let spec = pi_mcp.stdio_client.StdioConnectSpec {
+            server_name: "frame",
+            command: "/bin/sh",
+            args: [script_path.clone()],
+            cwd: .Some(tmp.path().clone()),
+            timeout_ms: 5_000u64,
+        }
+        let client = match pi_mcp.stdio_client.PersistentStdioClient.connect(move spec) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+
+        // 1. Mismatched JSON-RPC id (9999) is ignored; matching response is returned.
+        let r_mismatch = client.call_tool("mismatch", "{}")
+        assert !r_mismatch.is_error
+        let tr_m = r_mismatch.to_tool_result()
+        let txt_m = match tr_m.content[0u64] {
+            .Text { text, .. } => text,
+            _ => "",
+        }
+        assert txt_m.starts_with("MATCHED_ID_")
+        assert !txt_m.contains("STALE_WRONG_ID")
+
+        // 2. Response split across >220 separate writes arrives intact without 200-chunk truncation.
+        let r_chunked = client.call_tool("chunked", "{}")
+        assert !r_chunked.is_error
+        let tr_c = r_chunked.to_tool_result()
+        let txt_c = match tr_c.content[0u64] {
+            .Text { text, .. } => text,
+            _ => "",
+        }
+        assert txt_c.len() == 230u64
+        client.shutdown()
+
+        // 3. Overall deadline triggers cleanly on slow partial trickle without returning partial JSON.
+        let slow_spec = pi_mcp.stdio_client.StdioConnectSpec {
+            server_name: "slowframe",
+            command: "/bin/sh",
+            args: [script_path],
+            cwd: .Some(tmp.path().clone()),
+            timeout_ms: 250u64,
+        }
+        let slow_client = match pi_mcp.stdio_client.PersistentStdioClient.connect(move slow_spec) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let r_slow = slow_client.call_tool("slow_partial", "{}")
+        slow_client.shutdown()
+        assert r_slow.is_error
+        let tr_s = r_slow.to_tool_result()
+        let txt_s = match tr_s.content[0u64] {
+            .Text { text, .. } => text,
+            _ => "",
+        }
+        assert txt_s.contains("Timed out")
+    }
+}
+
+test "pi_mcp McpManager stdio connect_all and call_tool match per-connection JSON-RPC ids" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-mgr-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let script_path = write_mock_mcp_script(tmp.path())?
+        let cfg = pi_mcp.client.McpServerConfig {
+            name: "mock",
+            transport: .Stdio {
+                command: "/bin/sh",
+                args: [script_path],
+                cwd: .Some(tmp.path().clone()),
+            },
+        }
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        provide { http.Client.Reactor(reactor_cfg) } {
+            let mgr = pi_mcp.client.McpManager.from_configs([move cfg])
+            mgr.connect_all()
+            assert mgr.has_tool("mcp__mock__ping")
+            let res = mgr.call_tool("mcp__mock__ping", "{}")
+            assert !res.is_error
+            assert res.content.len() == 1u64
+            if res.content[0u64] is .Text { text, .. } {
+                assert text.starts_with("pong:")
+            } else {
+                assert false
+            }
+            mgr.shutdown()
+        }
+    }
+}
+
+test "pi_mcp protocol response_matches_id ignores colliding server-initiated requests and timeout_ns_for caps at 600s" {
+    let server_req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\",\"params\":{}}"
+    assert !pi_mcp.protocol.response_matches_id(server_req, 7u64)
+
+    let ok_res = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}"
+    assert pi_mcp.protocol.response_matches_id(ok_res, 7u64)
+    assert !pi_mcp.protocol.response_matches_id(ok_res, 8u64)
+
+    let err_res = "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+    assert pi_mcp.protocol.response_matches_id(err_res, 7u64)
+
+    assert pi_mcp.stdio_client.timeout_ns_for(0u64) == 5_000_000_000u64
+    assert pi_mcp.stdio_client.timeout_ns_for(120_000u64) == 120_000_000_000u64
+    assert pi_mcp.stdio_client.timeout_ns_for(600_000u64) == 600_000_000_000u64
+    assert pi_mcp.stdio_client.timeout_ns_for(900_000u64) == 600_000_000_000u64
+}
+
+test "pi_mcp stdio skips server-initiated request sharing client request id" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-collide-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let script_path = std.path.join(tmp.path(), "collide-mcp.sh")
+        let script = """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+              case "$$line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\\n' "$$id"
+                  ;;
+                *'"method":"notifications/initialized"'*)
+                  ;;
+                *'"method":"tools/call"'*)
+                  # Emit a server-initiated request with the exact same id before the real response.
+                  printf '{"jsonrpc":"2.0","id":%s,"method":"sampling/createMessage","params":{}}\\n' "$$id"
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"after-server-req"}],"isError":false}}\\n' "$$id"
+                  ;;
+              esac
+            done
+            """
+        std.sys.write_text(script_path, script)?
+
+        let spec = pi_mcp.stdio_client.StdioConnectSpec {
+            server_name: "collide",
+            command: "/bin/sh",
+            args: [script_path],
+            cwd: .Some(tmp.path().clone()),
+            timeout_ms: 5_000u64,
+        }
+        let client = match pi_mcp.stdio_client.PersistentStdioClient.connect(move spec) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let res = client.call_tool("echo", "{}")
+        client.shutdown()
+        assert !res.is_error
+        let tr = res.to_tool_result()
+        let txt = match tr.content[0u64] {
+            .Text { text, .. } => text,
+            _ => "",
+        }
+        assert txt == "after-server-req"
+    }
+}

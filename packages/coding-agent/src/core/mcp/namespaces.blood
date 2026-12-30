@@ -1,0 +1,504 @@
+// Owns MCP namespace state machine, fuzzy namespace lookup, and concurrent connecting-namespace waiting.
+namespace pi_coding_agent.core.mcp.namespaces
+
+pub const MAX_NAMESPACE_WAIT_MS: u64 = 60_000u64
+const WAIT_SLICE_NS: u64 = 50_000_000u64
+
+pub enum NamespaceState {
+    Connecting,
+    Ready,
+    NeedsAuth,
+    Failed(str),
+    Closed,
+}
+
+pub struct NamespaceRecord {
+    pub name: str,
+    pub server_name: str,
+    pub exposure: pi_coding_agent.core.mcp.exposure.McpExposure,
+    pub state: NamespaceState,
+    pub description: Option<str> = .None,
+    pub instructions: Option<str> = .None,
+    pub aliases: Vec<str> = [],
+    pub tool_count: u64 = 0u64,
+    pub resource_count: u64 = 0u64,
+}
+
+pub enum NamespaceLookup {
+    Found(NamespaceRecord),
+    NotFound,
+    Ambiguous(Vec<str>),
+}
+
+pub enum NamespaceWaitOutcome {
+    Ready(NamespaceRecord),
+    NeedsAuth { name: str },
+    Failed { name: str, reason: str },
+    Closed { name: str },
+    TimedOut { name: str, waited_ms: u64 },
+    Cancelled { name: str },
+    NotFound(str),
+    Ambiguous { query: str, matches: Vec<str> },
+}
+
+struct NamespaceSlot {
+    record: NamespaceRecord,
+    flag: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+struct RegistryInner {
+    slots: Vec<NamespaceSlot>,
+}
+
+pub struct NamespaceRegistry {
+    priv inner: std.sync.Shared<std.sync.Mutex<RegistryInner>>,
+}
+
+pub fn normalize_namespace_key(raw: str) -> str {
+    let low = raw.trim().lower()
+    let body = if low.starts_with("mcp__") {
+        low[5u64..low.len()].clone()
+    } else {
+        low
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..body.len() {
+        let b = body.byte(i)
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        if is_lower || is_digit {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => body }
+}
+
+pub fn state_label(st: NamespaceState) -> str {
+    match st {
+        .Connecting => "connecting",
+        .Ready => "ready",
+        .NeedsAuth => "needs-auth",
+        .Failed(_) => "failed",
+        .Closed => "closed",
+    }
+}
+
+pub fn is_state_connecting(st: NamespaceState) -> bool {
+    st is .Connecting
+}
+
+pub fn NamespaceRegistry.new() -> NamespaceRegistry {
+    let state = RegistryInner {
+        slots: std.Vec.new_linear<NamespaceSlot>(),
+    }
+    NamespaceRegistry {
+        inner: std.sync.Shared.new_mutex(move state),
+    }
+}
+
+pub fn NamespaceRegistry.share(reg: NamespaceRegistry) -> NamespaceRegistry {
+    NamespaceRegistry {
+        inner: reg.inner.share(),
+    }
+}
+
+pub fn NamespaceRegistry.close(move reg: NamespaceRegistry) {
+    let NamespaceRegistry { inner } = move reg
+    std.sync.Shared.release_mutex_with(move inner, |move st| {
+        let RegistryInner { slots } = move st
+        slots.drain_with(|move slot| {
+            let NamespaceSlot { flag, .. } = move slot
+            release_wait_flag(move flag)
+        })
+    })
+}
+
+pub fn NamespaceRegistry.register_connecting(
+    reg: NamespaceRegistry,
+    move record: NamespaceRecord,
+) {
+    let rec = NamespaceRecord {
+        name: record.name.clone(),
+        server_name: record.server_name.clone(),
+        exposure: record.exposure,
+        state: .Connecting,
+        description: record.description.clone(),
+        instructions: record.instructions.clone(),
+        aliases: clone_str_vec(record.aliases.view_of()),
+        tool_count: record.tool_count,
+        resource_count: record.resource_count,
+    }
+    reg.inner.with_mutex(|mut inner| {
+        let len = inner.slots.len_linear()
+        let found = for i in 0u64..len {
+            if inner.slots.view_linear()[i].record.server_name == rec.server_name {
+                let fresh_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+                let old_slot = std.mem.replace(
+                    mut inner.slots.items[i],
+                    NamespaceSlot {
+                        record: clone_record(rec),
+                        flag: move fresh_flag,
+                    },
+                )
+                // Notify any waiter parked on the previous attempt so it re-evaluates.
+                let NamespaceSlot { flag: old_flag, .. } = move old_slot
+                old_flag.with(|f| f.notify_all())
+                release_wait_flag(move old_flag)
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            let fresh_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+            inner.slots.push_linear(NamespaceSlot {
+                record: move rec,
+                flag: move fresh_flag,
+            })
+        }
+    })
+}
+
+pub fn NamespaceRegistry.mark_ready(
+    reg: NamespaceRegistry,
+    server_name: str,
+    tool_count: u64,
+    resource_count: u64,
+    instructions: Option<str>,
+) {
+    reg.inner.with_mutex(|mut inner| {
+        let len = inner.slots.len_linear()
+        for i in 0u64..len {
+            if inner.slots.view_linear()[i].record.server_name == server_name {
+                inner.slots.items[i].record.state = .Ready
+                inner.slots.items[i].record.tool_count = tool_count
+                inner.slots.items[i].record.resource_count = resource_count
+                if instructions is .Some(instr) {
+                    inner.slots.items[i].record.instructions = .Some(instr.clone())
+                }
+                inner.slots.items[i].flag.with(|f| f.notify_all())
+                return
+            }
+        }
+    })
+}
+
+pub fn NamespaceRegistry.mark_failed(
+    reg: NamespaceRegistry,
+    server_name: str,
+    reason: str,
+) {
+    reg.inner.with_mutex(|mut inner| {
+        let len = inner.slots.len_linear()
+        for i in 0u64..len {
+            if inner.slots.view_linear()[i].record.server_name == server_name {
+                inner.slots.items[i].record.state = .Failed(reason.clone())
+                inner.slots.items[i].flag.with(|f| f.notify_all())
+                return
+            }
+        }
+    })
+}
+
+pub fn NamespaceRegistry.mark_needs_auth(reg: NamespaceRegistry, server_name: str) {
+    reg.inner.with_mutex(|mut inner| {
+        let len = inner.slots.len_linear()
+        for i in 0u64..len {
+            if inner.slots.view_linear()[i].record.server_name == server_name {
+                inner.slots.items[i].record.state = .NeedsAuth
+                inner.slots.items[i].flag.with(|f| f.notify_all())
+                return
+            }
+        }
+    })
+}
+
+pub fn NamespaceRegistry.mark_closed(reg: NamespaceRegistry, server_name: str) {
+    reg.inner.with_mutex(|mut inner| {
+        let len = inner.slots.len_linear()
+        for i in 0u64..len {
+            if inner.slots.view_linear()[i].record.server_name == server_name {
+                inner.slots.items[i].record.state = .Closed
+                inner.slots.items[i].flag.with(|f| f.notify_all())
+                return
+            }
+        }
+    })
+}
+
+pub fn NamespaceRegistry.mark_all_closed(reg: NamespaceRegistry) {
+    reg.inner.with_mutex(|mut inner| {
+        let len = inner.slots.len_linear()
+        for i in 0u64..len {
+            inner.slots.items[i].record.state = .Closed
+            inner.slots.items[i].flag.with(|f| f.notify_all())
+        }
+    })
+}
+
+pub fn NamespaceRegistry.list(reg: NamespaceRegistry) -> Vec<NamespaceRecord> {
+    reg.inner.with_mutex(|mut inner| {
+        let out: Vec<NamespaceRecord> = []
+        let view = inner.slots.view_linear()
+        for i in 0u64..view.len() {
+            out.push(clone_record(view[i].record))
+        }
+        out
+    })
+}
+
+pub fn NamespaceRegistry.pending_names(reg: NamespaceRegistry) -> Vec<str> {
+    reg.inner.with_mutex(|mut inner| {
+        let out: Vec<str> = []
+        let view = inner.slots.view_linear()
+        for i in 0u64..view.len() {
+            if view[i].record.state is .Connecting {
+                out.push(view[i].record.name.clone())
+            }
+        }
+        out
+    })
+}
+
+pub fn NamespaceRegistry.lookup(reg: NamespaceRegistry, query: str) -> NamespaceLookup {
+    let records = reg.list()
+    lookup_in_records(records.view_of(), query)
+}
+
+pub fn NamespaceRegistry.wait_for_namespace(
+    reg: NamespaceRegistry,
+    query: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+) -> NamespaceWaitOutcome needs { std.sys.Clock, std.tasks.Tasks } {
+    let capped_ms = if timeout_ms > MAX_NAMESPACE_WAIT_MS {
+        MAX_NAMESPACE_WAIT_MS
+    } else {
+        timeout_ms
+    }
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + (capped_ms * 1_000_000u64)
+
+    loop {
+        let probe = probe_namespace_for_wait(reg, query)
+        match move probe {
+            .Done(outcome) => return move outcome,
+            .Wait { name, flag } => {
+                if cancel.is_cancelled() {
+                    release_wait_flag(move flag)
+                    return .Cancelled { name: move name }
+                }
+                let now_ns = std.sys.Clock.now()
+                if now_ns >= deadline_ns {
+                    release_wait_flag(move flag)
+                    let elapsed = (now_ns - start_ns) / 1_000_000u64
+                    return .TimedOut { name: move name, waited_ms: elapsed }
+                }
+                let remaining_ns = deadline_ns - now_ns
+                let slice_ns = if remaining_ns < WAIT_SLICE_NS {
+                    remaining_ns
+                } else {
+                    WAIT_SLICE_NS
+                }
+                let _notified = flag.with(|f| f.wait_timeout(slice_ns))
+                release_wait_flag(move flag)
+            },
+        }
+    }
+}
+
+pub fn format_mcp_prompt_section(records: [NamespaceRecord]) -> str {
+    if records.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<mcp_servers>\n")
+    for rec in records {
+        let exp_str = pi_coding_agent.core.mcp.exposure.exposure_to_str(rec.exposure)
+        let st_str = state_label(rec.state)
+        out.push_str("- ${rec.name} (state=${st_str}, exposure=${exp_str}, tools=${rec.tool_count}")
+        if rec.resource_count > 0u64 {
+            out.push_str(", resources=${rec.resource_count}")
+        }
+        out.push_str(")")
+        if rec.description is .Some(desc) {
+            if !desc.trim().is_empty() {
+                out.push_str(": ${desc.trim()}")
+            }
+        }
+        if rec.state is .Failed(reason) {
+            out.push_str(" [error: ${reason}]")
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("</mcp_servers>")
+    pi_ai.bytes_to_str_lossy(move out)
+}
+
+linear enum WaitProbe {
+    Done(NamespaceWaitOutcome),
+    Wait { name: str, flag: std.sync.Shared<std.sync.WaitFlag> },
+}
+
+fn probe_namespace_for_wait(reg: NamespaceRegistry, query: str) -> WaitProbe {
+    reg.inner.with_mutex(|mut inner| {
+        let view = inner.slots.view_linear()
+        let records: Vec<NamespaceRecord> = []
+        for i in 0u64..view.len() {
+            records.push(clone_record(view[i].record))
+        }
+        match lookup_in_records(records.view_of(), query) {
+            .NotFound => .Done(.NotFound(query.clone())),
+            .Ambiguous(matches) => .Done(.Ambiguous {
+                query: query.clone(),
+                matches: move matches,
+            }),
+            .Found(rec) => match rec.state {
+                .Ready => .Done(.Ready(move rec)),
+                .NeedsAuth => .Done(.NeedsAuth { name: rec.name.clone() }),
+                .Failed(reason) => .Done(.Failed {
+                    name: rec.name.clone(),
+                    reason: reason.clone(),
+                }),
+                .Closed => .Done(.Closed { name: rec.name.clone() }),
+                .Connecting => {
+                    for i in 0u64..view.len() {
+                        if view[i].record.server_name == rec.server_name {
+                            return .Wait {
+                                name: rec.name.clone(),
+                                flag: view[i].flag.share(),
+                            }
+                        }
+                    }
+                    .Done(.NotFound(query.clone()))
+                },
+            },
+        }
+    })
+}
+
+fn lookup_in_records(records: [NamespaceRecord], query: str) -> NamespaceLookup {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return .NotFound
+    }
+    // 1. Exact match on name or server_name.
+    for rec in records {
+        if rec.name == trimmed || rec.server_name == trimmed {
+            return .Found(clone_record(rec))
+        }
+    }
+    // 2. Exact match after stripping leading mcp__.
+    let stripped = if trimmed.lower().starts_with("mcp__") {
+        trimmed[5u64..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    for rec in records {
+        if rec.name == stripped || rec.server_name == stripped {
+            return .Found(clone_record(rec))
+        }
+    }
+    // 3. Exact case-insensitive match on name, server_name, or alias.
+    let target_low = stripped.lower()
+    let ci_matches: Vec<u64> = []
+    for i in 0u64..records.len() {
+        let rec = records[i]
+        let matched = rec.name.lower() == target_low || rec.server_name.lower() == target_low
+        let alias_matched = false
+        if !matched {
+            for a in rec.aliases {
+                if a.trim().lower() == target_low {
+                    alias_matched = true
+                    break
+                }
+            }
+        }
+        if matched || alias_matched {
+            ci_matches.push(i)
+        }
+    }
+    if ci_matches.len() == 1u64 {
+        return .Found(clone_record(records[ci_matches[0u64]]))
+    }
+    if ci_matches.len() > 1u64 {
+        let names: Vec<str> = []
+        for idx in ci_matches {
+            names.push(records[idx].name.clone())
+        }
+        return .Ambiguous(move names)
+    }
+    // 4. Fuzzy punctuation-insensitive match (e.g. "mcp__git-hub" -> "github").
+    let target_key = normalize_namespace_key(trimmed)
+    if target_key.is_empty() {
+        return .NotFound
+    }
+    let fuzzy_matches: Vec<u64> = []
+    for i in 0u64..records.len() {
+        let rec = records[i]
+        let matched = normalize_namespace_key(rec.name) == target_key
+            || normalize_namespace_key(rec.server_name) == target_key
+        let alias_matched = false
+        if !matched {
+            for a in rec.aliases {
+                if normalize_namespace_key(a) == target_key {
+                    alias_matched = true
+                    break
+                }
+            }
+        }
+        if matched || alias_matched {
+            fuzzy_matches.push(i)
+        }
+    }
+    if fuzzy_matches.len() == 1u64 {
+        return .Found(clone_record(records[fuzzy_matches[0u64]]))
+    }
+    if fuzzy_matches.len() > 1u64 {
+        let names: Vec<str> = []
+        for idx in fuzzy_matches {
+            names.push(records[idx].name.clone())
+        }
+        return .Ambiguous(move names)
+    }
+    .NotFound
+}
+
+fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+fn clone_state(st: NamespaceState) -> NamespaceState {
+    match st {
+        .Connecting => .Connecting,
+        .Ready => .Ready,
+        .NeedsAuth => .NeedsAuth,
+        .Failed(msg) => .Failed(msg.clone()),
+        .Closed => .Closed,
+    }
+}
+
+fn clone_record(rec: NamespaceRecord) -> NamespaceRecord {
+    NamespaceRecord {
+        name: rec.name.clone(),
+        server_name: rec.server_name.clone(),
+        exposure: rec.exposure,
+        state: clone_state(rec.state),
+        description: rec.description.clone(),
+        instructions: rec.instructions.clone(),
+        aliases: clone_str_vec(rec.aliases.view_of()),
+        tool_count: rec.tool_count,
+        resource_count: rec.resource_count,
+    }
+}
+
+fn release_wait_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move flag, |move wf| {
+        wf.notify_all()
+        wf.close()
+    })
+}

@@ -4,7 +4,7 @@ Platform directory resolution, `.gitignore`-aware file listing, fuzzy file searc
 
 ## Purpose and layer
 
-`pi_env` sits in the foundational layer of the 12-package workspace (`workspace.blood`). It has no internal `pi_*` dependencies and is used by `pi_coding_agent`.
+`pi_env` sits in the foundational layer of the 15-package workspace (`workspace.blood`). It has no internal `pi_*` dependencies and is used by `pi_coding_agent`.
 
 ## Dependencies and capability grants
 

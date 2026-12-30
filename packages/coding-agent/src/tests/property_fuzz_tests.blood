@@ -1,0 +1,780 @@
+// Property/fuzz tests (std.Tape) and concurrent linearizability tests spanning session, edit_diff, FileMutationQueue, truncate, RPC framing, and config schemas.
+namespace pi_coding_agent.tests.property_fuzz_tests
+
+// --- Shared helpers ---
+
+fn is_valid_utf8(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    let res = try std.text.from_utf8_slice(bytes.view_of())
+    res.is_ok()
+}
+
+fn count_lf(s: str) -> u64 {
+    let n = 0u64
+    for i in 0u64..s.len() {
+        if s.byte(i) == 10u8 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn make_temp_dir(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(name)
+    let dir = ""
+    dir.push(base)
+    if !base.ends_with("/") {
+        dir.push("/")
+    }
+    dir.push("pi_prop_fuzz_")
+    dir.push(name)
+    dir.push("_")
+    dir.push(std.text.show(pid))
+    dir.push("_")
+    dir.push(std.text.show(nonce))
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+fn cleanup_temp_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(dir)?
+}
+
+fn join_path(dir: str, leaf: str) -> str {
+    let out = ""
+    out.push(dir)
+    if !dir.ends_with("/") {
+        out.push("/")
+    }
+    out.push(leaf)
+    out
+}
+
+fn pick_utf8_atom(mut t: std.Tape) -> str {
+    match t.pick(22u64) {
+        0u64 => "a",
+        1u64 => "Z",
+        2u64 => "0",
+        3u64 => " ",
+        4u64 => "\t",
+        5u64 => "\n",
+        6u64 => "\r",
+        7u64 => "é",
+        8u64 => "ñ",
+        9u64 => "λ",
+        10u64 => "Ω",
+        11u64 => "€",
+        12u64 => "中",
+        13u64 => "日",
+        14u64 => "あ",
+        15u64 => "✓",
+        16u64 => "🚀",
+        17u64 => "😀",
+        18u64 => "𝄞",
+        19u64 => "\"",
+        20u64 => "\\",
+        _ => "x",
+    }
+}
+
+fn gen_utf8_text(mut t: std.Tape, max_atoms: u64) -> str {
+    let count = t.pick(max_atoms + 1u64)
+    let out = ""
+    for _ in 0u64..count {
+        out.push(pick_utf8_atom(mut t))
+    }
+    out
+}
+
+fn gen_single_line_utf8(mut t: std.Tape, max_atoms: u64) -> str {
+    let count = t.pick(max_atoms) + 1u64
+    let out = ""
+    for _ in 0u64..count {
+        let piece = match t.pick(12u64) {
+            0u64 => "a",
+            1u64 => "b",
+            2u64 => "9",
+            3u64 => "_",
+            4u64 => " ",
+            5u64 => "é",
+            6u64 => "λ",
+            7u64 => "中",
+            8u64 => "日",
+            9u64 => "✓",
+            10u64 => "🚀",
+            _ => "z",
+        }
+        out.push(piece)
+    }
+    out
+}
+
+fn zero_pad2(n: u64) -> str {
+    if n < 10u64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    pi_ai.types.push_json_str(mut out, s)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+fn entry_kind_tag(kind: pi_coding_agent.core.session.SessionEntryKind) -> u64 {
+    match kind {
+        .Message { .. } => 0u64,
+        .ThinkingLevelChange { .. } => 1u64,
+        .ModelChange { .. } => 2u64,
+        .Compaction { .. } => 3u64,
+        .BranchSummary { .. } => 4u64,
+        .ContextEdit { .. } => 5u64,
+        .Usage { .. } => 6u64,
+        .Custom { .. } => 7u64,
+        .CustomMessage { .. } => 8u64,
+        .Label { .. } => 9u64,
+        .SessionInfo { .. } => 10u64,
+    }
+}
+
+fn assert_contexts_equal(
+    a: pi_coding_agent.core.session.SessionContext,
+    b: pi_coding_agent.core.session.SessionContext,
+) {
+    assert a.thinking_level == b.thinking_level
+    assert a.model_provider == b.model_provider
+    assert a.model_id == b.model_id
+    assert a.messages.len() == b.messages.len()
+    for i in 0u64..a.messages.len() {
+        assert a.messages[i].role == b.messages[i].role
+        assert a.messages[i].timestamp == b.messages[i].timestamp
+        assert pi_ai.types.message_plain_text(a.messages[i]) == pi_ai.types.message_plain_text(b.messages[i])
+    }
+}
+
+fn find_entry_pos(entries: [pi_coding_agent.core.session.SessionEntry], id: str) -> Option<u64> {
+    for i in 0u64..entries.len {
+        if entries[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// --- 1. Session v3 codec and tree round-trip property ---
+
+test "property: session v3 codec and tree round-trip" (seed: u64, mut t: std.Tape) {
+    let cwd = "/tmp/prop-proj"
+    let sm = pi_coding_agent.core.session.SessionManager.in_memory(cwd, "prop-sess-${seed}", "2026-01-01T00:00:00Z")
+    let entry_ids: Vec<str> = []
+    let expected_parents: Map<str, Option<str>> = Map.new()
+    let last_was_branch = false
+    let ops = t.pick(20u64) + 1u64
+
+    for i in 0u64..ops {
+        let op = if entry_ids.is_empty() { 0u64 } else { t.pick(5u64) }
+        let ts = "2026-01-01T00:${zero_pad2(i / 60u64)}:${zero_pad2(i % 60u64)}Z"
+        let salt = t.pick(1000000u64) + i * 31u64
+
+        if op == 0u64 {
+            let role = if t.pick(2u64) == 0u64 {
+                pi_ai.types.Role.User
+            } else {
+                pi_ai.types.Role.Assistant
+            }
+            let body = gen_utf8_text(mut t, 14u64)
+            let parent = sm.leaf_id.clone()
+            let id = sm.append_message(pi_ai.types.text_message(role, move body, i.to_i64() * 1000i64), ts, salt)
+            expected_parents.insert(id.clone(), move parent)
+            entry_ids.push(move id)
+            last_was_branch = false
+        } else if op == 1u64 {
+            let target = entry_ids[t.pick(entry_ids.len())].clone()
+            assert sm.branch_to(target)
+            last_was_branch = true
+        } else if op == 2u64 {
+            let target = entry_ids[t.pick(entry_ids.len())].clone()
+            let label: Option<str> = if t.pick(2u64) == 0u64 {
+                .Some(gen_utf8_text(mut t, 8u64))
+            } else {
+                .None
+            }
+            let parent = sm.leaf_id.clone()
+            let id = sm.append_label(target, label, ts, salt)
+            expected_parents.insert(id.clone(), move parent)
+            entry_ids.push(move id)
+            last_was_branch = false
+        } else if op == 3u64 {
+            let first_kept = if t.pick(2u64) == 0u64 {
+                entry_ids[t.pick(entry_ids.len())].clone()
+            } else {
+                ""
+            }
+            let details_json: Option<str> = if t.pick(2u64) == 0u64 {
+                .Some("{\"step\":${t.pick(100u64)}}")
+            } else {
+                .None
+            }
+            let usage: Option<pi_ai.types.Usage> = if t.pick(2u64) == 0u64 {
+                let inp = t.pick(500u64)
+                let out_tok = t.pick(500u64)
+                .Some(pi_ai.types.Usage {
+                    input: inp,
+                    output: out_tok,
+                    total_tokens: inp + out_tok,
+                })
+            } else {
+                .None
+            }
+            let data = pi_coding_agent.core.session.CompactionEntryData {
+                summary: gen_utf8_text(mut t, 12u64),
+                first_kept_entry_id: move first_kept,
+                tokens_before: t.pick(50000u64),
+                from_hook: t.pick(2u64) == 0u64,
+                details_json: move details_json,
+                usage: move usage,
+            }
+            let parent = sm.leaf_id.clone()
+            let id = sm.append_compaction(move data, ts, salt)
+            expected_parents.insert(id.clone(), move parent)
+            entry_ids.push(move id)
+            last_was_branch = false
+        } else {
+            let ctype = "prop.custom.${t.pick(4u64)}"
+            let payload = if t.pick(5u64) == 0u64 {
+                ""
+            } else {
+                "{\"n\":${t.pick(1000u64)},\"s\":${json_quote(gen_utf8_text(mut t, 8u64))}}"
+            }
+            let parent = sm.leaf_id.clone()
+            let id = sm.append_custom_entry(ctype, payload, ts, salt)
+            expected_parents.insert(id.clone(), move parent)
+            entry_ids.push(move id)
+            last_was_branch = false
+        }
+    }
+
+    // JSONL v3 stores entry order without a separate leaf pointer, so finalize a branched leaf with one append.
+    if last_was_branch {
+        let parent = sm.leaf_id.clone()
+        let id = sm.append_message(
+            pi_ai.types.text_message(.User, "tail", ops.to_i64() * 1000i64),
+            "2026-01-01T01:00:00Z",
+            ops * 97u64 + 13u64,
+        )
+        expected_parents.insert(id.clone(), move parent)
+        entry_ids.push(move id)
+    }
+
+    let jsonl = sm.serialize_jsonl()
+    let .Ok(parsed) = pi_coding_agent.core.session.SessionManager.parse_jsonl_strict(jsonl, .None, cwd) else {
+        assert false
+        return
+    }
+
+    assert parsed.entries.len() == sm.entries.len()
+    assert parsed.leaf_id == sm.leaf_id
+
+    for i in 0u64..sm.entries.len() {
+        let orig = sm.entries[i]
+        let rt = parsed.entries[i]
+        assert rt.id == orig.id
+        assert rt.parent_id == orig.parent_id
+        assert rt.timestamp == orig.timestamp
+        assert entry_kind_tag(rt.kind) == entry_kind_tag(orig.kind)
+        assert expected_parents.lookup(rt.id) == .Some(rt.parent_id.clone())
+        if rt.parent_id is .Some(pid) {
+            let .Some(parent_idx) = find_entry_pos(parsed.entries.view_of(), pid) else {
+                assert false
+                return
+            }
+            assert parent_idx < i
+        }
+    }
+
+    assert_contexts_equal(sm.build_session_context(), parsed.build_session_context())
+
+    let probe_id = entry_ids[t.pick(entry_ids.len())].clone()
+    assert sm.get_branch(.Some(probe_id.clone())).len() == parsed.get_branch(.Some(probe_id.clone())).len()
+    assert sm.branch_to(probe_id)
+    assert parsed.branch_to(probe_id)
+    assert_contexts_equal(sm.build_session_context(), parsed.build_session_context())
+}
+
+// --- 2. edit_diff.apply_edits_to_content property ---
+
+fn join_lines(lines: [str], eol: str, trailing_nl: bool) -> str {
+    let out = ""
+    for i in 0u64..lines.len {
+        if i > 0u64 {
+            out.push(eol)
+        }
+        out.push(lines[i])
+    }
+    if trailing_nl && lines.len > 0u64 {
+        out.push(eol)
+    }
+    out
+}
+
+test "property: edit_diff multi-op exact application and error rejection" (seed: u64, mut t: std.Tape) {
+    let use_crlf = t.pick(2u64) == 0u64
+    let eol = if use_crlf { "\r\n" } else { "\n" }
+    let trailing_nl = t.pick(2u64) == 0u64
+    let num_lines = t.pick(10u64) + 4u64
+
+    let lines: Vec<str> = []
+    let expected_lines: Vec<str> = []
+    let used: Vec<bool> = []
+    for i in 0u64..num_lines {
+        let line = "L${zero_pad2(i)}:${gen_single_line_utf8(mut t, 10u64)}"
+        lines.push(line.clone())
+        expected_lines.push(move line)
+        used.push(false)
+    }
+
+    let original = join_lines(lines.view_of(), eol, trailing_nl)
+    let original_snapshot = original.clone()
+
+    let wanted_edits = t.pick(4u64) + 1u64
+    let edits: Vec<pi_coding_agent.core.tools.edit_diff.EditOp> = []
+    for e_idx in 0u64..wanted_edits {
+        let start = t.pick(num_lines)
+        let chosen: Option<u64> = .None
+        for offset in 0u64..num_lines {
+            let cand = (start + offset) % num_lines
+            if !used[cand] {
+                chosen = .Some(cand)
+                break
+            }
+        }
+        if chosen is .Some(idx) {
+            used[idx] = true
+            let replacement = if t.pick(3u64) == 0u64 {
+                "R${zero_pad2(idx)}_${e_idx}:${gen_single_line_utf8(mut t, 6u64)}\nR${zero_pad2(idx)}b:${gen_single_line_utf8(mut t, 6u64)}"
+            } else {
+                "R${zero_pad2(idx)}_${e_idx}:${gen_single_line_utf8(mut t, 8u64)}"
+            }
+            edits.push(pi_coding_agent.core.tools.edit_diff.EditOp {
+                old_text: lines[idx].clone(),
+                new_text: replacement.clone(),
+            })
+            expected_lines[idx] = pi_coding_agent.core.tools.edit_diff.normalize_to_lf(replacement)
+            if use_crlf {
+                let with_crlf = ""
+                let piece_start = 0u64
+                let r = expected_lines[idx].clone()
+                for b in 0u64..r.len() {
+                    if r.byte(b) == 10u8 {
+                        with_crlf.push(r[piece_start..b])
+                        with_crlf.push("\r\n")
+                        piece_start = b + 1u64
+                    }
+                }
+                with_crlf.push(r[piece_start..r.len()])
+                expected_lines[idx] = move with_crlf
+            }
+        }
+    }
+
+    assert !edits.is_empty()
+    let expected = join_lines(expected_lines.view_of(), eol, trailing_nl)
+    let .Ok(applied) = pi_coding_agent.core.tools.edit_diff.apply_edits_to_content(
+        original,
+        edits.view_of(),
+        "prop.txt",
+    ) else {
+        assert false
+        return
+    }
+    assert original == original_snapshot
+    assert applied.restored_body == expected
+    assert applied.normalized_after == pi_coding_agent.core.tools.edit_diff.normalize_to_lf(expected)
+    assert applied.replacements.len() == edits.len()
+
+    // Empty edit list must fail.
+    let empty_ops: Vec<pi_coding_agent.core.tools.edit_diff.EditOp> = []
+    assert pi_coding_agent.core.tools.edit_diff.apply_edits_to_content(
+        original,
+        empty_ops.view_of(),
+        "prop.txt",
+    ).is_err()
+
+    // Missing edit must fail without mutating original.
+    let missing_ops: Vec<pi_coding_agent.core.tools.edit_diff.EditOp> = [
+        pi_coding_agent.core.tools.edit_diff.EditOp {
+            old_text: "NO_SUCH_LINE_${seed}_ZZZ",
+            new_text: "changed",
+        },
+    ]
+    assert pi_coding_agent.core.tools.edit_diff.apply_edits_to_content(
+        original,
+        missing_ops.view_of(),
+        "prop.txt",
+    ).is_err()
+    assert original == original_snapshot
+
+    // Ambiguous duplicate target must fail without mutating input.
+    let dup_doc = original.clone()
+    dup_doc.push(eol)
+    dup_doc.push(lines[0u64])
+    let dup_snapshot = dup_doc.clone()
+    let ambig_ops: Vec<pi_coding_agent.core.tools.edit_diff.EditOp> = [
+        pi_coding_agent.core.tools.edit_diff.EditOp {
+            old_text: lines[0u64].clone(),
+            new_text: "changed",
+        },
+    ]
+    assert pi_coding_agent.core.tools.edit_diff.apply_edits_to_content(
+        dup_doc,
+        ambig_ops.view_of(),
+        "prop.txt",
+    ).is_err()
+    assert dup_doc == dup_snapshot
+
+    // Overlapping edits targeting the same unique line prefix must fail without mutating original.
+    let overlap_ops: Vec<pi_coding_agent.core.tools.edit_diff.EditOp> = [
+        pi_coding_agent.core.tools.edit_diff.EditOp {
+            old_text: lines[0u64].clone(),
+            new_text: "whole",
+        },
+        pi_coding_agent.core.tools.edit_diff.EditOp {
+            old_text: lines[0u64][0u64..4u64].clone(),
+            new_text: "prefix",
+        },
+    ]
+    assert pi_coding_agent.core.tools.edit_diff.apply_edits_to_content(
+        original,
+        overlap_ops.view_of(),
+        "prop.txt",
+    ).is_err()
+    assert original == original_snapshot
+}
+
+// --- 3. FileMutationQueue concurrent linearizability test ---
+
+test "FileMutationQueue linearizes 8 parallel PoolTasks mutations with zero overlap" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+        let tmp = make_temp_dir("mq_lin")?
+        defer { let _ = try cleanup_temp_dir(tmp) }
+
+        let real_dir = join_path(tmp, "real")
+        let link_dir = join_path(tmp, "link")
+        std.sys.Fs.make_dir_all(real_dir)?
+        std.sys.Fs.symlink(real_dir, link_dir)?
+
+        let target = join_path(real_dir, "shared.log")
+        let via_link = join_path(link_dir, "shared.log")
+        let file_link = join_path(tmp, "shared_file_link.log")
+        std.sys.Fs.write(target, std.bytes.of_str("INIT\n"))?
+        std.sys.Fs.symlink(target, file_link)?
+        assert pi_coding_agent.core.tools.path_utils.canonicalize_for_lock(file_link)
+            == pi_coding_agent.core.tools.path_utils.canonicalize_for_lock(target)
+        assert pi_coding_agent.core.tools.path_utils.canonicalize_for_lock(via_link)
+            == pi_coding_agent.core.tools.path_utils.canonicalize_for_lock(target)
+
+        let active = std.sync.Atomic.new(0u64)
+        let overlaps = std.sync.Atomic.new(0u64)
+        let bad_utf8 = std.sync.Atomic.new(0u64)
+        let completed = std.sync.Atomic.new(0u64)
+
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.sys.IoError>> =
+                Vec.new_linear<std.tasks.Task<(), std.sys.IoError>>()
+            for i in 0u64..8u64 {
+                let use_link = i % 2u64 == 1u64
+                let task_id = i
+                let task = fork {
+                    // Alternate real and directory-symlink paths so Fs.write's atomic rename targets the same inode.
+                    let worker_path = if use_link { via_link.clone() } else { target.clone() }
+                    let p_arr: Vec<str> = [worker_path.clone()]
+                    pi_coding_agent.core.tools.mutation_queue.with_scoped_mutation_queues(
+                        p_arr.view_of(),
+                        pi_coding_agent.core.tools.context.MutationQueueHandle {},
+                    ) {
+                        let prev = active.fetch_add(1u64, .SeqCst)
+                        if prev > 0u64 {
+                            let _ = overlaps.fetch_add(1u64, .SeqCst)
+                        }
+                        let cur = std.sys.Fs.read_text(worker_path) catch {
+                            std.Malformed { .. } => {
+                                let _ = bad_utf8.fetch_add(1u64, .SeqCst)
+                                ""
+                            },
+                            _ => ?,
+                        }
+                        // Brief CPU-only work widens the critical section without sleeping.
+                        let spin = 0u64
+                        for k in 0u64..2000u64 {
+                            spin = spin ^ (k * 2654435761u64)
+                        }
+                        if spin == 42u64 {
+                            let _ = overlaps.fetch_add(0u64, .SeqCst)
+                        }
+                        let next = cur.clone()
+                        next.push("TASK:${task_id}\n")
+                        std.sys.Fs.write(worker_path, std.bytes.of_str(next))?
+                        let _ = active.fetch_sub(1u64, .SeqCst)
+                        let _ = completed.fetch_add(1u64, .SeqCst)
+                    }?
+                }
+                tasks.push_linear(move task)
+            }
+            tasks.drain_with { move task =>
+                let res = task.join()
+                assert res.is_ok()
+            }
+        }
+
+        assert completed.load(.SeqCst) == 8u64
+        assert active.load(.SeqCst) == 0u64
+        assert overlaps.load(.SeqCst) == 0u64
+        assert bad_utf8.load(.SeqCst) == 0u64
+        assert pi_coding_agent.core.tools.mutation_queue.FileMutationQueue.active_key_count() == 0u64
+
+        let final_text = std.sys.Fs.read_text(target)?
+        let found_lines = pi_coding_agent.core.tools.truncate.split_lines_for_counting(final_text)
+        assert found_lines.len() == 9u64
+        assert found_lines[0u64] == "INIT"
+        for i in 0u64..8u64 {
+            let tag = "TASK:${i}"
+            let hits = 0u64
+            for ln in found_lines {
+                if ln == tag {
+                    hits += 1u64
+                }
+            }
+            assert hits == 1u64
+        }
+    }
+}
+
+// --- 4. truncate_head / truncate_tail UTF-8 boundary property ---
+
+fn pick_cap(mut t: std.Tape, natural_len: u64) -> u64 {
+    match t.pick(4u64) {
+        0u64 => 0u64,
+        1u64 => t.pick(12u64) + 1u64,
+        2u64 => t.pick(120u64) + 1u64,
+        _ => natural_len + t.pick(16u64),
+    }
+}
+
+test "property: truncate_head and truncate_tail preserve UTF-8 and enforce caps" (seed: u64, mut t: std.Tape) {
+    let text = gen_utf8_text(mut t, 40u64)
+    let total_lines = pi_coding_agent.core.tools.truncate.split_lines_for_counting(text).len()
+    let max_lines = pick_cap(mut t, total_lines)
+    let max_bytes = pick_cap(mut t, text.len())
+
+    let head = pi_coding_agent.core.tools.truncate.truncate_head(text, max_lines, max_bytes)
+    assert is_valid_utf8(head.content)
+    assert head.total_bytes == text.len()
+    assert head.output_bytes == head.content.len()
+    assert head.output_bytes <= max_bytes
+    assert head.output_lines <= max_lines
+    if total_lines <= max_lines && text.len() <= max_bytes {
+        assert !head.truncated
+        assert head.content == text
+    } else if head.truncated && head.output_lines > 0u64 {
+        assert count_lf(head.content) + 1u64 == head.output_lines
+    }
+
+    let tail = pi_coding_agent.core.tools.truncate.truncate_tail(text, max_lines, max_bytes)
+    assert is_valid_utf8(tail.content)
+    assert tail.total_bytes == text.len()
+    assert tail.output_bytes == tail.content.len()
+    assert tail.output_bytes <= max_bytes
+    assert tail.output_lines <= max_lines
+    if total_lines <= max_lines && text.len() <= max_bytes {
+        assert !tail.truncated
+        assert tail.content == text
+    } else if tail.truncated && tail.output_lines > 0u64 {
+        assert count_lf(tail.content) + 1u64 == tail.output_lines
+    }
+
+    let line = gen_single_line_utf8(mut t, 20u64)
+    let line_cap = t.pick(line.len() + 8u64)
+    let (short_line, did_cut) = pi_coding_agent.core.tools.truncate.truncate_line(line, line_cap)
+    assert is_valid_utf8(short_line)
+    assert did_cut == (line.len() > line_cap)
+    let _ = seed
+}
+
+// --- 5. LfLineReader chunk-splitting property ---
+
+fn gen_ndjson_line(mut t: std.Tape, idx: u64) -> str {
+    match t.pick(5u64) {
+        0u64 => "",
+        1u64 => "{\"id\":${idx},\"ok\":true,\"val\":null}",
+        2u64 => "{\"id\":${idx},\"text\":\"café 日本語 🚀\"}",
+        3u64 => "{\"id\":${idx},\"sep\":\"a\u{2028}b\u{2029}c\"}",
+        _ => "{\"id\":${idx},\"escaped\":${json_quote(gen_single_line_utf8(mut t, 10u64))}}",
+    }
+}
+
+test "property: LfLineReader arbitrary chunk splitting matches newline split" (seed: u64, mut t: std.Tape) {
+    let line_count = t.pick(12u64)
+    let has_trailing_nl = t.pick(2u64) == 0u64
+    let raw = std.bytes.Bytes.new()
+    let expected: Vec<str> = []
+
+    for i in 0u64..line_count {
+        let line = gen_ndjson_line(mut t, i)
+        let is_last = i + 1u64 == line_count
+        let emit_nl = !is_last || has_trailing_nl
+        let use_crlf = t.pick(2u64) == 0u64
+        raw.push_str(line)
+        if emit_nl {
+            if use_crlf {
+                raw.push_byte(13u8)
+            }
+            raw.push_byte(10u8)
+            expected.push(move line)
+        } else {
+            if !line.is_empty() {
+                expected.push(move line)
+            }
+        }
+    }
+
+    let reader = pi_coding_agent.modes.rpc.framing.LfLineReader.new()
+    let got: Vec<str> = []
+    let view = raw.view_of()
+    let pos = 0u64
+    while pos < view.len {
+        let step = t.pick(17u64) + 1u64
+        let end = if pos + step < view.len { pos + step } else { view.len }
+        let emitted = reader.feed_bytes(view[pos..end])?
+        for ln in emitted {
+            got.push(ln.clone())
+        }
+        pos = end
+    }
+    if reader.flush_remaining()? is .Some(tail) {
+        got.push(move tail)
+    }
+
+    assert reader.pending.is_empty()
+    assert got.len() == expected.len()
+    for i in 0u64..expected.len() {
+        assert got[i] == expected[i]
+    }
+    let _ = seed
+}
+
+// --- 6. pi_schema fuzz stability property ---
+
+fn pick_schema_key(mut t: std.Tape) -> str {
+    match t.pick(20u64) {
+        0u64 => "theme",
+        1u64 => "defaultProvider",
+        2u64 => "defaultModel",
+        3u64 => "defaultThinkingLevel",
+        4u64 => "mcpServers",
+        5u64 => "command",
+        6u64 => "args",
+        7u64 => "env",
+        8u64 => "providers",
+        9u64 => "models",
+        10u64 => "baseUrl",
+        11u64 => "apiKey",
+        12u64 => "api",
+        13u64 => "colors",
+        14u64 => "vars",
+        15u64 => "submit",
+        16u64 => "$$schema",
+        17u64 => "unknownKey",
+        18u64 => "",
+        _ => "café",
+    }
+}
+
+fn gen_json_string_literal(mut t: std.Tape) -> str {
+    let raw = match t.pick(10u64) {
+        0u64 => "",
+        1u64 => "off",
+        2u64 => "high",
+        3u64 => "anthropic",
+        4u64 => "ctrl+c",
+        5u64 => "#ff00aa",
+        6u64 => "$$ENV_VAR",
+        7u64 => "!echo hi",
+        8u64 => "https://example.com",
+        _ => gen_single_line_utf8(mut t, 8u64),
+    }
+    json_quote(raw)
+}
+
+fn gen_json_value(mut t: std.Tape, depth: u64) -> str {
+    let max_choice = if depth == 0u64 { 5u64 } else { 7u64 }
+    match t.pick(max_choice) {
+        0u64 => "null",
+        1u64 => if t.pick(2u64) == 0u64 { "true" } else { "false" },
+        2u64 => {
+            let v = t.pick(2000u64).to_i64() - 1000i64
+            "${v}"
+        },
+        3u64 => {
+            let whole = t.pick(20u64).to_i64() - 10i64
+            let frac = t.pick(100u64)
+            "${whole}.${frac}"
+        },
+        4u64 => gen_json_string_literal(mut t),
+        5u64 => {
+            let len = t.pick(4u64)
+            let out = "["
+            for i in 0u64..len {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push(gen_json_value(mut t, depth - 1u64))
+            }
+            out.push("]")
+            out
+        },
+        _ => {
+            let len = t.pick(4u64)
+            let out = "{"
+            for i in 0u64..len {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push(json_quote(pick_schema_key(mut t)))
+                out.push(":")
+                out.push(gen_json_value(mut t, depth - 1u64))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+test "property: validate_config_json is deterministic across all 5 ConfigSchemaKind schemas" (seed: u64, mut t: std.Tape) {
+    let raw = if t.pick(10u64) == 0u64 {
+        match t.pick(5u64) {
+            0u64 => "",
+            1u64 => "{",
+            2u64 => "[1,",
+            3u64 => "not json",
+            _ => "{\"a\":}",
+        }
+    } else {
+        gen_json_value(mut t, 3u64)
+    }
+
+    let kinds = pi_coding_agent.core.schemas.all_schema_kinds()
+    assert kinds.len() == 5u64
+    for kind in kinds {
+        let errs1 = pi_coding_agent.core.schemas.validate_config_json(kind, raw)
+        let errs2 = pi_coding_agent.core.schemas.validate_config_json(kind, raw)
+        assert errs1.len() == errs2.len()
+        for i in 0u64..errs1.len() {
+            assert errs1[i] == errs2[i]
+            assert errs1[i].contains(": ")
+        }
+    }
+    let _ = seed
+}

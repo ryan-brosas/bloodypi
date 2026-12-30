@@ -1,0 +1,221 @@
+// Owns the stdin/stdout NDJSON RPC loop: a reader that answers aborts and queueing at once, a worker that runs commands and streams output, and guaranteed SessionRuntime shutdown.
+namespace pi_coding_agent.modes.rpc.loop
+
+enum RpcWork {
+    Request { req: pi_coding_agent.modes.rpc.protocol.RpcRequest },
+    Shutdown,
+}
+
+pub fn run_rpc_loop(
+    move runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+) -> u8 needs {
+    http.Client,
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let timing_summary = runtime.startup_timings_summary()
+    if !timing_summary.is_empty() {
+        std.sys.Stdio.eprintln(timing_summary)
+    }
+    let live = pi_coding_agent.modes.rpc.live.RpcLive.new()
+    defer live.close()
+    let rt_ch = std.sync.Channel.new<pi_coding_agent.core.runtime.session_runtime.SessionRuntime>(1u64)
+    defer std.sync.Channel.close_drain(move rt_ch, |move r| r.shutdown())
+    match rt_ch.send(move runtime) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => item.shutdown(),
+        .Err(.Closed { item }) => item.shutdown(),
+    }
+    let work_ch = std.sync.Channel.unbounded<RpcWork>()
+    defer std.sync.Channel.release(move work_ch)
+    let work_sink = work_ch.sink()
+    defer std.sync.Sink.release(move work_sink)
+
+    let env_snap = pi_coding_agent.core.tools.bloodmode.exec.capture_env_snapshot()
+    scope {
+        let worker = fork {
+            provide { pi_coding_agent.core.tools.bloodmode.exec.SnapshotEnv(env_snap), pi_telemetry.noop.NoopTelemetry } {
+                run_worker(rt_ch, work_ch, live.share())
+            }
+        }
+        let rc = read_requests(live, work_sink)
+        let _ = work_sink.send(.Shutdown)
+        let _ = worker.join()
+        rc
+    }
+}
+
+priv fn run_worker(
+    rt_ch: std.sync.Channel<pi_coding_agent.core.runtime.session_runtime.SessionRuntime>,
+    work_ch: std.sync.Channel<RpcWork>,
+    move live: pi_coding_agent.modes.rpc.live.RpcLive,
+) needs {
+    http.Client,
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    pi_telemetry.memory.Telemetry,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    defer live.close()
+    let rt = rt_ch.recv() catch {
+        std.sync.ChannelClosed { .. } => return,
+    }
+    let state = pi_coding_agent.modes.rpc.handler.RpcExecutionState {}
+    let cancel_source = std.tasks.CancelSource.new()
+    defer cancel_source.close()
+
+    while true {
+        let work = work_ch.recv() catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        match move work {
+            .Request { req } => serve_request(mut rt, mut state, mut cancel_source, live, move req),
+            .Shutdown => break,
+        }
+    }
+    rt.shutdown()
+}
+
+priv fn serve_request(
+    mut rt: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+    mut state: pi_coding_agent.modes.rpc.handler.RpcExecutionState,
+    mut cancel_source: std.tasks.CancelSource,
+    live: pi_coding_agent.modes.rpc.live.RpcLive,
+    move req: pi_coding_agent.modes.rpc.protocol.RpcRequest,
+) needs {
+    http.Client,
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    pi_telemetry.memory.Telemetry,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let is_prompt = req.command is .Prompt { .. }
+    live.arm(mut cancel_source)
+    if is_prompt {
+        let templates = clone_templates(rt.services.resources.prompt_templates.view_of())
+        let live_q = live.begin_turn(move templates)
+        let settled = pi_coding_agent.modes.rpc.handler.execute_rpc_command_streaming_live(
+            mut rt, mut state, mut cancel_source, move req, live_q, |line| { let _ = live.write(line) },
+        )
+        let pending = live.end_turn()
+        pi_coding_agent.modes.rpc.handler.apply_pending(mut rt, pending.steer.view_of(), pending.follow_up.view_of())
+        for s in live_q.drain_steering_inputs() {
+            rt.steer_with_images(s.text, s.images.view_of())
+        }
+        for f in live_q.drain_follow_up_inputs() {
+            rt.follow_up_with_images(f.text, f.images.view_of())
+        }
+        pi_agent.loop.LiveQueues.close(move live_q)
+        if settled is .Some(line) {
+            let _ = live.write(line)
+        }
+    } else {
+        pi_coding_agent.modes.rpc.handler.execute_rpc_command_streaming(
+            mut rt, mut state, mut cancel_source, move req, |line| { let _ = live.write(line) },
+        )
+    }
+}
+
+priv fn clone_templates(
+    items: [pi_coding_agent.core.resources.PromptTemplate],
+) -> Vec<pi_coding_agent.core.resources.PromptTemplate> {
+    let out: Vec<pi_coding_agent.core.resources.PromptTemplate> = []
+    for t in items {
+        out.push(pi_coding_agent.core.resources.PromptTemplate {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            content: t.content.clone(),
+            file_path: t.file_path.clone(),
+        })
+    }
+    out
+}
+
+priv fn read_requests(
+    live: pi_coding_agent.modes.rpc.live.RpcLive,
+    work_sink: std.sync.Sink<RpcWork>,
+) -> u8 needs { std.sys.Stdio } {
+    let reader = pi_coding_agent.modes.rpc.framing.LfLineReader.new()
+    let buf = std.bytes.Bytes.new()
+    while true {
+        buf.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+        if n == 0u64 {
+            break
+        }
+        let items = reader.feed_bytes_results(buf.view_of())
+        for item in items {
+            match item {
+                .Ok(line) => {
+                    if !dispatch_line(live, work_sink, line) {
+                        return 1u8
+                    }
+                },
+                .Err(_) => {
+                    if !write_parse_error(live, "Invalid UTF-8 in RPC input") {
+                        return 1u8
+                    }
+                },
+            }
+        }
+    }
+
+    let rem = try {
+        reader.flush_remaining()?
+    } catch {
+        std.Malformed { .. } => {
+            let _ = write_parse_error(live, "Invalid UTF-8 in trailing RPC input")
+            .None
+        },
+    }
+    if rem is .Some(last_line) && !dispatch_line(live, work_sink, last_line) {
+        return 1u8
+    }
+    0u8
+}
+
+/// Returns false when stdout is closed.
+priv fn dispatch_line(
+    live: pi_coding_agent.modes.rpc.live.RpcLive,
+    work_sink: std.sync.Sink<RpcWork>,
+    line: str,
+) -> bool needs { std.sys.Stdio } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    match pi_coding_agent.modes.rpc.protocol.parse_rpc_command(trimmed) {
+        .Ok(req) => match live.intercept(req) {
+            .Some(reply) => live.write(reply),
+            .None => {
+                let _ = work_sink.send(.Request { req: move req })
+                true
+            },
+        },
+        .Err(err) => live.write(err.to_response().to_json()),
+    }
+}
+
+priv fn write_parse_error(live: pi_coding_agent.modes.rpc.live.RpcLive, message: str) -> bool needs { std.sys.Stdio } {
+    live.write(pi_coding_agent.modes.rpc.protocol.encode_response_err(.None, "parse", message))
+}
