@@ -43,6 +43,27 @@ priv fn exec_host(
     pi_coding_agent.core.tools.bloodmode.execute_with_session(raw_input, move host, mut sm)
 }
 
+priv fn exec_host_with_cancel(
+    raw_input: str,
+    cwd: str,
+    move cancel: std.tasks.CancelToken,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs {
+    pi_coding_agent.core.tools.bloodmode.exec.McpBridge,
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    pi_bloodmode.models_bridge.ModelBridge,
+    pi_bloodmode.workers.WorkerGate,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    let host = make_host(cwd)
+    host.tool_ctx.cancel_token = .Some(move cancel)
+    let sm = pi_coding_agent.core.session.SessionManager.in_memory(cwd, "bm-test-sess", "0")
+    pi_coding_agent.core.tools.bloodmode.execute_with_session(raw_input, move host, mut sm)
+}
+
 fn make_host(cwd: str) -> pi_coding_agent.core.tools.bloodmode.BloodmodeHostContext {
     pi_coding_agent.core.tools.bloodmode.BloodmodeHostContext {
         tool_ctx: pi_coding_agent.core.tools.context.ToolContext.for_cwd(cwd),
@@ -53,7 +74,7 @@ fn make_host(cwd: str) -> pi_coding_agent.core.tools.bloodmode.BloodmodeHostCont
 priv layer FakeUsageModelBridge(
     snapshot: pi_coding_agent.core.model_catalog.ModelCatalogSnapshot,
     env_snap: pi_coding_agent.core.tools.bloodmode.exec.EnvSnapshot,
-): pi_bloodmode.models_bridge.ModelBridge needs { std.sys.Fs } {
+): pi_bloodmode.models_bridge.ModelBridge needs { std.sys.Fs, std.sys.Process } {
     fn get_models_of_type(model_type: pi_ai.types.ModelType, provider: Option<str>) -> Vec<pi_ai.types.ModelInfo> {
         pi_coding_agent.core.model_catalog.get_models_of_type(snapshot, model_type, provider)
     }
@@ -69,7 +90,13 @@ priv layer FakeUsageModelBridge(
         pi_coding_agent.core.model_catalog.get_model_of_type(snapshot, model_type, lookup)
     }
 
-    fn classify(provider: str, id: str, _ctx: pi_ai.classifiers.ClassifierContext) -> pi_ai.classifiers.ClassifierResult {
+    fn classify(
+        provider: str,
+        id: str,
+        _ctx: pi_ai.classifiers.ClassifierContext,
+        _cancel: std.tasks.CancelToken,
+        _timeout_ms: Option<u64>,
+    ) -> pi_ai.classifiers.ClassifierResult {
         pi_ai.classifiers.ClassifierResult {
             api: "typesafe-system-one",
             provider: provider.clone(),
@@ -90,6 +117,8 @@ priv layer FakeUsageModelBridge(
         id: str,
         _ctx: pi_ai.images.ImagesContext,
         _opts: pi_ai.images.ImagesOptions,
+        _cancel: std.tasks.CancelToken,
+        _timeout_ms: Option<u64>,
     ) -> pi_ai.images.AssistantImages {
         pi_ai.images.AssistantImages {
             api: "openrouter-chat-images",
@@ -805,14 +834,18 @@ test "regression #2: CatalogModelBridge scopes explicit_key to explicit_key_prov
                     explicit_key: .Some(std.Redacted.new("sk-chat-anthropic-secret")),
                     explicit_key_provider: .Some("anthropic"),
                 }
+                let cs = std.tasks.CancelSource.new()
+                defer cs.close()
                 provide { pi_coding_agent.core.tools.bloodmode.models.CatalogModelBridge(mismatch_cfg) } {
-                    let r1 = pi_bloodmode.models_bridge.ModelBridge.classify("typesafe", "cls-test", cls_ctx)
+                    let r1 = pi_bloodmode.models_bridge.ModelBridge.classify("typesafe", "cls-test", cls_ctx, cs.token(), .None)
                     assert r1.stop_reason == .Stop
                     let r2 = pi_bloodmode.models_bridge.ModelBridge.generate_images(
                         "openrouter",
                         "img-test",
                         img_ctx,
                         pi_ai.images.ImagesOptions {},
+                        cs.token(),
+                        .None,
                     )
                     assert r2.stop_reason == .Stop
                 }
@@ -825,7 +858,7 @@ test "regression #2: CatalogModelBridge scopes explicit_key to explicit_key_prov
                     explicit_key_provider: .Some("typesafe"),
                 }
                 provide { pi_coding_agent.core.tools.bloodmode.models.CatalogModelBridge(match_cls_cfg) } {
-                    let r3 = pi_bloodmode.models_bridge.ModelBridge.classify("typesafe", "cls-test", cls_ctx)
+                    let r3 = pi_bloodmode.models_bridge.ModelBridge.classify("typesafe", "cls-test", cls_ctx, cs.token(), .None)
                     assert r3.stop_reason == .Stop
                 }
 
@@ -841,6 +874,8 @@ test "regression #2: CatalogModelBridge scopes explicit_key to explicit_key_prov
                         "img-test",
                         img_ctx,
                         pi_ai.images.ImagesOptions {},
+                        cs.token(),
+                        .None,
                     )
                     assert r4.stop_reason == .Stop
                 }
@@ -893,5 +928,364 @@ return r1 .. "|" .. r2
         assert txt.contains("max_calls exceeded (1)")
         assert std.sys.Fs.exists(std.path.join(tmp, "first.txt"))?
         assert !(std.sys.Fs.exists(std.path.join(tmp, "second.txt"))?)
+    }
+}
+
+test "regression r3: CatalogModelBridge resolves $$ENV and !command apiKey refs and never sends unresolved refs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("r3_key_refs")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        let auth_path = std.path.join(agent_dir, "auth.json")
+        std.sys.Fs.write_atomic(auth_path, std.bytes.of_str("{}").view_of())?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 16 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}"
+
+        let models_json_path = std.path.join(agent_dir, "models.json")
+        let models_json = """
+{
+  "providers": {
+    "custom-env": {
+      "baseUrl": "${base_url}",
+      "apiKey": "$$CUSTOM_MODEL_ENV_KEY",
+      "models": [
+        { "id": "cls-env", "name": "Cls Env", "type": "classifier", "api": "typesafe-system-one", "input": ["text"] },
+        { "id": "img-env", "name": "Img Env", "type": "image", "api": "openrouter-chat-images", "input": ["text"] }
+      ]
+    },
+    "custom-cmd": {
+      "baseUrl": "${base_url}",
+      "apiKey": "!printf sk-cmd-resolved-key",
+      "models": [
+        { "id": "cls-cmd", "name": "Cls Cmd", "type": "classifier", "api": "typesafe-system-one", "input": ["text"] },
+        { "id": "img-cmd", "name": "Img Cmd", "type": "image", "api": "openrouter-chat-images", "input": ["text"] }
+      ]
+    },
+    "custom-missing": {
+      "baseUrl": "${base_url}",
+      "apiKey": "$$MISSING_CUSTOM_KEY",
+      "models": [
+        { "id": "cls-missing", "name": "Cls Missing", "type": "classifier", "api": "typesafe-system-one", "input": ["text"] },
+        { "id": "img-missing", "name": "Img Missing", "type": "image", "api": "openrouter-chat-images", "input": ["text"] }
+      ]
+    },
+    "custom-fail-cmd": {
+      "baseUrl": "${base_url}",
+      "apiKey": "!false",
+      "models": [
+        { "id": "cls-fail", "name": "Cls Fail", "type": "classifier", "api": "typesafe-system-one", "input": ["text"] }
+      ]
+    }
+  }
+}
+"""
+        std.sys.Fs.write_atomic(models_json_path, std.bytes.of_str(models_json).view_of())?
+
+        let paths = pi_coding_agent.core.settings.AgentPaths {
+            agent_dir: agent_dir.clone(),
+            sessions_dir: std.path.join(agent_dir, "sessions"),
+            auth_path: auth_path.clone(),
+            settings_path: std.path.join(agent_dir, "settings.json"),
+            models_store_path: std.path.join(agent_dir, "models-store.json"),
+            mcp_path: std.path.join(agent_dir, "mcp.json"),
+            trust_path: std.path.join(agent_dir, "trust.json"),
+        }
+        let snap = pi_coding_agent.core.model_catalog.load_catalog_snapshot(paths)
+        let env_vars = Map.new<str, str>()
+        env_vars.insert("CUSTOM_MODEL_ENV_KEY", "sk-env-resolved-key")
+        let bridge_cfg = pi_coding_agent.core.tools.bloodmode.models.ModelBridgeConfig {
+            snapshot: move snap,
+            env_snap: pi_coding_agent.core.tools.bloodmode.exec.EnvSnapshot { vars: move env_vars },
+        }
+
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+        let captured_srv = std.sync.Shared.share(captured)
+        defer std.sync.Shared.release_mutex(move captured_srv)
+
+        let cls_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"id\":\"r-cls\",\"answers\":{\"safe\":{\"type\":\"noul\",\"noul\":0.95}}}"
+        let img_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"id\":\"r-img\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"ok\",\"images\":[{\"image_url\":{\"url\":\"data:image/png;base64,${TINY_PNG_B64}\"}}]}}]}"
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        let cls_ctx = pi_ai.classifiers.ClassifierContext {
+            state_json: "{\"text\":\"hi\"}",
+            questions: [("safe", .Bool { instructions: "safe?" })],
+        }
+        let img_ctx = pi_ai.images.ImagesContext {
+            input: [.Text { text: "dot" }],
+        }
+
+        scope {
+            let server_task = fork {
+                for req_i in 0u64..6u64 {
+                    let accepted = try {
+                        Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    match move accepted {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let req_buf = std.bytes.Bytes.new()
+                            let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+                                std.sys.IoError { .. } => 0u64,
+                            }
+                            let raw_req = req_buf.to_str() catch { std.Malformed { .. } => "<malformed-utf8>" }
+                            let _ = std.sync.Shared.with_mutex(captured_srv) { mut v =>
+                                v.push(move raw_req)
+                                true
+                            }
+                            let body = if req_i % 2u64 == 0u64 { cls_resp } else { img_resp }
+                            let _ = try { std.sys.Net.send(conn, body)?; true } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+
+            provide {
+                http.Client.Reactor(reactor_cfg),
+                pi_coding_agent.core.tools.bloodmode.models.CatalogModelBridge(bridge_cfg),
+            } {
+                // Availability checks: $ENV and !printf are available; unset $MISSING and !false are not.
+                let avail_env_cls = pi_bloodmode.models_bridge.ModelBridge.get_available_of_type(.Classifier, .Some("custom-env"))
+                let avail_cmd_cls = pi_bloodmode.models_bridge.ModelBridge.get_available_of_type(.Classifier, .Some("custom-cmd"))
+                let avail_missing_cls = pi_bloodmode.models_bridge.ModelBridge.get_available_of_type(.Classifier, .Some("custom-missing"))
+                let avail_fail_cls = pi_bloodmode.models_bridge.ModelBridge.get_available_of_type(.Classifier, .Some("custom-fail-cmd"))
+                let avail_env_img = pi_bloodmode.models_bridge.ModelBridge.get_available_of_type(.Image, .Some("custom-env"))
+                let avail_cmd_img = pi_bloodmode.models_bridge.ModelBridge.get_available_of_type(.Image, .Some("custom-cmd"))
+                let avail_missing_img = pi_bloodmode.models_bridge.ModelBridge.get_available_of_type(.Image, .Some("custom-missing"))
+                assert avail_env_cls.len() == 1u64
+                assert avail_cmd_cls.len() == 1u64
+                assert avail_missing_cls.is_empty()
+                assert avail_fail_cls.is_empty()
+                assert avail_env_img.len() == 1u64
+                assert avail_cmd_img.len() == 1u64
+                assert avail_missing_img.is_empty()
+
+                let cs = std.tasks.CancelSource.new()
+                defer cs.close()
+
+                let r0 = pi_bloodmode.models_bridge.ModelBridge.classify("custom-env", "cls-env", cls_ctx, cs.token(), .None)
+                assert r0.stop_reason == .Stop
+                let r1 = pi_bloodmode.models_bridge.ModelBridge.generate_images("custom-env", "img-env", img_ctx, pi_ai.images.ImagesOptions {}, cs.token(), .None)
+                assert r1.stop_reason == .Stop
+
+                let r2 = pi_bloodmode.models_bridge.ModelBridge.classify("custom-cmd", "cls-cmd", cls_ctx, cs.token(), .None)
+                assert r2.stop_reason == .Stop
+                let r3 = pi_bloodmode.models_bridge.ModelBridge.generate_images("custom-cmd", "img-cmd", img_ctx, pi_ai.images.ImagesOptions {}, cs.token(), .None)
+                assert r3.stop_reason == .Stop
+
+                let r4 = pi_bloodmode.models_bridge.ModelBridge.classify("custom-missing", "cls-missing", cls_ctx, cs.token(), .None)
+                assert r4.stop_reason == .Stop
+                let r5 = pi_bloodmode.models_bridge.ModelBridge.generate_images("custom-missing", "img-missing", img_ctx, pi_ai.images.ImagesOptions {}, cs.token(), .None)
+                assert r5.stop_reason == .Stop
+            }
+
+            server_task.join_ok()
+        }
+
+        let reqs = std.sync.Shared.with_mutex(captured) { v => v.clone() }
+        assert reqs.len() == 6u64
+        let req0 = reqs[0u64].lower()
+        let req1 = reqs[1u64].lower()
+        let req2 = reqs[2u64].lower()
+        let req3 = reqs[3u64].lower()
+        let req4 = reqs[4u64].lower()
+        let req5 = reqs[5u64].lower()
+
+        assert req0.contains("authorization: bearer sk-env-resolved-key")
+        assert !req0.contains("custom_model_env_key")
+        assert req1.contains("authorization: bearer sk-env-resolved-key")
+        assert !req1.contains("custom_model_env_key")
+
+        assert req2.contains("authorization: bearer sk-cmd-resolved-key")
+        assert !req2.contains("!printf")
+        assert req3.contains("authorization: bearer sk-cmd-resolved-key")
+        assert !req3.contains("!printf")
+
+        assert !req4.contains("missing_custom_key")
+        assert !req4.contains("authorization:")
+        assert !req5.contains("missing_custom_key")
+        assert !req5.contains("authorization:")
+    }
+}
+
+test "regression r3: bloodmode models.classify and models.generateImages abort promptly on timeout_ms and CancelSource" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("r3_model_cancel")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        let auth_path = std.path.join(agent_dir, "auth.json")
+        std.sys.Fs.write_atomic(
+            auth_path,
+            std.bytes.of_str("{\"typesafe\":{\"type\":\"api_key\",\"key\":\"sk-ts\"},\"openrouter\":{\"type\":\"api_key\",\"key\":\"sk-or\"}}").view_of(),
+        )?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 16 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}"
+
+        let bridge_cfg = pi_coding_agent.core.tools.bloodmode.models.ModelBridgeConfig {
+            snapshot: make_loopback_catalog_snap(base_url, auth_path),
+            env_snap: pi_coding_agent.core.tools.bloodmode.exec.EnvSnapshot {},
+        }
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        let pool = pi_bloodmode.workers.WorkerPool.new()
+        defer pi_bloodmode.workers.WorkerPool.close(move pool)
+
+        let step1_stop = std.tasks.CancelSource.new()
+        defer step1_stop.close()
+        let step2_stop = std.tasks.CancelSource.new()
+        defer step2_stop.close()
+        let step3_stop = std.tasks.CancelSource.new()
+        defer step3_stop.close()
+        let step4_stop = std.tasks.CancelSource.new()
+        defer step4_stop.close()
+        let ext_cs1 = std.tasks.CancelSource.new()
+        defer ext_cs1.close()
+        let ext_cs2 = std.tasks.CancelSource.new()
+        defer ext_cs2.close()
+        let accepted_count = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move accepted_count)
+        let accepted_srv = accepted_count.share()
+        defer std.sync.Shared.release_atomic(move accepted_srv)
+
+        let cls_timeout_script = """
+-- @options: {"timeout_ms": 150}
+local m = models.getModelOfType("classifier", "typesafe", "cls-test")
+return models.classify(m, {
+  state = { text = "slow" },
+  questions = { safe = { type = "bool", instructions = "safe?", criteria = { ["true"] = "y", ["false"] = "n" } } }
+})
+"""
+        let img_timeout_script = """
+-- @options: {"timeout_ms": 150}
+local m = models.getModelOfType("image", "openrouter", "img-test")
+return models.generateImages(m, {
+  input = { { type = "text", text = "slow image" } }
+})
+"""
+        let cls_cancel_script = """
+local m = models.getModelOfType("classifier", "typesafe", "cls-test")
+return models.classify(m, {
+  state = { text = "cancel me" },
+  questions = { safe = { type = "bool", instructions = "safe?", criteria = { ["true"] = "y", ["false"] = "n" } } }
+})
+"""
+        let img_cancel_script = """
+local m = models.getModelOfType("image", "openrouter", "img-test")
+return models.generateImages(m, {
+  input = { { type = "text", text = "cancel image" } }
+})
+"""
+
+        scope {
+            let server_task = fork {
+                for req_i in 0u64..4u64 {
+                    let accepted = try {
+                        Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    match move accepted {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let _ = accepted_srv.with { a => a.fetch_add(1u64, .SeqCst) }
+                            let req_buf = std.bytes.Bytes.new()
+                            let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+                                std.sys.IoError { .. } => 0u64,
+                            }
+                            // For CancelSource tests, trigger cancellation once the request is in-flight.
+                            if req_i == 2u64 {
+                                ext_cs1.cancel()
+                            } else if req_i == 3u64 {
+                                ext_cs2.cancel()
+                            }
+                            let tok = if req_i == 0u64 {
+                                step1_stop.token()
+                            } else if req_i == 1u64 {
+                                step2_stop.token()
+                            } else if req_i == 2u64 {
+                                step3_stop.token()
+                            } else {
+                                step4_stop.token()
+                            }
+                            // Hold connection open without responding until the client aborts this step.
+                            let _ = tok.wait_timeout(5_000_000_000u64)
+                        },
+                        .None => break,
+                    }
+                }
+            }
+
+            provide {
+                http.Client.Reactor(reactor_cfg),
+                pi_bloodmode.workers.LiveWorkerGate(pool),
+                pi_coding_agent.core.tools.bloodmode.models.CatalogModelBridge(bridge_cfg),
+                pi_coding_agent.core.tools.bloodmode.exec.NullMcpBridge,
+                pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+            } {
+                // 1. models.classify aborts promptly on timeout_ms = 150
+                let t0 = std.sys.Clock.now()
+                let r1 = exec_host(cls_timeout_script, move make_host(tmp))
+                let d1_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+                step1_stop.cancel()
+                assert r1.is_error
+                assert r1.plain_text().lower().contains("timeout")
+                assert d1_ms < 2_000u64
+
+                // 2. models.generateImages aborts promptly on timeout_ms = 150
+                let t1 = std.sys.Clock.now()
+                let r2 = exec_host(img_timeout_script, move make_host(tmp))
+                let d2_ms = (std.sys.Clock.now() - t1) / 1_000_000u64
+                step2_stop.cancel()
+                assert r2.is_error
+                assert r2.plain_text().lower().contains("timeout")
+                assert d2_ms < 2_000u64
+
+                // 3. models.classify aborts promptly when external CancelSource cancels in-flight
+                let t2 = std.sys.Clock.now()
+                let tok3 = ext_cs1.token()
+                let r3 = exec_host_with_cancel(cls_cancel_script, tmp, move tok3)
+                let d3_ms = (std.sys.Clock.now() - t2) / 1_000_000u64
+                step3_stop.cancel()
+                assert r3.is_error
+                assert r3.plain_text().lower().contains("cancelled")
+                assert d3_ms < 2_000u64
+
+                // 4. models.generateImages aborts promptly when external CancelSource cancels in-flight
+                let t3 = std.sys.Clock.now()
+                let tok4 = ext_cs2.token()
+                let r4 = exec_host_with_cancel(img_cancel_script, tmp, move tok4)
+                let d4_ms = (std.sys.Clock.now() - t3) / 1_000_000u64
+                step4_stop.cancel()
+                assert r4.is_error
+                assert r4.plain_text().lower().contains("cancelled")
+                assert d4_ms < 2_000u64
+            }
+
+            server_task.join_ok()
+        }
+        assert accepted_count.with { a => a.load(.SeqCst) } == 4u64
     }
 }

@@ -101,12 +101,16 @@ fn resolve_key_secret(
         }
     }
     if pi_ai.auth.resolve_auth(model.provider, options.api_key, options.auth_path) is .Some(a) {
-        return .Some(a.token)
+        if a.source == .AuthFile && !a.is_oauth {
+            if pi_ai.resolve_key_ref_no_commands(a.token.expose()) is .Some(resolved) {
+                return .Some(move resolved)
+            }
+        } else {
+            return .Some(a.token)
+        }
     }
     if model.api_key_override is .Some(sec) {
-        if !sec.expose().trim().is_empty() {
-            return .Some(sec.clone())
-        }
+        return pi_ai.resolve_key_ref_no_commands(sec.expose())
     }
     .None
 }
@@ -874,6 +878,63 @@ pub fn parse_typesafe_system_one_response(
     out
 }
 
+fn build_classifier_request(
+    model: ClassifierModelSpec,
+    ctx: ClassifierContext,
+    options: ClassifierOptions,
+) -> pi_ai.HttpRequestSpec needs { std.sys.Env, std.sys.Fs } {
+    let key_secret = resolve_key_secret(model, options)
+    let raw_key = match key_secret {
+        .Some(sec) => {
+            let s = ""
+            s.push(sec.expose())
+            s
+        },
+        .None => "",
+    }
+    match model.api {
+        .OpenAIDecisions => build_openai_decisions_request(model, ctx, options, raw_key),
+        .PiDecision => build_pi_decision_request(model, ctx, options, raw_key),
+        .LlamaCppClassify => build_llama_completion_request(model, ctx.state_json, 256u64, options, raw_key),
+        .CloudflareWorkersAiSystemOne => build_cloudflare_system_one_request(model, ctx, options, raw_key),
+        .TypeSafeSystemOne => build_typesafe_system_one_request(model, ctx, options, raw_key),
+    }
+}
+
+fn finish_classifier_response(
+    model: ClassifierModelSpec,
+    ctx: ClassifierContext,
+    status: u16,
+    body: str,
+    now_ms: i64,
+) -> ClassifierResult {
+    if status < 200u16 || status >= 300u16 {
+        return ClassifierResult {
+            api: classifier_api_to_str(model.api),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Error,
+            error_message: .Some("HTTP ${status}: ${body}"),
+            timestamp: now_ms,
+        }
+    }
+    let res = match model.api {
+        .OpenAIDecisions => parse_openai_decisions_response(model, ctx, body, now_ms),
+        .PiDecision => parse_pi_decision_response(model, ctx, body, now_ms),
+        .LlamaCppClassify => ClassifierResult {
+            api: classifier_api_to_str(model.api),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Stop,
+            timestamp: now_ms,
+        },
+        .CloudflareWorkersAiSystemOne => parse_cloudflare_system_one_response(model, ctx, body, now_ms),
+        .TypeSafeSystemOne => parse_typesafe_system_one_response(model, ctx, body, now_ms),
+    }
+    finalize_classifier_usage(mut res, model.cost)
+    res
+}
+
 pub fn classify(
     model: ClassifierModelSpec,
     ctx: ClassifierContext,
@@ -890,22 +951,7 @@ pub fn classify(
             timestamp: now_ms,
         }
     }
-    let key_secret = resolve_key_secret(model, options)
-    let raw_key = match key_secret {
-        .Some(sec) => {
-            let s = ""
-            s.push(sec.expose())
-            s
-        },
-        .None => "",
-    }
-    let spec = match model.api {
-        .OpenAIDecisions => build_openai_decisions_request(model, ctx, options, raw_key),
-        .PiDecision => build_pi_decision_request(model, ctx, options, raw_key),
-        .LlamaCppClassify => build_llama_completion_request(model, ctx.state_json, 256u64, options, raw_key),
-        .CloudflareWorkersAiSystemOne => build_cloudflare_system_one_request(model, ctx, options, raw_key),
-        .TypeSafeSystemOne => build_typesafe_system_one_request(model, ctx, options, raw_key),
-    }
+    let spec = build_classifier_request(model, ctx, options)
     match pi_ai.post_json_sync(spec) {
         .Err(msg) => ClassifierResult {
             api: classifier_api_to_str(model.api),
@@ -915,32 +961,51 @@ pub fn classify(
             error_message: .Some(msg),
             timestamp: now_ms,
         },
-        .Ok((status, body)) => {
-            if status < 200u16 || status >= 300u16 {
-                return ClassifierResult {
-                    api: classifier_api_to_str(model.api),
-                    provider: model.provider.clone(),
-                    model: model.id.clone(),
-                    stop_reason: .Error,
-                    error_message: .Some("HTTP ${status}: ${body}"),
-                    timestamp: now_ms,
-                }
+        .Ok((status, body)) => finish_classifier_response(model, ctx, status, body, now_ms),
+    }
+}
+
+pub fn classify_cancellable(
+    model: ClassifierModelSpec,
+    ctx: ClassifierContext,
+    options: ClassifierOptions,
+    cancel: std.tasks.CancelToken,
+    timeout_ms: Option<u64>,
+) -> ClassifierResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+        return ClassifierResult {
+            api: classifier_api_to_str(model.api),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Aborted,
+            error_message: .Some("Request cancelled"),
+            timestamp: now_ms,
+        }
+    }
+    if !ctx.images.is_empty() && !model.supports_images {
+        return ClassifierResult {
+            api: classifier_api_to_str(model.api),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Error,
+            error_message: .Some("Classifier model ${model.provider}/${model.id} does not support image input"),
+            timestamp: now_ms,
+        }
+    }
+    let spec = build_classifier_request(model, ctx, options)
+    match pi_ai.post_json_cancellable(spec, cancel, timeout_ms) {
+        .Err(msg) => {
+            let aborted = cancel.is_cancelled() || std.tasks.scope_cancelled() || msg == "Request cancelled"
+            ClassifierResult {
+                api: classifier_api_to_str(model.api),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                stop_reason: if aborted { .Aborted } else { .Error },
+                error_message: if aborted { .Some("Request cancelled") } else { .Some(msg) },
+                timestamp: now_ms,
             }
-            let res = match model.api {
-                .OpenAIDecisions => parse_openai_decisions_response(model, ctx, body, now_ms),
-                .PiDecision => parse_pi_decision_response(model, ctx, body, now_ms),
-                .LlamaCppClassify => ClassifierResult {
-                    api: classifier_api_to_str(model.api),
-                    provider: model.provider.clone(),
-                    model: model.id.clone(),
-                    stop_reason: .Stop,
-                    timestamp: now_ms,
-                },
-                .CloudflareWorkersAiSystemOne => parse_cloudflare_system_one_response(model, ctx, body, now_ms),
-                .TypeSafeSystemOne => parse_typesafe_system_one_response(model, ctx, body, now_ms),
-            }
-            finalize_classifier_usage(mut res, model.cost)
-            res
         },
+        .Ok((status, body)) => finish_classifier_response(model, ctx, status, body, now_ms),
     }
 }
