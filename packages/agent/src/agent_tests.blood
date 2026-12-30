@@ -28,6 +28,19 @@ fn tool_call_sse(ids_and_names: [(str, str)]) -> str {
     "data: {\"choices\":[{\"delta\":{\"tool_calls\":[${calls}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
 }
 
+fn truncated_tool_call_sse(ids_and_names: [(str, str)]) -> str {
+    let calls = ""
+    let idx = 0u64
+    for pair in ids_and_names {
+        if idx > 0u64 {
+            calls.push(",")
+        }
+        calls.push("{\"index\":${idx},\"id\":\"${pair.0}\",\"function\":{\"name\":\"${pair.1}\",\"arguments\":\"{\\\"partial\\\":\\\"cut\"}}")
+        idx = idx + 1u64
+    }
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[${calls}]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+}
+
 fn text_sse(text: str) -> str {
     "data: {\"choices\":[{\"delta\":{\"content\":\"${text}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 }
@@ -157,6 +170,39 @@ layer NoToolHost(): pi_agent.loop.ToolHost {
         pi_ai.types.ToolResult {
             content: [.Text { text: "unexpected tool ${name}" }],
             is_error: true,
+        }
+    }
+}
+
+layer RecordingToolHost(
+    move executed: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): pi_agent.loop.ToolHost {
+    fn specs() -> Vec<pi_ai.types.ToolSpec> {
+        [
+            pi_ai.types.ToolSpec { name: "write", description: "Write file", parameters_schema_json: "{}" },
+            pi_ai.types.ToolSpec { name: "bash", description: "Run shell", parameters_schema_json: "{}" },
+        ]
+    }
+
+    fn execute(name: str, _args_json: str) -> pi_ai.types.ToolResult {
+        let _ = std.sync.Shared.with_mutex(executed) { mut v =>
+            v.push("execute:${name}")
+            true
+        }
+        pi_ai.types.ToolResult {
+            content: [.Text { text: "executed ${name}" }],
+            is_error: false,
+        }
+    }
+
+    fn execute_cancellable(name: str, _args_json: str, _cancel: std.tasks.CancelToken) -> pi_ai.types.ToolResult {
+        let _ = std.sync.Shared.with_mutex(executed) { mut v =>
+            v.push("execute_cancellable:${name}")
+            true
+        }
+        pi_ai.types.ToolResult {
+            content: [.Text { text: "executed ${name}" }],
+            is_error: false,
         }
     }
 }
@@ -503,6 +549,93 @@ test "run_agent_loop: hitting max_turns preserves queued follow-up and steering 
             let leftover = live.drain_steering()
             assert leftover.len() == 1u64
             assert leftover[0u64] == "keep steering queued"
+        }
+    }
+}
+
+test "run_agent_loop: length-truncated tool calls are not executed and emit synthetic error results" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let turn1 = truncated_tool_call_sse([("call_trunc_1", "write"), ("call_trunc_2", "bash")])
+        let turn2 = text_sse("Re-issuing cleanly without truncated calls.")
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        let executed = std.sync.Shared.new_mutex(Vec<str>.new())
+        defer std.sync.Shared.release_mutex(move executed)
+
+        scope {
+            let server_task = fork { serve_and_capture_requests(listener, [turn1.clone(), turn2.clone()]) }
+
+            let cfg = pi_agent.loop.Config {
+                model: make_mock_model("http://127.0.0.1:${port}/v1"),
+                api_key: .Some(std.Redacted.new("sk-trunc-test")),
+            }
+            let prompts: Vec<pi_ai.types.Message> = [pi_ai.types.text_message(.User, "Write and run", 1i64)]
+            let mcp = pi_mcp.client.McpManager.disabled()
+            let queues = pi_agent.loop.Queues {}
+            let cancel = std.tasks.scope_token()
+
+            let start_ids: Vec<str> = []
+            let end_ids: Vec<str> = []
+            let all_ends_zero_err = true
+
+            let exec_ref = executed.share()
+            let res = provide { http.Client.Reactor(reactor_cfg), RecordingToolHost(move exec_ref) } {
+                pi_agent.loop.run_agent_loop(cfg, [], prompts, mut mcp, mut queues, cancel, |ev| {
+                    match ev {
+                        .ToolExecutionStart { tool_call_id, .. } => start_ids.push(tool_call_id.clone()),
+                        .ToolExecutionEnd { tool_call_id, is_error, duration_ms, .. } => {
+                            end_ids.push(tool_call_id.clone())
+                            if !is_error || duration_ms != 0u64 {
+                                all_ends_zero_err = false
+                            }
+                        },
+                        _ => (),
+                    }
+                })
+            }
+
+            let captured = server_task.join()?
+            assert captured.len() == 2u64
+
+            let ran = std.sync.Shared.with_mutex(executed) { v => v.clone() }
+            assert ran.is_empty()
+
+            assert start_ids.len() == 2u64
+            assert start_ids[0u64] == "call_trunc_1"
+            assert start_ids[1u64] == "call_trunc_2"
+            assert end_ids.len() == 2u64
+            assert end_ids[0u64] == "call_trunc_1"
+            assert end_ids[1u64] == "call_trunc_2"
+            assert all_ends_zero_err
+
+            // user, truncated assistant, 2 synthetic error results, second assistant reply
+            assert res.new_messages.len() == 5u64
+            assert res.new_messages[1u64].stop_reason == .Some(.Length)
+            assert res.new_messages[2u64].role == .ToolResult
+            assert res.new_messages[2u64].tool_call_id == .Some("call_trunc_1")
+            assert res.new_messages[2u64].tool_name == .Some("write")
+            assert res.new_messages[2u64].is_error
+            assert pi_ai.types.message_plain_text(res.new_messages[2u64]) == "Tool call \"write\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+            assert res.new_messages[3u64].role == .ToolResult
+            assert res.new_messages[3u64].tool_call_id == .Some("call_trunc_2")
+            assert res.new_messages[3u64].tool_name == .Some("bash")
+            assert res.new_messages[3u64].is_error
+            assert pi_ai.types.message_plain_text(res.new_messages[3u64]) == "Tool call \"bash\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+            assert pi_ai.types.message_plain_text(res.new_messages[4u64]) == "Re-issuing cleanly without truncated calls."
+
+            // Follow-up request omits the truncated assistant and its synthetic error results.
+            assert !captured[1u64].contains("call_trunc_1")
+            assert !captured[1u64].contains("call_trunc_2")
+            assert !captured[1u64].contains("was not executed")
         }
     }
 }

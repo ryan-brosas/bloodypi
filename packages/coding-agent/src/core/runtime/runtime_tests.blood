@@ -1942,3 +1942,274 @@ test "SessionRuntime routes settings.defaultModel virtual model and clears/never
         }
     }
 }
+
+test "SessionRuntime restores physical model for saved virtual active_target across switch, fork, clone, branch, and initial_session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("vmodel_restore_phys")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let models_json = """
+{
+  "providers": {
+    "openai": {
+      "baseUrl": "http://127.0.0.1:1/v1",
+      "api": "openai-completions",
+      "models": [
+        { "id": "primary-v", "name": "Primary V", "input": ["text"], "reasoning": true },
+        { "id": "backup-v", "name": "Backup V", "input": ["text", "image"], "reasoning": true }
+      ]
+    }
+  },
+  "virtualModels": {
+    "smart": ["openai/primary-v", "openai/backup-v:high"]
+  }
+}
+"""
+        std.sys.write_text(std.path.join(agent_dir, "models.json"), models_json)?
+        std.sys.write_text(std.path.join(agent_dir, "auth.json"), "{\"openai\":{\"type\":\"api_key\",\"key\":\"sk-virt-restore\"}}")?
+
+        // Session with persisted virtual state pointing at the second candidate (backup-v:high).
+        let sess_backup_path = std.path.join(tmp, "backup_virt.jsonl")
+        let sm_backup = pi_coding_agent.core.session.SessionManager.create_with(pi_coding_agent.core.session.CreateOptions {
+            session_file: sess_backup_path.clone(),
+            cwd: tmp.clone(),
+            id: "sess-backup-virt",
+            timestamp: "2026-01-01T00:00:00Z",
+        })
+        let _ = sm_backup.append_model_change("virtual", "smart", "2026-01-01T00:00:01Z", 1u64)
+        let e_primary = pi_coding_agent.core.session.append_virtual_model_state(
+            mut sm_backup,
+            "{\"virtualName\":\"smart\",\"activeIndex\":0,\"activeTarget\":\"openai/primary-v\",\"reason\":\"user\",\"failedTargets\":[]}",
+            "2026-01-01T00:00:02Z",
+            2u64,
+        )
+        let _ = sm_backup.append_message(pi_ai.types.text_message(.User, "turn 1", 1i64), "2026-01-01T00:00:03Z", 3u64)
+        let e_backup = pi_coding_agent.core.session.append_virtual_model_state(
+            mut sm_backup,
+            "{\"virtualName\":\"smart\",\"activeIndex\":1,\"activeTarget\":\"openai/backup-v:high\",\"reason\":\"retry\",\"failedTargets\":[\"openai/primary-v\"]}",
+            "2026-01-01T00:00:04Z",
+            4u64,
+        )
+        let _ = sm_backup.append_message(pi_ai.types.text_message(.User, "turn 2 on backup", 2i64), "2026-01-01T00:00:05Z", 5u64)
+        sm_backup.save()?
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+        provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            // 1. switch_session updates rt.model from primary-v to backup-v (+ supports_images + thinking).
+            let rt = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    model_pattern: .Some("smart"),
+                    persist_session: true,
+                },
+            )
+            assert rt.model.id == "primary-v"
+            assert !rt.tools.runtime.model_supports_images
+
+            assert rt.switch_session(sess_backup_path) is .Ok(_)
+            assert rt.virtual_model_name == .Some("smart")
+            assert rt.virtual_model_state is .Some(st) && st.active_target == "openai/backup-v:high"
+            assert rt.model.provider == "openai" && rt.model.id == "backup-v"
+            assert rt.thinking == .High
+            assert rt.tools.runtime.model_supports_images
+
+            // 2. branch_to back to e_primary restores primary-v; branch_to e_backup restores backup-v.
+            let cs = std.tasks.CancelSource.new()
+            defer cs.close()
+            assert rt.branch_to(e_primary, .SkipSummary, .None, cs.token()) is .Ok(.None)
+            assert rt.model.id == "primary-v"
+            assert !rt.tools.runtime.model_supports_images
+
+            assert rt.branch_to(e_backup, .SkipSummary, .None, cs.token()) is .Ok(.None)
+            assert rt.model.id == "backup-v"
+            assert rt.tools.runtime.model_supports_images
+
+            // 3. fork_session at e_primary updates rt.model to primary-v; fork at e_backup restores backup-v.
+            assert rt.fork_session(.Some(e_primary)) is .Ok(_)
+            assert rt.virtual_model_name == .Some("smart")
+            assert rt.model.id == "primary-v"
+
+            // Switch back to sess_backup_path and clone_current_session -> preserves backup-v.
+            assert rt.switch_session(sess_backup_path) is .Ok(_)
+            assert rt.model.id == "backup-v"
+            assert rt.clone_current_session() is .Ok(_)
+            assert rt.virtual_model_name == .Some("smart")
+            assert rt.model.id == "backup-v"
+            assert rt.tools.runtime.model_supports_images
+
+            rt.shutdown()
+
+            // 4. Resuming initial_session in create_session_runtime restores backup-v directly.
+            let resumed_sm = match pi_coding_agent.core.session.SessionManager.open_file_strict(sess_backup_path, tmp) {
+                .Ok(sm) => move sm,
+                .Err(_) => { assert false; pi_coding_agent.core.session.SessionManager.in_memory(tmp, "unreachable", "0") },
+            }
+            let rt_resumed = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    persist_session: false,
+                    initial_session: .Some(move resumed_sm),
+                },
+            )
+            assert rt_resumed.virtual_model_name == .Some("smart")
+            assert rt_resumed.virtual_model_state is .Some(st) && st.active_target == "openai/backup-v:high"
+            assert rt_resumed.model.provider == "openai" && rt_resumed.model.id == "backup-v"
+            assert rt_resumed.thinking == .High
+            assert rt_resumed.tools.runtime.model_supports_images
+
+            rt_resumed.shutdown()
+        }
+    }
+}
+
+test "SessionRuntime clears unavailable saved virtual active_target so ensure_virtual_route_ready re-routes cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("vmodel_unavail_target")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let models_json = """
+{
+  "providers": {
+    "openai": {
+      "baseUrl": "${base_url}",
+      "api": "openai-completions",
+      "models": [
+        { "id": "other-phys", "name": "Other Physical" },
+        { "id": "healthy-v", "name": "Healthy Candidate" }
+      ]
+    }
+  },
+  "virtualModels": {
+    "smart": ["removed-prov/retired-model", "openai/healthy-v"]
+  }
+}
+"""
+        std.sys.write_text(std.path.join(agent_dir, "models.json"), models_json)?
+        std.sys.write_text(std.path.join(agent_dir, "auth.json"), "{\"openai\":{\"type\":\"api_key\",\"key\":\"sk-virt-unavail\"}}")?
+
+        let sess_stale_path = std.path.join(tmp, "stale_virt.jsonl")
+        let sm_stale = pi_coding_agent.core.session.SessionManager.create_with(pi_coding_agent.core.session.CreateOptions {
+            session_file: sess_stale_path.clone(),
+            cwd: tmp.clone(),
+            id: "sess-stale-virt",
+            timestamp: "2026-01-01T00:00:00Z",
+        })
+        let _ = sm_stale.append_model_change("virtual", "smart", "2026-01-01T00:00:01Z", 1u64)
+        let _ = pi_coding_agent.core.session.append_virtual_model_state(
+            mut sm_stale,
+            "{\"virtualName\":\"smart\",\"activeIndex\":0,\"activeTarget\":\"removed-prov/retired-model\",\"reason\":\"user\",\"failedTargets\":[]}",
+            "2026-01-01T00:00:02Z",
+            2u64,
+        )
+        sm_stale.save()?
+        let stale_sm = match pi_coding_agent.core.session.SessionManager.open_file_strict(sess_stale_path, tmp) {
+            .Ok(sm) => move sm,
+            .Err(_) => { assert false; pi_coding_agent.core.session.SessionManager.in_memory(tmp, "unreachable", "0") },
+        }
+
+        let ok_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Rerouted to healthy-v\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.memory.MemoryTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let rt = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    model_pattern: .Some("openai/other-phys"),
+                    persist_session: false,
+                },
+            )
+            assert rt.model.id == "other-phys"
+
+            // Switching to session with unavailable active_target must keep virtual_model_name
+            // but clear virtual_model_state = .None so ensure_virtual_route_ready re-routes.
+            assert rt.switch_session(sess_stale_path) is .Ok(_)
+            assert rt.virtual_model_name == .Some("smart")
+            assert rt.virtual_model_state is .None
+
+            // Next prompt must re-route to openai/healthy-v rather than hitting other-phys.
+            scope {
+                let server_task = fork {
+                    let cap_ref = captured.share()
+                    let resps = [ok_sse.clone()]
+                    serve_sse_and_capture(listener, resps, cap_ref)
+                    std.sync.Shared.release_mutex(move cap_ref)
+                }
+                let cs = std.tasks.CancelSource.new()
+                defer cs.close()
+                let msgs = rt.prompt_with_images("Check reroute", [], cs.token(), |_| {})
+                let _ = server_task.join_ok()
+                assert msgs.len() == 2u64
+                assert pi_ai.types.message_plain_text(msgs[1u64]).contains("Rerouted to healthy-v")
+            }
+
+            assert rt.model.id == "healthy-v"
+            assert rt.virtual_model_state is .Some(st) && st.active_target == "openai/healthy-v"
+            let reqs = std.sync.Shared.with_mutex(captured) { list =>
+                let out: Vec<str> = []
+                for r in list { out.push(r.clone()) }
+                out
+            }
+            assert reqs.len() == 1u64
+            assert reqs[0u64].contains("\"model\":\"healthy-v\"")
+            assert !reqs[0u64].contains("\"model\":\"other-phys\"")
+
+            rt.shutdown()
+
+            // Same behavior when resuming untouched initial_session with unavailable active_target.
+            let rt_init = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    persist_session: false,
+                    initial_session: .Some(move stale_sm),
+                },
+            )
+            assert rt_init.virtual_model_name == .Some("smart")
+            assert rt_init.virtual_model_state is .None
+            rt_init.shutdown()
+        }
+    }
+}
