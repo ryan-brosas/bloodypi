@@ -5,10 +5,10 @@
 ## Architecture (`packages/repomap`)
 
 - **First-class `.blood` and multi-language extraction (`extract`, `anchors`, `protocols`, `source`):** Extracts symbols, imports, calls, literals, and HTTP/RPC anchors from `.blood` files, TypeScript/JavaScript, Rust, Python, Go, C/C++, config manifests (`package.blood`, `workspace.blood`, JSON, YAML, TOML, INI, env), `.proto`, and `.graphql`.
-- **Conductance graph and literal joins (`graph`, `join`, `build`, `discover`, `roots`):** Discovers files under workspace roots, resolves imports, bridges shared literals, and assembles an undirected weighted graph.
-- **Heat diffusion and basin detection (`heat`, `heat_certificate`, `exact_heat`, `basins`):** Builds a Compressed Sparse Row (`Csr`) matrix, computes Chebyshev polynomial heat diffusion (`chebyshev_vectors`, `heat_field`, `forward_heat`), verifies bounds with u32-interval Poisson certificates, and detects conductance-cut basins (`detect_basins`).
+- **Conductance graph and literal joins (`graph`, `join`, `build`, `discover`, `roots`):** Discovers files under workspace roots, resolves imports, bridges shared literals, and assembles an undirected weighted graph. `ExecutionRoots` maintains a recency-ordered working set (`1..=32` capacity) for multi-root sessions, with `bind`, `owner`, `snapshot`, and `restore`.
+- **Heat diffusion, basins, and path bending (`heat`, `heat_certificate`, `exact_heat`, `basins`, `bend`):** Builds a Compressed Sparse Row (`Csr`) matrix, computes Chebyshev polynomial heat diffusion (`chebyshev_vectors`, `heat_field`, `forward_heat`), verifies bounds with u32-interval Poisson certificates, detects conductance-cut basins (`detect_basins`), and scores shortest-resistance bridge paths between seeds and targets (`bend_paths`, `ops.bend`).
 - **Session-free substrate (`substrate`):** Exposes `SUBSTRATE_VERSION = 1`, `assemble_fact_graph`, `diffuse_mass`, `certify_diffusion`, and `solve_diffusion` for external consumers of immutable `SnapshotFacts`.
-- **Operations and budget rendering (`ops`, `render`, `session`, `sync`, `config`):** Implements `sketch`, `focus`, `dwell`, `impact`, `sync`, and `status` with foveated node disclosure and 4-chars/token budget fitting (`256..16000`).
+- **Operations, sync, and lifecycle (`ops`, `render`, `session`, `sync`, `autosync`, `background`, `temp_storage`, `config`):** Implements `sketch`, `focus`, `dwell`, `impact`, `bend`, `sync`, and `status` with foveated node disclosure and 4-chars/token budget fitting (`256..16000`). `RepomapSession` tracks per-session focus vectors, `observed_dirs`, and JSON `snapshot`/`restore` across multi-root scopes; `AutoSyncState` (`autosync`) debounces dirty-path mutations with epoch fencing; `BackgroundIndexer` (`background`) bounds per-tick refresh budgets and staleness checks; `temp_storage` (`prune_snapshots`, `default_cache_policy`, `default_spill_policy`) enforces deterministic TTL and quota pruning.
 
 ## Built-in `map` tool
 
@@ -35,4 +35,13 @@ bloodypi map dwell [targets...] [--root <dir>] [--budget <n>]
 bloodypi map impact <targets...> [--root <dir>] [--budget <n>]
 bloodypi map sync [--root <dir>] [--budget <n>]
 bloodypi map status [--root <dir>] [--budget <n>]
+```
+
+## Verification (`verify-repomap-e2e.py`)
+
+Run the hermetic E2E suite (multi-language `.blood`/`.ts`/`.py`/`.rs` fixture + real BloodyPi repository checks) or add `--differential` to compare `sketch`, `focus`, and `impact` against `upstream-pi-fovea/cli.ts` when `bun` and `ast-grep` are available:
+
+```bash
+python3 ./.agents/skills/verify-bloodypi/scripts/verify-repomap-e2e.py --bin ./bloodypi
+python3 ./.agents/skills/verify-bloodypi/scripts/verify-repomap-e2e.py --bin ./bloodypi --differential --json
 ```
