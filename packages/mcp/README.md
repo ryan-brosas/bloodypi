@@ -35,6 +35,10 @@ Functions in `src/*.blood` declare the following `needs` capabilities:
 | `src/client.blood` | Legacy-compatible manager (`McpTransport`, `McpServerConfig`, `McpToolEntry`, `McpManager`, `load_mcp_configs`, `qualified_tool_name`, `call_tool`, `call_tool_structured`, `shutdown`) |
 | `src/mcp_pkg_tests.blood` | Unit and real-process tests for persistent stdio reuse, HTTP headers, protocol parsing, and resources |
 
+## HTTP version negotiation
+
+The client offers `2025-11-25` in the JSON-RPC `initialize` body. It accepts that revision or `2025-06-18`, `2025-03-26` or `2024-11-05`. Missing and unsupported selections fail initialization. The selected revision supplies the `MCP-Protocol-Version` header for the initialized notification, tool and resource calls, and session deletion. The header is independent of the optional session ID. Each new connection negotiates its own version.
+
 ## Check and test
 
 ```bash

@@ -38,7 +38,7 @@ CI uses `python3 .agents/skills/coding-agent-layout/scripts/check-layout.py --lo
 Run `blood --db "$DB_DIR" test --list packages/coding-agent` to count coding-agent tests using the isolated database below. `packages/coding-agent/package.blood` declares `verify` in `test_deps` for `scripts/test/model_verify_tests.blood` (4/4 passing in debug and `--release`).
 
 - `packages/coding-agent/scripts/verify-sanitizers.sh` passes ASan `--release` (`83/83`), TSan `--release` (`1/1` `FileMutationQueue` and `16/16` `agent` and `rpc`), and `--fuzz 100` (`5/5` seeded `std.Tape` properties in `scripts/test/property_fuzz_tests.blood`, with 1 non-seeded concurrency test skipped by `--fuzz`).
-- `packages/coding-agent/scripts/run-mcp-conformance.py --bin ./bloodypi` verifies `packages/coding-agent/scripts/mcp-conformance-baseline.json` across 24 scenarios and 3 MCP protocol revisions (`2025-03-26`, `2025-06-18`, `2025-11-25`) with 96/98 checks passing and 0 regressions.
+- `packages/coding-agent/scripts/run-mcp-conformance.py --bin ./bloodypi` verifies `packages/coding-agent/scripts/mcp-conformance-baseline.json` across 24 scenarios and 3 MCP protocol revisions (`2025-03-26`, `2025-06-18`, `2025-11-25`) with 98/98 checks passing and 0 regressions.
 
 ## Coding-agent test layout
 
@@ -163,7 +163,7 @@ python3 ./.agents/skills/verify-bloodypi/scripts/verify-review-e2e.py --bin ./bl
 | `scripts/test/export_html_tests.blood` | Store / FS | Themes, `fixtures/assistant-message-with-thinking-code.json`, XSS escaping, ANSI SGR, diffs, sidebar, and UTF-8 `entry_preview` bounds (6 tests) |
 | `scripts/test/suite/harness_tests.blood` | Agent / Loopback | Shared zero-network `Harness` and `HarnessOptions` over `pi_ai.faux.FauxServer`, temp `cwd` and `agent_dir`, and `SessionRuntime` |
 | `scripts/test/linux_tests.blood` | Pure / Store | Linux cwd, text clipboard, external editor, Omarchy themes and XDG paths |
-| `scripts/test/mcp_tests.blood` | Store / Agent | Trust gating, `std.Redacted` secrets, exposure overrides, persistent stdio, resources, and connecting namespaces |
+| `scripts/test/mcp_tests.blood` | Store / Agent | Trust gating, `std.Redacted` secrets, exposure overrides, HTTP version negotiation and reconnects, persistent stdio, resources and connecting namespaces |
 | `scripts/test/schemas_tests.blood` | Pure / Store | Config schema validation (`validate_config_json`, `$ref`, `$defs`, `patternProperties`), runtime schema diagnostics, rendered metadata, committed `schemas/` drift guard, and `docs/models-configuration.md` drift guard (16 tests) |
 | `scripts/test/model_tests.blood` | Pure / Store | `model_catalog`, `auth_guidance`, `model_defaults`, and `virtual_models` fallback routing |
 | `scripts/test/model_verify_tests.blood` | Formal / Property | `verify.Model` and `verify.Sut` `explore` plus `conform` for `SessionManager` and `LiveQueues`, and shrinking `verify.property` checks for `edit_diff` and `pi_schema` (4 tests) |

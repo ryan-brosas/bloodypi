@@ -465,7 +465,8 @@ def run_offline_scenarios_for_mode(
             if init_reqs:
                 params = init_reqs[0]["rpc"].get("params") or {}
                 init_ok = (
-                    isinstance(params.get("protocolVersion"), str)
+                    params.get("protocolVersion") == "2025-11-25"
+                    and "mcp-protocol-version" not in init_reqs[0]["headers"]
                     and isinstance(params.get("clientInfo"), dict)
                     and bool(notif_reqs)
                 )
@@ -491,13 +492,14 @@ def run_offline_scenarios_for_mode(
                     for r in reqs
                     if isinstance(r.get("rpc"), dict) and r["rpc"].get("method") != "initialize"
                 ]
-                has_ver_hdr = bool(post_init) and all(
-                    bool(r["headers"].get("mcp-protocol-version")) for r in post_init
+                # A fixed version would pass a presence-only check but break negotiation.
+                has_ver_hdr = bool(post_init and deletes) and all(
+                    r["headers"].get("mcp-protocol-version") == mode for r in post_init + deletes
                 )
                 res.record(
                     "mcp-protocol-version-header",
                     has_ver_hdr,
-                    "client did not send MCP-Protocol-Version header on post-initialize HTTP requests",
+                    f"expected MCP-Protocol-Version {mode} on every subsequent POST and session DELETE",
                 )
             results.append(res)
 
