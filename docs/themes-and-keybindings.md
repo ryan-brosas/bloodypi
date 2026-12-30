@@ -121,7 +121,7 @@ Run `/reload` in the TUI to reload `keybindings.json` and themes without restart
 
 ### Runtime schema validation (Phase 0 Experiment 3)
 
-`core/settings/diagnostics.blood`, `core/keybindings.blood`, and `core/mcp/config.blood` run a hybrid path that pairs `pi_schema` validation with typed Blood decoders. In release `-O3` benchmarks (N=500, warm=20), direct `validate_config_json` took 23, 47, and 36 µs, prebuilt `pi_schema` took 3, 1, and 16 µs, and typed decoders took 1, 1, and 1 µs for `settings.json`, `keybindings.json`, and `mcp.json`. Running both keeps zero schema drift while preserving domain-specific diagnostics at about 106 µs uncached or 20 µs prebuilt across all three files.
+`core/settings/diagnostics.blood`, `core/keybindings.blood`, and `extensions/mcp/config.blood` run a hybrid path that pairs `pi_schema` validation with typed Blood decoders. In release `-O3` benchmarks (N=500, warm=20), direct `validate_config_json` took 23, 47, and 36 µs, prebuilt `pi_schema` took 3, 1, and 16 µs, and typed decoders took 1, 1, and 1 µs for `settings.json`, `keybindings.json`, and `mcp.json`. Running both keeps zero schema drift while preserving domain-specific diagnostics at about 106 µs uncached or 20 µs prebuilt across all three files.
 
 ## Environment variables
 

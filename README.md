@@ -76,6 +76,8 @@ See [docs/slices.md](docs/slices.md) for the vertical slice breakdown and carry-
 
 ## Development and verification
 
+The [coding-agent source map](packages/coding-agent/README.md#source-root) pairs Pi’s root modules with their native entry points. Tests and fixtures live under `packages/coding-agent/scripts/test/`.
+
 Use Pi's test entry points from the repository root. The scripts run native Blood tests with a temporary home and database.
 
 ```bash

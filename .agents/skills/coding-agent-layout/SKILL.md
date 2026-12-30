@@ -9,7 +9,7 @@ description: >-
 
 # coding-agent layout
 
-`packages/coding-agent/src/` mirrors `upstream-pi/packages/coding-agent/src/`: a near-empty root and one directory per concept. The checker enforces everything below. Run it before and after any structural change.
+`packages/coding-agent/src/` mirrors `upstream-pi/packages/coding-agent/src/`: one native module per upstream root file and one directory per supported area. The checker enforces everything below. Run it before and after any structural change.
 
 ## Package root invariant
 
@@ -24,7 +24,7 @@ description: >-
 
 ## Src root invariant
 
-`src/` holds exactly `lib.blood`, `main.blood`, `cli/`, `core/`, `modes/` and `utils/`. Keep this tree runtime-only.
+Keep `src/` runtime-only. Match Pi's seven root modules with `cli.blood`, `config.blood`, `index.blood`, `main.blood`, `migrations.blood`, `package_manager_cli.blood` and `rpc_entry.blood`. Use `cli/`, `core/`, `extensions/`, `modes/` and `utils/` for supported features. Record platform exclusions and cross-package implementations in the parity ledger. Run `python3 packages/coding-agent/scripts/check-parity-ledger.py --src` against the upstream checkout when changing mappings.
 
 ## Placement
 
@@ -32,14 +32,15 @@ description: >-
 | --- | --- |
 | Flag parser, subcommand router, one subcommand family per file (`schemas.blood` is the `schemas generate/check` subcommand) | `cli/` |
 | Domain module (settings, trust, session, models, resources, secrets) | `core/` |
-| Multi-file domain subsystem | `core/compaction/`, `core/mcp/`, `core/runtime/`, `core/schemas/`, `core/tools/` |
+| Multi-file domain subsystem | `core/compaction/`, `extensions/mcp/`, `core/runtime/`, `core/schemas/`, `core/tools/` |
 | JSON Schema builders for settings, models, keybindings, mcp, theme | `core/schemas/` |
 | Built-in tools and shared tool core | `core/tools/` |
-| The bloodmode tool (router `lib.blood`, `exec`, `output`, `models`, `store`, `mesh`, `memory`, `actors`, `tasks`) | `core/tools/bloodmode/` |
+| The MCP client and deferred tool discovery | `extensions/mcp/`, `extensions/tool_search/` |
+| The bloodmode tool (router `lib.blood`, `exec`, `output`, `models`, `store`, `mesh`, `memory`, `actors`, `tasks`) | `extensions/codemode/` |
 | Print runner | `modes/print_mode.blood` |
 | RPC framing, protocol, handler, loop | `modes/rpc/` |
 | TUI bridge | `modes/interactive/` |
-| OS and platform helpers | `utils/` |
+| Clipboard, frontmatter, image and Linux helpers | `utils/` |
 
 ## Tests
 
@@ -50,7 +51,7 @@ Use `*_tests.blood` even for shared helpers like `suite/harness_tests.blood` so 
 ## File rules
 
 - Line 1 is a `//` comment stating what the file owns.
-- Under `src/`, `namespace` follows the path. `main.blood` and root `lib.blood` use `pi_coding_agent`. A nested `<dir>/lib.blood` uses `pi_coding_agent.<dir>` and `<dir>/<name>.blood` uses `pi_coding_agent.<dir>.<name>`.
+- Under `src/`, `namespace` follows the path. Root `cli.blood`, `main.blood` and `index.blood` use `pi_coding_agent`. A nested `<dir>/lib.blood` uses `pi_coding_agent.<dir>` and `<dir>/<name>.blood` uses `pi_coding_agent.<dir>.<name>`.
 - One concept per file. Split when a second concept enters, not at a line count.
 - No flat `bloodmode_*.blood` under `core/tools/`.
 - No `TODO` or `FIXME`. No `api_key: Option<str>`; credentials are `std.Redacted<str>`.
@@ -65,6 +66,8 @@ Use `*_tests.blood` even for shared helpers like `suite/harness_tests.blood` so 
 5. Run the checks below. The `listed=` count must not drop.
 
 ## Verify
+
+CI uses `--local` to validate the tree, documentation and ledger targets from a standalone checkout. Run the default check with `upstream-pi/` present to also catch missing or stale upstream entries.
 
 ```bash
 python3 ./.agents/skills/coding-agent-layout/scripts/check-layout.py
@@ -82,7 +85,7 @@ blood --db "$DB" test --list packages/coding-agent
 [check-layout.py](./scripts/check-layout.py) runs fast (<1s) in default mode and exits 0 with `ok: coding-agent layout verified (...)` or exits 1 listing violations by rule:
 - `0 package root`: exact top-level entries under `packages/coding-agent/`
 - `1 src root` checks the runtime tree for misplaced tests and requires Blood tests in `scripts/test/`.
-- `2 flat bloodmode`: no `bloodmode_*.blood` under `core/tools/`
+- `2 extension layout`: keep extension modules under `extensions/`
 - `3 namespace` checks runtime paths and test namespaces.
 - `4 line-1 comment`: line 1 is a `//` ownership comment
 - `5 stubs and secrets`: no `TODO`/`FIXME` and no raw `api_key: Option<str>`

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify 100% file-level parity ledger coverage against upstream-pi/packages/coding-agent/.
 
-Usage: check-parity-ledger.py [--root REPO_ROOT] [--ledger PATH]
+Usage: check-parity-ledger.py [--root REPO_ROOT] [--ledger PATH] [--src]
 Exit 0 when every upstream file is classified with valid status and existing targets, 1 otherwise.
 """
 from __future__ import annotations
@@ -39,7 +39,7 @@ def list_upstream_files(upstream_dir: pathlib.Path) -> set[str]:
     }
 
 
-def check_ledger(root: pathlib.Path, ledger_path: pathlib.Path) -> tuple[int, dict[str, int], list[str], list[str]]:
+def check_ledger(root: pathlib.Path, ledger_path: pathlib.Path, *, compare_upstream: bool = True) -> tuple[int, dict[str, int], list[str], list[str]]:
     errors: list[str] = []
     missing_targets: list[str] = []
     counts = {s: 0 for s in VALID_STATUSES}
@@ -49,11 +49,12 @@ def check_ledger(root: pathlib.Path, ledger_path: pathlib.Path) -> tuple[int, di
     except (OSError, ValueError) as exc:
         return 0, counts, [f"failed to load {ledger_path}: {exc}"], missing_targets
 
-    upstream_dir = root / doc["upstream_root"]
-    try:
-        actual_files = list_upstream_files(upstream_dir)
-    except FileNotFoundError as exc:
-        return 0, counts, [str(exc)], missing_targets
+    actual_files = None
+    if compare_upstream:
+        try:
+            actual_files = list_upstream_files(root / doc["upstream_root"])
+        except FileNotFoundError as exc:
+            return 0, counts, [str(exc)], missing_targets
 
     seen: dict[str, int] = {}
     for idx, entry in enumerate(doc["entries"]):
@@ -80,6 +81,15 @@ def check_ledger(root: pathlib.Path, ledger_path: pathlib.Path) -> tuple[int, di
             continue
         counts[status] += 1
 
+        # Root entry points have a direct native counterpart, even when the implementation
+        # also uses helpers in a subdirectory. A generic package marker cannot stand in for one.
+        if upstream.startswith("src/") and upstream.count("/") == 1 and upstream.endswith(".ts"):
+            stem = upstream.removesuffix(".ts").replace("-", "_")
+            expected = f"packages/coding-agent/{stem}.blood"
+            targets = entry.get("targets")
+            if status == "excluded" or not isinstance(targets, list) or expected not in targets:
+                errors.append(f"{upstream}: expected root counterpart {expected}")
+
         if status in TARGET_STATUSES:
             targets = entry.get("targets")
             if not isinstance(targets, list) or not targets:
@@ -99,6 +109,9 @@ def check_ledger(root: pathlib.Path, ledger_path: pathlib.Path) -> tuple[int, di
             if targets is not None and targets != []:
                 errors.append(f"{upstream}: status 'excluded' must not list targets ({targets!r})")
 
+    if actual_files is None:
+        return len(seen), counts, errors, missing_targets
+
     seen_set = set(seen.keys())
     unclassified = sorted(actual_files - seen_set)
     stale = sorted(seen_set - actual_files)
@@ -116,6 +129,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root", default=str(default_root), help="Repository root directory")
     ap.add_argument("--ledger", default=str(default_ledger), help="Path to parity-ledger.json")
+    ap.add_argument("--src", action="store_true", help="Show source file classifications by upstream directory")
     args = ap.parse_args()
 
     root = pathlib.Path(args.root).resolve()
@@ -133,7 +147,21 @@ def main() -> int:
             print(f"  {item}", file=sys.stderr)
         return 1
 
-    print(f"ok: parity ledger verified ({total} upstream files, 100% covered; {summary})")
+    print(f"ok: parity ledger verified ({total} upstream files classified; {summary})")
+    if args.src:
+        groups: dict[str, dict[str, int]] = {}
+        for entry in load_ledger(ledger_path)["entries"]:
+            parts = entry["upstream"].split("/")
+            if parts[0] != "src":
+                continue
+            group = parts[1] if len(parts) > 2 else "(root)"
+            for key in (group, "total"):
+                row = groups.setdefault(key, dict.fromkeys(VALID_STATUSES, 0))
+                row[entry["status"]] += 1
+        print("src/".ljust(16), *(s.rjust(14) for s in VALID_STATUSES), "  files")
+        for key in [*sorted(groups.keys() - {"total"}), "total"]:
+            row = groups[key]
+            print(key.ljust(16), *(str(row[s]).rjust(14) for s in VALID_STATUSES), f"{sum(row.values()):6d}")
     return 0
 
 
