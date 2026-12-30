@@ -13,7 +13,7 @@ Manage packages via CLI subcommands or directly in `settings.json` under `"packa
 
 ## Skills and prompt templates
 
-Resource loading, YAML frontmatter, skills validation, prompt template expansion, and system prompt assembly live in `packages/coding-agent/src/core/resources/{lib,frontmatter,skills,prompt_templates,system_prompt}.blood`. Skill collision tests use `packages/coding-agent/scripts/test/fixtures/skills/` and `packages/coding-agent/scripts/test/fixtures/skills-collision/`.
+Resource loading, YAML frontmatter, skills validation, prompt template expansion, and system prompt assembly live in `packages/coding-agent/src/core/resources/lib.blood`, `src/utils/frontmatter.blood` and `src/core/{skills,prompt_templates,system_prompt}.blood`. Skill collision tests use `packages/coding-agent/scripts/test/fixtures/skills/` and `packages/coding-agent/scripts/test/fixtures/skills-collision/`.
 
 ### Skills
 
@@ -45,7 +45,7 @@ By default, `bloodypi` loads `~/.bloodypi/agent/AGENTS.md` and walks from the fi
 
 ## MCP servers (`mcp.json`)
 
-Validate `mcp.json` against `packages/coding-agent/src/core/schemas/mcp.blood` with `bloodypi schemas validate mcp <file>`. Runtime loading in `packages/coding-agent/src/core/mcp/config.blood` (`parse_mcp_json_into`) runs `pi_schema` validation alongside typed decoding to surface structural warnings without duplicating decoder errors.
+Validate `mcp.json` against `packages/coding-agent/src/core/schemas/mcp.blood` with `bloodypi schemas validate mcp <file>`. Runtime loading in `packages/coding-agent/src/extensions/mcp/config.blood` (`parse_mcp_json_into`) runs `pi_schema` validation alongside typed decoding to surface structural warnings without duplicating decoder errors.
 
 `bloodypi` loads Model Context Protocol servers from:
 
@@ -80,13 +80,13 @@ Servers are defined under `"mcpServers"` using either persistent `stdio` (`comma
 ### Transports, secrets, and lifecycle
 
 - **Persistent stdio (`PersistentStdioClient`).** Spawns one child process per stdio server and keeps it alive across JSON-RPC calls, with explicit `reconnect` and `shutdown` when `AgentServices` closes.
-- **HTTP transport (`HttpMcpClient`).** Tracks MCP session headers and sends interpolated headers wrapped in `std.Redacted<str>`.
+- **HTTP transport (`HttpMcpClient`).** Sends the server-selected `MCP-Protocol-Version` on requests after initialization, including session deletion. Configured headers cannot override this value. Interpolated credentials stay wrapped in `std.Redacted<str>`.
 - **Secret interpolation (`interpolate_secret`).** `${VAR}` placeholders in stdio `env` and HTTP `headers` resolve from the process environment into `std.Redacted<str>` values so secrets never appear in logs or diagnostics.
 - **Connecting namespaces (`NamespaceRegistry`).** Concurrent startup registers each server as connecting (`NamespaceState`). When a script or tool call targets a connecting namespace, `wait_for_namespace` waits up to `60,000` ms (`MAX_NAMESPACE_WAIT_MS`) for readiness and refreshes the tool catalog.
 - **Tool exposure (`McpExposure`).** Each server defaults to `codemode` when codemode is enabled and `deferred` when `codemode.mode` is `off`. Per-tool overrides in `tools` support exact names (highest precedence) and `*` globs for `codemode`, `deferred`, `direct`, or `hidden`.
-- **Connection lifecycle and dispatch (`connection.blood`, `dispatch.blood`, `runtime.blood`).** `packages/coding-agent/src/core/mcp/connection.blood` handles environment capture, auth header resolution, and per-server connection outcomes (`ServerConnectOutcome`, `connect_one_server`). `packages/coding-agent/src/core/mcp/dispatch.blood` handles stdio and HTTP tool calls and MCP resource requests (`call_stdio_tool`, `call_http_tool`).
-- **MCP resources.** Connected servers expose `list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource` (`packages/coding-agent/src/core/mcp/resources.blood`).
-- **CLI, TUI, and conformance verification.** Run `bloodypi mcp list`, `bloodypi mcp status`, `bloodypi mcp tools [server]`, `bloodypi mcp call <qualified_name> [args_json]`, `bloodypi mcp resources [server]`, or `/mcp` in the TUI. Disable MCP with `--no-mcp`. Run `python3 ./packages/coding-agent/scripts/run-mcp-conformance.py --bin ./bloodypi` to check 24 scenarios across 3 MCP revisions against `packages/coding-agent/scripts/mcp-conformance-baseline.json` (96/98 checks passing, 0 regressions).
+- **Connection lifecycle and dispatch (`connection.blood`, `dispatch.blood`, `runtime.blood`).** `packages/coding-agent/src/extensions/mcp/connection.blood` handles environment capture, auth header resolution, and per-server connection outcomes (`ServerConnectOutcome`, `connect_one_server`). `packages/coding-agent/src/extensions/mcp/dispatch.blood` handles stdio and HTTP tool calls and MCP resource requests (`call_stdio_tool`, `call_http_tool`).
+- **MCP resources.** Connected servers expose `list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource` (`packages/coding-agent/src/extensions/mcp/resources.blood`).
+- **CLI, TUI, and conformance verification.** Run `bloodypi mcp list`, `bloodypi mcp status`, `bloodypi mcp tools [server]`, `bloodypi mcp call <qualified_name> [args_json]`, `bloodypi mcp resources [server]`, or `/mcp` in the TUI. Disable MCP with `--no-mcp`. Run `python3 ./packages/coding-agent/scripts/run-mcp-conformance.py --bin ./bloodypi` to check 24 scenarios across 3 MCP revisions against `packages/coding-agent/scripts/mcp-conformance-baseline.json` (98/98 checks passing, 0 regressions).
 
 ## Deferred tool discovery (`tool_search`)
 
@@ -98,7 +98,7 @@ The built-in `tool_search` tool discovers deferred built-in and MCP tools withou
 
 ## Native `bloodmode` codemode runtime (`pi_bloodmode`)
 
-`packages/bloodmode` and `packages/coding-agent/src/core/tools/bloodmode/` (`lib.blood`, `exec.blood`, `models.blood`, `store.blood`, `output.blood`, `mesh.blood`, `memory.blood`, `actors.blood`, `tasks.blood`) provide a native Lua 5.1 codemode execution engine with no Node.js or external runtime.
+`packages/bloodmode` and `packages/coding-agent/src/extensions/codemode/` (`lib.blood`, `exec.blood`, `models.blood`, `store.blood`, `output.blood`, `mesh.blood`, `memory.blood`, `actors.blood`, `tasks.blood`) provide a native Lua 5.1 codemode execution engine with no Node.js or external runtime.
 
 ### Script options and execution controls
 
@@ -117,9 +117,9 @@ Scripts running under `execute_codemode_script` receive a read-only Lua 5.1 envi
 
 - **`tools.*` proxy.** Invokes enabled built-in and MCP tools with fuzzy and nested namespace lookup (for example `tools.read({ path = "README.md" })` or `tools.github.list_issues({ repo = "org/app" })`). Calling a connecting MCP namespace waits for readiness and refreshes `ALL_TOOLS`. Recursive calls to `bloodmode` or `codemode` are blocked by `is_recursive_codemode_tool` and `ToolPolicy`.
 - **Output and early exit.** `text(value)`, `image(value)` (magic-byte verified and deduplicated to temp files via `ImageTempWriter`), `console.log`/`info`/`warn`/`error`/`debug` and `print(...)`, script `return` values, and `exit()` for clean early termination.
-- **Branch-scoped `store(key, value)` and `load(key)` (`store.blood`, `core/tools/bloodmode/store.blood`).** Staged in memory during a run with limits of `262,144` chars per value (`MAX_STORE_VALUE_CHARS`) and `1,048,576` chars total (`MAX_STORE_TOTAL_CHARS`). Passing `nil` deletes a key. Writes commit to the session tree as a `custom` entry (`customType: "codemode-store"`) only when the script succeeds, and replay strictly along the active branch.
+- **Branch-scoped `store(key, value)` and `load(key)` (`store.blood`, `extensions/codemode/store.blood`).** Staged in memory during a run with limits of `262,144` chars per value (`MAX_STORE_VALUE_CHARS`) and `1,048,576` chars total (`MAX_STORE_TOTAL_CHARS`). Passing `nil` deletes a key. Writes commit to the session tree as a `custom` entry (`customType: "codemode-store"`) only when the script succeeds, and replay strictly along the active branch.
 - **Discovery helpers (`discovery.blood`).** `api(...)`, `ALL_TOOLS`, `searchTools(query, opts)`, `describeTool(name)`, and `describeNamespace(name)` inspect available and connecting namespaces and return compact TypeScript-style declarations.
-- **Model calls (`models_bridge.blood`, `core/tools/bloodmode/models.blood`).** `models.getModelsOfType(type, provider)`, `models.getAvailableOfType(type, provider)`, `models.getModelOfType(type, provider, id)`, `models.classify(model, context)`, and `models.generateImages(model, context, options)` call configured image and classifier models through `CatalogModelBridge` using `std.Redacted` credentials. `ModelRunner` caps concurrency at `4` in-flight calls (`MAX_CONCURRENT_MODEL_CALLS`) and rolls token usage and cost into `ToolResult.usage` and session `Usage` entries.
+- **Model calls (`models_bridge.blood`, `extensions/codemode/models.blood`).** `models.getModelsOfType(type, provider)`, `models.getAvailableOfType(type, provider)`, `models.getModelOfType(type, provider, id)`, `models.classify(model, context)`, and `models.generateImages(model, context, options)` call configured image and classifier models through `CatalogModelBridge` using `std.Redacted` credentials. `ModelRunner` caps concurrency at `4` in-flight calls (`MAX_CONCURRENT_MODEL_CALLS`) and rolls token usage and cost into `ToolResult.usage` and session `Usage` entries.
 - **Concurrency helpers.** `parallel(calls)` and `all_settled(calls)` execute lists of call descriptors or Lua functions.
 
 ### Persistent fabric actions, mesh, actors, memory, and tasks

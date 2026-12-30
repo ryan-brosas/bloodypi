@@ -37,35 +37,44 @@ The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`
 | `CredentialService` (`runtime/auth_service.blood`) | `FileCredentialService`, `MemoryCredentialService` | `std.Redacted<str>` credential resolution from flags, env, and `auth.json` |
 | `FileMutationQueue` (`tools/mutation_queue.blood`) | `InProcessMutationQueue` | Deadlock-free FIFO serialization per canonical file path across `edit` and `write` |
 | `ToolCatalog` (`tools/catalog.blood`) | `InProcessToolCatalog`, `SharedToolCatalog` | Exposure filtering (`Direct`, `Deferred`, `Codemode`, `ModelOnly`, `Hidden`), namespaces, and deferred activation |
-| `ModelBridge` (`pi_bloodmode.models_bridge`) | `CatalogModelBridge`, `ReadOnlyCatalogModelBridge` (`core/tools/bloodmode/models.blood`) | Script `models.*` queries, `classify`, and `generateImages` with `std.Redacted` auth |
+| `ModelBridge` (`pi_bloodmode.models_bridge`) | `CatalogModelBridge`, `ReadOnlyCatalogModelBridge` (`extensions/codemode/models.blood`) | Script `models.*` queries, `classify`, and `generateImages` with `std.Redacted` auth |
 | `WorkerGate` (`pi_bloodmode.workers`) | `LiveWorkerGate` | Process-wide FIFO codemode worker concurrency gate (`PI_CODEMODE_MAX_WORKERS`) |
-| `McpBridge` (`core/tools/bloodmode/exec.blood`) | `RuntimeMcpBridge` (`core/runtime/tool_host.blood`), `NamespaceRegistryMcpBridge` and `NullMcpBridge` (`core/tools/bloodmode/exec.blood`) | Live MCP tool execution, connecting-namespace waits, and MCP tool/namespace discovery |
-| `CodemodeHostBridge` (`pi_bloodmode.sandbox`) | `CodingAgentCodemodeBridge` (`core/tools/bloodmode/exec.blood`) | Built-in and MCP tool execution (delegating MCP calls to `McpBridge`) from inside Lua 5.1 codemode scripts |
+| `McpBridge` (`extensions/codemode/exec.blood`) | `RuntimeMcpBridge` (`core/runtime/tool_host.blood`), `NamespaceRegistryMcpBridge` and `NullMcpBridge` (`extensions/codemode/exec.blood`) | Live MCP tool execution, connecting-namespace waits, and MCP tool/namespace discovery |
+| `CodemodeHostBridge` (`pi_bloodmode.sandbox`) | `CodingAgentCodemodeBridge` (`extensions/codemode/exec.blood`) | Built-in and MCP tool execution (delegating MCP calls to `McpBridge`) from inside Lua 5.1 codemode scripts |
 | `ToolHost` (`pi_agent.loop`) | `AgentToolHost` (`core/runtime/tool_host.blood`), `RegistryToolHost` (`core/tools/registry.blood`) | Dynamic per-turn `specs()` refresh and tool execution for `pi_agent` |
 
 ## Concept-first module layout
 
 ### Source root
 
-`src/` holds only the package marker, the binary entry point, and four concept directories.
+The seven root files correspond to Pi’s `packages/coding-agent/src/` at revision `6549fef8`. Blood filenames use underscores for hyphens. A nested `lib.blood` exposes its directory’s namespace.
 
-| Path | Concept |
-| --- | --- |
-| `src/lib.blood`, `src/main.blood` | Package marker (`ready`, `version`) and binary entry point (`main`) |
-| `src/cli/` | Flag parser and typed subcommand router |
-| `src/core/` | Agent domain: settings, trust, sessions, models, resources, compaction, MCP, runtime, tools |
-| `src/modes/` | Execution modes: print, RPC, interactive |
-| `src/utils/` | Linux and Omarchy platform helpers |
+| Pi | BloodyPi | Responsibility |
+| --- | --- | --- |
+| `cli.ts` | `src/cli.blood` | Native executable entry point `pi_coding_agent.main` |
+| `config.ts` | `src/config.blood` | Version, profile location and session directory defaults |
+| `index.ts` | `src/index.blood` | Package metadata and readiness. SDK consumers import Blood namespaces directly. |
+| `main.ts` | `src/main.blood` | `run_cli` parses options, dispatches commands and starts a session |
+| `migrations.ts` | `src/migrations.blood` | In-memory session upgrades. File conversion uses `scripts/migrate-sessions.sh` explicitly. |
+| `package-manager-cli.ts` | `src/package_manager_cli.blood` | List, install, remove and update packages |
+| `rpc-entry.ts` | `src/rpc_entry.blood` | Alternate executable `pi_coding_agent.rpc_entry.main` defaults to RPC |
+
+Use the [ledger](scripts/parity-ledger.json) for per-file mappings. With Pi checked out at `upstream-pi/`, run `python3 packages/coding-agent/scripts/check-parity-ledger.py --src` from the workspace root. Counts describe source mappings. Run the [test suite](#tests) for behavior.
+
+Native builds omit Bun shims, the experimental JS resolver and the optional llama extension. UI components shared by modes live in `packages/tui/`. Profile configuration uses BloodyPi environment variables. Startup leaves legacy credentials and keybindings untouched.
 
 ### `src/cli/`
 
 | Module | Concept and key exports |
 | --- | --- |
+| `setup.blood` | HTTP configuration and startup argument diagnostics for the CLI and RPC |
+| `agent_dir_arg.blood` | Global profile selection at CLI and subcommand option boundaries |
+| `initial_message.blood` | Assemble the first prompt from stdin, attachments and the first message |
 | `args.blood` | Flag parser and validator (`CliMode`, `Subcommand`, `ArgError`, `CliArgs`, `parse_args`, `help_text`, `version_text`) |
 | `schemas.blood` | `bloodypi schemas list\|print\|generate\|check\|validate\|references` over the config schemas and `docs/models-configuration.md` |
 | `file_processor.blood` | `@file` attachments: text wrapped in `<file name=...>`, images resized into image blocks (`process_file_args`) |
 | `lib.blood` | Typed subcommand router (`CliCommand`, `dispatch_cli_args`) |
-| `auth.blood`, `bloodmode.blood`, `config.blood` (`config`, `trust`, `doctor`), `io.blood`, `jobs.blood`, `map.blood`, `mcp.blood`, `models.blood`, `packages.blood`, `review.blood` | One subcommand family per file |
+| `auth.blood`, `bloodmode.blood`, `config.blood` (`config`, `trust`, `doctor`), `io.blood`, `jobs.blood`, `map.blood`, `list_models.blood`, `review.blood` | One subcommand family per file |
 
 ### `src/core/`
 
@@ -77,12 +86,18 @@ The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`
 | `settings/` (`lib`, `defaults`, `diagnostics`, `parser`, `persistence`), `trust.blood`, `keybindings.blood` | Typed settings (`SettingsManager`, `Settings`, `SettingUpdate`, `defaults.CodemodeMode`, `diagnostics.SettingsDiagnostic` with runtime `pi_schema` validation, `parser.strip_bom`, `persistence.save_setting_str`), canonical ancestor-walk trust (`ProjectTrustStore`), and multi-key `keybindings.json` with runtime schema diagnostics (`KeyAction`, `parse_keybindings_with_diagnostics`, `load_keybindings_with_diagnostics`) |
 | `model_catalog.blood`, `model_defaults.blood`, `virtual_models.blood`, `auth_guidance.blood`, `secrets.blood` | Multi-type `ModelCatalogSnapshot` (plus `std.sys.Process`-gated `!cmd` evaluation for `auth.json`), flagship defaults (`pick_default_model`), ordered virtual model fallback (`route_virtual_model`), structured `auth_guidance`, and `std.Redacted` secret helpers |
 | `session/` (`lib`, `codec`, `tree`, `discovery`), `session_ops.blood`, `usage_totals.blood`, `export_html/` (`lib`, `entries`, `tool_render`, `ansi`, `assets`) | JSONL v3 `SessionManager` (UUIDv4 filenames, `Usage`, `ContextEdit`, `codemode-store`, recursive symlink-aware `list_sessions`), clone/import/gist/bug ops, usage totals with cache hit rate, and live HTML export with UTF-8-safe previews, ANSI, and diff rendering (`render_session_manager_html`) |
-| `resources/` (`lib`, `frontmatter`, `skills`, `prompt_templates`, `system_prompt`), `package_manager.blood`, `doctor.blood`, `crash_log.blood`, `output_guard.blood` | Trust-gated resource loader (`LoadedResources`, `load_resources`), YAML frontmatter (`parse_frontmatter`, `split_frontmatter`), Agent Skills validation and `project > user > package` collision precedence (`load_skills_from_dir_with_diagnostics`, `validate_skill_name`), prompt templates (`expand_prompt_template`, `substitute_template_args`), `AGENTS.md` context discovery and `<codemode>` system prompt assembly (`build_system_prompt_with_codemode`), package manager, diagnostics, crash logging, and output sanitization |
+| `resources/lib.blood`, `skills.blood`, `prompt_templates.blood`, `system_prompt.blood`, `package_manager.blood`, `doctor.blood`, `crash_log.blood`, `output_guard.blood` | Trust-gated resource loader (`LoadedResources`, `load_resources`), YAML frontmatter (`parse_frontmatter`, `split_frontmatter`), Agent Skills validation and `project > user > package` collision precedence (`load_skills_from_dir_with_diagnostics`, `validate_skill_name`), prompt templates (`expand_prompt_template`, `substitute_template_args`), `AGENTS.md` context discovery and `<codemode>` system prompt assembly (`build_system_prompt_with_codemode`), package manager, diagnostics, crash logging, and output sanitization |
 | `runtime/` | Lifecycle split between cwd-bound `AgentServices` (`services.blood`, `McpRuntimeHandle`), single-source-of-truth `SessionRuntime` (`session_runtime.blood`, wiring `EventBus`, `Timings`, `Config.headers` from `client_identity`, and live mid-turn `LiveQueues` with `DeliveryMode`), turn execution (`turn_execution.blood`), virtual model routing (`virtual_routing.blood`), prompt assembly (`prompt_assembly.blood`), `CredentialService` (`auth_service.blood`), `AgentToolHost` (`tool_host.blood`), and facade (`lib.blood`) |
 | `compaction/` | Compaction engine (`engine.blood`: `should_compact`, `find_cut_point`, `compact_session`), file-ops tracking (`file_ops.blood`), 2,000-char tool serialization and prompt builder (`summary.blood`), abandoned-branch summarization (`branch_summary.blood`), and facade (`lib.blood`) |
+| `tools/` | Built-in tool implementations (`read.blood`, `bash.blood`, `edit.blood`, `edit_diff.blood`, `write.blood`, `grep.blood`, `find.blood`, `ls.blood`, `jobs.blood`, `map.blood`, `review.blood`; `write.blood` and `edit.blood` resolve file symlinks before write) and shared tool core (`registry.blood`, `catalog.blood`, `context.blood`, `result.blood`, `mutation_queue.blood`, `output_accumulator.blood`, `truncate.blood`, `path_utils.blood`) |
+
+### `src/extensions/`
+
+| Module | Concept and key exports |
+| --- | --- |
 | `mcp/` | Trust-gated config with runtime schema validation and `std.Redacted` interpolation (`config.blood`), exposure modes (`exposure.blood`), connecting-namespace state machine (`namespaces.blood`, `NamespaceRegistry`), MCP resource tools (`resources.blood`), server connection lifecycle (`connection.blood`), tool and resource dispatch (`dispatch.blood`), persistent `McpRuntime` (`runtime.blood`), and facade (`lib.blood`) |
-| `tools/` | 12 built-in tools (`read.blood`, `bash.blood`, `edit.blood`, `edit_diff.blood`, `write.blood`, `grep.blood`, `find.blood`, `ls.blood`, `tool_search.blood`, `jobs.blood`, `map.blood`, `review.blood`; `write.blood` and `edit.blood` resolve file symlinks before write) and shared tool core (`registry.blood`, `catalog.blood`, `context.blood`, `result.blood`, `mutation_queue.blood`, `output_accumulator.blood`, `image_process.blood`, `truncate.blood`, `path_utils.blood`) |
-| `tools/bloodmode/` | Router and schema (`lib.blood`) plus `exec`, `models`, `store`, `output`, `mesh`, `memory`, `actors`, `tasks` |
+| `codemode/` | Tool specification (`tool.blood`), native bloodmode router (`lib.blood`), executor, output, models, store, mesh, memory, actors and tasks |
+| `tool_search/tool.blood` | Deferred tool discovery and activation |
 
 ### `src/modes/` and `src/utils/`
 
@@ -91,7 +106,9 @@ The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`
 | `modes/print_mode.blood` | `-p` and `--mode json` runners |
 | `modes/rpc/` | Strict LF-only framing (`framing.blood`, `LfLineReader`), typed 35-command protocol (`protocol.blood`, `RpcCommand`, `parse_rpc_command`), execution (`handler.blood`), live-streaming stdin/stdout loop with immediate abort routing and mid-turn `LiveQueues` steering/follow-up using `DeliveryMode` (`loop.blood`, `live.blood`), subprocess client (`client.blood`, `RpcClient`, `RpcClientOptions`, `RpcClientError`, `parse_rpc_response`), and facade (`lib.blood`) |
 | `modes/interactive/` | TUI bootstrapper (`runner.blood`), background actor loop (`actor.blood`, `UiSyncSlot`), slash-command handlers (`commands.blood`), `SessionRuntime` to `TuiState` projections (`projections.blood`), trust-gated theme loader (`themes.blood`), and facade (`lib.blood`) |
-| `utils/linux.blood` | Linux and Omarchy helpers (`resolve_cwd`, clipboard, editor, `colors.toml`) |
+| `modes/interactive/external_editor.blood`, `modes/interactive/theme/system_theme.blood` | External editor handoff and Omarchy palette discovery |
+| `utils/linux.blood`, `utils/clipboard.blood`, `utils/clipboard_command.blood` | Working directory, desktop opener, clipboard text and OSC 52 |
+| `utils/frontmatter.blood`, `utils/image_process.blood` | Resource frontmatter parsing and image preprocessing |
 
 ### Tests
 

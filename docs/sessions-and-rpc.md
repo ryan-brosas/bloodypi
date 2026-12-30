@@ -81,6 +81,8 @@ The generated HTML includes dark and light theme toggling, an interactive search
 
 ## Typed 35-command RPC mode (`--mode rpc`)
 
+The dedicated entry point `pi_coding_agent.rpc_entry.main` supplies `--mode rpc` before caller arguments and uses the same startup code as the CLI. Build it with `blood build pi_coding_agent.rpc_entry.main --release -o ./bloodypi-rpc`.
+
 `packages/coding-agent/src/modes/rpc/` (`framing.blood`, `protocol.blood`, `handler.blood`, `live.blood`, `loop.blood`, `client.blood`) implements NDJSON RPC directly over `SessionRuntime` (`packages/coding-agent/src/core/runtime/{session_runtime,turn_execution,virtual_routing,prompt_assembly}.blood`). `packages/coding-agent/scripts/test/model_verify_tests.blood` also verifies `LiveQueues` FIFO delivery across `OneAtATime` and `All` modes with `verify.Model` and `verify.Sut`.
 
 - **Strict LF-only framing (`LfLineReader`).** Splits strictly on `0x0A` (stripping an optional preceding `0x0D`) and never splits on Unicode line separators (`U+2028`, `U+2029`).

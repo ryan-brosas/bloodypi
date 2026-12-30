@@ -60,7 +60,7 @@ BloodyPi is organized as a 15-package bottom-up workspace (`workspace.blood`):
 | `packages/telemetry` | `pi_telemetry` | Vendor-neutral telemetry contracts and typed schemas | [README](packages/telemetry/README.md) |
 | `packages/env` | `pi_env` | Local execution environment, file listing, and search | [README](packages/env/README.md) |
 | `packages/ai` | `pi_ai` | Unified multi-provider LLM API (44 providers), SSE decoders, all 10 OAuth PKCE/device-code providers, and multi-type (`chat`, `image`, `classifier`) catalog | [README](packages/ai/README.md) |
-| `packages/mcp` | `pi_mcp` | Persistent stdio and HTTP Model Context Protocol client with `std.Redacted` credentials and resource support | [README](packages/mcp/README.md) |
+| `packages/mcp` | `pi_mcp` | Persistent stdio and HTTP Model Context Protocol client with version negotiation, `std.Redacted` credentials and resource support | [README](packages/mcp/README.md) |
 | `packages/agent` | `pi_agent` | Multi-turn agent loop with per-turn `ToolHost.specs()` refresh, `ToolResult.usage` rollup, queues, and event types | [README](packages/agent/README.md) |
 | `packages/tui` | `pi_tui` | Terminal UI with differential rendering, OkHSL themes, LaTeX, Mermaid, diffs, images, and overlays | [README](packages/tui/README.md) |
 | `packages/bloodmode` | `pi_bloodmode` | Native Lua 5.1 codemode execution engine (`@options`, `tools.*`, `models.*`, `store`/`load`, `api(...)`, `WorkerGate`), `mesh_cas`, `index_db`, `actors`, `memory`, `tasks`, and `bloodypi bloodmode` CLI | [README](packages/bloodmode/README.md) |
@@ -75,6 +75,8 @@ BloodyPi is organized as a 15-package bottom-up workspace (`workspace.blood`):
 See [docs/slices.md](docs/slices.md) for the vertical slice breakdown and carry-over ledger.
 
 ## Development and verification
+
+The [coding-agent source map](packages/coding-agent/README.md#source-root) pairs Pi’s root modules with their native entry points. Tests and fixtures live under `packages/coding-agent/scripts/test/`.
 
 Use Pi's test entry points from the repository root. The scripts run native Blood tests with a temporary home and database.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Enforce the packages/coding-agent package root, src layout, docs graph, schema, and parity invariants.
 
-Usage: check-layout.py [--root REPO_ROOT] [--full] [--bin PATH]
+Usage: check-layout.py [--root REPO_ROOT] [--local] [--full] [--bin PATH]
 Exit 0 when clean, 1 with violations grouped by rule.
 """
 from __future__ import annotations
@@ -19,12 +19,18 @@ import sys
 PKG_ENTRIES = {"package.blood", "README.md", "src", "schemas", "scripts", "examples"}
 SCHEMAS = ("keybindings", "mcp", "models", "settings", "theme")
 SCHEMA_KEYS = ("$schema", "$id", "$comment")
-ROOT_ENTRIES = {"lib.blood", "main.blood", "cli", "core", "modes", "utils"}
+ROOT_ENTRIES = {
+    "cli.blood", "config.blood", "index.blood", "main.blood", "migrations.blood",
+    "package_manager_cli.blood", "rpc_entry.blood",
+    "cli", "core", "extensions", "modes", "utils",
+}
 PKG = "pi_coding_agent"
 TODO_RE = re.compile(r"\b(TODO|FIXME)\b")
 API_KEY_RE = re.compile(r"api_key\s*:\s*Option<\s*str\s*>")
 SRC_CITE_RE = re.compile(r"packages/coding-agent/(?:src|scripts/test)/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
-REL_CITE_RE = re.compile(r"\b(?:src/(?:cli|core|modes|utils|tests)|scripts/test)/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
+REL_CITE_RE = re.compile(r"\b(?:src/(?:cli|core|extensions|modes|utils|tests)|scripts/test)/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
+# A link into Pi's upstream source tree is not a local filesystem reference.
+WEB_URL_RE = re.compile(r"https?://[^\s)>`]+", re.I)
 MD_LINK_RE = re.compile(r"\]\(([^)#?]+)(?:[?#][^)]*)?\)")
 SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*:", re.I)
 
@@ -33,7 +39,7 @@ def expected_namespace(rel: pathlib.PurePosixPath) -> str:
     parts = list(rel.with_suffix("").parts)
     if parts[-1] == "lib":
         parts = parts[:-1]
-    if parts == ["main"]:
+    elif parts in (["cli"], ["index"], ["main"]):
         parts = []
     return ".".join([PKG] + parts)
 
@@ -44,10 +50,14 @@ def check_source(src: pathlib.Path, out: dict[str, list[str]]) -> int:
         out["1 src root"].append(f"unexpected entry: src/{extra}")
     for missing in sorted(ROOT_ENTRIES - present):
         out["1 src root"].append(f"missing entry: src/{missing}")
-    tools = src / "core" / "tools"
-    if tools.is_dir():
-        for f in sorted(tools.glob("bloodmode_*.blood")):
-            out["2 flat bloodmode"].append(f"{f.relative_to(src)} belongs in core/tools/bloodmode/")
+    for name in ("codemode/tool.blood", "mcp/cli.blood", "tool_search/tool.blood"):
+        if not (src / "extensions" / name).is_file():
+            out["2 extension layout"].append(f"missing: src/extensions/{name}")
+    for old in ("core/mcp", "core/tools/bloodmode", "core/tools/tool_search.blood", "cli/mcp.blood"):
+        if (src / old).exists():
+            out["2 extension layout"].append(f"src/{old} belongs under src/extensions/")
+    for f in (src / "core/tools").glob("bloodmode_*.blood"):
+        out["2 extension layout"].append(f"{f.relative_to(src)} belongs in extensions/codemode/")
     tests = src.parent / "scripts/test"
     sources = sorted(src.rglob("*.blood"))
     runtime_names = {expected_namespace(f.relative_to(src)) for f in sources}
@@ -123,7 +133,7 @@ def check_schemas(pkg: pathlib.Path, out: dict[str, list[str]]) -> int:
 
 
 def cited_paths(text: str, pattern: re.Pattern[str], prefix: str):
-    for mo in pattern.finditer(text):
+    for mo in pattern.finditer(WEB_URL_RE.sub("", text)):
         raw = mo.group(0)
         if any(c in raw for c in "{}*,"):
             continue
@@ -280,7 +290,7 @@ def check_docs(root: pathlib.Path, out: dict[str, list[str]]) -> tuple[int, int]
     return total, catalog_pages
 
 
-def check_parity_ledger(root: pathlib.Path, out: dict[str, list[str]]) -> int:
+def check_parity_ledger(root: pathlib.Path, out: dict[str, list[str]], *, compare_upstream: bool) -> int:
     script = root / "packages/coding-agent/scripts/check-parity-ledger.py"
     ledger = root / "packages/coding-agent/scripts/parity-ledger.json"
     if not script.is_file():
@@ -295,7 +305,7 @@ def check_parity_ledger(root: pathlib.Path, out: dict[str, list[str]]) -> int:
         return 0
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    total, _counts, errors, missing_targets = mod.check_ledger(root, ledger)
+    total, _counts, errors, missing_targets = mod.check_ledger(root, ledger, compare_upstream=compare_upstream)
     for err in errors:
         out["8 parity ledger"].append(err)
     for mt in missing_targets:
@@ -312,10 +322,16 @@ def check_full_gates(root: pathlib.Path, bin_path: pathlib.Path, out: dict[str, 
     gates = [
         ("generate-schemas.sh --check", [str(root / "packages/coding-agent/scripts/generate-schemas.sh"), "--check"], 60),
         ("generate-references.sh --check", [str(root / "packages/coding-agent/scripts/generate-references.sh"), "--check"], 60),
-        ("examples/run-all.sh", [str(root / "packages/coding-agent/examples/run-all.sh")], 600),
+        # A cold Blood database builds all SDK entry points in succession.
+        ("examples/run-all.sh", [str(root / "packages/coding-agent/examples/run-all.sh")], 1800),
     ]
     for label, cmd, timeout_s in gates:
-        proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=timeout_s)
+        try:
+            proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            tail = (exc.stdout or b"").decode(errors="replace").splitlines()[-2:]
+            out["9 full gates"].append(f"{label} timed out after {timeout_s}s: {' | '.join(tail)}")
+            continue
         if proc.returncode != 0:
             tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines()[-8:]
             out["9 full gates"].append(f"{label} failed (rc={proc.returncode}): {' | '.join(tail)}")
@@ -326,6 +342,7 @@ def main() -> int:
     default_bin = os.environ.get("BLOODYPI_BIN") or "./bloodypi"
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root", default=str(default_root))
+    ap.add_argument("--local", action="store_true", help="Validate local paths and ledger entries without comparing an upstream checkout")
     ap.add_argument("--full", action="store_true", help="Also run generate-schemas --check, generate-references --check, and examples/run-all.sh")
     ap.add_argument("--bin", dest="bin_path", default=default_bin, help="Path to bloodypi binary (used with --full)")
     args = ap.parse_args()
@@ -339,7 +356,7 @@ def main() -> int:
     rules = [
         "0 package root",
         "1 src root",
-        "2 flat bloodmode",
+        "2 extension layout",
         "3 namespace",
         "4 line-1 comment",
         "5 stubs and secrets",
@@ -355,7 +372,7 @@ def main() -> int:
     n_refs, n_catalog = check_docs(root, out)
     check_package_root(src.parent, out)
     n_schemas = check_schemas(src.parent, out)
-    n_parity = check_parity_ledger(root, out)
+    n_parity = check_parity_ledger(root, out, compare_upstream=not args.local)
 
     if args.full:
         bin_path = pathlib.Path(args.bin_path)
@@ -373,6 +390,8 @@ def main() -> int:
         return 1
 
     suffix = ", full gates ok" if args.full else ""
+    if args.local:
+        suffix += ", local only"
     print(
         f"ok: coding-agent layout verified ({n_files} .blood files, {n_refs} doc refs, "
         f"{n_catalog} docs.json pages, {n_schemas} schemas, {n_parity} parity entries{suffix})"

@@ -67,6 +67,8 @@ SUPPORTED_SCHEMA_KEYWORDS = {
     "title",
 }
 TYPEBOX_INTERNAL_RE = re.compile(r'"~[a-z]+"')
+# A link into Pi's upstream source tree is not a local filesystem reference.
+WEB_URL_RE = re.compile(r"https?://[^\s)>`]+", re.I)
 MD_LINK_RE = re.compile(r"\]\(([^)#?]+)(?:[?#][^)]*)?\)")
 PKG_CITE_RE = re.compile(r"packages/coding-agent/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
 SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*:", re.I)
@@ -1131,7 +1133,7 @@ def run_oracle_3(root: pathlib.Path, bin_path: pathlib.Path) -> tuple[bool, str,
             if not target.is_file():
                 errors.append(f"{rel_doc}: broken relative markdown link -> {href}")
 
-        for mo in PKG_CITE_RE.finditer(raw):
+        for mo in PKG_CITE_RE.finditer(WEB_URL_RE.sub("", raw)):
             cite = mo.group(0)
             if any(c in cite for c in "{}*,"):
                 continue

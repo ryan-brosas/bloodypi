@@ -19,7 +19,7 @@ From the repository root, [test.sh](../test.sh) runs the workspace or a supplied
 
 [scripts/test-suite.sh](../scripts/test-suite.sh) follows Pi's suite names. `other` discovers the remaining packages from their manifests. The coding-agent selector runs only `packages/coding-agent/scripts/test/`. Keep one native copy of each case and record its original Pi test path in the parity ledger.
 
-CI runs [scripts/test-suite.test.sh](../scripts/test-suite.test.sh) to compare the four groups with workspace discovery. A missing or overlapping test fails the check, including a coding-agent test added under `src/`.
+CI uses `python3 .agents/skills/coding-agent-layout/scripts/check-layout.py --local` to check source locations, test placement and ledger targets without fetching Pi. It runs [scripts/test-suite.test.sh](../scripts/test-suite.test.sh) to compare the four groups with workspace discovery. A missing or overlapping test fails the check, including a coding-agent test added under `src/`.
 
 ## Real-runtime test ladder
 
@@ -38,7 +38,7 @@ CI runs [scripts/test-suite.test.sh](../scripts/test-suite.test.sh) to compare t
 Run `blood --db "$DB_DIR" test --list packages/coding-agent` to count coding-agent tests using the isolated database below. `packages/coding-agent/package.blood` declares `verify` in `test_deps` for `scripts/test/model_verify_tests.blood` (4/4 passing in debug and `--release`).
 
 - `packages/coding-agent/scripts/verify-sanitizers.sh` passes ASan `--release` (`83/83`), TSan `--release` (`1/1` `FileMutationQueue` and `16/16` `agent` and `rpc`), and `--fuzz 100` (`5/5` seeded `std.Tape` properties in `scripts/test/property_fuzz_tests.blood`, with 1 non-seeded concurrency test skipped by `--fuzz`).
-- `packages/coding-agent/scripts/run-mcp-conformance.py --bin ./bloodypi` verifies `packages/coding-agent/scripts/mcp-conformance-baseline.json` across 24 scenarios and 3 MCP protocol revisions (`2025-03-26`, `2025-06-18`, `2025-11-25`) with 96/98 checks passing and 0 regressions.
+- `packages/coding-agent/scripts/run-mcp-conformance.py --bin ./bloodypi` verifies `packages/coding-agent/scripts/mcp-conformance-baseline.json` across 24 scenarios and 3 MCP protocol revisions (`2025-03-26`, `2025-06-18`, `2025-11-25`) with 98/98 checks passing and 0 regressions.
 
 ## Coding-agent test layout
 
@@ -48,7 +48,7 @@ The [package manifest](../packages/coding-agent/package.blood) loads `src/` as t
 
 ## Pi coding-agent test coverage
 
-The [parity ledger](../packages/coding-agent/scripts/parity-ledger.json) maps upstream files to Blood modules. Its checker verifies file coverage and target existence. To check behavior, run the focused suites.
+The [parity ledger](../packages/coding-agent/scripts/parity-ledger.json) maps upstream files to Blood modules. Its checker verifies target existence and requires a matching native file for every Pi source root module. Use `--src` to see classifications by directory. To check behavior, run the focused suites.
 
 ```bash
 ./test.sh blood test packages/coding-agent/scripts/test/{read,truncate,bash}_tests.blood
@@ -147,7 +147,7 @@ python3 ./.agents/skills/verify-bloodypi/scripts/verify-review-e2e.py --bin ./bl
 
 | Test file | Primary tier | Scope |
 | --- | --- | --- |
-| `scripts/test/args_tests.blood` | Pure | CLI option parsing and redacted API keys |
+| `scripts/test/args_tests.blood` | Pure | CLI option parsing, global profile selection, the `--` boundary and redacted API keys |
 | `scripts/test/crash_log_tests.blood` | Store / FS | Crash record redaction |
 | `scripts/test/linux_helpers_tests.blood` | Pure | Clipboard fallback and open targets |
 | `scripts/test/main_tests.blood` | Store / FS | Initial session and fork selection |
@@ -156,13 +156,14 @@ python3 ./.agents/skills/verify-bloodypi/scripts/verify-review-e2e.py --bin ./bl
 | `scripts/test/adopt_tests.blood` | Pure / Store | Keybindings, `output_guard`, `crash_log`, `package_manager`, `doctor`, and CLI args |
 | `scripts/test/agent_tests.blood` | Agent / Loopback | `AgentSession`, turn streaming, tool dispatch, and print/JSON flows |
 | `scripts/test/cli_subcommand_tests.blood` | Pure / Store | `cli.*` subcommand parsing, routing, trust gating, `auth`, `mcp`, `models`, `config`, and `packages` |
-| `scripts/test/cli_tests.blood` | Pure / Store | CLI flag parsing, validation, and subcommand execution |
+| `scripts/test/cli_tests.blood` | Pure / Store | CLI parsing, stdin and initial prompt assembly, validation and subcommand execution |
+| `scripts/test/rpc_entry_tests.blood` | Pure | RPC default mode, option forwarding and explicit overrides |
 | `scripts/test/compaction_tests.blood` | Pure / Store | File-ops tracking, 2,000-char tool truncation, cut-point safety, compaction, and branch summary |
 | `scripts/test/core_tests.blood` | Pure / Store | Core session, settings, and helper behavior |
 | `scripts/test/export_html_tests.blood` | Store / FS | Themes, `fixtures/assistant-message-with-thinking-code.json`, XSS escaping, ANSI SGR, diffs, sidebar, and UTF-8 `entry_preview` bounds (6 tests) |
 | `scripts/test/suite/harness_tests.blood` | Agent / Loopback | Shared zero-network `Harness` and `HarnessOptions` over `pi_ai.faux.FauxServer`, temp `cwd` and `agent_dir`, and `SessionRuntime` |
-| `scripts/test/linux_tests.blood` | Pure / Store | `utils/linux.blood` (`/proc/self/cwd`, clipboard/editor helpers, Omarchy themes) and XDG paths |
-| `scripts/test/mcp_tests.blood` | Store / Agent | Trust gating, `std.Redacted` secrets, exposure overrides, persistent stdio, resources, and connecting namespaces |
+| `scripts/test/linux_tests.blood` | Pure / Store | Linux cwd, text clipboard, external editor, Omarchy themes and XDG paths |
+| `scripts/test/mcp_tests.blood` | Store / Agent | Trust gating, `std.Redacted` secrets, exposure overrides, HTTP version negotiation and reconnects, persistent stdio, resources and connecting namespaces |
 | `scripts/test/schemas_tests.blood` | Pure / Store | Config schema validation (`validate_config_json`, `$ref`, `$defs`, `patternProperties`), runtime schema diagnostics, rendered metadata, committed `schemas/` drift guard, and `docs/models-configuration.md` drift guard (16 tests) |
 | `scripts/test/model_tests.blood` | Pure / Store | `model_catalog`, `auth_guidance`, `model_defaults`, and `virtual_models` fallback routing |
 | `scripts/test/model_verify_tests.blood` | Formal / Property | `verify.Model` and `verify.Sut` `explore` plus `conform` for `SessionManager` and `LiveQueues`, and shrinking `verify.property` checks for `edit_diff` and `pi_schema` (4 tests) |
@@ -177,7 +178,7 @@ python3 ./.agents/skills/verify-bloodypi/scripts/verify-review-e2e.py --bin ./bl
 | `scripts/test/session-manager/session_tests.blood` | Store / FS | JSONL v3 persistence, UUIDv4 filenames, branching, `codemode-store` isolation, all 11 entry kinds, v1 to v3 migration, session ops, and usage rollup (20 tests) |
 | `scripts/test/settings_tests.blood` | Pure / Store | Typed `settings.json` schema diagnostics and canonical ancestor-walk `ProjectTrustStore` (8 tests) |
 | `scripts/test/suite/suite_compaction_tests.blood` | Agent / Loopback | Chained compaction file-ops, branch summary, thinking-level preservation across `branch_to`, and `fixtures/before-compaction.jsonl` and `fixtures/large-session.jsonl` (5 tests) |
-| `scripts/test/suite/suite_prompt_tests.blood` | Agent / Loopback | Single and multi-turn prompts, CLI end-of-options handling, thinking deltas, 429 `Retry-After`, overflow compaction retry, tool allowlists, and print text/JSON |
+| `scripts/test/suite/suite_prompt_tests.blood` | Agent / Loopback | Single and multi-turn prompts, text and JSON print streams, CLI end-of-options handling, thinking deltas, 429 `Retry-After`, overflow compaction retry, tool allowlists, and print text/JSON |
 | `scripts/test/suite/suite_queue_tests.blood` | Agent / Loopback | Mid-turn steering skip with synthetic error tool results, `follow_up` single `agent_settled`, and `one-at-a-time` vs `all` `DeliveryMode` (6 tests) |
 | `scripts/test/suite/suite_runtime_tests.blood` | Agent / Loopback | Lifecycle and `reload_services`, `run_bash`, virtual model failover across two `FauxServer` instances, `bloodmode` branch store, and deferred `tool_search` activation (5 tests) |
 | `scripts/test/interactive_tests.blood` | Store / Agent | Trust-gated themes, session projections, and slash-command handlers on `SessionRuntime` (7 tests) |
