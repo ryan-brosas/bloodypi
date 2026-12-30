@@ -7,6 +7,7 @@ import argparse
 import codecs
 import dataclasses
 import fcntl
+import http.server
 import json
 import os
 import pty
@@ -19,8 +20,9 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 
 @dataclasses.dataclass
@@ -988,12 +990,169 @@ def check_cli_rpc_export(bin_path: str, repo_root: str) -> tuple[bool, str, dict
     return ok, "CLI, RPC, and --export OK" if ok else "; ".join(errors), {}
 
 
+def _sse_tool_call(call_id: str, name: str, args: dict[str, Any]) -> bytes:
+    args_json = json.dumps(args)
+    events = [
+        (
+            "response.output_item.added",
+            {"type": "response.output_item.added", "item": {"type": "function_call", "call_id": call_id, "name": name}},
+        ),
+        (
+            "response.function_call_arguments.delta",
+            {"type": "response.function_call_arguments.delta", "delta": args_json},
+        ),
+        (
+            "response.output_item.done",
+            {"type": "response.output_item.done", "item": {"type": "function_call"}},
+        ),
+        (
+            "response.completed",
+            {"type": "response.completed", "response": {"usage": {"input_tokens": 50, "output_tokens": 15, "total_tokens": 65}}},
+        ),
+    ]
+    return "".join(f"event: {ev}\ndata: {json.dumps(pl)}\n\n" for ev, pl in events).encode("utf-8")
+
+
+def _sse_text(text: str) -> bytes:
+    events = [
+        ("response.output_item.added", {"type": "response.output_item.added", "item": {"type": "message"}}),
+        ("response.output_text.delta", {"type": "response.output_text.delta", "delta": text}),
+        ("response.output_item.done", {"type": "response.output_item.done", "item": {"type": "message"}}),
+        (
+            "response.completed",
+            {"type": "response.completed", "response": {"usage": {"input_tokens": 50, "output_tokens": 15, "total_tokens": 65}}},
+        ),
+    ]
+    return "".join(f"event: {ev}\ndata: {json.dumps(pl)}\n\n" for ev, pl in events).encode("utf-8")
+
+
+class _MockResponsesServer:
+    def __init__(self, turns: list[bytes]) -> None:
+        self.turns = turns
+        self._lock = threading.Lock()
+        self._idx = 0
+        parent = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                with parent._lock:
+                    idx = parent._idx
+                    parent._idx += 1
+                body = parent.turns[idx] if idx < len(parent.turns) else _sse_text("EXTRA_TURN")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+
+        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = self._httpd.server_address[1]
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_MockResponsesServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=2.0)
+
+
+def check_fabric_tool_cards(bin_path: str, repo_root: str) -> tuple[bool, str, dict]:
+    turns = [
+        _sse_tool_call(
+            "fc_bm_pty_1",
+            "bloodmode",
+            {"script": "local r = call_tool('ls', '{}'); print('PTY-LUA-OUTPUT-MARKER'); return r"},
+        ),
+        _sse_text("FABRIC-CARDS-DONE"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="bloodypi-pty-fabric-") as agent_dir, _MockResponsesServer(turns) as srv:
+        with open(os.path.join(agent_dir, "models.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "providers": {
+                        "mock-openai": {
+                            "baseUrl": f"http://127.0.0.1:{srv.port}/v1",
+                            "api": "openai-responses",
+                            "models": [
+                                {
+                                    "id": "mock-responses-1",
+                                    "name": "Mock Responses 1",
+                                    "reasoning": False,
+                                    "contextWindow": 32768,
+                                    "maxTokens": 4096,
+                                }
+                            ],
+                        }
+                    }
+                },
+                fh,
+            )
+        with open(os.path.join(agent_dir, "auth.json"), "w", encoding="utf-8") as fh:
+            json.dump({"mock-openai": {"type": "api_key", "key": "sk-mock-synthetic"}}, fh)
+        with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+
+        sess = PtySession(
+            [
+                bin_path,
+                "--offline",
+                "--no-session",
+                "--provider",
+                "mock-openai",
+                "--model",
+                "mock-responses-1",
+            ],
+            rows=36,
+            cols=100,
+            cwd=repo_root,
+            env_extra={"BLOODYPI_AGENT_DIR": agent_dir},
+        )
+        try:
+            if not wait_for_ready(sess):
+                return False, "TUI failed to start with mock-openai", {}
+            sess.drain(0.2)
+            errors: list[str] = []
+
+            sess.send_text("run bloodmode check\r")
+            if not sess.read_until(lambda t: "FABRIC-CARDS-DONE" in t.text(), timeout=8.0):
+                tail = " | ".join(ln.strip() for ln in sess.term.lines()[-8:] if ln.strip())
+                return False, f"bloodmode turn did not complete (tail={tail!r})", {}
+            sess.drain(0.25)
+
+            compact_txt = sess.term.text()
+            if "bloodmode" not in compact_txt or "1 calls" not in compact_txt:
+                errors.append("compact bloodmode tool card header missing ('bloodmode · 1 calls')")
+            if "PTY-LUA-OUTPUT-MARKER" in compact_txt:
+                errors.append("bloodmode output leaked before Ctrl+O expansion")
+
+            sess.send(b"\x0f")  # Ctrl+O expand
+            if not sess.read_until(lambda t: "PTY-LUA-OUTPUT-MARKER" in t.text(), timeout=2.5):
+                errors.append("Ctrl+O did not expand bloodmode tool card to show Lua output")
+
+            ok = len(errors) == 0
+            return ok, "fabric bloodmode tool card compact + Ctrl+O expansion OK" if ok else "; ".join(errors), {}
+        finally:
+            sess.close()
+
+
 CHECKS: list[tuple[str, Callable[[str, str], tuple[bool, str, dict]]]] = [
     ("startup", check_startup),
     ("editor_shortcuts", check_editor_shortcuts),
     ("bash_and_scroll", check_bash_and_scroll),
     ("collapsed_cards_and_scrollbar_drag", check_collapsed_cards_and_scrollbar_drag),
     ("overlays_and_eggs", check_overlays_and_eggs),
+    ("fabric_tool_cards", check_fabric_tool_cards),
     ("cli_rpc_export", check_cli_rpc_export),
 ]
 

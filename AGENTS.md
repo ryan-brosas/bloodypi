@@ -24,7 +24,7 @@
 ## Concept-First Module Layout
 
 - Layer the 15 packages bottom-up with no upward or circular dependencies:
-  `schema`, `telemetry`, `env` -> `ai`, `mcp` -> `agent` -> `tui` -> `bloodmode`, `durable`, `chord`, `jobs`, `repomap` -> `review` -> `coding-agent` -> `evals`.
+  `schema`, `telemetry`, `env` -> `ai`, `mcp` -> `agent` -> `tui` -> `durable`, `chord`, `jobs`, `repomap` -> `bloodmode`, `review` -> `coding-agent` -> `evals`.
 - Keep one concept per `.blood` file, named after the concept.
 - File order:
   1. First-line `//` comment stating what the file owns and guarantees.
@@ -66,6 +66,7 @@ Multiple sessions may edit different files in this worktree concurrently. Never 
 - **Banned commands:** `git add -A`, `git add .`, `git reset --hard`, `git checkout .`, `git clean -fd`, `git stash`, `git commit --no-verify`, force-push, and touching `main` directly.
 - **PR review without checkout:** Inspect PRs with `gh pr view`, `gh pr diff`, `gh api`, and `git show <ref>:<path>`. Do not run `gh pr checkout` or `git switch`.
 - **Multi-line comments:** Write to a temp file and pass `--body-file`.
+- **PR merge gate (Codex and review threads):** Before merging any PR, wait for `chatgpt-codex-connector` (`codex-review-state:v1` `status: "completed"`, no `👀` reaction), inspect inline `reviewThreads`, top-level reviews, and issue comments on the current `headRefOid`, push fixes before replying with the commit SHA or a concrete disproof, and resolve every thread via GraphQL `resolveReviewThread`. Codex does not auto-re-review pushes; post `@codex review` via `--body-file` when a fresh pass on the new head is needed.
 - **Never commit unless explicitly asked.**
 
 ## Subsystem Docs

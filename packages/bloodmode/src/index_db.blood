@@ -29,13 +29,25 @@ pub linear struct IndexDb {
     db: bsqlite.Database,
 }
 
-pub fn IndexDb.open(path: str) -> IndexDb needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn open_once(path: str) -> IndexDb needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
-    let _ = db.exec("PRAGMA journal_mode = WAL")?
-    let _ = db.exec("PRAGMA synchronous = NORMAL")?
+    // Set busy_timeout before WAL/DDL so concurrent openers wait instead of failing with SQLITE_BUSY.
     let _ = db.exec("PRAGMA busy_timeout = 5000")?
-    let _ = db.exec("""
+    let jm = db.query("PRAGMA journal_mode")?
+    let is_wal = jm.len() > 0u64 && jm.cell(0u64, 0u64) is .Some(v) && v.as_str() == .Some("wal")
+    if !is_wal {
+        let _ = db.exec("PRAGMA journal_mode = WAL")?
+    }
+    let _ = db.exec("PRAGMA synchronous = NORMAL")?
+    let existing = db.query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('conversations','actors','actor_messages','memory_notes','decisions')")?
+    let table_count = if existing.len() > 0u64 && existing.cell(0u64, 0u64) is .Some(v) {
+        v.as_i64() ?? 0i64
+    } else {
+        0i64
+    }
+    if table_count < 5i64 {
+        let _ = db.exec("""
         CREATE TABLE IF NOT EXISTS conversations (
             id TEXT PRIMARY KEY,
             shard_id INTEGER NOT NULL,
@@ -75,8 +87,30 @@ pub fn IndexDb.open(path: str) -> IndexDb needs { std.sys.Fs } fails { bsqlite.E
             steps_used INTEGER NOT NULL DEFAULT 0,
             chars_used INTEGER NOT NULL DEFAULT 0,
             worktree_json TEXT,
+            epoch INTEGER NOT NULL DEFAULT 1,
+            result_json TEXT,
             updated_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS actor_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor_name TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            body TEXT NOT NULL,
+            epoch INTEGER NOT NULL DEFAULT 1,
+            consumed INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_actor_messages_actor ON actor_messages(actor_name, consumed, id);
+        CREATE TABLE IF NOT EXISTS memory_notes (
+            key TEXT PRIMARY KEY,
+            content TEXT NOT NULL,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            expires_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_notes_updated ON memory_notes(updated_at DESC);
         CREATE TABLE IF NOT EXISTS decisions (
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
@@ -98,7 +132,56 @@ pub fn IndexDb.open(path: str) -> IndexDb needs { std.sys.Fs } fails { bsqlite.E
     if !has_worktree {
         let _ = db.exec("ALTER TABLE conversations ADD COLUMN worktree_json TEXT")?
     }
+    let actor_cols = db.query("PRAGMA table_info(actors)")?
+    let has_epoch = false
+    let has_result = false
+    for i in 0..actor_cols.len() {
+        if actor_cols.cell(i, 1u64) is .Some(v) {
+            if v.as_str() == .Some("epoch") { has_epoch = true }
+            if v.as_str() == .Some("result_json") { has_result = true }
+        }
+    }
+    if !has_epoch {
+        let _ = db.exec("ALTER TABLE actors ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1")?
+    }
+        if !has_result {
+            let _ = db.exec("ALTER TABLE actors ADD COLUMN result_json TEXT")?
+        }
+    }
     IndexDb { db: db }
+}
+
+pub fn IndexDb.open(path: str) -> IndexDb needs { std.sys.Fs } fails { bsqlite.Error } {
+    let attempts = 0u64
+    loop {
+        let res = try { open_once(path)? }
+        match res {
+            .Ok(db) => return db,
+            .Err(err) => {
+                attempts += 1u64
+                if attempts >= 80u64 {
+                    fail err
+                }
+            },
+        }
+    }
+}
+
+pub fn IndexDb.open_retry(path: str) -> IndexDb needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempts = 0u64
+    loop {
+        let res = try { open_once(path)? }
+        match res {
+            .Ok(db) => return db,
+            .Err(err) => {
+                attempts += 1u64
+                if attempts >= 50u64 {
+                    fail err
+                }
+                std.sys.Clock.sleep(std.time.millis(20i64))
+            },
+        }
+    }
 }
 
 priv fn opt_value(v: Option<str>) -> bsqlite.OwnedVal {
@@ -453,6 +536,8 @@ pub struct ActorDbRow {
     pub steps_used: i64,
     pub chars_used: i64,
     pub worktree_json: Option<str>,
+    pub epoch: i64 = 1i64,
+    pub result_json: Option<str> = .None,
     pub updated_at: i64,
 }
 
@@ -466,13 +551,15 @@ pub fn IndexDb.upsert_actor(mut s: IndexDb, row: ActorDbRow) needs { std.sys.Fs 
         bsqlite.OwnedVal.Int(row.steps_used),
         bsqlite.OwnedVal.Int(row.chars_used),
         opt_value(row.worktree_json),
+        bsqlite.OwnedVal.Int(row.epoch),
+        opt_value(row.result_json),
         bsqlite.OwnedVal.Int(row.updated_at),
     ]
     let _ = s.db.exec_params("""
         INSERT INTO actors (
             name, actor_id, status, max_steps, max_output_chars,
-            steps_used, chars_used, worktree_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            steps_used, chars_used, worktree_json, epoch, result_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(name) DO UPDATE SET
             actor_id = excluded.actor_id,
             status = excluded.status,
@@ -481,31 +568,257 @@ pub fn IndexDb.upsert_actor(mut s: IndexDb, row: ActorDbRow) needs { std.sys.Fs 
             steps_used = excluded.steps_used,
             chars_used = excluded.chars_used,
             worktree_json = COALESCE(excluded.worktree_json, actors.worktree_json),
+            epoch = excluded.epoch,
+            result_json = COALESCE(excluded.result_json, actors.result_json),
             updated_at = excluded.updated_at
     """, params.view_of())?
+}
+
+priv fn actor_row_at(rs: bsqlite.RowSet, row: u64) -> ActorDbRow fails { bsqlite.Error } {
+    ActorDbRow {
+        name: text_at(rs, row, 0u64)?,
+        actor_id: text_at(rs, row, 1u64)?,
+        status: text_at(rs, row, 2u64)?,
+        max_steps: i64_at(rs, row, 3u64)?,
+        max_output_chars: i64_at(rs, row, 4u64)?,
+        steps_used: i64_at(rs, row, 5u64)?,
+        chars_used: i64_at(rs, row, 6u64)?,
+        worktree_json: opt_text_at(rs, row, 7u64),
+        epoch: i64_at(rs, row, 8u64)?,
+        result_json: opt_text_at(rs, row, 9u64),
+        updated_at: i64_at(rs, row, 10u64)?,
+    }
 }
 
 pub fn IndexDb.get_actor(mut s: IndexDb, name: str) -> Option<ActorDbRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name)]
     let rs = s.db.query_params("""
         SELECT name, actor_id, status, max_steps, max_output_chars,
-               steps_used, chars_used, worktree_json, updated_at
+               steps_used, chars_used, worktree_json, epoch, result_json, updated_at
         FROM actors WHERE name = ?
     """, params.view_of())?
     if rs.len() == 0u64 {
         return .None
     }
-    .Some(ActorDbRow {
-        name: text_at(rs, 0u64, 0u64)?,
-        actor_id: text_at(rs, 0u64, 1u64)?,
-        status: text_at(rs, 0u64, 2u64)?,
-        max_steps: i64_at(rs, 0u64, 3u64)?,
-        max_output_chars: i64_at(rs, 0u64, 4u64)?,
-        steps_used: i64_at(rs, 0u64, 5u64)?,
-        chars_used: i64_at(rs, 0u64, 6u64)?,
-        worktree_json: opt_text_at(rs, 0u64, 7u64),
-        updated_at: i64_at(rs, 0u64, 8u64)?,
+    .Some(actor_row_at(rs, 0u64)?)
+}
+
+pub fn IndexDb.list_actors(mut s: IndexDb) -> Vec<ActorDbRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query("""
+        SELECT name, actor_id, status, max_steps, max_output_chars,
+               steps_used, chars_used, worktree_json, epoch, result_json, updated_at
+        FROM actors ORDER BY updated_at DESC, name ASC
+    """)?
+    let rows: Vec<ActorDbRow> = []
+    for i in 0..rs.len() {
+        rows.push(actor_row_at(rs, i)?)
+    }
+    rows
+}
+
+pub struct ActorMessageDbRow {
+    pub id: i64,
+    pub actor_name: str,
+    pub sender: str,
+    pub kind: str,
+    pub body: str,
+    pub epoch: i64,
+    pub consumed: bool,
+    pub created_at: i64,
+}
+
+pub fn IndexDb.push_actor_message(
+    mut s: IndexDb,
+    actor_name: str,
+    sender: str,
+    kind: str,
+    body: str,
+    epoch: i64,
+    created_at: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(actor_name.clone()),
+        bsqlite.OwnedVal.text(sender),
+        bsqlite.OwnedVal.text(kind),
+        bsqlite.OwnedVal.text(body),
+        bsqlite.OwnedVal.Int(epoch),
+        bsqlite.OwnedVal.Int(created_at),
+    ]
+    let _ = s.db.exec_params("""
+        INSERT INTO actor_messages (actor_name, sender, kind, body, epoch, consumed, created_at)
+        VALUES (?, ?, ?, ?, ?, 0, ?)
+    """, params.view_of())?
+    let rs = s.db.query("SELECT last_insert_rowid()")?
+    if rs.len() > 0u64 {
+        return i64_at(rs, 0u64, 0u64)?
+    }
+    0i64
+}
+
+pub fn IndexDb.pop_actor_messages(
+    mut s: IndexDb,
+    actor_name: str,
+    kind_filter: Option<str>,
+    mark_consumed: bool,
+    limit: i64,
+) -> Vec<ActorMessageDbRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows: Vec<ActorMessageDbRow> = []
+    if mark_consumed {
+        let _ = s.db.exec("BEGIN IMMEDIATE")?
+    }
+    let inner_res = try {
+        let rs = match kind_filter {
+            .Some(k) => {
+                let params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(actor_name.clone()),
+                    bsqlite.OwnedVal.text(k),
+                    bsqlite.OwnedVal.Int(if mark_consumed { 1i64 } else { 0i64 }),
+                    bsqlite.OwnedVal.Int(limit),
+                ]
+                s.db.query_params("""
+                    SELECT id, actor_name, sender, kind, body, epoch, consumed, created_at
+                    FROM actor_messages
+                    WHERE actor_name = ? AND kind = ? AND (consumed = 0 OR ? = 0)
+                    ORDER BY id ASC LIMIT ?
+                """, params.view_of())?
+            },
+            .None => {
+                let params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(actor_name.clone()),
+                    bsqlite.OwnedVal.Int(if mark_consumed { 1i64 } else { 0i64 }),
+                    bsqlite.OwnedVal.Int(limit),
+                ]
+                s.db.query_params("""
+                    SELECT id, actor_name, sender, kind, body, epoch, consumed, created_at
+                    FROM actor_messages
+                    WHERE actor_name = ? AND kind != 'log' AND (consumed = 0 OR ? = 0)
+                    ORDER BY id ASC LIMIT ?
+                """, params.view_of())?
+            },
+        }
+        for i in 0..rs.len() {
+            let id = i64_at(rs, i, 0u64)?
+            rows.push(ActorMessageDbRow {
+                id: id,
+                actor_name: text_at(rs, i, 1u64)?,
+                sender: text_at(rs, i, 2u64)?,
+                kind: text_at(rs, i, 3u64)?,
+                body: text_at(rs, i, 4u64)?,
+                epoch: i64_at(rs, i, 5u64)?,
+                consumed: bool_at(rs, i, 6u64)?,
+                created_at: i64_at(rs, i, 7u64)?,
+            })
+            if mark_consumed {
+                let up_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+                let _ = s.db.exec_params("UPDATE actor_messages SET consumed = 1 WHERE id = ?", up_params.view_of())?
+            }
+        }
+    }
+    if inner_res is .Err(err) {
+        if mark_consumed {
+            let _ = try { s.db.exec("ROLLBACK")? }
+        }
+        fail err
+    }
+    if mark_consumed {
+        let _ = s.db.exec("COMMIT")?
+    }
+    rows
+}
+
+pub struct MemoryNoteDbRow {
+    pub key: str,
+    pub content: str,
+    pub tags_json: str,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub expires_at: Option<i64>,
+}
+
+priv fn opt_i64_at(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    if rs.cell(row, col) is .Some(v) {
+        v.as_i64()
+    } else {
+        .None
+    }
+}
+
+priv fn opt_i64_val(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(n) => bsqlite.OwnedVal.Int(n),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+pub fn IndexDb.upsert_memory_note(mut s: IndexDb, row: MemoryNoteDbRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(row.key),
+        bsqlite.OwnedVal.text(row.content),
+        bsqlite.OwnedVal.text(row.tags_json),
+        bsqlite.OwnedVal.Int(row.created_at),
+        bsqlite.OwnedVal.Int(row.updated_at),
+        opt_i64_val(row.expires_at),
+    ]
+    let _ = s.db.exec_params("""
+        INSERT INTO memory_notes (key, content, tags_json, created_at, updated_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+            content = excluded.content,
+            tags_json = excluded.tags_json,
+            updated_at = excluded.updated_at,
+            expires_at = excluded.expires_at
+    """, params.view_of())?
+}
+
+pub fn IndexDb.get_memory_note(mut s: IndexDb, key: str) -> Option<MemoryNoteDbRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rs = s.db.query_params("""
+        SELECT key, content, tags_json, created_at, updated_at, expires_at
+        FROM memory_notes WHERE key = ?
+    """, params.view_of())?
+    if rs.len() == 0u64 {
+        return .None
+    }
+    .Some(MemoryNoteDbRow {
+        key: text_at(rs, 0u64, 0u64)?,
+        content: text_at(rs, 0u64, 1u64)?,
+        tags_json: text_at(rs, 0u64, 2u64)?,
+        created_at: i64_at(rs, 0u64, 3u64)?,
+        updated_at: i64_at(rs, 0u64, 4u64)?,
+        expires_at: opt_i64_at(rs, 0u64, 5u64),
     })
+}
+
+pub fn IndexDb.delete_memory_note(mut s: IndexDb, key: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    s.db.exec_params("DELETE FROM memory_notes WHERE key = ?", params.view_of())?
+}
+
+pub fn IndexDb.list_memory_notes(mut s: IndexDb, now_ms: i64) -> Vec<MemoryNoteDbRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now_ms)]
+    let rs = s.db.query_params("""
+        SELECT key, content, tags_json, created_at, updated_at, expires_at
+        FROM memory_notes
+        WHERE expires_at IS NULL OR expires_at > ?
+        ORDER BY updated_at DESC, key ASC
+    """, params.view_of())?
+    let rows: Vec<MemoryNoteDbRow> = []
+    for i in 0..rs.len() {
+        rows.push(MemoryNoteDbRow {
+            key: text_at(rs, i, 0u64)?,
+            content: text_at(rs, i, 1u64)?,
+            tags_json: text_at(rs, i, 2u64)?,
+            created_at: i64_at(rs, i, 3u64)?,
+            updated_at: i64_at(rs, i, 4u64)?,
+            expires_at: opt_i64_at(rs, i, 5u64),
+        })
+    }
+    rows
+}
+
+pub fn IndexDb.purge_expired_memory_notes(mut s: IndexDb, now_ms: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now_ms)]
+    s.db.exec_params("DELETE FROM memory_notes WHERE expires_at IS NOT NULL AND expires_at <= ?", params.view_of())?
 }
 
 pub fn IndexDb.upsert_decision_meta(
