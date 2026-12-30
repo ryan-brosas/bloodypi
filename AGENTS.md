@@ -6,7 +6,7 @@ BloodyPi ports Pi's coding agent to native Blood 0.0.26. **Invoke [`$blood`](.ag
 
 Use Codex Cloud's `$poteto-mode` (Poteto Mode) when explicitly requested or working on an active engineering goal. Read `.codex/skills/engineering/poteto-mode/SKILL.md` or its user-installed equivalent, then follow the matching playbook. Keep the private workflow outside Git. If it is unavailable, say so and continue with the project skills.
 
-For Pi comparisons, start with `packages/coding-agent/scripts/parity-ledger.json`. Check behavior against the upstream case and add the Blood test beside its owner. Use [coding-agent-layout](.agents/skills/coding-agent-layout/SKILL.md) for placement and [verify-bloodypi](.agents/skills/verify-bloodypi/SKILL.md) for verification.
+For Pi comparisons, start with `packages/coding-agent/scripts/parity-ledger.json`. Put all coding-agent tests, helpers and fixtures in `packages/coding-agent/scripts/test/`. Keep `packages/coding-agent/src/` runtime-only, including when a test needs access to private functions. Use [coding-agent-layout](.agents/skills/coding-agent-layout/SKILL.md) for placement and [verify-bloodypi](.agents/skills/verify-bloodypi/SKILL.md) for verification.
 
 ## Conversational Style
 

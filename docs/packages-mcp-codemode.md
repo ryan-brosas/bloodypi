@@ -13,7 +13,7 @@ Manage packages via CLI subcommands or directly in `settings.json` under `"packa
 
 ## Skills and prompt templates
 
-Resource loading, YAML frontmatter, skills validation, prompt template expansion, and system prompt assembly live in `packages/coding-agent/src/core/resources/{lib,frontmatter,skills,prompt_templates,system_prompt,resources_tests}.blood`. Skill collision tests use `packages/coding-agent/fixtures/skills/` and `packages/coding-agent/fixtures/skills-collision/`.
+Resource loading, YAML frontmatter, skills validation, prompt template expansion, and system prompt assembly live in `packages/coding-agent/src/core/resources/{lib,frontmatter,skills,prompt_templates,system_prompt}.blood`. Skill collision tests use `packages/coding-agent/scripts/test/fixtures/skills/` and `packages/coding-agent/scripts/test/fixtures/skills-collision/`.
 
 ### Skills
 
@@ -98,7 +98,7 @@ The built-in `tool_search` tool discovers deferred built-in and MCP tools withou
 
 ## Native `bloodmode` codemode runtime (`pi_bloodmode`)
 
-`packages/bloodmode` and `packages/coding-agent/src/core/tools/bloodmode/` (`lib.blood`, `exec.blood`, `models.blood`, `store.blood`, `output.blood`, `mesh.blood`, `memory.blood`, `actors.blood`, `tasks.blood`, `bloodmode_tests.blood`) provide a native Lua 5.1 codemode execution engine with no Node.js or external runtime.
+`packages/bloodmode` and `packages/coding-agent/src/core/tools/bloodmode/` (`lib.blood`, `exec.blood`, `models.blood`, `store.blood`, `output.blood`, `mesh.blood`, `memory.blood`, `actors.blood`, `tasks.blood`) provide a native Lua 5.1 codemode execution engine with no Node.js or external runtime.
 
 ### Script options and execution controls
 

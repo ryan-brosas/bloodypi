@@ -16,15 +16,15 @@ import stat
 import subprocess
 import sys
 
-PKG_ENTRIES = {"package.blood", "README.md", "src", "schemas", "scripts", "examples", "fixtures"}
+PKG_ENTRIES = {"package.blood", "README.md", "src", "schemas", "scripts", "examples"}
 SCHEMAS = ("keybindings", "mcp", "models", "settings", "theme")
 SCHEMA_KEYS = ("$schema", "$id", "$comment")
-ROOT_ENTRIES = {"lib.blood", "main.blood", "cli", "core", "modes", "utils", "tests"}
+ROOT_ENTRIES = {"lib.blood", "main.blood", "cli", "core", "modes", "utils"}
 PKG = "pi_coding_agent"
 TODO_RE = re.compile(r"\b(TODO|FIXME)\b")
 API_KEY_RE = re.compile(r"api_key\s*:\s*Option<\s*str\s*>")
-SRC_CITE_RE = re.compile(r"packages/coding-agent/src/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
-REL_CITE_RE = re.compile(r"\bsrc/(?:cli|core|modes|utils|tests)/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
+SRC_CITE_RE = re.compile(r"packages/coding-agent/(?:src|scripts/test)/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
+REL_CITE_RE = re.compile(r"\b(?:src/(?:cli|core|modes|utils|tests)|scripts/test)/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
 MD_LINK_RE = re.compile(r"\]\(([^)#?]+)(?:[?#][^)]*)?\)")
 SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*:", re.I)
 
@@ -48,22 +48,37 @@ def check_source(src: pathlib.Path, out: dict[str, list[str]]) -> int:
     if tools.is_dir():
         for f in sorted(tools.glob("bloodmode_*.blood")):
             out["2 flat bloodmode"].append(f"{f.relative_to(src)} belongs in core/tools/bloodmode/")
-    files = sorted(src.rglob("*.blood"))
-    for f in files:
-        rel = pathlib.PurePosixPath(f.relative_to(src).as_posix())
-        lines = f.read_text(encoding="utf-8").splitlines()
+    tests = src.parent / "scripts/test"
+    sources = sorted(src.rglob("*.blood"))
+    runtime_names = {expected_namespace(f.relative_to(src)) for f in sources}
+    test_files = sorted(tests.rglob("*.blood"))
+    if not test_files:
+        out["1 src root"].append("no Blood tests found under scripts/test/")
+    for f in sources + test_files:
+        rel = f.relative_to(src.parent)
+        text = f.read_text(encoding="utf-8")
+        lines = text.splitlines()
         if not lines or not lines[0].startswith("//"):
             out["4 line-1 comment"].append(f"{rel}: first line must be a // ownership comment")
-        m = re.search(r"^namespace\s+(\S+)", "\n".join(lines), re.M)
-        want = expected_namespace(rel)
-        if not m or m.group(1) != want:
-            out["3 namespace"].append(f"{rel}: found {m.group(1) if m else 'none'}, want {want}")
+        m = re.search(r"^namespace\s+(\S+)", text, re.M)
+        namespace = m.group(1) if m else ""
+        if f.is_relative_to(src):
+            if (f.name.endswith(("_tests.blood", "_spec.blood")) or f.name == "tests.blood"
+                    or "tests" in rel.parts or re.search(r'^\s*test\s+"', text, re.M)):
+                out["1 src root"].append(f"{rel}: move tests to scripts/test/")
+            want = expected_namespace(f.relative_to(src))
+            if namespace != want:
+                out["3 namespace"].append(f"{rel}: found {namespace or 'none'}, want {want}")
+        elif namespace not in runtime_names and not (
+            namespace.startswith(PKG + ".") and namespace.endswith("." + f.stem)
+        ):
+            out["3 namespace"].append(f"{rel}: expected a runtime namespace or {PKG}.*.{f.stem}")
         for n, line in enumerate(lines, 1):
             if TODO_RE.search(line):
                 out["5 stubs and secrets"].append(f"{rel}:{n}: TODO/FIXME")
             if not line.lstrip().startswith("//") and API_KEY_RE.search(line):
                 out["5 stubs and secrets"].append(f"{rel}:{n}: raw api_key Option<str>, use std.Redacted")
-    return len(files)
+    return len(sources) + len(test_files)
 
 
 def check_package_root(pkg: pathlib.Path, out: dict[str, list[str]]) -> None:

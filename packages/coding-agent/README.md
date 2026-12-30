@@ -9,11 +9,12 @@ CLI binary (`pi_coding_agent.main`), cwd-bound services (`AgentServices`), unifi
 | `package.blood`, `README.md` | Package manifest and this guide |
 | `src/` | Blood sources (see below) |
 | `schemas/` | Generated JSON Schemas for `settings.json`, `keybindings.json`, `mcp.json`, `models.json`, and themes |
-| `fixtures/` | Shared test fixtures (`assistant-message-with-thinking-code.json`, `before-compaction.jsonl`, `large-session.jsonl`, `skills/`, `skills-collision/`) |
+| `scripts/test/` | Native Blood tests, session-manager cases, suites, regressions and the harness |
+| `scripts/test/fixtures/` | Shared test fixtures (`assistant-message-with-thinking-code.json`, `before-compaction.jsonl`, `large-session.jsonl`, `skills/`, `skills-collision/`) |
 | `scripts/` | `generate-schemas.sh` (`--check` for drift), `generate-references.sh` (`--check` for drift), `migrate-sessions.sh`, `parity-ledger.json`, `check-parity-ledger.py`, `verify-external-oracles.py`, `run-mcp-conformance.py`, `mcp-conformance-baseline.json`, and `verify-sanitizers.sh` |
 | `examples/` | Workspace member `pi_coding_agent_examples` (`package.blood`, `run-all.sh`, 14 offline SDK examples `src/sdk_01_minimal.blood` through `src/sdk_14_bloodmode_mcp.blood` including `src/sdk_06_extensions.blood` and `src/sdk_09_api_keys_and_oauth.blood`, `src/rpc_client.blood`, `bloodmode/{01_repo_audit,02_batch_transform,03_branch_checkpoint}.lua`, and 4 legacy samples), indexed in `examples/README.md` |
 
-The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`, `patternProperties`, and `add_definitions`) and shared model definitions from `packages/ai/src/model_schema.blood` (`pi_ai.model_schema`), then written by `bloodypi schemas generate`. Run `bloodypi schemas validate <name> <file>` to validate a config file and `bloodypi schemas references` to regenerate or check [docs/models-configuration.md](../../docs/models-configuration.md). Tests in `src/core/schemas/schemas_tests.blood` fail when the committed schemas or reference doc drift.
+The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`, `patternProperties`, and `add_definitions`) and shared model definitions from `packages/ai/src/model_schema.blood` (`pi_ai.model_schema`), then written by `bloodypi schemas generate`. Run `bloodypi schemas validate <name> <file>` to validate a config file and `bloodypi schemas references` to regenerate or check [docs/models-configuration.md](../../docs/models-configuration.md). Tests in `scripts/test/schemas_tests.blood` fail when the committed schemas or reference doc drift.
 
 ## Purpose and layer
 
@@ -25,7 +26,7 @@ The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`
 
 - Workspace packages (11): `pi_schema`, `pi_telemetry`, `pi_env` (`caps: [.Env, .Fs]`, `allow_ffi: true`), `pi_ai` (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]`), `pi_mcp` (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`), `pi_agent` (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`), `pi_bloodmode` (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`), `pi_jobs` (`caps: [.Clock, .Env, .Fs, .Process]`), `pi_repomap` (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]`), `pi_review` (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]`), and `pi_tui` (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]`, `allow_ffi: true`).
 - Stdlib packages (9): `fuzzy`, `yaml`, `regex`, `walk` (`caps: [.Env, .Fs]`, `allow_ffi: true`), `diff` (`allow_ffi: true`, `allow_callbacks: [...]`), `html`, `http` (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`), `image`, and `terminal` (`caps: [.Env]`, `allow_ffi: true`).
-- Test-only dependencies (`test_deps`): `verify`, used by `src/tests/model_verify_tests.blood` for `verify.Model`, `verify.Sut`, and `verify.property`.
+- Test-only dependencies (`test_deps`): `verify`, used by `scripts/test/model_verify_tests.blood` for `verify.Model`, `verify.Sut`, and `verify.property`.
 
 ## Algebraic services and capability boundaries
 
@@ -46,7 +47,7 @@ The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`
 
 ### Source root
 
-`src/` holds only the package marker, the binary entry point, and five concept directories.
+`src/` holds only the package marker, the binary entry point, and four concept directories.
 
 | Path | Concept |
 | --- | --- |
@@ -55,7 +56,6 @@ The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`
 | `src/core/` | Agent domain: settings, trust, sessions, models, resources, compaction, MCP, runtime, tools |
 | `src/modes/` | Execution modes: print, RPC, interactive |
 | `src/utils/` | Linux and Omarchy platform helpers |
-| `src/tests/` | Cross-cutting integration and parity tests |
 
 ### `src/cli/`
 
@@ -71,13 +71,13 @@ The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`
 
 | Module | Concept and key exports |
 | --- | --- |
-| `schemas/` | One `pi_schema` definition per config file (`keybindings.blood`, `mcp.blood`, `models.blood`, `settings.blood`, `theme.blood`), shared helpers (`fields.blood`), shared model schemas from `packages/ai/src/model_schema.blood`, schema registry and validation (`lib.blood`, `ConfigSchemaKind`, `render_schema_document`, `check_schemas_dir`, `validate_config_json`), `docs/models-configuration.md` generator (`references.blood`), and tests (`schemas_tests.blood`) |
+| `schemas/` | One `pi_schema` definition per config file (`keybindings.blood`, `mcp.blood`, `models.blood`, `settings.blood`, `theme.blood`), shared helpers (`fields.blood`), shared model schemas from `packages/ai/src/model_schema.blood`, schema registry and validation (`lib.blood`, `ConfigSchemaKind`, `render_schema_document`, `check_schemas_dir`, `validate_config_json`), `docs/models-configuration.md` generator (`references.blood`) |
 | `config_value.blood` | `!command`, `$VAR`, and literal config values resolved into `std.Redacted` (`CommandResolutionPolicy`; commands never run for untrusted projects) |
 | `event_bus.blood`, `timings.blood`, `client_identity.blood` | In-process pull-based pub/sub (`EventBus`, `Subscription`), `PI_TIMING=1` startup phase marks (`Timings`, `TimingEntry`), and outbound `User-Agent` and provider attribution headers (`ClientIdentity`, `UserAgentMode`, `ClientAttribution`, `default_request_headers`) |
-| `settings/` (`lib`, `defaults`, `diagnostics`, `parser`, `persistence`, `settings_tests`), `trust.blood`, `keybindings.blood` | Typed settings (`SettingsManager`, `Settings`, `SettingUpdate`, `defaults.CodemodeMode`, `diagnostics.SettingsDiagnostic` with runtime `pi_schema` validation, `parser.strip_bom`, `persistence.save_setting_str`), canonical ancestor-walk trust (`ProjectTrustStore`), and multi-key `keybindings.json` with runtime schema diagnostics (`KeyAction`, `parse_keybindings_with_diagnostics`, `load_keybindings_with_diagnostics`) |
+| `settings/` (`lib`, `defaults`, `diagnostics`, `parser`, `persistence`), `trust.blood`, `keybindings.blood` | Typed settings (`SettingsManager`, `Settings`, `SettingUpdate`, `defaults.CodemodeMode`, `diagnostics.SettingsDiagnostic` with runtime `pi_schema` validation, `parser.strip_bom`, `persistence.save_setting_str`), canonical ancestor-walk trust (`ProjectTrustStore`), and multi-key `keybindings.json` with runtime schema diagnostics (`KeyAction`, `parse_keybindings_with_diagnostics`, `load_keybindings_with_diagnostics`) |
 | `model_catalog.blood`, `model_defaults.blood`, `virtual_models.blood`, `auth_guidance.blood`, `secrets.blood` | Multi-type `ModelCatalogSnapshot` (plus `std.sys.Process`-gated `!cmd` evaluation for `auth.json`), flagship defaults (`pick_default_model`), ordered virtual model fallback (`route_virtual_model`), structured `auth_guidance`, and `std.Redacted` secret helpers |
-| `session/` (`lib`, `codec`, `tree`, `discovery`, `session_tests`), `session_ops.blood`, `usage_totals.blood`, `export_html/` (`lib`, `entries`, `tool_render`, `ansi`, `assets`, `export_html_tests`) | JSONL v3 `SessionManager` (UUIDv4 filenames, `Usage`, `ContextEdit`, `codemode-store`, recursive symlink-aware `list_sessions`), clone/import/gist/bug ops, usage totals with cache hit rate, and live HTML export with UTF-8-safe previews, ANSI, and diff rendering (`render_session_manager_html`) |
-| `resources/` (`lib`, `frontmatter`, `skills`, `prompt_templates`, `system_prompt`, `resources_tests`), `package_manager.blood`, `doctor.blood`, `crash_log.blood`, `output_guard.blood` | Trust-gated resource loader (`LoadedResources`, `load_resources`), YAML frontmatter (`parse_frontmatter`, `split_frontmatter`), Agent Skills validation and `project > user > package` collision precedence (`load_skills_from_dir_with_diagnostics`, `validate_skill_name`), prompt templates (`expand_prompt_template`, `substitute_template_args`), `AGENTS.md` context discovery and `<codemode>` system prompt assembly (`build_system_prompt_with_codemode`), package manager, diagnostics, crash logging, and output sanitization |
+| `session/` (`lib`, `codec`, `tree`, `discovery`), `session_ops.blood`, `usage_totals.blood`, `export_html/` (`lib`, `entries`, `tool_render`, `ansi`, `assets`) | JSONL v3 `SessionManager` (UUIDv4 filenames, `Usage`, `ContextEdit`, `codemode-store`, recursive symlink-aware `list_sessions`), clone/import/gist/bug ops, usage totals with cache hit rate, and live HTML export with UTF-8-safe previews, ANSI, and diff rendering (`render_session_manager_html`) |
+| `resources/` (`lib`, `frontmatter`, `skills`, `prompt_templates`, `system_prompt`), `package_manager.blood`, `doctor.blood`, `crash_log.blood`, `output_guard.blood` | Trust-gated resource loader (`LoadedResources`, `load_resources`), YAML frontmatter (`parse_frontmatter`, `split_frontmatter`), Agent Skills validation and `project > user > package` collision precedence (`load_skills_from_dir_with_diagnostics`, `validate_skill_name`), prompt templates (`expand_prompt_template`, `substitute_template_args`), `AGENTS.md` context discovery and `<codemode>` system prompt assembly (`build_system_prompt_with_codemode`), package manager, diagnostics, crash logging, and output sanitization |
 | `runtime/` | Lifecycle split between cwd-bound `AgentServices` (`services.blood`, `McpRuntimeHandle`), single-source-of-truth `SessionRuntime` (`session_runtime.blood`, wiring `EventBus`, `Timings`, `Config.headers` from `client_identity`, and live mid-turn `LiveQueues` with `DeliveryMode`), turn execution (`turn_execution.blood`), virtual model routing (`virtual_routing.blood`), prompt assembly (`prompt_assembly.blood`), `CredentialService` (`auth_service.blood`), `AgentToolHost` (`tool_host.blood`), and facade (`lib.blood`) |
 | `compaction/` | Compaction engine (`engine.blood`: `should_compact`, `find_cut_point`, `compact_session`), file-ops tracking (`file_ops.blood`), 2,000-char tool serialization and prompt builder (`summary.blood`), abandoned-branch summarization (`branch_summary.blood`), and facade (`lib.blood`) |
 | `mcp/` | Trust-gated config with runtime schema validation and `std.Redacted` interpolation (`config.blood`), exposure modes (`exposure.blood`), connecting-namespace state machine (`namespaces.blood`, `NamespaceRegistry`), MCP resource tools (`resources.blood`), server connection lifecycle (`connection.blood`), tool and resource dispatch (`dispatch.blood`), persistent `McpRuntime` (`runtime.blood`), and facade (`lib.blood`) |
@@ -93,7 +93,9 @@ The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`
 | `modes/interactive/` | TUI bootstrapper (`runner.blood`), background actor loop (`actor.blood`, `UiSyncSlot`), slash-command handlers (`commands.blood`), `SessionRuntime` to `TuiState` projections (`projections.blood`), trust-gated theme loader (`themes.blood`), and facade (`lib.blood`) |
 | `utils/linux.blood` | Linux and Omarchy helpers (`resolve_cwd`, clipboard, editor, `colors.toml`) |
 
-Unit tests sit beside the module they cover (`*_tests.blood`) or inline with the implementation. Cross-cutting suites, the `FauxServer` test helper (`harness.blood`), behavioral suites (`suite_*_tests.blood`), regressions (`regressions_*_tests.blood`), `std.Tape` property and fuzz tests (`property_fuzz_tests.blood`), and `verify` formal stateful conformance and shrinking property tests (`model_verify_tests.blood`) live in `src/tests/`. See [docs/testing.md](../../docs/testing.md) for the test file map, upstream parity cases, and verification commands.
+### Tests
+
+Run `./test.sh scripts/test-suite.sh coding-agent` from the repository root. The `tests` batch in `package.blood` loads [scripts/test/](scripts/test/) for testing. Keep all test code there, including tests that share a runtime namespace for internal access. Use `suite/` for agent sessions and the shared harness, `suite/regressions/` for regressions, and `fixtures/` for shared inputs. See [docs/testing.md](../../docs/testing.md) for the test file map, upstream parity cases, and verification commands.
 
 ## Check, test, and build
 

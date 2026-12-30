@@ -17,7 +17,7 @@ Core docs include this README, [docs.json](docs.json) (the navigation catalog va
 - [Background jobs](packages-jobs.md) covers the native `pi_jobs` runner, 1 MiB stream spooler, built-in `jobs` tool, and `bloodypi jobs` CLI.
 - [Repository cartography](packages-repomap.md) covers the native `pi_repomap` extractor, heat-diffusion `pi_repomap.substrate`, built-in `map` tool, and `bloodypi map` CLI.
 - [Structural review](packages-review.md) covers the native `pi_review` structural analysis, policy gating, built-in `review` tool, and `bloodypi review` CLI.
-- [Testing and verification](testing.md) covers the real-runtime test ladder, `FauxServer` harness, `fixtures/`, `property_fuzz_tests.blood`, package test map, isolated `--db` commands, and release gates.
+- [Testing and verification](testing.md) covers the real-runtime test ladder, `FauxServer` harness, `scripts/test/fixtures/`, `property_fuzz_tests.blood`, package test map, isolated `--db` commands, and release gates.
 
 ## Package READMEs
 
