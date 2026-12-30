@@ -39,7 +39,7 @@ Options support both `--flag value` and `--flag=value` syntax. Use `--` to stop 
 | `--session-id <id>` | Use or create a session with a specific ID. |
 | `--fork <path\|id>` | Fork an existing session into the current directory. |
 | `--session-dir <dir>` | Override the session storage directory. |
-| `--agent-dir <dir>` | Select a profile before or after the subcommand. The last value before `--` wins. Relative paths resolve from the startup directory. The default is `~/.bloodypi/agent`. |
+| `--agent-dir <dir>` | Select a profile before or after the subcommand. The last profile option before `--` wins. A value supplied to another option stays literal. Relative paths resolve from the startup directory. The default is `~/.bloodypi/agent`. |
 | `--no-session` | Run without saving a session file. |
 | `-n`, `--name <name>` | Set the session display name. |
 | `--models <patterns>` | Comma-separated model patterns for `Ctrl+P` cycling. |
@@ -98,7 +98,7 @@ You cannot combine `--fork` with `--session`, `--continue`, `--resume`, or `--no
 
 Text and JSON modes trim piped stdin, then append the `@file` text and first positional message with no extra separator. Attachments apply only to that first turn. Quote a multi-word prompt to keep it together. For example, `bloodypi -p "Read the logs" "Summarize the errors"` sends two prompts in one session.
 
-- **Text mode** (`-p`, `--print` or `--mode text`) writes the final assistant reply to `stdout`.
+- **Text mode** (`-p`, `--print` or `--mode text`) writes the final assistant reply to `stdout`. If any turn fails, it reports the error on `stderr`, skips the remaining prompts and exits with a nonzero status.
 - **JSON mode** (`--mode json`) writes one session header followed by one JSON line per `AgentEvent` across all turns.
 - **RPC mode** (`--mode rpc`) reads newline-delimited JSON commands from `stdin` and writes JSON responses and events to `stdout`. See [sessions-and-rpc.md](sessions-and-rpc.md) for all 35 commands.
 

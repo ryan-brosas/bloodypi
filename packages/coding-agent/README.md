@@ -68,7 +68,7 @@ Native builds omit Bun shims, the experimental JS resolver and the optional llam
 | Module | Concept and key exports |
 | --- | --- |
 | `setup.blood` | HTTP configuration and startup argument diagnostics for the CLI and RPC |
-| `agent_dir_arg.blood` | Global profile argument extraction before subcommand parsing |
+| `agent_dir_arg.blood` | Global profile selection at CLI and subcommand option boundaries |
 | `initial_message.blood` | Assemble the first prompt from stdin, attachments and the first message |
 | `args.blood` | Flag parser and validator (`CliMode`, `Subcommand`, `ArgError`, `CliArgs`, `parse_args`, `help_text`, `version_text`) |
 | `schemas.blood` | `bloodypi schemas list\|print\|generate\|check\|validate\|references` over the config schemas and `docs/models-configuration.md` |
