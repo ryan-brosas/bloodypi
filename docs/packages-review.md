@@ -9,7 +9,7 @@
 - **Model assembly (`model`):** Builds per-snapshot conductance graphs via `pi_repomap.substrate.assemble_fact_graph`, region totals (`region_of`), and exact-token clone groups.
 - **Findings and exposure (`review`):** Computes deltas for `Complexity`, `Duplication`, `Verbosity`, `Coupling`, `Cycle` (Kosaraju import SCCs), and `Policy` (`BoundaryPolicy`), plus multiscale exposure via `pi_repomap.substrate.diffuse_mass`.
 - **Verified runtime policy (`policy`):** Enforces bounded `budget`, `evidence`, `fit`, `lease`, `observer`, `prune`, `retention`, `snapshot_valid`, and `workers` state machines and `from -> to` architectural boundary rules (`matching_boundaries`).
-- **Session engine and rendering (`engine`, `render`, `storage`, `hook`):** `ReviewEngine` caches immutable models and reports, verifies snapshot stability before returning, formats token-bounded text (`render_report`, `256..16000` tokens) or JSON (`render_json`, `schemaVersion: 1`), manages disposable cache storage, and supports SHA-256 signed pre-commit hooks.
+- **Session engine and rendering (`engine`, `render`, `storage`, `hook`, `background`):** `ReviewEngine` caches immutable models and reports, verifies snapshot stability before returning, formats token-bounded text (`render_report`, `256..16000` tokens) or JSON (`render_json`, `schemaVersion: 1`), manages disposable cache storage (`TemporaryStorage`, `prune_entries`, checksummed `write_facts_envelope` / `read_facts_envelope` with corrupt JSON recovery and bounded `MAX_INDEX_ENTRIES = 4096`), supports SHA-256 signed pre-commit hooks (`install_hook`, `uninstall_hook`), and exposes the silent background observer state machine (`ObserverState`, `ScanLease` fencing via `pi_review.policy.lease_valid`, dirty-root priority, and round-robin backstop).
 
 ## Built-in `review` tool
 
@@ -35,10 +35,37 @@ bloodypi review --staged
 bloodypi review --working-tree
 bloodypi review --range HEAD~1..HEAD --json
 bloodypi review --staged --root <dir> --budget 4000 --max-findings 12
+bloodypi review --install-hook --policy policy.json
+bloodypi review --uninstall-hook
 ```
+
+Pre-commit hook management:
+
+- `--install-hook` installs a SHA-256 signed `.git/hooks/pre-commit` script that runs `review --staged --checkpoint` (and `--policy <path>` when provided). Re-installing an identical configuration is idempotent; foreign hooks are never overwritten.
+- `--uninstall-hook` verifies the `# pi-review managed pre-commit v1` marker and `# sha256:` signature before removing `.git/hooks/pre-commit`, refusing to delete foreign or modified hooks.
+
+Storage lifecycle and retention (`storage`):
+
+- `TemporaryStorage` stores disposable per-root `facts` and `checkpoint` files under `$TMPDIR/pi-review` (default limits: `128` files, `128 MiB`).
+- `prune_entries` enforces `pi_review.policy.prune` and `pi_review.policy.retention` deterministically, preserving protected entries while evicting expired or oversized temp artifacts.
+- `write_facts_envelope` / `read_facts_envelope` persist checksummed JSON (`pi-review-facts-v1`, capped at `MAX_INDEX_ENTRIES = 4096`), recovering cleanly from missing or corrupt files.
 
 Exit codes:
 
-- `0`: Review completed with zero blocking policy violations.
+- `0`: Review completed with zero blocking policy violations (or hook installed/uninstalled cleanly).
 - `2`: Review completed with one or more blocking policy violations (`blockingFindings > 0`).
-- `1`: Invalid arguments, git failure, or analysis error.
+- `1`: Invalid arguments, git failure, foreign hook conflict, or analysis error.
+
+## E2E Verification
+
+Run the hermetic E2E suite (`.blood` complexity/duplication/cycle regressions, `--range HEAD~1..HEAD`, real pre-commit hook exit-2 blocking, `schemaVersion: 1`, and `--budget 512` ceiling):
+
+```bash
+python3 ./.agents/skills/verify-bloodypi/scripts/verify-review-e2e.py --bin ./bloodypi
+```
+
+Add `--differential` to also compare staged TypeScript metrics, finding categories, and exit codes against `contour`:
+
+```bash
+python3 ./.agents/skills/verify-bloodypi/scripts/verify-review-e2e.py --bin ./bloodypi --differential
+```

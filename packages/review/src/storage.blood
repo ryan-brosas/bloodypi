@@ -7,6 +7,43 @@ const CHECKPOINT_BYTES: u64 = 1024u64
 const MAX_FILES: u64 = 128u64
 const MAX_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 const SWEEP_INTERVAL_NS: u64 = 60_000_000_000u64
+const FACTS_FORMAT: str = "pi-review-facts-v1"
+const MAX_POLICY_BOUND: u64 = 1_099_511_627_776u64 // 2^40
+pub const MAX_INDEX_ENTRIES: u64 = 4096u64
+
+fn clamp_bound(v: u64) -> u64 {
+    if v > MAX_POLICY_BOUND { MAX_POLICY_BOUND } else { v }
+}
+
+/// Descriptor for an entry evaluated by `prune_entries`.
+@derive(std.Eq, std.Show)
+pub struct StorageEntry {
+    pub name: str,
+    pub size_bytes: u64,
+    pub mtime_ns: u64,
+    pub is_protected: bool,
+    pub removable: bool,
+    pub is_temp: bool,
+}
+
+/// Result of deterministic entry-level retention and pruning.
+@derive(std.Eq, std.Show)
+pub struct PruneEntriesPlan {
+    pub kept: Vec<StorageEntry>,
+    pub removed: Vec<StorageEntry>,
+    pub files_before: u64,
+    pub bytes_before: u64,
+    pub files_after: u64,
+    pub bytes_after: u64,
+}
+
+/// Root-local cached fact index entry.
+@derive(std.Eq, std.Show)
+pub struct FactsEntry {
+    pub key: str,
+    pub hash: str,
+    pub payload: str,
+}
 
 /// Summary of a temporary storage prune or dry-run pass.
 @derive(std.Eq, std.Show)
@@ -31,6 +68,7 @@ pub struct TemporaryStorage {
     pub max_bytes: u64,
     pub last_sweep_ns: u64,
     pub has_swept: bool,
+    pub write_seq: u64 = 0u64,
 }
 
 /// Resolves the default temporary storage directory under `TMPDIR` or `/tmp`.
@@ -63,6 +101,21 @@ pub fn TemporaryStorage.at(directory: str) -> TemporaryStorage {
         directory: directory.clone(),
         max_files: MAX_FILES,
         max_bytes: MAX_BYTES,
+        last_sweep_ns: 0u64,
+        has_swept: false,
+    }
+}
+
+/// Creates a `TemporaryStorage` rooted at `directory` with custom file and byte limits.
+pub fn TemporaryStorage.with_limits(
+    directory: str,
+    max_files: u64,
+    max_bytes: u64,
+) -> TemporaryStorage {
+    TemporaryStorage {
+        directory: directory.clone(),
+        max_files: clamp_bound(max_files),
+        max_bytes: clamp_bound(max_bytes),
         last_sweep_ns: 0u64,
         has_swept: false,
     }
@@ -129,7 +182,8 @@ pub fn TemporaryStorage.write(
     let ok = try {
         std.sys.Fs.make_dir_all(this_val.directory)?
         let stamp = std.sys.Clock.now()
-        let temp_name = "${name}.${stamp}.tmp"
+        this_val.write_seq += 1u64
+        let temp_name = "${name}.${stamp}.${this_val.write_seq}.tmp"
         let temp_path = pi_review.util.join_path(this_val.directory, temp_name)
         let final_path = pi_review.util.join_path(this_val.directory, name)
         std.sys.Fs.write(temp_path, std.bytes.of_str(data))?
@@ -241,10 +295,7 @@ pub fn TemporaryStorage.prune(
                 skipped += 1u64
                 continue
             }
-            std.Malformed { .. } => {
-                skipped += 1u64
-                continue
-            }
+            std.Malformed { .. } => cap_for(name) + 1u64,
         }
         names.push(name.clone())
         sizes.push(sz)
@@ -267,7 +318,12 @@ pub fn TemporaryStorage.prune(
         let is_prot = (!protected_facts.is_empty() && name == protected_facts)
             || (!protected_ckpt.is_empty() && name == protected_ckpt)
         let pressure = try {
-            pi_review.policy.retention(count, bytes, this_val.max_files, this_val.max_bytes)?.evict
+            pi_review.policy.retention(
+                count,
+                bytes,
+                clamp_bound(this_val.max_files),
+                clamp_bound(this_val.max_bytes),
+            )?.evict
         } catch {
             pi_review.policy.PolicyError { .. } => false,
         }
@@ -313,4 +369,217 @@ pub fn TemporaryStorage.prune(
         failed: failed,
         error: .None,
     }
+}
+
+
+/// Evaluates lifecycle retention and pruning on `entries` oldest-first using `policy.retention` and `policy.prune`.
+pub fn prune_entries(
+    entries: Vec<StorageEntry>,
+    max_files: u64,
+    max_bytes: u64,
+    max_age_ns: u64,
+    now_ns: u64,
+) -> PruneEntriesPlan {
+    let sorted: Vec<StorageEntry> = []
+    let files_before = entries.len()
+    let bytes_before = 0u64
+    for e in entries {
+        bytes_before += e.size_bytes
+        sorted.push(e.clone())
+    }
+    sorted.sort_by { a, b =>
+        if a.mtime_ns < b.mtime_ns {
+            .Less
+        } else if a.mtime_ns > b.mtime_ns {
+            .Greater
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let count = files_before
+    let bytes = bytes_before
+    let kept: Vec<StorageEntry> = []
+    let removed: Vec<StorageEntry> = []
+
+    let bounded_files = clamp_bound(max_files)
+    let bounded_bytes = clamp_bound(max_bytes)
+
+    for entry in sorted {
+        let pressure = try {
+            pi_review.policy.retention(count, bytes, bounded_files, bounded_bytes)?.evict
+        } catch {
+            pi_review.policy.PolicyError { .. } => false,
+        }
+        let expired = entry.is_temp || (now_ns > entry.mtime_ns && (now_ns - entry.mtime_ns) > max_age_ns)
+        let oversized = entry.size_bytes > cap_for(entry.name)
+        let should_remove = pi_review.policy.prune(
+            entry.is_protected,
+            entry.removable,
+            pressure,
+            expired,
+            oversized,
+        ).remove
+        if should_remove {
+            count -= 1u64
+            if bytes >= entry.size_bytes {
+                bytes -= entry.size_bytes
+            } else {
+                bytes = 0u64
+            }
+            removed.push(entry.clone())
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+
+    PruneEntriesPlan {
+        kept: kept,
+        removed: removed,
+        files_before: files_before,
+        bytes_before: bytes_before,
+        files_after: count,
+        bytes_after: bytes,
+    }
+}
+
+fn encode_facts_entries(entries: Vec<FactsEntry>, limit: u64) -> str {
+    let out = "["
+    let i = 0u64
+    while i < entries.len() && i < limit {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let e = entries[i]
+        out.push("{\"key\":${std.json.encode(e.key)},\"hash\":${std.json.encode(e.hash)},\"payload\":${std.json.encode(e.payload)}}")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+fn envelope_checksum(root_digest: str, version: str, entries_json: str) -> str {
+    pi_review.util.digest("${FACTS_FORMAT}\0${version}\0${root_digest}\0${entries_json}")
+}
+
+/// Persists root-local `entries` into a checksummed JSON envelope bounded to `MAX_INDEX_ENTRIES`.
+pub fn TemporaryStorage.write_facts_envelope(
+    mut this_val: TemporaryStorage,
+    root: str,
+    entries: Vec<FactsEntry>,
+    version: str,
+) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let root_digest = pi_review.util.digest(root)
+    let entries_json = encode_facts_entries(entries, MAX_INDEX_ENTRIES)
+    let checksum = envelope_checksum(root_digest, version, entries_json)
+    let doc = "{\"format\":${std.json.encode(FACTS_FORMAT)},\"version\":${std.json.encode(version)},\"root\":${std.json.encode(root_digest)},\"checksum\":${std.json.encode(checksum)},\"entries\":${entries_json}}"
+    this_val.write(root, "facts", doc)
+}
+
+fn remove_corrupt_facts(storage: TemporaryStorage, root: str) needs { std.sys.Fs } {
+    let path = pi_review.util.join_path(storage.directory, storage.name(root, "facts"))
+    if std.sys.Fs.exists(path) ?? false {
+        let _ = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+/// Reads and validates a root-local facts envelope, removing corrupt or mismatched files on recovery.
+pub fn TemporaryStorage.read_facts_envelope(
+    mut this_val: TemporaryStorage,
+    root: str,
+    expected_version: str,
+) -> Option<Vec<FactsEntry>> needs { std.sys.Clock, std.sys.Fs } {
+    let raw = match this_val.read(root, "facts") {
+        .Some(text) => text,
+        .None => {
+            remove_corrupt_facts(this_val, root)
+            return .None
+        }
+    }
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            remove_corrupt_facts(this_val, root)
+            return .None
+        }
+    }
+    let fmt = match parsed.get_view("format") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let ver = match parsed.get_view("version") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let root_field = match parsed.get_view("root") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let checksum = match parsed.get_view("checksum") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let expected_root = pi_review.util.digest(root)
+    if fmt != FACTS_FORMAT || ver != expected_version || root_field != expected_root {
+        remove_corrupt_facts(this_val, root)
+        return .None
+    }
+
+    let arr = match parsed.get_view("entries") {
+        .Some(v) => match v {
+            std.json.Value.List { items } => items,
+            _ => {
+                remove_corrupt_facts(this_val, root)
+                return .None
+            }
+        },
+        .None => {
+            remove_corrupt_facts(this_val, root)
+            return .None
+        }
+    }
+    if arr.len() > MAX_INDEX_ENTRIES {
+        remove_corrupt_facts(this_val, root)
+        return .None
+    }
+
+    let out: Vec<FactsEntry> = []
+    let ai = 0u64
+    while ai < arr.len() {
+        let item = arr[ai]
+        if item.get_view("key") is .Some(kv)
+            && kv.as_str() is .Some(k)
+            && item.get_view("hash") is .Some(hv)
+            && hv.as_str() is .Some(h)
+            && item.get_view("payload") is .Some(pv)
+            && pv.as_str() is .Some(p) {
+            out.push(FactsEntry {
+                key: k.clone(),
+                hash: h.clone(),
+                payload: p.clone(),
+            })
+        } else {
+            remove_corrupt_facts(this_val, root)
+            return .None
+        }
+        ai += 1u64
+    }
+
+    let canonical_entries = encode_facts_entries(out, MAX_INDEX_ENTRIES)
+    let expected_checksum = envelope_checksum(expected_root, expected_version, canonical_entries)
+    if checksum != expected_checksum {
+        remove_corrupt_facts(this_val, root)
+        return .None
+    }
+    .Some(out)
 }
