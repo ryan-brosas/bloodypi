@@ -819,7 +819,7 @@ def run_shared_fixture_differential(
     pi_env: dict[str, str],
 ) -> tuple[int, list[str]]:
     errors: list[str] = []
-    fixtures_dir = root / "packages/coding-agent/fixtures"
+    fixtures_dir = root / "packages/coding-agent/scripts/test/fixtures"
     checks_done = 0
 
     def isolated_env(tmp_dir: pathlib.Path, extra: dict[str, str]) -> tuple[dict[str, str], pathlib.Path]:

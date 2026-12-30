@@ -14,7 +14,7 @@ Line 1 of each `.jsonl` file is the session header:
 {"type":"session","version":3,"id":"550e8400-e29b-41d4-a716-446655440000","timestamp":"2026-01-01T00:00:00Z","cwd":"/path/to/repo"}
 ```
 
-Subsequent lines are `SessionEntry` records (`packages/coding-agent/src/core/session/{lib,codec,tree,discovery,session_tests}.blood`) linked by `id` and `parentId`. `list_sessions` in `discovery.blood` recurses into regular and symlinked subdirectories while breaking cycles via canonical directory paths. `set_session_name` sanitizes newline runs to spaces and publishes `{"type":"session_info_changed","name":...}` on `EventBus` (`packages/coding-agent/src/core/event_bus.blood`) when subscribed. Startup phase durations are recorded by `Timings` (`packages/coding-agent/src/core/timings.blood`) when `PI_TIMING=1`.
+Subsequent lines are `SessionEntry` records (`packages/coding-agent/src/core/session/{lib,codec,tree,discovery}.blood`) linked by `id` and `parentId`. `list_sessions` in `discovery.blood` recurses into regular and symlinked subdirectories while breaking cycles via canonical directory paths. `set_session_name` sanitizes newline runs to spaces and publishes `{"type":"session_info_changed","name":...}` on `EventBus` (`packages/coding-agent/src/core/event_bus.blood`) when subscribed. Startup phase durations are recorded by `Timings` (`packages/coding-agent/src/core/timings.blood`) when `PI_TIMING=1`.
 
 - `message`: User, assistant, tool result, or custom message (`v2` `hookMessage` roles migrate to `custom` on load).
 - `thinking_level_change`: Records `thinkingLevel` changes.
@@ -41,7 +41,7 @@ Subsequent lines are `SessionEntry` records (`packages/coding-agent/src/core/ses
 
 ## Tree navigation, branching, and labels
 
-Every entry points to its `parentId`, forming a tree. Navigating to an earlier entry creates a new branch without overwriting existing history, and branch-scoped `codemode-store` entries replay only along the active path from root to `leaf_id`. Branch navigation preserves the live thinking level and writes a `thinking_level_change` entry on the next prompt when the live level differs from the branch record (ignoring model clamping such as `xhigh` to `high`). `packages/coding-agent/src/tests/model_verify_tests.blood` checks `SessionManager` tree, branch, label, and compaction invariants with `verify.Model` and `verify.Sut` (`explore` and `conform`).
+Every entry points to its `parentId`, forming a tree. Navigating to an earlier entry creates a new branch without overwriting existing history, and branch-scoped `codemode-store` entries replay only along the active path from root to `leaf_id`. Branch navigation preserves the live thinking level and writes a `thinking_level_change` entry on the next prompt when the live level differs from the branch record (ignoring model clamping such as `xhigh` to `high`). `packages/coding-agent/scripts/test/model_verify_tests.blood` checks `SessionManager` tree, branch, label, and compaction invariants with `verify.Model` and `verify.Sut` (`explore` and `conform`).
 
 - `/tree` opens the `TreeNav` overlay to inspect the session tree, filter nodes (`Default`, `NoTools`, `UserOnly`, `LabeledOnly`, `All`), and branch to any entry.
 - `/label <text>` attaches a label to the current session entry so it stands out in `/tree`.
@@ -64,7 +64,7 @@ When switching branches with summarization enabled, `prepare_branch_entries` and
 
 ## Live HTML export (`--export` and `/export`)
 
-`packages/coding-agent/src/core/export_html/{lib,entries,tool_render,ansi,assets,export_html_tests}.blood` renders standalone HTML directly from a live `SessionManager` (`render_session_manager_html`, `export_session_manager`) or from a `.jsonl` file on disk (`export_session_file`). Sidebar previews truncate on UTF-8 character boundaries.
+`packages/coding-agent/src/core/export_html/{lib,entries,tool_render,ansi,assets}.blood` renders standalone HTML directly from a live `SessionManager` (`render_session_manager_html`, `export_session_manager`) or from a `.jsonl` file on disk (`export_session_file`). Sidebar previews truncate on UTF-8 character boundaries.
 
 - CLI runs `bloodypi --export <session.jsonl> [output.html]`.
 - TUI runs `/export [output-path]` (writes `.jsonl` if the path ends in `.jsonl`, otherwise writes `.html`).
@@ -81,7 +81,7 @@ The generated HTML includes dark and light theme toggling, an interactive search
 
 ## Typed 35-command RPC mode (`--mode rpc`)
 
-`packages/coding-agent/src/modes/rpc/` (`framing.blood`, `protocol.blood`, `handler.blood`, `live.blood`, `loop.blood`, `client.blood`) implements NDJSON RPC directly over `SessionRuntime` (`packages/coding-agent/src/core/runtime/{session_runtime,turn_execution,virtual_routing,prompt_assembly}.blood`). `packages/coding-agent/src/tests/model_verify_tests.blood` also verifies `LiveQueues` FIFO delivery across `OneAtATime` and `All` modes with `verify.Model` and `verify.Sut`.
+`packages/coding-agent/src/modes/rpc/` (`framing.blood`, `protocol.blood`, `handler.blood`, `live.blood`, `loop.blood`, `client.blood`) implements NDJSON RPC directly over `SessionRuntime` (`packages/coding-agent/src/core/runtime/{session_runtime,turn_execution,virtual_routing,prompt_assembly}.blood`). `packages/coding-agent/scripts/test/model_verify_tests.blood` also verifies `LiveQueues` FIFO delivery across `OneAtATime` and `All` modes with `verify.Model` and `verify.Sut`.
 
 - **Strict LF-only framing (`LfLineReader`).** Splits strictly on `0x0A` (stripping an optional preceding `0x0D`) and never splits on Unicode line separators (`U+2028`, `U+2029`).
 - **Request and response envelope.** Each line is a JSON object with a `"type"` field and an optional `"id"` string echoed in the response (`{"id":...,"type":"response","command":"...","success":true,"data":...}` or `"success":false,"error":"..."`). Invalid JSON, unknown commands, missing fields, and invalid field values return typed `RpcParseError` error responses without dropping the loop.

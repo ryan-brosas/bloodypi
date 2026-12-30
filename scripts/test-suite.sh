@@ -7,7 +7,8 @@ shift
 targets=()
 case "$suite" in
     all) ;;
-    coding-agent|durable|chord) targets=("packages/$suite") ;;
+    coding-agent) targets=("packages/coding-agent/scripts/test") ;;
+    durable|chord) targets=("packages/$suite") ;;
     other)
         for manifest in packages/*/package.blood; do
             package=${manifest%/package.blood}

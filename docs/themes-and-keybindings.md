@@ -72,7 +72,7 @@ Run `/reload` in the TUI to reload `keybindings.json` and themes without restart
 
 ## Settings (`settings.json`)
 
-`SettingsManager` (`packages/coding-agent/src/core/settings/{lib,defaults,diagnostics,parser,persistence,settings_tests}.blood`) loads global settings from `~/.bloodypi/agent/settings.json`, strips leading UTF-8 BOMs (`parser.strip_bom`), runs runtime `pi_schema` validation in `diagnostics.blood` alongside typed decoders for unknown keys or out-of-range values, and merges `<cwd>/.bloodypi/settings.json` only when the project is trusted. `steeringMode` and `followUpMode` map directly to `pi_agent.loop.DeliveryMode` (`OneAtATime` or `All`).
+`SettingsManager` (`packages/coding-agent/src/core/settings/{lib,defaults,diagnostics,parser,persistence}.blood`) loads global settings from `~/.bloodypi/agent/settings.json`, strips leading UTF-8 BOMs (`parser.strip_bom`), runs runtime `pi_schema` validation in `diagnostics.blood` alongside typed decoders for unknown keys or out-of-range values, and merges `<cwd>/.bloodypi/settings.json` only when the project is trusted. `steeringMode` and `followUpMode` map directly to `pi_agent.loop.DeliveryMode` (`OneAtATime` or `All`).
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -117,7 +117,7 @@ Run `/reload` in the TUI to reload `keybindings.json` and themes without restart
 - Validate a JSON file against a schema with `bloodypi schemas validate <settings|keybindings|mcp|models|theme> <file>`.
 - Regenerate or drift-check `packages/coding-agent/schemas/*.schema.json` with `packages/coding-agent/scripts/generate-schemas.sh [--check]`.
 - Regenerate or drift-check `docs/models-configuration.md` with `packages/coding-agent/scripts/generate-references.sh [--check]` (or `bloodypi schemas references [--out <path>] [--check]`).
-- `packages/coding-agent/src/core/schemas/schemas_tests.blood` fails if any committed schema file or `docs/models-configuration.md` drifts from Blood source.
+- `packages/coding-agent/scripts/test/schemas_tests.blood` fails if any committed schema file or `docs/models-configuration.md` drifts from Blood source.
 
 ### Runtime schema validation (Phase 0 Experiment 3)
 
