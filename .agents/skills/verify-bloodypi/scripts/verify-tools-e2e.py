@@ -696,7 +696,35 @@ def check_review(bin_path: str) -> tuple[bool, str, dict[str, Any]]:
         if "src/a.blood" not in report_json.get("changed", []):
             return False, f"src/a.blood missing from changed: {report_json.get('changed')!r}", {}
 
-    return True, "review tool (staged + boundary) and CLI --staged --json verified", {"turns": len(turns)}
+        cli_block_proc = subprocess.run(
+            [
+                bin_path,
+                "review",
+                "--staged",
+                "--boundary",
+                "src/a.blood:src/b.blood:blocked",
+                "--json",
+            ],
+            cwd=ws,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        if cli_block_proc.returncode != 2:
+            return (
+                False,
+                f"cli review --boundary expected exit=2, got {cli_block_proc.returncode}, stderr={cli_block_proc.stderr.strip()!r}",
+                {"stdout": cli_block_proc.stdout},
+            )
+        try:
+            block_json = json.loads(cli_block_proc.stdout)
+        except Exception as exc:
+            return False, f"cli review --boundary --json invalid JSON: {exc}", {"stdout": cli_block_proc.stdout}
+        if block_json.get("blockingFindings", 0) < 1:
+            return False, f"expected blockingFindings >= 1, got {block_json.get('blockingFindings')!r}", {}
+
+    return True, "review tool (staged + boundary) and CLI --staged --json (exit 0 + exit 2) verified", {"turns": len(turns)}
 
 
 CHECKS: list[tuple[str, Callable[[str], tuple[bool, str, dict[str, Any]]]]] = [
