@@ -1,0 +1,587 @@
+// Owns McpRuntime coordinating persistent stdio/HTTP server lifecycles, concurrent startup, exposure filtering, and tool/resource execution.
+namespace pi_coding_agent.core.mcp.runtime
+
+pub struct McpRuntimeTool {
+    pub qualified_name: str,
+    pub server_name: str,
+    pub tool_name: str,
+    pub description: str,
+    pub input_schema_json: str,
+    pub output_schema_json: Option<str> = .None,
+    pub exposure: pi_coding_agent.core.mcp.exposure.McpExposure = .Codemode,
+}
+
+pub linear struct McpRuntime {
+    pub enabled: bool,
+    priv auth_path: Option<str> = .None,
+    priv configs: Vec<pi_coding_agent.core.mcp.config.McpServerConfigEntry>,
+    priv diagnostics: Vec<pi_coding_agent.core.mcp.config.McpConfigDiagnostic>,
+    priv skipped_untrusted_project_paths: Vec<str>,
+    priv registry: pi_coding_agent.core.mcp.namespaces.NamespaceRegistry,
+    priv stdio_clients: Vec<pi_mcp.stdio_client.PersistentStdioClient>,
+    priv http_clients: Vec<pi_mcp.http_client.HttpMcpClient>,
+    priv tools: Vec<McpRuntimeTool>,
+    priv resources: Vec<pi_mcp.types.McpResource>,
+    priv resource_templates: Vec<pi_mcp.types.McpResourceTemplate>,
+    priv activated_deferred_tools: Set<str>,
+}
+
+pub fn McpRuntime.disabled() -> McpRuntime {
+    McpRuntime {
+        enabled: false,
+        configs: [],
+        diagnostics: [],
+        skipped_untrusted_project_paths: [],
+        registry: pi_coding_agent.core.mcp.namespaces.NamespaceRegistry.new(),
+        stdio_clients: std.Vec.new_linear<pi_mcp.stdio_client.PersistentStdioClient>(),
+        http_clients: [],
+        tools: [],
+        resources: [],
+        resource_templates: [],
+        activated_deferred_tools: Set.new<str>(),
+    }
+}
+
+pub fn McpRuntime.from_loaded_config(
+    move loaded: pi_coding_agent.core.mcp.config.LoadedMcpConfig,
+) -> McpRuntime {
+    let reg = pi_coding_agent.core.mcp.namespaces.NamespaceRegistry.new()
+    for cfg in loaded.servers {
+        if cfg.enabled {
+            reg.register_connecting(pi_coding_agent.core.mcp.connection.make_namespace_record(cfg))
+        }
+    }
+    McpRuntime {
+        enabled: true,
+        configs: move loaded.servers,
+        diagnostics: move loaded.diagnostics,
+        skipped_untrusted_project_paths: move loaded.skipped_untrusted_project_paths,
+        registry: move reg,
+        stdio_clients: std.Vec.new_linear<pi_mcp.stdio_client.PersistentStdioClient>(),
+        http_clients: [],
+        tools: [],
+        resources: [],
+        resource_templates: [],
+        activated_deferred_tools: Set.new<str>(),
+    }
+}
+
+pub fn McpRuntime.load(
+    req: pi_coding_agent.core.mcp.config.McpLoadRequest,
+) -> McpRuntime needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let auth_path = std.path.join(req.agent_dir, "auth.json")
+    let loaded = pi_coding_agent.core.mcp.config.load_mcp_config(req)
+    let rt = McpRuntime.from_loaded_config(move loaded)
+    rt.auth_path = .Some(move auth_path)
+    rt
+}
+
+pub fn McpRuntime.namespace_registry(
+    rt: McpRuntime,
+) -> pi_coding_agent.core.mcp.namespaces.NamespaceRegistry {
+    rt.registry.share()
+}
+
+pub fn McpRuntime.wait_for_namespace(
+    rt: McpRuntime,
+    query: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+) -> pi_coding_agent.core.mcp.namespaces.NamespaceWaitOutcome needs { std.sys.Clock, std.tasks.Tasks } {
+    rt.registry.wait_for_namespace(query, timeout_ms, cancel)
+}
+
+pub fn McpRuntime.connect_all(
+    mut rt: McpRuntime,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    if !rt.enabled {
+        return
+    }
+    let count = rt.configs.len()
+    for i in 0u64..count {
+        let cfg = pi_coding_agent.core.mcp.config.clone_server_config_entry(rt.configs[i])
+        if !cfg.enabled {
+            continue
+        }
+        rt.registry.register_connecting(pi_coding_agent.core.mcp.connection.make_namespace_record(cfg))
+        let outcome = match pi_coding_agent.core.mcp.connection.resolve_auth_header_for_config(cfg, rt.auth_path) {
+            .Ok(auth_hdr) => pi_coding_agent.core.mcp.connection.connect_one_server(cfg, move auth_hdr),
+            .Err(err) => pi_coding_agent.core.mcp.connection.ServerConnectOutcome.needs_auth(
+                cfg.name,
+                err,
+            ),
+        }
+        let pub_event = pi_coding_agent.core.mcp.connection.apply_connect_outcome(
+            move outcome,
+            mut rt.stdio_clients,
+            mut rt.http_clients,
+            mut rt.tools,
+            mut rt.resources,
+            mut rt.resource_templates,
+        )
+        pi_coding_agent.core.mcp.connection.publish_registry_event(rt.registry, pub_event)
+    }
+}
+
+pub fn McpRuntime.connect_all_concurrent(
+    mut rt: McpRuntime,
+    cancel: std.tasks.CancelToken,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks } {
+    if !rt.enabled {
+        return
+    }
+    let enabled_cfgs: Vec<pi_coding_agent.core.mcp.config.McpServerConfigEntry> = []
+    let resolved_auths: Vec<Result<Option<pi_mcp.types.McpSecretPair>, str>> = []
+    for cfg in rt.configs {
+        if cfg.enabled {
+            rt.registry.register_connecting(pi_coding_agent.core.mcp.connection.make_namespace_record(cfg))
+            let cloned = pi_coding_agent.core.mcp.config.clone_server_config_entry(cfg)
+            let auth_res = pi_coding_agent.core.mcp.connection.resolve_auth_header_for_config(cloned, rt.auth_path)
+            enabled_cfgs.push(move cloned)
+            resolved_auths.push(move auth_res)
+        }
+    }
+    if enabled_cfgs.is_empty() {
+        return
+    }
+    let env_snap = pi_coding_agent.core.mcp.connection.capture_mcp_env_snapshot()
+    let outcomes = std.Vec.new_linear<pi_coding_agent.core.mcp.connection.ServerConnectOutcome>()
+    scope {
+        let tasks = std.Vec.new_linear<std.tasks.Task<pi_coding_agent.core.mcp.connection.ServerConnectOutcome, std.tasks.NoError>>()
+        for i in 0u64..enabled_cfgs.len() {
+            let t = fork {
+                let cfg_copy = pi_coding_agent.core.mcp.config.clone_server_config_entry(enabled_cfgs[i])
+                let auth_copy = pi_coding_agent.core.mcp.connection.clone_auth_resolution(resolved_auths[i])
+                let snap_copy = pi_coding_agent.core.mcp.connection.clone_mcp_env_snapshot(env_snap)
+                if cancel.is_cancelled() {
+                    pi_coding_agent.core.mcp.connection.ServerConnectOutcome.cancelled(
+                        cfg_copy.name,
+                    )
+                } else {
+                    match move auth_copy {
+                        .Ok(auth_hdr) => provide { pi_coding_agent.core.mcp.connection.McpSnapshotEnv(snap_copy) } {
+                            pi_coding_agent.core.mcp.connection.connect_one_server(cfg_copy, move auth_hdr)
+                        },
+                        .Err(err) => pi_coding_agent.core.mcp.connection.ServerConnectOutcome.needs_auth(
+                            cfg_copy.name,
+                            err,
+                        ),
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        tasks.drain_with(|move task| {
+            let out = task.join_ok()
+            outcomes.push_linear(move out)
+        })
+    }
+    // Install all connected clients/tools into rt BEFORE publishing Ready to NamespaceRegistry waiters.
+    let pubs: Vec<pi_coding_agent.core.mcp.connection.RegistryPublication> = []
+    outcomes.drain_with(|move out| {
+        pubs.push(pi_coding_agent.core.mcp.connection.apply_connect_outcome(
+            move out,
+            mut rt.stdio_clients,
+            mut rt.http_clients,
+            mut rt.tools,
+            mut rt.resources,
+            mut rt.resource_templates,
+        ))
+    })
+    for ev in pubs {
+        pi_coding_agent.core.mcp.connection.publish_registry_event(rt.registry, ev)
+    }
+}
+
+pub fn McpRuntime.connect_server(
+    mut rt: McpRuntime,
+    server_name: str,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    if !rt.enabled {
+        return .Err("MCP runtime is disabled")
+    }
+    let cfg_opt: Option<pi_coding_agent.core.mcp.config.McpServerConfigEntry> = .None
+    for cfg in rt.configs {
+        if cfg.name == server_name {
+            cfg_opt = .Some(pi_coding_agent.core.mcp.config.clone_server_config_entry(cfg))
+            break
+        }
+    }
+    let cfg = match cfg_opt {
+        .Some(c) => move c,
+        .None => return .Err("Unknown MCP server: ${server_name}"),
+    }
+    if !cfg.enabled {
+        return .Err("MCP server '${server_name}' is disabled")
+    }
+    rt.registry.register_connecting(pi_coding_agent.core.mcp.connection.make_namespace_record(cfg))
+    let outcome = match pi_coding_agent.core.mcp.connection.resolve_auth_header_for_config(cfg, rt.auth_path) {
+        .Ok(auth_hdr) => pi_coding_agent.core.mcp.connection.connect_one_server(cfg, move auth_hdr),
+        .Err(err) => pi_coding_agent.core.mcp.connection.ServerConnectOutcome.needs_auth(
+            cfg.name,
+            err,
+        ),
+    }
+    let err_opt = outcome.failed_error()
+    let pub_event = pi_coding_agent.core.mcp.connection.apply_connect_outcome(
+        move outcome,
+        mut rt.stdio_clients,
+        mut rt.http_clients,
+        mut rt.tools,
+        mut rt.resources,
+        mut rt.resource_templates,
+    )
+    pi_coding_agent.core.mcp.connection.publish_registry_event(rt.registry, pub_event)
+    match err_opt {
+        .Some(e) => .Err(move e),
+        .None => .Ok(()),
+    }
+}
+
+pub fn McpRuntime.reconnect(
+    mut rt: McpRuntime,
+    server_name: Option<str>,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    match server_name {
+        .Some(name) => rt.connect_server(name),
+        .None => {
+            rt.connect_all()
+            .Ok(())
+        },
+    }
+}
+
+pub fn McpRuntime.direct_and_activated_specs(rt: McpRuntime) -> Vec<pi_ai.types.ToolSpec> {
+    let out: Vec<pi_ai.types.ToolSpec> = []
+    if !rt.enabled {
+        return out
+    }
+    for t in rt.tools {
+        let include = match t.exposure {
+            .Direct => true,
+            .Deferred => rt.activated_deferred_tools.contains(t.qualified_name),
+            .Codemode | .Hidden => false,
+        }
+        if include {
+            out.push(pi_ai.types.ToolSpec {
+                name: t.qualified_name.clone(),
+                description: t.description.clone(),
+                parameters_schema_json: t.input_schema_json.clone(),
+                output_schema_json: t.output_schema_json.clone(),
+            })
+        }
+    }
+    if !rt.resources.is_empty() || !rt.resource_templates.is_empty() {
+        for rspec in pi_coding_agent.core.mcp.resources.resource_tool_specs() {
+            out.push(rspec.clone())
+        }
+    }
+    out
+}
+
+pub fn McpRuntime.codemode_tools(rt: McpRuntime) -> Vec<McpRuntimeTool> {
+    let out: Vec<McpRuntimeTool> = []
+    if !rt.enabled {
+        return out
+    }
+    for t in rt.tools {
+        if t.exposure != .Hidden {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn McpRuntime.searchable_deferred_tools(rt: McpRuntime) -> Vec<McpRuntimeTool> {
+    let out: Vec<McpRuntimeTool> = []
+    if !rt.enabled {
+        return out
+    }
+    for t in rt.tools {
+        if t.exposure == .Deferred || t.exposure == .Codemode {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn McpRuntime.activate_tools(mut rt: McpRuntime, names: [str]) -> u64 {
+    let added = 0u64
+    for name in names {
+        if rt.has_tool(name) {
+            if rt.activated_deferred_tools.insert(name.clone()) {
+                added = added + 1u64
+            }
+        }
+    }
+    added
+}
+
+pub fn McpRuntime.has_tool(rt: McpRuntime, qualified_name: str) -> bool {
+    if !rt.enabled {
+        return false
+    }
+    if qualified_name == pi_coding_agent.core.mcp.resources.TOOL_LIST_MCP_RESOURCES
+        || qualified_name == pi_coding_agent.core.mcp.resources.TOOL_LIST_MCP_RESOURCE_TEMPLATES
+        || qualified_name == pi_coding_agent.core.mcp.resources.TOOL_READ_MCP_RESOURCE
+    {
+        return !rt.resources.is_empty() || !rt.resource_templates.is_empty()
+    }
+    for t in rt.tools {
+        if t.qualified_name == qualified_name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn McpRuntime.call_tool(
+    mut rt: McpRuntime,
+    qualified_name: str,
+    args_json: str,
+) -> pi_mcp.types.CallToolResult needs { std.sys.Env, std.sys.Process, http.Client } {
+    if !rt.enabled {
+        return pi_mcp.types.CallToolResult.error("MCP runtime is disabled")
+    }
+    if qualified_name == pi_coding_agent.core.mcp.resources.TOOL_LIST_MCP_RESOURCES {
+        return pi_coding_agent.core.mcp.dispatch.handle_list_resources_tool(mut rt, args_json)
+    }
+    if qualified_name == pi_coding_agent.core.mcp.resources.TOOL_LIST_MCP_RESOURCE_TEMPLATES {
+        return pi_coding_agent.core.mcp.dispatch.handle_list_templates_tool(mut rt, args_json)
+    }
+    if qualified_name == pi_coding_agent.core.mcp.resources.TOOL_READ_MCP_RESOURCE {
+        return pi_coding_agent.core.mcp.dispatch.handle_read_resource_tool(mut rt, args_json)
+    }
+
+    let tool_opt: Option<McpRuntimeTool> = .None
+    for t in rt.tools {
+        if t.qualified_name == qualified_name {
+            tool_opt = .Some(t.clone())
+            break
+        }
+    }
+    let tool = match tool_opt {
+        .Some(t) => move t,
+        .None => return pi_mcp.types.CallToolResult.error("Unknown MCP tool: ${qualified_name}"),
+    }
+    if tool.exposure == .Hidden {
+        return pi_mcp.types.CallToolResult.error("MCP tool '${qualified_name}' is hidden")
+    }
+
+    if pi_coding_agent.core.mcp.dispatch.call_stdio_tool(
+        mut rt.stdio_clients,
+        tool.server_name,
+        tool.tool_name,
+        args_json,
+    ) is .Some(res) {
+        return move res
+    }
+    if pi_coding_agent.core.mcp.dispatch.call_http_tool(
+        mut rt.http_clients,
+        tool.server_name,
+        tool.tool_name,
+        args_json,
+    ) is .Some(res) {
+        return move res
+    }
+    pi_mcp.types.CallToolResult.error("MCP server '${tool.server_name}' is not connected")
+}
+
+pub fn McpRuntime.list_resources(
+    mut rt: McpRuntime,
+    server_filter: Option<str>,
+) -> Result<Vec<pi_mcp.types.McpResource>, str> needs { std.sys.Env, std.sys.Process, http.Client } {
+    let resolved_filter: Option<str> = match server_filter {
+        .Some(q) => match rt.registry.lookup(q) {
+            .Found(rec) => .Some(rec.server_name),
+            .NotFound => return .Err("Unknown MCP server/namespace: ${q}"),
+            .Ambiguous(_) => return .Err("Ambiguous MCP server/namespace: ${q}"),
+        },
+        .None => .None,
+    }
+    let out: Vec<pi_mcp.types.McpResource> = []
+    let stdio_len = rt.stdio_clients.len_linear()
+    for i in 0u64..stdio_len {
+        let srv = rt.stdio_clients.view_linear()[i].server_name.clone()
+        if resolved_filter is .Some(want) {
+            if srv != want { continue }
+        }
+        if rt.stdio_clients.items[i].list_resources() is .Ok(items) {
+            for r in items {
+                out.push(r.clone())
+            }
+        }
+    }
+    for i in 0u64..rt.http_clients.len() {
+        let srv = rt.http_clients[i].server_name.clone()
+        if resolved_filter is .Some(want) {
+            if srv != want { continue }
+        }
+        if rt.http_clients[i].list_resources() is .Ok(items) {
+            for r in items {
+                out.push(r.clone())
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn McpRuntime.list_resource_templates(
+    mut rt: McpRuntime,
+    server_filter: Option<str>,
+) -> Result<Vec<pi_mcp.types.McpResourceTemplate>, str> needs { std.sys.Env, std.sys.Process, http.Client } {
+    let resolved_filter: Option<str> = match server_filter {
+        .Some(q) => match rt.registry.lookup(q) {
+            .Found(rec) => .Some(rec.server_name),
+            .NotFound => return .Err("Unknown MCP server/namespace: ${q}"),
+            .Ambiguous(_) => return .Err("Ambiguous MCP server/namespace: ${q}"),
+        },
+        .None => .None,
+    }
+    let out: Vec<pi_mcp.types.McpResourceTemplate> = []
+    let stdio_len = rt.stdio_clients.len_linear()
+    for i in 0u64..stdio_len {
+        let srv = rt.stdio_clients.view_linear()[i].server_name.clone()
+        if resolved_filter is .Some(want) {
+            if srv != want { continue }
+        }
+        if rt.stdio_clients.items[i].list_resource_templates() is .Ok(items) {
+            for t in items {
+                out.push(t.clone())
+            }
+        }
+    }
+    for i in 0u64..rt.http_clients.len() {
+        let srv = rt.http_clients[i].server_name.clone()
+        if resolved_filter is .Some(want) {
+            if srv != want { continue }
+        }
+        if rt.http_clients[i].list_resource_templates() is .Ok(items) {
+            for t in items {
+                out.push(t.clone())
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn McpRuntime.read_resource(
+    mut rt: McpRuntime,
+    server_query: str,
+    uri: str,
+) -> pi_mcp.types.ReadResourceResult needs { std.sys.Env, std.sys.Process, http.Client } {
+    let server_name = match rt.registry.lookup(server_query) {
+        .Found(rec) => rec.server_name,
+        .NotFound => return pi_mcp.types.ReadResourceResult.error(
+            server_query,
+            uri,
+            "Unknown MCP server/namespace: ${server_query}",
+        ),
+        .Ambiguous(_) => return pi_mcp.types.ReadResourceResult.error(
+            server_query,
+            uri,
+            "Ambiguous MCP server/namespace: ${server_query}",
+        ),
+    }
+    let stdio_len = rt.stdio_clients.len_linear()
+    for i in 0u64..stdio_len {
+        if rt.stdio_clients.view_linear()[i].server_name == server_name {
+            return rt.stdio_clients.items[i].read_resource(uri)
+        }
+    }
+    for i in 0u64..rt.http_clients.len() {
+        if rt.http_clients[i].server_name == server_name {
+            return rt.http_clients[i].read_resource(uri)
+        }
+    }
+    pi_mcp.types.ReadResourceResult.error(
+        server_name,
+        uri,
+        "MCP server '${server_name}' is not connected",
+    )
+}
+
+pub fn McpRuntime.namespaces(rt: McpRuntime) -> Vec<pi_coding_agent.core.mcp.namespaces.NamespaceRecord> {
+    rt.registry.list()
+}
+
+pub fn McpRuntime.pending_namespaces(rt: McpRuntime) -> Vec<str> {
+    rt.registry.pending_names()
+}
+
+pub fn McpRuntime.diagnostics(rt: McpRuntime) -> Vec<pi_coding_agent.core.mcp.config.McpConfigDiagnostic> {
+    let out: Vec<pi_coding_agent.core.mcp.config.McpConfigDiagnostic> = []
+    for d in rt.diagnostics {
+        out.push(d.clone())
+    }
+    out
+}
+
+pub fn McpRuntime.skipped_untrusted_paths(rt: McpRuntime) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in rt.skipped_untrusted_project_paths {
+        out.push(p.clone())
+    }
+    out
+}
+
+pub fn McpRuntime.stdio_spawn_count(rt: McpRuntime, server_name: str) -> Option<u64> {
+    let view = rt.stdio_clients.view_linear()
+    for i in 0u64..view.len() {
+        if view[i].server_name == server_name {
+            return .Some(view[i].spawn_count())
+        }
+    }
+    .None
+}
+
+pub fn McpRuntime.stdio_child_pid(rt: McpRuntime, server_name: str) -> Option<u32> {
+    let view = rt.stdio_clients.view_linear()
+    for i in 0u64..view.len() {
+        if view[i].server_name == server_name {
+            return view[i].child_pid()
+        }
+    }
+    .None
+}
+
+pub fn McpRuntime.status_summary(rt: McpRuntime) -> str {
+    if !rt.enabled {
+        return "MCP is disabled."
+    }
+    let out = std.bytes.Bytes.new()
+    let records = rt.registry.list()
+    let pending = rt.pending_namespaces()
+    out.push_str("MCP servers: ${records.len()}, tools: ${rt.tools.len()}, resources: ${rt.resources.len()}")
+    if !pending.is_empty() {
+        out.push_str(", pending: ${pending.len()}")
+    }
+    for rec in records {
+        let st = pi_coding_agent.core.mcp.namespaces.state_label(rec.state)
+        let exp = pi_coding_agent.core.mcp.exposure.exposure_to_str(rec.exposure)
+        out.push_str("\n  - ${rec.name} (${st}, ${exp}, tools=${rec.tool_count}")
+        if rt.stdio_child_pid(rec.name) is .Some(pid) {
+            out.push_str(", pid=${pid}")
+        }
+        if rt.stdio_spawn_count(rec.name) is .Some(spawns) {
+            out.push_str(", spawns=${spawns}")
+        }
+        out.push_str(")")
+        if rec.state is .Failed(reason) {
+            out.push_str(" error=${reason}")
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "MCP status unavailable" }
+}
+
+pub fn McpRuntime.shutdown(move rt: McpRuntime) needs { std.sys.Process, http.Client } {
+    let McpRuntime { registry, stdio_clients, http_clients, .. } = move rt
+    registry.mark_all_closed()
+    stdio_clients.drain_with(|move client| {
+        client.shutdown()
+    })
+    for i in 0u64..http_clients.len() {
+        http_clients[i].shutdown()
+    }
+    registry.close()
+}

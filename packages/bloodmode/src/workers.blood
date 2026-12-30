@@ -1,0 +1,187 @@
+// Process-wide worker concurrency gate (PI_CODEMODE_MAX_WORKERS), FIFO queue, deadline, and recursion guard.
+namespace pi_bloodmode.workers
+
+pub const DEFAULT_MAX_WORKERS: u64 = 2u64
+pub const WORKER_WAIT_CAP_MS: u64 = 60_000u64
+
+@derive(Copy, Eq, Show)
+pub enum AdmitResult {
+    Reserved { ticket: u64 },
+    TimedOut { waited_ms: u64, max_workers: u64 },
+    Aborted { waited_ms: u64 },
+}
+
+/// Effect service gating concurrent codemode script workers across a process.
+pub shareable service WorkerGate {
+    fn reserve(max_workers: u64, timeout_ms: Option<u64>, cancel: std.tasks.CancelToken) -> AdmitResult
+    fn release(ticket: u64)
+}
+
+priv struct WorkerPoolState {
+    priv active: u64 = 0u64,
+    priv next_ticket: u64 = 1u64,
+    priv queue: Vec<u64> = [],
+    priv active_tickets: Vec<u64> = [],
+}
+
+/// Process-wide FIFO worker slot pool backing `LiveWorkerGate`.
+pub struct WorkerPool {
+    priv state: std.sync.Shared<std.sync.Mutex<WorkerPoolState>>,
+}
+
+pub fn WorkerPool.new() -> WorkerPool {
+    WorkerPool {
+        state: std.sync.Shared.new_mutex(WorkerPoolState {}),
+    }
+}
+
+pub fn WorkerPool.share(p: WorkerPool) -> WorkerPool {
+    WorkerPool {
+        state: p.state.share(),
+    }
+}
+
+pub fn WorkerPool.close(move p: WorkerPool) {
+    std.sync.Shared.release_mutex(move p.state)
+}
+
+pub fn WorkerPool.active_count(p: WorkerPool) -> u64 {
+    std.sync.Shared.with_mutex(p.state) { st => st.active }
+}
+
+pub fn WorkerPool.queued_count(p: WorkerPool) -> u64 {
+    std.sync.Shared.with_mutex(p.state) { st => st.queue.len() }
+}
+
+/// Resolves the configured worker cap from `PI_CODEMODE_MAX_WORKERS` (fallback `BLOODYPI_CODEMODE_MAX_WORKERS`, default 2).
+pub fn configured_max_workers() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("PI_CODEMODE_MAX_WORKERS") is .Some(raw) {
+        if parse_positive_u64(raw) is .Some(n) {
+            return n
+        }
+    }
+    if std.sys.Env.var("BLOODYPI_CODEMODE_MAX_WORKERS") is .Some(raw) {
+        if parse_positive_u64(raw) is .Some(n) {
+            return n
+        }
+    }
+    DEFAULT_MAX_WORKERS
+}
+
+/// Returns true if `tool_name` names bloodmode/codemode itself (scripts cannot start another script).
+pub fn is_recursive_codemode_tool(tool_name: str) -> bool {
+    let cmp = pi_bloodmode.names.comparable_name(tool_name)
+    cmp == "bloodmode"
+        || cmp == "pibloodmode"
+        || cmp == "codemode"
+        || cmp == "picodemode"
+        || cmp == "fabricexec"
+}
+
+/// Reserves a worker slot using `PI_CODEMODE_MAX_WORKERS` from the current `std.sys.Env`.
+pub fn reserve_from_env(
+    timeout_ms: Option<u64>,
+    cancel: std.tasks.CancelToken,
+) -> AdmitResult needs { WorkerGate, std.sys.Env } {
+    let max_workers = configured_max_workers()
+    WorkerGate.reserve(max_workers, timeout_ms, cancel)
+}
+
+/// Live FIFO `WorkerGate` layer enforcing `max_workers` and `min(timeout_ms, 60_000ms)` wait deadline.
+pub layer LiveWorkerGate(pool: WorkerPool): WorkerGate needs { std.sys.Clock, std.tasks.Tasks } {
+    fn reserve(max_workers: u64, timeout_ms: Option<u64>, cancel: std.tasks.CancelToken) -> AdmitResult {
+        if cancel.is_cancelled() {
+            return .Aborted { waited_ms: 0u64 }
+        }
+        let limit = if max_workers == 0u64 { DEFAULT_MAX_WORKERS } else { max_workers }
+        let wait_cap_ms = match timeout_ms {
+            .Some(t) => std.num.min(t, WORKER_WAIT_CAP_MS),
+            .None => WORKER_WAIT_CAP_MS,
+        }
+        let start_ns = std.sys.Clock.now()
+        let ticket = std.sync.Shared.with_mutex(pool.state) { mut st =>
+            let t = st.next_ticket
+            st.next_ticket += 1u64
+            st.queue.push(t)
+            t
+        }
+        loop {
+            let acquired = std.sync.Shared.with_mutex(pool.state) { mut st =>
+                if st.queue.len() > 0u64 && st.queue[0u64] == ticket && st.active < limit {
+                    remove_u64_at(mut st.queue, 0u64)
+                    st.active += 1u64
+                    st.active_tickets.push(ticket)
+                    true
+                } else {
+                    false
+                }
+            }
+            if acquired {
+                return .Reserved { ticket: ticket }
+            }
+            let now_ns = std.sys.Clock.now()
+            let elapsed_ms = if now_ns >= start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+            if cancel.is_cancelled() {
+                remove_from_queue(pool.state, ticket)
+                return .Aborted { waited_ms: elapsed_ms }
+            }
+            if elapsed_ms >= wait_cap_ms {
+                remove_from_queue(pool.state, ticket)
+                return .TimedOut { waited_ms: elapsed_ms, max_workers: limit }
+            }
+            let remaining = wait_cap_ms - elapsed_ms
+            let slice = std.num.min(remaining, 10u64)
+            std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+        }
+    }
+
+    fn release(ticket: u64) {
+        std.sync.Shared.with_mutex(pool.state) { mut st =>
+            for i in 0u64..st.active_tickets.len() {
+                if st.active_tickets[i] == ticket {
+                    remove_u64_at(mut st.active_tickets, i)
+                    if st.active > 0u64 {
+                        st.active -= 1u64
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn remove_from_queue(state: std.sync.Shared<std.sync.Mutex<WorkerPoolState>>, ticket: u64) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        for i in 0u64..st.queue.len() {
+            if st.queue[i] == ticket {
+                remove_u64_at(mut st.queue, i)
+                break
+            }
+        }
+    }
+}
+
+priv fn remove_u64_at(mut vec: Vec<u64>, idx: u64) {
+    if idx >= vec.len() {
+        return
+    }
+    let next: Vec<u64> = Vec.with_capacity(vec.len() - 1u64)
+    for i in 0u64..vec.len() {
+        if i != idx {
+            next.push(vec[i])
+        }
+    }
+    vec = move next
+}
+
+priv fn parse_positive_u64(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Option<u64> = try { std.num.parse_u64(trimmed)? }
+    match parsed {
+        .Some(n) if n >= 1u64 => .Some(n),
+        _ => .None,
+    }
+}

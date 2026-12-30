@@ -4,7 +4,7 @@ Offline evaluation harness driving `pi_agent.loop` against a loopback HTTP SSE m
 
 ## Purpose and layer
 
-`pi_evals` sits at the top evaluation layer of the 12-package workspace (`workspace.blood`). It depends on `pi_ai`, `pi_mcp`, `pi_agent`, `pi_telemetry`, and `http`.
+`pi_evals` sits at the top evaluation layer of the 15-package workspace (`workspace.blood`). It depends on `pi_ai`, `pi_mcp`, `pi_agent`, `pi_telemetry`, and `http`.
 
 ## Dependencies and capability grants
 

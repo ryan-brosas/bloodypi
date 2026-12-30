@@ -4,7 +4,7 @@ JSON Schema AST builders, draft 2020-12 and draft 7 validation, trust-boundary c
 
 ## Purpose and layer
 
-`pi_schema` sits in the foundational layer of the 12-package workspace (`workspace.blood`). It has no internal `pi_*` dependencies and is used by `pi_coding_agent` for schema validation.
+`pi_schema` sits in the foundational layer of the 15-package workspace (`workspace.blood`). It has no internal `pi_*` dependencies and is used by `pi_coding_agent` for schema validation.
 
 ## Dependencies and capability grants
 

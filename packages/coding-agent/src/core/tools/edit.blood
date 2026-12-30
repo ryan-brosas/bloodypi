@@ -1,0 +1,485 @@
+// Built-in edit tool with multi-op atomic edits, quirk coercion, per-path mutation queuing, and structured diff output.
+namespace pi_coding_agent.core.tools.edit
+
+pub struct Op {
+    pub old_text: str,
+    pub new_text: str,
+}
+
+const EDIT_DESCRIPTION: str = "Edit a file by applying one or more exact text replacements atomically against the original file. Each oldText must match uniquely (including whitespace)."
+
+pub fn input_schema() -> pi_schema.types.Schema {
+    let item_props: Vec<pi_schema.types.Property> = []
+    item_props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "oldText",
+        pi_schema.builders.str_schema(),
+        "Exact text to find and replace (must be unique in the file)",
+    ))
+    item_props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "newText",
+        pi_schema.builders.str_schema(),
+        "New text to replace the old text with",
+    ))
+    let item_req: Vec<str> = ["oldText", "newText"]
+    let edit_item_schema = pi_schema.builders.obj_schema(move item_props, move item_req, .Allow)
+
+    let props: Vec<pi_schema.types.Property> = []
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "path",
+        pi_schema.builders.str_schema(),
+        "Path to the file to edit (relative or absolute)",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "edits",
+        pi_schema.builders.arr_schema_with(.Some(move edit_item_schema), .Some(1u64), .None),
+        "One or more exact text replacements applied atomically against the original file",
+    ))
+    let req: Vec<str> = ["path", "edits"]
+    pi_schema.builders.obj_schema(move props, move req, .Allow)
+}
+
+pub fn output_schema() -> pi_schema.types.Schema {
+    let props: Vec<pi_schema.types.Property> = []
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "path",
+        pi_schema.builders.str_schema(),
+        "Display path of the edited file",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "replaced_blocks",
+        pi_schema.builders.int_schema_with(.Some(1i64), .None),
+        "Number of replacement operations applied",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "first_changed_line",
+        pi_schema.builders.nullable(pi_schema.builders.int_schema_with(.Some(1i64), .None)),
+        "1-based line number of the first changed line in the updated file",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "patch",
+        pi_schema.builders.str_schema(),
+        "Unified diff patch of the applied edits",
+    ))
+    let req: Vec<str> = ["path", "replaced_blocks", "patch"]
+    pi_schema.builders.obj_schema(move props, move req, .Allow)
+}
+
+pub fn tool_spec() -> pi_ai.types.ToolSpec {
+    pi_ai.types.ToolSpec {
+        name: "edit",
+        description: EDIT_DESCRIPTION,
+        parameters_schema_json: pi_schema.builders.to_json_schema(input_schema()),
+        output_schema_json: .Some(pi_schema.builders.to_json_schema(output_schema())),
+    }
+}
+
+pub fn normalize_to_lf(text: str) -> str {
+    pi_coding_agent.core.tools.edit_diff.normalize_to_lf(text)
+}
+
+pub fn normalize_for_fuzzy_match(text: str) -> str {
+    pi_coding_agent.core.tools.edit_diff.normalize_for_fuzzy_match(text)
+}
+
+pub fn prepare_arguments(args_json: str) -> str {
+    let parsed = std.json.Value.parse(args_json) catch {
+        std.json.Bad { .. } => return args_json.clone(),
+    }
+    match parsed {
+        .Object { keys, values } => coerce_edit_object(keys, values),
+        _ => args_json.clone(),
+    }
+}
+
+pub fn execute_edits_with_ctx(
+    path: str,
+    edits: [Op],
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs {
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    std.sys.Env,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    if edits.len == 0u64 {
+        return pi_coding_agent.core.tools.result.err_text(
+            "Edit tool input is invalid. edits must contain at least one replacement.",
+        )
+    }
+    if ctx.is_cancelled() {
+        return pi_coding_agent.core.tools.result.err_text("Edit operation aborted.")
+    }
+
+    let candidates = pi_coding_agent.core.tools.path_utils.read_candidates(path, ctx.cwd)
+    let lock_paths = collect_lock_paths(candidates.view_of(), path, ctx.cwd)
+
+    pi_coding_agent.core.tools.mutation_queue.with_scoped_mutation_queues(
+        lock_paths.view_of(),
+        ctx.mutation_queue,
+    ) {
+        if ctx.is_cancelled() {
+            return pi_coding_agent.core.tools.result.err_text("Edit operation aborted.")
+        }
+        let prepared = match prepare_edit_write(candidates.view_of(), edits, path) {
+            .Ok(p) => move p,
+            .Err(msg) => return pi_coding_agent.core.tools.result.err_text(move msg),
+        }
+        if ctx.is_cancelled() {
+            return pi_coding_agent.core.tools.result.err_text("Edit operation aborted.")
+        }
+        commit_edit_write(move prepared)
+    }
+}
+
+pub fn execute_json_with_ctx(
+    args_json: str,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs {
+    pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
+    std.sys.Env,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let coerced = prepare_arguments(args_json)
+    let (path, ops) = match parse_edit_args(coerced) {
+        .Ok(parsed) => move parsed,
+        .Err(msg) => return pi_coding_agent.core.tools.result.err_text(move msg),
+    }
+    execute_edits_with_ctx(path, ops.view_of(), ctx)
+}
+
+pub fn execute_edits(
+    path: str,
+    edits: [Op],
+    cwd: str,
+) -> pi_ai.types.ToolResult needs { std.sys.Env, std.sys.Fs } {
+    if edits.len == 0u64 {
+        return pi_coding_agent.core.tools.result.tool_result_error(
+            "Edit tool input is invalid. edits must contain at least one replacement.",
+        )
+    }
+    // Single-call legacy wrapper without FileMutationQueue; concurrent callers must use execute_*_with_ctx.
+    let candidates = pi_coding_agent.core.tools.path_utils.read_candidates(path, cwd)
+    let prepared = match prepare_edit_write(candidates.view_of(), edits, path) {
+        .Ok(p) => move p,
+        .Err(msg) => return pi_coding_agent.core.tools.result.tool_result_error(move msg),
+    }
+    commit_edit_write(move prepared).into_tool_result()
+}
+
+pub fn execute_json(
+    args_json: str,
+    cwd: str,
+) -> pi_ai.types.ToolResult needs { std.sys.Env, std.sys.Fs } {
+    let coerced = prepare_arguments(args_json)
+    let (path, ops) = match parse_edit_args(coerced) {
+        .Ok(parsed) => move parsed,
+        .Err(msg) => return pi_coding_agent.core.tools.result.tool_result_error(move msg),
+    }
+    execute_edits(path, ops.view_of(), cwd)
+}
+
+struct PreparedEditWrite {
+    target_abs: str,
+    shown_path: str,
+    final_content: str,
+    replaced_blocks: u64,
+    diff_result: pi_coding_agent.core.tools.edit_diff.EditDiffResult,
+}
+
+fn collect_lock_paths(
+    candidates: [pi_coding_agent.core.tools.path_utils.PathCandidate],
+    path: str,
+    cwd: str,
+) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for c in candidates {
+        out.push(c.abs_path.clone())
+    }
+    if out.is_empty() {
+        out.push(pi_coding_agent.core.tools.path_utils.resolve_to_cwd(path, cwd))
+    }
+    out
+}
+
+fn prepare_edit_write(
+    candidates: [pi_coding_agent.core.tools.path_utils.PathCandidate],
+    edits: [Op],
+    fallback_path: str,
+) -> Result<PreparedEditWrite, str> needs { std.sys.Fs } {
+    let found = match pi_coding_agent.core.tools.path_utils.find_existing_file(candidates) {
+        .Some(c) => move c,
+        .None => return .Err("Could not edit file: ${fallback_path}. File not found."),
+    }
+
+    let raw = std.sys.Fs.read_text(found.abs_path) catch {
+        std.sys.IoError { kind, .. } => return .Err("Could not edit file: ${fallback_path}. ${std.text.show(kind)}"),
+        std.Malformed { .. } => return .Err("Could not edit file: ${fallback_path}. Invalid UTF-8"),
+    }
+
+    let (bom, body) = pi_coding_agent.core.tools.edit_diff.strip_utf8_bom(raw)
+    let diff_ops = to_diff_ops(edits)
+    let applied = pi_coding_agent.core.tools.edit_diff.apply_edits_to_content(
+        body,
+        diff_ops.view_of(),
+        found.display_path,
+    )?
+    let diff_result = pi_coding_agent.core.tools.edit_diff.generate_edit_diff(
+        applied.normalized_before,
+        applied.normalized_after,
+        applied.replacements.view_of(),
+        found.display_path,
+    )
+
+    let final_content = ""
+    final_content.push(bom)
+    final_content.push(applied.restored_body)
+
+    .Ok(PreparedEditWrite {
+        target_abs: move found.abs_path,
+        shown_path: move found.display_path,
+        final_content: move final_content,
+        replaced_blocks: edits.len,
+        diff_result: move diff_result,
+    })
+}
+
+fn resolve_write_target(abs_path: str) -> str needs { std.sys.Fs } {
+    // Follow an existing file symlink so atomic writes update the target instead of replacing the link.
+    let is_symlink = try {
+        std.sys.Fs.lstat(abs_path)?.kind == .Symlink
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if is_symlink {
+        return std.sys.Fs.resolve(abs_path) catch {
+            std.sys.IoError { .. } => abs_path.clone(),
+        }
+    }
+    abs_path.clone()
+}
+
+fn commit_edit_write(
+    move prepared: PreparedEditWrite,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Fs } {
+    let target_path = resolve_write_target(prepared.target_abs)
+    let bytes = std.bytes.of_str(prepared.final_content)
+    let write_res: Result<(), str> = try {
+        std.sys.Fs.write(target_path, bytes)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("Failed to write file ${prepared.shown_path}: ${std.text.show(kind)}"),
+    }
+    if write_res is .Err(err_msg) {
+        return pi_coding_agent.core.tools.result.err_text(move err_msg)
+    }
+
+    let details_json = build_details_json(prepared.diff_result)
+    let structured_json = build_structured_json(
+        prepared.shown_path,
+        prepared.replaced_blocks,
+        prepared.diff_result,
+    )
+
+    let out_msg = "Successfully replaced ${prepared.replaced_blocks} block(s) in ${prepared.shown_path}.\n\n${prepared.diff_result.patch}"
+    pi_coding_agent.core.tools.result.ok_structured(
+        move out_msg,
+        move details_json,
+        move structured_json,
+    )
+}
+
+fn to_diff_ops(edits: [Op]) -> Vec<pi_coding_agent.core.tools.edit_diff.EditOp> {
+    let out: Vec<pi_coding_agent.core.tools.edit_diff.EditOp> = []
+    for e in edits {
+        out.push(pi_coding_agent.core.tools.edit_diff.EditOp {
+            old_text: e.old_text.clone(),
+            new_text: e.new_text.clone(),
+        })
+    }
+    out
+}
+
+fn build_details_json(diff_res: pi_coding_agent.core.tools.edit_diff.EditDiffResult) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"diff\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut buf, diff_res.diff)
+    buf.push_str(",\"patch\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut buf, diff_res.patch)
+    buf.push_str(",\"firstChangedLine\":")
+    match diff_res.first_changed_line {
+        .Some(ln) => buf.push_u64(ln),
+        .None => buf.push_str("null"),
+    }
+    buf.push_str("}")
+    buf.into_str_lossy()
+}
+
+fn build_structured_json(
+    shown_path: str,
+    replaced_blocks: u64,
+    diff_res: pi_coding_agent.core.tools.edit_diff.EditDiffResult,
+) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"path\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut buf, shown_path)
+    buf.push_str(",\"replaced_blocks\":")
+    buf.push_u64(replaced_blocks)
+    buf.push_str(",\"first_changed_line\":")
+    match diff_res.first_changed_line {
+        .Some(ln) => buf.push_u64(ln),
+        .None => buf.push_str("null"),
+    }
+    buf.push_str(",\"patch\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut buf, diff_res.patch)
+    buf.push_str("}")
+    buf.into_str_lossy()
+}
+
+fn coerce_edit_object(keys: buf<str>, values: buf<std.json.Value>) -> str {
+    let legacy_old: Option<str> = .None
+    let legacy_new: Option<str> = .None
+    let existing_edits: Option<std.json.Value> = .None
+    let saw_edits = false
+
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "oldText" {
+            if values[i].as_str() is .Some(s) {
+                legacy_old = .Some(move s)
+            }
+        } else if k == "newText" {
+            if values[i].as_str() is .Some(s) {
+                legacy_new = .Some(move s)
+            }
+        } else if k == "edits" {
+            saw_edits = true
+            existing_edits = .Some(values[i].clone())
+        }
+    }
+
+    let items = std.buf.new<std.json.Value>()
+    let has_valid_edits = false
+    let keep_raw_edits = false
+
+    if existing_edits is .Some(ev) {
+        match coerce_edits_value(ev) {
+            .Some(coerced_items) => {
+                for i in 0u64..coerced_items.len() {
+                    std.buf.push<std.json.Value>(mut items, coerced_items[i].clone())
+                }
+                has_valid_edits = true
+            },
+            .None => {
+                keep_raw_edits = true
+            },
+        }
+    }
+
+    let consumed_legacy = false
+    if legacy_old is .Some(ot) && legacy_new is .Some(nt) {
+        let pair = std.json.ObjectBuilder {
+            keys: std.buf.new<str>(),
+            values: std.buf.new<std.json.Value>(),
+        }
+        pair.push("oldText", std.json.Value.Str { value: move ot })
+        pair.push("newText", std.json.Value.Str { value: move nt })
+        std.buf.push<std.json.Value>(mut items, pair.finish())
+        has_valid_edits = true
+        consumed_legacy = true
+        keep_raw_edits = false
+    }
+
+    let out = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "edits" {
+            if keep_raw_edits {
+                out.push("edits", values[i].clone())
+            }
+        } else if consumed_legacy && (k == "oldText" || k == "newText") {
+            ()
+        } else {
+            out.push(k, values[i].clone())
+        }
+    }
+
+    if has_valid_edits || (!saw_edits && consumed_legacy) {
+        out.push("edits", std.json.Value.List { items: move items })
+    }
+    out.finish().encode()
+}
+
+fn clone_json_buf(items: buf<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+fn coerce_edits_value(ev: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match ev {
+        .List { items } => .Some(clone_json_buf(items)),
+        .Object { .. } => {
+            let one: Vec<std.json.Value> = []
+            one.push(ev.clone())
+            .Some(move one)
+        },
+        .Str { value } => {
+            let nested = std.json.Value.parse(value) catch {
+                std.json.Bad { .. } => return .None,
+            }
+            match nested {
+                .List { items } => .Some(clone_json_buf(items)),
+                .Object { .. } => {
+                    let one: Vec<std.json.Value> = []
+                    one.push(nested.clone())
+                    .Some(move one)
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn parse_edit_args(args_json: str) -> Result<(str, Vec<Op>), str> {
+    let v = pi_coding_agent.core.tools.result.parse_args_object(args_json)?
+    let path = pi_coding_agent.core.tools.result.require_str(v, "path")?
+
+    let ops: Vec<Op> = []
+    if v.get_view("edits") is .Some(ev) {
+        if !ev.is_array() {
+            return .Err("Invalid parameter: edits must be an array of {oldText, newText} objects")
+        }
+        for i in 0u64..ev.len() {
+            if ev.at_view(i) is .Some(item) {
+                let ot = match item.get_view("oldText") {
+                    .Some(x) => match x.as_str() {
+                        .Some(s) => move s,
+                        .None => return .Err("Missing required parameter: edits[${i}].oldText"),
+                    },
+                    .None => return .Err("Missing required parameter: edits[${i}].oldText"),
+                }
+                let nt = match item.get_view("newText") {
+                    .Some(x) => match x.as_str() {
+                        .Some(s) => move s,
+                        .None => return .Err("Missing required parameter: edits[${i}].newText"),
+                    },
+                    .None => return .Err("Missing required parameter: edits[${i}].newText"),
+                }
+                ops.push(Op { old_text: move ot, new_text: move nt })
+            }
+        }
+        return .Ok((move path, move ops))
+    }
+
+    let old_text = pi_coding_agent.core.tools.result.require_str(v, "oldText")?
+    let new_text = pi_coding_agent.core.tools.result.require_str(v, "newText")?
+    ops.push(Op { old_text: move old_text, new_text: move new_text })
+    .Ok((move path, move ops))
+}

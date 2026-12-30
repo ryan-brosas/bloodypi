@@ -1,0 +1,403 @@
+// Owns the built-in map tool: foveated repository cartography via pi_repomap.
+namespace pi_coding_agent.core.tools.map
+
+const DEFAULT_MAX_FILES: u64 = 4096u64
+const DEFAULT_DWELL_T: f64 = 6.0
+const MAP_DESCRIPTION: str = "Foveated repository cartography via pi_repomap (sketch, focus, dwell, impact, bend, sync, status) with bounded token budget."
+
+/// Active per-session repomap state: observed multi-root ring, autosync queue, and focus memory.
+pub struct MapRuntime {
+    pub roots: pi_repomap.roots.ExecutionRoots,
+    pub autosync: pi_repomap.autosync.AutoSyncState,
+    pub session: pi_repomap.session.RepomapSession,
+}
+
+pub fn input_schema() -> pi_schema.types.Schema {
+    let mode_enum: Vec<std.json.Value> = [
+        std.json.Value.Str { value: "sketch" },
+        std.json.Value.Str { value: "focus" },
+        std.json.Value.Str { value: "dwell" },
+        std.json.Value.Str { value: "impact" },
+        std.json.Value.Str { value: "bend" },
+        std.json.Value.Str { value: "sync" },
+        std.json.Value.Str { value: "status" },
+    ]
+    let props: Vec<pi_schema.types.Property> = [
+        pi_coding_agent.core.tools.result.schema_prop_desc(
+            "mode",
+            pi_schema.builders.nullable(pi_schema.builders.with_enum(pi_schema.builders.str_schema(), move mode_enum)),
+            "Map operation mode (default: sketch)",
+        ),
+        pi_coding_agent.core.tools.result.schema_prop_desc(
+            "query",
+            pi_schema.builders.nullable(pi_schema.builders.str_schema()),
+            "Symbol, file, or route query (for focus, dwell, or bend source seed)",
+        ),
+        pi_coding_agent.core.tools.result.schema_prop_desc(
+            "targets",
+            pi_schema.builders.nullable(pi_schema.builders.arr_schema(pi_schema.builders.str_schema())),
+            "File or symbol targets (for impact, dwell, or bend seed/target pair)",
+        ),
+        pi_coding_agent.core.tools.result.schema_prop_desc(
+            "file",
+            pi_schema.builders.nullable(pi_schema.builders.str_schema()),
+            "Single file or symbol target (for dwell, impact, or bend target)",
+        ),
+        pi_coding_agent.core.tools.result.schema_prop_desc(
+            "budget",
+            pi_schema.builders.nullable(pi_schema.builders.num_schema()),
+            "Token budget clamped to 256..16000 (at 4 chars/token, default 512)",
+        ),
+        pi_coding_agent.core.tools.result.schema_prop_desc(
+            "root",
+            pi_schema.builders.nullable(pi_schema.builders.str_schema()),
+            "Explicit project root relative to cwd (default: cwd)",
+        ),
+        pi_coding_agent.core.tools.result.schema_prop_desc(
+            "depth",
+            pi_schema.builders.nullable(pi_schema.builders.num_schema()),
+            "Diffusion time depth for dwell (default: 6.0)",
+        ),
+    ]
+    pi_schema.builders.obj_schema(move props, [], .Allow)
+}
+
+pub fn output_schema() -> pi_schema.types.Schema {
+    let props: Vec<pi_schema.types.Property> = [
+        pi_coding_agent.core.tools.result.schema_prop_desc("mode", pi_schema.builders.str_schema(), "Executed map mode"),
+        pi_coding_agent.core.tools.result.schema_prop_desc("root", pi_schema.builders.str_schema(), "Resolved repository root"),
+        pi_coding_agent.core.tools.result.schema_prop_desc("budget", pi_schema.builders.int_schema(), "Applied token budget"),
+        pi_coding_agent.core.tools.result.schema_prop_desc("text", pi_schema.builders.str_schema(), "Rendered map output"),
+    ]
+    let req: Vec<str> = ["mode", "root", "budget", "text"]
+    pi_schema.builders.obj_schema(move props, move req, .Allow)
+}
+
+pub fn tool_spec() -> pi_ai.types.ToolSpec {
+    pi_ai.types.ToolSpec {
+        name: "map",
+        description: MAP_DESCRIPTION,
+        parameters_schema_json: pi_schema.builders.to_json_schema(input_schema()),
+        output_schema_json: .Some(pi_schema.builders.to_json_schema(output_schema())),
+    }
+}
+
+/// Creates a fresh `MapRuntime` with `OBSERVED_ROOT_LIMIT` capacity and `debounce_ms` autosync window.
+pub fn MapRuntime.new(debounce_ms: i64) -> MapRuntime {
+    MapRuntime {
+        roots: pi_repomap.roots.ExecutionRoots.new(pi_repomap.roots.OBSERVED_ROOT_LIMIT),
+        autosync: pi_repomap.new_autosync(debounce_ms),
+        session: pi_repomap.session.RepomapSession.new(),
+    }
+}
+
+/// Canonicalizes and binds a workspace root into the runtime's `ExecutionRoots` ring.
+pub fn MapRuntime.bind_root(mut this_val: MapRuntime, cwd: str, root_opt: Option<str>) -> str {
+    let target = this_val.roots.target(cwd, root_opt)
+    let _ = this_val.roots.bind(target)
+    target
+}
+
+/// Records a dirty path mutation into `rt.autosync` and `rt.session` using `ExecutionRoots` ownership.
+pub fn observe_map_mutation(mut rt: MapRuntime, cwd: str, path: str, now_ms: i64) {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let abs = pi_repomap.roots.canonical_path(cwd, trimmed)
+    let rel_or_abs = match rt.roots.owner(cwd, abs) {
+        .Some(owner) => if owner.path.is_empty() { abs.clone() } else { owner.path },
+        .None => abs.clone(),
+    }
+    pi_repomap.autosync.observe_mutation(mut rt.autosync, rel_or_abs, now_ms)
+    rt.session.observe_paths([abs])
+}
+
+/// Extracts the mutated file path from `edit` or `write` tool JSON arguments.
+pub fn extract_mutation_path(tool_name: str, args_json: str) -> Option<str> {
+    if tool_name != "edit" && tool_name != "write" {
+        return .None
+    }
+    let doc = pi_ai.parse_json_obj(args_json) ?? return .None
+    match pi_ai.json_str(doc, "path") {
+        .Some(p) if !p.trim().is_empty() => .Some(p.trim()),
+        _ => .None,
+    }
+}
+
+pub fn execute_json_with_ctx(
+    args_json: str,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if ctx.is_cancelled() {
+        return pi_coding_agent.core.tools.result.err_text("Map operation aborted.")
+    }
+    execute_core(args_json, ctx.cwd)
+}
+
+pub fn execute_json(args_json: str, cwd: str) -> pi_ai.types.ToolResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    execute_core(args_json, cwd).into_tool_result()
+}
+
+priv fn execute_core(
+    args_json: str,
+    cwd: str,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let doc = match pi_ai.parse_json_obj(args_json) {
+        .Some(v) => v,
+        .None => return pi_coding_agent.core.tools.result.err_text("Invalid JSON arguments for map"),
+    }
+
+    let mode = match pi_ai.json_str(doc, "mode") {
+        .Some(m) if !m.trim().is_empty() => m.trim(),
+        _ => "sketch",
+    }
+
+    if mode != "sketch" && mode != "focus" && mode != "dwell" && mode != "impact" && mode != "bend" && mode != "sync" && mode != "status" {
+        return pi_coding_agent.core.tools.result.err_text("Unknown map mode: ${mode}. Expected sketch, focus, dwell, impact, bend, sync, or status.")
+    }
+
+    let budget_opt = match parse_strict_opt_u64(doc, "budget") {
+        .Ok(v) => v,
+        .Err(msg) => return pi_coding_agent.core.tools.result.err_text(move msg),
+    }
+    let cfg = pi_repomap.config.default_config()
+    let raw_budget = budget_opt ?? cfg.tools.default_budget
+    let budget = pi_repomap.config.clamp_tool_budget(raw_budget)
+
+    let depth_opt = match parse_strict_opt_f64(doc, "depth") {
+        .Ok(v) => v,
+        .Err(msg) => return pi_coding_agent.core.tools.result.err_text(move msg),
+    }
+
+    let root_rel = match pi_ai.json_str(doc, "root") {
+        .Some(r) if !r.trim().is_empty() => r.trim(),
+        _ => ".",
+    }
+    let root = pi_coding_agent.core.tools.path_utils.resolve_to_cwd(root_rel, cwd)
+
+    let stat = std.sys.Fs.stat(root) catch {
+        std.sys.IoError { .. } => return pi_coding_agent.core.tools.result.err_text("Root directory not found: ${root}"),
+    }
+    if stat.kind != .Dir {
+        return pi_coding_agent.core.tools.result.err_text("Root is not a directory: ${root}")
+    }
+
+    let state = pi_repomap.state.ensure_state(root, DEFAULT_MAX_FILES, 0u64)
+
+    if mode == "sketch" {
+        let res = pi_repomap.ops.sketch(state, budget)
+        return ok_map_result(mode, root, budget, res.text)
+    }
+
+    if mode == "status" {
+        let res = pi_repomap.ops.status(state)
+        return ok_map_result(mode, root, budget, res.text)
+    }
+
+    if mode == "focus" {
+        let query = resolve_seed_query(doc)
+        if query.is_empty() {
+            return pi_coding_agent.core.tools.result.err_text("map focus requires 'query', 'file', or 'targets'")
+        }
+        let sess = pi_repomap.session.RepomapSession.new()
+        let res = pi_repomap.ops.focus(state, mut sess, query, budget, pi_repomap.ops.FocusOptions {})
+        return ok_map_result(mode, root, budget, res.text)
+    }
+
+    if mode == "dwell" {
+        let seed_query = resolve_seed_query(doc)
+        if seed_query.is_empty() {
+            return pi_coding_agent.core.tools.result.err_text("map dwell requires 'query', 'file', or 'targets'")
+        }
+        let sess = pi_repomap.session.RepomapSession.new()
+        let _ = pi_repomap.ops.focus(state, mut sess, seed_query, budget, pi_repomap.ops.FocusOptions {})
+        let next_t = depth_opt ?? DEFAULT_DWELL_T
+        let res = pi_repomap.ops.dwell(state, mut sess, next_t, budget)
+        return ok_map_result(mode, root, budget, res.text)
+    }
+
+    if mode == "impact" {
+        let targets = collect_targets(doc)
+        if targets.is_empty() {
+            return pi_coding_agent.core.tools.result.err_text("map impact requires 'targets' or 'file'")
+        }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let res = pi_repomap.ops.impact(state, targets, budget, now_ms)
+        return ok_map_result(mode, root, budget, res.text)
+    }
+
+    if mode == "bend" {
+        let (seed_query, target_query) = match resolve_bend_pair(doc) {
+            .Some(pair) => pair,
+            .None => return pi_coding_agent.core.tools.result.err_text("map bend requires two seeds/targets (via 'targets', or 'query' + 'file'/'targets')"),
+        }
+        let res = pi_repomap.ops.bend(state, seed_query, target_query, budget)
+        return ok_map_result(mode, root, budget, res.text)
+    }
+
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let base = pi_repomap.sync.SyncBaseline {
+        root: state.root.clone(),
+        shas: Map.new(),
+        anchors: Map.new(),
+    }
+    let (_, res) = pi_repomap.ops.sync(
+        base,
+        state,
+        pi_repomap.provenance.ProvenanceJournal.new(),
+        "tool-map",
+        cfg,
+        now_ms,
+    )
+    ok_map_result(mode, root, budget, res.text)
+}
+
+priv fn ok_map_result(
+    mode: str,
+    root: str,
+    budget: u64,
+    move text: str,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult {
+    let details = std.bytes.Bytes.new()
+    details.push_str("{\"mode\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut details, mode)
+    details.push_str(",\"root\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut details, root)
+    details.push_str(",\"budget\":")
+    details.push_u64(budget)
+    details.push_str("}")
+
+    let structured = std.bytes.Bytes.new()
+    structured.push_str("{\"mode\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut structured, mode)
+    structured.push_str(",\"root\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut structured, root)
+    structured.push_str(",\"budget\":")
+    structured.push_u64(budget)
+    structured.push_str(",\"text\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut structured, text)
+    structured.push_str("}")
+
+    pi_coding_agent.core.tools.result.ok_structured(
+        move text,
+        std.text.from_utf8_lossy(details.view_of()),
+        std.text.from_utf8_lossy(structured.view_of()),
+    )
+}
+
+priv fn resolve_bend_pair(doc: std.json.Value) -> Option<(str, str)> {
+    let targets = collect_targets(doc)
+    if pi_ai.json_str(doc, "query") is .Some(q) {
+        let seed = q.trim()
+        if !seed.is_empty() {
+            for t in targets {
+                if t != seed {
+                    return .Some((seed, t.clone()))
+                }
+            }
+            if !targets.is_empty() {
+                return .Some((seed, targets[0u64].clone()))
+            }
+            return .None
+        }
+    }
+    if targets.len() >= 2u64 {
+        return .Some((targets[0u64].clone(), targets[1u64].clone()))
+    }
+    .None
+}
+
+priv fn resolve_seed_query(doc: std.json.Value) -> str {
+    if pi_ai.json_str(doc, "query") is .Some(q) {
+        if !q.trim().is_empty() {
+            return q.trim()
+        }
+    }
+    if pi_ai.json_str(doc, "file") is .Some(f) {
+        if !f.trim().is_empty() {
+            return f.trim()
+        }
+    }
+    let targets = collect_targets(doc)
+    if !targets.is_empty() {
+        return targets[0u64].clone()
+    }
+    ""
+}
+
+priv fn collect_targets(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.get_view("targets") is .Some(arr_val) {
+        if arr_val is .List { items } {
+            let i = 0u64
+            while i < items.len() {
+                if items[i].as_str() is .Some(s) {
+                    let trimmed = s.trim()
+                    if !trimmed.is_empty() {
+                        out.push(trimmed)
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    if pi_ai.json_str(doc, "file") is .Some(f) {
+        let trimmed = f.trim()
+        if !trimmed.is_empty() {
+            let dup = for existing in out {
+                if existing == trimmed {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                out.push(trimmed)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_strict_opt_u64(doc: std.json.Value, key: str) -> Result<Option<u64>, str> {
+    let .Some(v) = doc.get_view(key) else { return .Ok(.None) }
+    match v {
+        .Null => return .Ok(.None),
+        _ => {},
+    }
+    if v.as_i64() is .Some(i) {
+        if i >= 0i64 {
+            return .Ok(.Some(i.to_u64()))
+        }
+        return .Err("${key} must be a non-negative integer")
+    }
+    if v.as_f64() is .Some(f) {
+        if f >= 0.0 {
+            return .Ok(.Some(f.to_u64()))
+        }
+        return .Err("${key} must be a non-negative integer")
+    }
+    .Err("${key} must be a non-negative integer")
+}
+
+priv fn parse_strict_opt_f64(doc: std.json.Value, key: str) -> Result<Option<f64>, str> {
+    let .Some(v) = doc.get_view(key) else { return .Ok(.None) }
+    match v {
+        .Null => return .Ok(.None),
+        _ => {},
+    }
+    if v.as_f64() is .Some(f) {
+        if f >= 0.0 {
+            return .Ok(.Some(f))
+        }
+        return .Err("${key} must be non-negative")
+    }
+    if v.as_i64() is .Some(i) {
+        if i >= 0i64 {
+            return .Ok(.Some(i.to_f64()))
+        }
+        return .Err("${key} must be non-negative")
+    }
+    .Err("${key} must be a number")
+}

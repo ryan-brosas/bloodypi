@@ -1,0 +1,445 @@
+// Real OS process tests for streaming bash execution, 1.5 MiB spill/head-tail structured JSON, cancellation, timeout, and shell/env wiring.
+namespace pi_coding_agent.core.tools.bash_tests
+
+fn make_temp_dir(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(name)
+    let dir = ""
+    dir.push(base)
+    if !base.ends_with("/") {
+        dir.push("/")
+    }
+    dir.push("pi_bash_test_")
+    dir.push(name)
+    dir.push("_")
+    dir.push(std.text.show(pid))
+    dir.push("_")
+    dir.push(std.text.show(nonce))
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+fn cleanup_temp_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(dir)?
+}
+
+fn join_path(dir: str, leaf: str) -> str {
+    let out = ""
+    out.push(dir)
+    if !dir.ends_with("/") {
+        out.push("/")
+    }
+    out.push(leaf)
+    out
+}
+
+fn parse_structured(res: pi_coding_agent.core.tools.result.ToolExecutionResult) -> std.json.Value fails { std.json.Bad } {
+    let raw = match res.structured_content_json {
+        .Some(s) => s,
+        .None => "",
+    }
+    std.json.Value.parse(raw)?
+}
+
+fn field_str(v: std.json.Value, key: str) -> str {
+    pi_coding_agent.core.tools.result.parse_opt_str(v, key) ?? ""
+}
+
+fn field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    pi_coding_agent.core.tools.result.parse_opt_bool(v, key)
+}
+
+fn field_i64(v: std.json.Value, key: str) -> Option<i64> {
+    pi_coding_agent.core.tools.result.parse_opt_i64(v, key)
+}
+
+fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    pi_coding_agent.core.tools.result.parse_opt_u64(v, key)
+}
+
+fn field_f64(v: std.json.Value, key: str) -> Option<f64> {
+    pi_coding_agent.core.tools.result.parse_opt_f64(v, key)
+}
+
+test "bash schemas, tool_spec, stderr merge, and numeric wall_time_seconds" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = make_temp_dir("basic")?
+        defer { let _ = try cleanup_temp_dir(tmp) }
+
+        let spec = pi_coding_agent.core.tools.bash.tool_spec()
+        assert spec.name == "bash"
+        assert spec.output_schema_json is .Some(_)
+        let out_schema_str = pi_coding_agent.core.tools.bash.output_schema_json()
+        assert out_schema_str.contains("\"output\"")
+        assert out_schema_str.contains("\"truncated\"")
+        assert out_schema_str.contains("\"full_output_path\"")
+        assert out_schema_str.contains("\"full_output_error\"")
+        assert out_schema_str.contains("\"exit_code\"")
+        assert out_schema_str.contains("\"wall_time_seconds\"")
+
+        let in_schema = pi_coding_agent.core.tools.bash.input_schema()
+        assert pi_schema.validator.validate_json(in_schema, "{\"command\":\"echo hi\",\"timeout\":1.5}").ok
+        assert !pi_schema.validator.validate_json(in_schema, "{}").ok
+        assert !pi_coding_agent.core.tools.bash.tool_spec().description.is_empty()
+        assert !pi_coding_agent.core.tools.bash.prompt_guidelines().is_empty()
+
+        let ctx = pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp)
+        let res = pi_coding_agent.core.tools.bash.execute_bash_with_ctx(
+            "echo hello_stdout; echo hello_stderr >&2",
+            .None,
+            ctx,
+        )
+        assert !res.is_error
+        let text = res.plain_text()
+        assert text.contains("hello_stdout")
+        assert text.contains("hello_stderr")
+        assert res.details_json == "{}"
+
+        let sc = parse_structured(res)?
+        let out_str = field_str(sc, "output")
+        assert out_str.contains("hello_stdout")
+        assert out_str.contains("hello_stderr")
+        assert field_bool(sc, "truncated") == .Some(false)
+        assert sc.get_view("full_output_path") is .None
+        assert sc.get_view("full_output_error") is .None
+        assert field_i64(sc, "exit_code") == .Some(0i64)
+        let wall = field_f64(sc, "wall_time_seconds")
+        assert wall is .Some(_)
+        if wall is .Some(w) {
+            assert w >= 0.0
+        }
+    }
+}
+
+test "bash non-zero exit code still populates valid structured_content_json with exit_code" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = make_temp_dir("nonzero")?
+        defer { let _ = try cleanup_temp_dir(tmp) }
+
+        let ctx = pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp)
+        let res = pi_coding_agent.core.tools.bash.execute_bash_with_ctx(
+            "echo failing_out; echo failing_err >&2; exit 42",
+            .None,
+            ctx,
+        )
+        assert res.is_error
+        let text = res.plain_text()
+        assert text.contains("failing_out")
+        assert text.contains("failing_err")
+        assert text.contains("Command exited with code 42")
+
+        let sc = parse_structured(res)?
+        let out_str = field_str(sc, "output")
+        assert out_str.contains("failing_out")
+        assert out_str.contains("failing_err")
+        assert field_bool(sc, "truncated") == .Some(false)
+        assert field_i64(sc, "exit_code") == .Some(42i64)
+        let wall = field_f64(sc, "wall_time_seconds")
+        assert wall is .Some(_)
+    }
+}
+
+test "bash 1.5 MiB output spills to temp file with 512 KiB head+omission+tail JSON and 50KB/2000L display" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = make_temp_dir("spill_1_5mib")?
+        defer { let _ = try cleanup_temp_dir(tmp) }
+
+        // Emits ~1.6 MiB: 12,500 lines x ~132 bytes plus distinct head and tail sentinels.
+        let cmd = "printf 'HEAD_SENTINEL_BASH_0001\\n'; awk 'BEGIN { pad = sprintf(\"%0125d\", 0); for (i = 1; i <= 12500; i++) printf \"%05d:%s\\n\", i, pad }'; printf 'TAIL_SENTINEL_BASH_9999\\n'"
+        let ctx = pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp)
+        let res = pi_coding_agent.core.tools.bash.execute_bash_with_ctx(cmd, .Some(30.0), ctx)
+        assert !res.is_error
+
+        let display = res.plain_text()
+        assert display.contains("TAIL_SENTINEL_BASH_9999")
+        assert !display.contains("HEAD_SENTINEL_BASH_0001")
+        assert display.contains("Full output:")
+        assert display.contains("bloodypi-bash")
+        assert display.len() < 60000u64
+
+        let details = std.json.Value.parse(res.details_json)?
+        assert field_bool(details, "truncated") == .Some(true)
+        let det_path = field_str(details, "fullOutputPath")
+        assert !det_path.is_empty()
+        defer { let _ = try std.sys.Fs.remove(det_path) }
+
+        if details.get_view("truncation") is .Some(trunc_obj) {
+            let out_bytes = field_u64(trunc_obj, "outputBytes") ?? 999999u64
+            let out_lines = field_u64(trunc_obj, "outputLines") ?? 999999u64
+            let tot_lines = field_u64(trunc_obj, "totalLines") ?? 0u64
+            assert out_bytes <= pi_coding_agent.core.tools.output_accumulator.DISPLAY_MAX_BYTES
+            assert out_lines <= pi_coding_agent.core.tools.output_accumulator.DISPLAY_MAX_LINES
+            assert tot_lines >= 12502u64
+        } else {
+            assert false
+        }
+
+        let sc = parse_structured(res)?
+        assert field_bool(sc, "truncated") == .Some(true)
+        assert field_i64(sc, "exit_code") == .Some(0i64)
+        assert field_f64(sc, "wall_time_seconds") is .Some(_)
+        let sc_path = field_str(sc, "full_output_path")
+        assert sc_path == det_path
+
+        let spill_stat = std.sys.Fs.stat(sc_path)?
+        assert spill_stat.len > 1500000u64
+
+        let sc_out = field_str(sc, "output")
+        assert sc_out.starts_with("HEAD_SENTINEL_BASH_0001\n")
+        assert sc_out.ends_with("TAIL_SENTINEL_BASH_9999\n")
+        assert sc_out.contains("\n\n[... ")
+        assert sc_out.contains(" bytes omitted ...]\n\n")
+        // 512 KiB head + omission marker + 512 KiB tail ~= 1 MiB.
+        assert sc_out.len() > 1000000u64
+        assert sc_out.len() < 1050000u64
+    }
+}
+
+test "bash timeout kills process group promptly and diagnoses background pipe-holding descendants" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = make_temp_dir("timeout_pgroup")?
+        defer { let _ = try cleanup_temp_dir(tmp) }
+
+        // Part 1: Active command + child sleep killed promptly as a process group.
+        let pid_file = join_path(tmp, "child.pid")
+        let cmd1 = "sleep 30 & echo $$! > '"
+        cmd1.push(pid_file)
+        cmd1.push("'; wait")
+        let ctx1 = pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp)
+        let t0 = std.sys.Clock.now()
+        let res1 = pi_coding_agent.core.tools.bash.execute_bash_with_ctx(cmd1, .Some(0.25), ctx1)
+        let elapsed1_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        assert res1.is_error
+        assert res1.plain_text().contains("Command timed out after")
+        assert res1.structured_content_json is .None
+        assert elapsed1_ms < 5000u64
+
+        // Confirm the child process in the process group was actually terminated.
+        if std.sys.Fs.exists(pid_file) ?? false {
+            let child_pid = std.sys.Fs.read_text(pid_file)?.trim()
+            if !child_pid.is_empty() {
+                let probe_cmd = "kill -0 "
+                probe_cmd.push(child_pid)
+                probe_cmd.push(" 2>/dev/null")
+                let probe = pi_coding_agent.core.tools.bash.execute_bash_with_ctx(
+                    probe_cmd,
+                    .Some(2.0),
+                    pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp),
+                )
+                assert probe.is_error
+            }
+        }
+
+        // Part 2: Shell exits with code 3 while a background descendant keeps stdout open.
+        let ctx2 = pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp)
+        let t1 = std.sys.Clock.now()
+        let res2 = pi_coding_agent.core.tools.bash.execute_bash_with_ctx(
+            "sleep 30 & echo shell_finished_first; exit 3",
+            .Some(0.35),
+            ctx2,
+        )
+        let elapsed2_ms = (std.sys.Clock.now() - t1) / 1000000u64
+        assert res2.is_error
+        let msg2 = res2.plain_text()
+        assert msg2.contains("shell_finished_first")
+        assert msg2.contains("Command timed out after")
+        assert msg2.contains("The shell exited with code 3 after")
+        assert msg2.contains("background processes")
+        assert elapsed2_ms < 5000u64
+        // Part 3: Process closes stdout/stderr early and keeps sleeping -> still times out promptly.
+        let ctx3 = pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp)
+        let t2 = std.sys.Clock.now()
+        let res3 = pi_coding_agent.core.tools.bash.execute_bash_with_ctx(
+            "exec >/dev/null 2>&1; sleep 30",
+            .Some(0.25),
+            ctx3,
+        )
+        let elapsed3_ms = (std.sys.Clock.now() - t2) / 1000000u64
+        assert res3.is_error
+        assert res3.plain_text().contains("Command timed out after")
+        assert elapsed3_ms < 5000u64
+    }
+}
+
+test "bash honors CancelToken both pre-spawn and mid-execution" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = make_temp_dir("cancel")?
+        defer { let _ = try cleanup_temp_dir(tmp) }
+
+        // Pre-cancelled token never spawns the shell command.
+        let pre_src = std.tasks.CancelSource.new()
+        pre_src.cancel()
+        let marker = join_path(tmp, "must_not_exist")
+        let pre_cmd = "touch '"
+        pre_cmd.push(marker)
+        pre_cmd.push("'")
+        let pre_ctx = pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp).with_cancel(pre_src.token())
+        let pre_res = pi_coding_agent.core.tools.bash.execute_bash_with_ctx(pre_cmd, .None, pre_ctx)
+        pre_src.close()
+        assert pre_res.is_error
+        assert pre_res.plain_text().contains("Command aborted")
+        assert !(std.sys.Fs.exists(marker) ?? false)
+
+        // Mid-run cancellation waits until the child writes a readiness file, then aborts promptly.
+        let ready_file = join_path(tmp, "running.ready")
+        let live_cmd = "touch '"
+        live_cmd.push(ready_file)
+        live_cmd.push("'; exec sleep 30")
+        let live_src = std.tasks.CancelSource.new()
+        let live_tok = live_src.token()
+        let t0 = std.sys.Clock.now()
+        let live_res = pi_coding_agent.core.tools.result.err_text("uninitialized")
+
+        scope {
+            let canceller = fork {
+                let wf = std.sync.WaitFlag.new()
+                defer wf.close()
+                let deadline = std.perf.now_ns() + 5000000000u64
+                while !(std.sys.Fs.exists(ready_file) ?? false) && std.perf.now_ns() < deadline {
+                    let _ = wf.wait_timeout(10000000u64)
+                }
+                live_tok.cancel()
+            }
+            let live_ctx = pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp).with_cancel(live_tok)
+            live_res = pi_coding_agent.core.tools.bash.execute_bash_with_ctx(live_cmd, .None, live_ctx)
+            canceller.join_ok()
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        live_src.close()
+
+        assert std.sys.Fs.exists(ready_file) ?? false
+        assert live_res.is_error
+        assert live_res.plain_text().contains("Command aborted")
+        assert live_res.structured_content_json is .None
+        assert elapsed_ms < 5000u64
+    }
+}
+
+layer MissingTmpDirEnv: std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "TMPDIR" || name == "TEMP" || name == "TMP" {
+            return .Some("/var/tmp/nonexistent-bloodypi-bash-spill-dir-test")
+        }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+test "bash reports full_output_error when spill temp file creation fails" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = make_temp_dir("spill_err")?
+        defer { let _ = try cleanup_temp_dir(tmp) }
+
+        let cmd = "awk 'BEGIN { pad = sprintf(\"%0125d\", 0); for (i = 1; i <= 12500; i++) printf \"%05d:%s\\n\", i, pad }'; printf 'TAIL_ERR_9999\\n'"
+        let res = provide { MissingTmpDirEnv } {
+            let ctx = pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp)
+            pi_coding_agent.core.tools.bash.execute_bash_with_ctx(cmd, .Some(30.0), ctx)
+        }
+        assert !res.is_error
+        assert res.plain_text().contains("Could not save the full output:")
+        assert res.plain_text().contains("TAIL_ERR_9999")
+
+        let details = std.json.Value.parse(res.details_json)?
+        assert field_bool(details, "truncated") == .Some(true)
+        assert !field_str(details, "fullOutputError").is_empty()
+
+        let sc = parse_structured(res)?
+        assert field_bool(sc, "truncated") == .Some(true)
+        assert sc.get_view("full_output_path") is .None
+        assert !field_str(sc, "full_output_error").is_empty()
+        assert field_i64(sc, "exit_code") == .Some(0i64)
+        assert field_f64(sc, "wall_time_seconds") is .Some(_)
+        let sc_out = field_str(sc, "output")
+        assert sc_out.contains("bytes omitted")
+        assert sc_out.contains("TAIL_ERR_9999")
+    }
+}
+
+test "bash honors shell_path, command_prefix, and PI_* session env injection and stripping" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = make_temp_dir("shell_env")?
+        defer { let _ = try cleanup_temp_dir(tmp) }
+
+        let meta = pi_coding_agent.core.tools.context.SessionEnvMeta {
+            session_id: .Some("sess-99"),
+            session_file: .Some("/tmp/sess-99.jsonl"),
+            provider: .Some("anthropic"),
+            model: .Some("claude-sonnet"),
+            reasoning_level: .Some("high"),
+        }
+        let runtime_exposed = pi_coding_agent.core.tools.context.ToolRuntimeConfig {
+            shell: pi_coding_agent.core.tools.context.ShellSettings {
+                shell_path: .Some("/bin/sh"),
+                command_prefix: .Some("PREFIX_MARK=from_prefix"),
+                expose_session_env: true,
+            },
+        }
+        let ctx_exposed = pi_coding_agent.core.tools.context.ToolContext.from_runtime(
+            tmp,
+            runtime_exposed,
+            meta,
+            .None,
+        )
+        let res_exposed = pi_coding_agent.core.tools.bash.execute_bash_with_ctx(
+            "printf '%s|%s|%s|%s|%s|%s' \"$$PREFIX_MARK\" \"$$PI_SESSION_ID\" \"$$PI_SESSION_FILE\" \"$$PI_PROVIDER\" \"$$PI_MODEL\" \"$$PI_REASONING_LEVEL\"",
+            .Some(5.0),
+            ctx_exposed,
+        )
+        assert !res_exposed.is_error
+        assert res_exposed.plain_text() == "from_prefix|sess-99|/tmp/sess-99.jsonl|anthropic|claude-sonnet|high"
+
+        let runtime_hidden = pi_coding_agent.core.tools.context.ToolRuntimeConfig {
+            shell: pi_coding_agent.core.tools.context.ShellSettings {
+                shell_path: .Some("/bin/sh"),
+                command_prefix: .None,
+                expose_session_env: false,
+            },
+        }
+        let ctx_hidden = pi_coding_agent.core.tools.context.ToolContext.from_runtime(
+            tmp,
+            runtime_hidden,
+            meta,
+            .None,
+        )
+        let res_hidden = pi_coding_agent.core.tools.bash.execute_bash_with_ctx(
+            "printf '%s|%s|%s|%s|%s' \"$$PI_SESSION_ID\" \"$$PI_SESSION_FILE\" \"$$PI_PROVIDER\" \"$$PI_MODEL\" \"$$PI_REASONING_LEVEL\"",
+            .Some(5.0),
+            ctx_hidden,
+        )
+        assert !res_hidden.is_error
+        assert res_hidden.plain_text() == "||||"
+    }
+}
+
+test "bash validates timeout, missing cwd, and JSON arguments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = make_temp_dir("validation")?
+        defer { let _ = try cleanup_temp_dir(tmp) }
+
+        let ctx = pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp)
+        let zero_to = pi_coding_agent.core.tools.bash.execute_bash_with_ctx("echo hi", .Some(0.0), ctx)
+        assert zero_to.is_error
+        assert zero_to.plain_text().contains("Invalid timeout")
+
+        let neg_to = pi_coding_agent.core.tools.bash.execute_bash_with_ctx("echo hi", .Some(-2.5), ctx)
+        assert neg_to.is_error
+        assert neg_to.plain_text().contains("Invalid timeout")
+
+        let huge_to = pi_coding_agent.core.tools.bash.execute_bash_with_ctx("echo hi", .Some(9999999.0), ctx)
+        assert huge_to.is_error
+        assert huge_to.plain_text().contains("Invalid timeout")
+
+        let bad_cwd_ctx = pi_coding_agent.core.tools.context.ToolContext.for_cwd(join_path(tmp, "no_such_dir"))
+        let bad_cwd = pi_coding_agent.core.tools.bash.execute_bash_with_ctx("echo hi", .None, bad_cwd_ctx)
+        assert bad_cwd.is_error
+        assert bad_cwd.plain_text().contains("Working directory does not exist")
+
+        let bad_json = pi_coding_agent.core.tools.bash.execute_json_with_ctx("{not-json", ctx)
+        assert bad_json.is_error
+        assert bad_json.plain_text().contains("Invalid JSON arguments")
+
+        let missing_cmd = pi_coding_agent.core.tools.bash.execute_json_with_ctx("{\"timeout\":1}", ctx)
+        assert missing_cmd.is_error
+        assert missing_cmd.plain_text().contains("Missing required parameter: command")
+    }
+}

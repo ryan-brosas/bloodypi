@@ -1,0 +1,278 @@
+// Runtime lifecycle, bash persistence, virtual model failover, codemode store, and deferred tool_search suite.
+namespace pi_coding_agent.tests.suite_runtime_tests
+
+test "new_session, fork_session, clone_current_session, switch_session, and reload_services" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(
+                pi_coding_agent.tests.harness.HarnessOptions {
+                    prefix: "rt_lifecycle",
+                    persist_session: true,
+                },
+            )?
+            let ts = pi_coding_agent.core.session.current_rfc3339_timestamp()
+            let e1 = h.runtime.session.append_message(pi_ai.types.text_message(.User, "first", 1i64), ts, 1u64)
+            let _ = h.runtime.session.append_message(pi_ai.types.text_message(.Assistant, "second", 2i64), ts, 2u64)
+            let saved = try { h.runtime.session.save()?; true } catch { std.sys.IoError { .. } => false }
+
+            let id_a = h.runtime.session.header.id.clone()
+            let file_a = h.runtime.session.file_path.clone() ?? ""
+            assert !file_a.is_empty()
+
+            let clone_res = h.runtime.clone_current_session()
+            assert clone_res is .Ok(_)
+            let id_clone = h.runtime.session.header.id.clone()
+            assert id_clone != id_a
+            assert h.runtime.session.entries.len() == 2u64
+
+            let fork_res = h.runtime.fork_session(.Some(e1.clone()))
+            assert fork_res is .Ok(_)
+            let id_fork = h.runtime.session.header.id.clone()
+            assert id_fork != id_clone
+            assert h.runtime.session.entries.len() == 1u64
+
+            let new_res = h.runtime.new_session(.Some(file_a.clone()))
+            assert new_res is .Ok(_)
+            let id_new = h.runtime.session.header.id.clone()
+            assert id_new != id_fork
+            assert h.runtime.session.header.parent_session == .Some(file_a.clone())
+            assert h.runtime.session.entries.is_empty()
+
+            let switch_res = h.runtime.switch_session(file_a)
+            assert switch_res is .Ok(_)
+            assert h.runtime.session.header.id == id_a
+            assert h.runtime.session.entries.len() == 2u64
+
+            // Add a prompt template on disk and verify reload_services discovers it.
+            let prompts_dir = std.path.join(h.agent_dir, "prompts")
+            let wrote_prompt = try {
+                std.sys.Fs.make_dir_all(prompts_dir)?
+                std.sys.write_text(std.path.join(prompts_dir, "live.md"), "Run check $$1")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            h.runtime.reload_services()
+
+            let saw_live = false
+            for tpl in h.runtime.services.resources.prompt_templates {
+                if tpl.name == "live" { saw_live = true }
+            }
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            assert saved
+            assert wrote_prompt
+            assert saw_live
+        }
+    }
+}
+
+test "run_bash persists command output unless excluded and captures nonzero exit code" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(
+                pi_coding_agent.tests.harness.HarnessOptions { prefix: "rt_bash" },
+            )?
+            let cs = std.tasks.CancelSource.new()
+            defer cs.close()
+
+            let included = h.runtime.run_bash(
+                "printf 'persisted_val'",
+                pi_coding_agent.core.runtime.session_runtime.BashRunOptions { exclude_from_context: false },
+                cs.token(),
+            )
+            let count_after_inc = h.runtime.session.entries.len()
+
+            let excluded = h.runtime.run_bash(
+                "printf 'ephemeral_val'",
+                pi_coding_agent.core.runtime.session_runtime.BashRunOptions { exclude_from_context: true },
+                cs.token(),
+            )
+            let count_after_exc = h.runtime.session.entries.len()
+
+            let failing = h.runtime.run_bash(
+                "printf 'boom'; exit 9",
+                pi_coding_agent.core.runtime.session_runtime.BashRunOptions { exclude_from_context: true },
+                cs.token(),
+            )
+            let ctx = h.runtime.session.build_session_context()
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+
+            assert included.exit_code == 0i32
+            assert !included.is_error
+            assert included.output.contains("persisted_val")
+            assert count_after_inc == 1u64
+
+            assert excluded.exit_code == 0i32
+            assert excluded.excluded_from_context
+            assert excluded.output.contains("ephemeral_val")
+            assert count_after_exc == 1u64
+
+            assert failing.exit_code == 9i32
+            assert failing.is_error
+            assert failing.output.contains("boom")
+
+            assert ctx.messages.len() == 1u64
+            assert ctx.messages[0u64].custom_type == .Some("bash_execution")
+            assert pi_coding_agent.tests.harness.get_message_text(ctx.messages[0u64]).contains("persisted_val")
+        }
+    }
+}
+
+test "virtual model failover switches across two FauxServer instances" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let server_a = pi_ai.faux.FauxServer.start()?
+            let server_b = try {
+                pi_ai.faux.FauxServer.start()?
+            } catch {
+                err => {
+                    server_a.shutdown()
+                    fail err
+                },
+            }
+            server_a.set_responses([
+                .HttpError {
+                    status: 404u16,
+                    body: "{\"error\":{\"message\":\"model not found on primary\"}}",
+                    retry_after_secs: .None,
+                },
+            ])
+            server_b.set_responses([
+                pi_coding_agent.tests.harness.reply_step("served by secondary"),
+            ])
+
+            let models_json = "{\"providers\":{\"faux-a\":{\"baseUrl\":\"${server_a.base_url()}\",\"api\":\"openai-responses\",\"apiKey\":\"faux-key\",\"models\":[{\"id\":\"m-a\",\"name\":\"Primary\",\"contextWindow\":64000,\"maxTokens\":4096}]},\"faux-b\":{\"baseUrl\":\"${server_b.base_url()}\",\"api\":\"openai-responses\",\"apiKey\":\"faux-key\",\"models\":[{\"id\":\"m-b\",\"name\":\"Secondary\",\"contextWindow\":64000,\"maxTokens\":4096}]}},\"virtualModels\":[{\"name\":\"failover-pair\",\"targets\":[\"faux-a/m-a\",\"faux-b/m-b\"]}]}"
+
+            let h = match (try {
+                Result<pi_coding_agent.tests.harness.Harness, std.sys.IoError>.Ok(
+                    pi_coding_agent.tests.harness.Harness.create(
+                        pi_coding_agent.tests.harness.HarnessOptions {
+                            prefix: "rt_virtual_failover",
+                            models_json: .Some(models_json),
+                            model_pattern: .Some("failover-pair"),
+                        },
+                    )?,
+                )
+            } catch {
+                err => Result<pi_coding_agent.tests.harness.Harness, std.sys.IoError>.Err(err),
+            }) {
+                .Ok(created) => move created,
+                .Err(err) => {
+                    server_a.shutdown()
+                    server_b.shutdown()
+                    fail err
+                },
+            }
+            let _ = h.prompt("route with failover")
+
+            let active_provider = h.runtime.model.provider.clone()
+            let active_id = h.runtime.model.id.clone()
+            let assistants = pi_coding_agent.tests.harness.get_assistant_texts(h)
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+
+            let reqs_a = server_a.recorded_requests()
+            let reqs_b = server_b.recorded_requests()
+            server_a.shutdown()
+            server_b.shutdown()
+
+            assert reqs_a.len() == 1u64
+            assert reqs_b.len() == 1u64
+            assert active_provider == "faux-b"
+            assert active_id == "m-b"
+            assert assistants[assistants.len() - 1u64] == "served by secondary"
+        }
+    }
+}
+
+test "bloodmode executes multi-step codemode script and persists branch-scoped store" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(
+                pi_coding_agent.tests.harness.HarnessOptions {
+                    prefix: "rt_bloodmode",
+                    tools_csv: .Some("read,write,bloodmode"),
+                },
+            )?
+            let ts = pi_coding_agent.core.session.current_rfc3339_timestamp()
+            let root = h.runtime.session.append_message(pi_ai.types.text_message(.User, "root", 1i64), ts, 1u64)
+
+            let step1_lua = "tools.write({ path = 'cm.txt', content = 'from-lua' }); local r = tools.read({ path = 'cm.txt' }); store('cm_step', { val = 77 }); return r"
+            let step2_lua = "local s = load('cm_step'); return 'loaded=' .. tostring(s.val)"
+            let step1_args = "{\"code\":${std.json.encode(step1_lua)}}"
+            let step2_args = "{\"code\":${std.json.encode(step2_lua)}}"
+
+            h.set_responses([
+                pi_coding_agent.tests.harness.tool_call_step(
+                    "running codemode step 1",
+                    [pi_ai.faux.FauxToolCall { id: "bm1", name: "bloodmode", arguments_json: step1_args }],
+                ),
+                pi_coding_agent.tests.harness.tool_call_step(
+                    "running codemode step 2",
+                    [pi_ai.faux.FauxToolCall { id: "bm2", name: "bloodmode", arguments_json: step2_args }],
+                ),
+                pi_coding_agent.tests.harness.reply_step("codemode persisted"),
+            ])
+
+            let _ = h.prompt("run codemode steps")
+
+            let written: Option<str> = try { .Some(std.sys.Fs.read_text(std.path.join(h.cwd, "cm.txt"))?) } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => .None,
+            }
+            let res_bm = pi_coding_agent.tests.harness.get_tool_result(h, "bloodmode")
+            let store_on_main = pi_coding_agent.core.session.load_codemode_store_for_branch(h.runtime.session, .None)
+            let store_on_root = pi_coding_agent.core.session.load_codemode_store_for_branch(h.runtime.session, .Some(root))
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+
+            assert written == .Some("from-lua")
+            assert res_bm is .Some(m) && pi_coding_agent.tests.harness.get_message_text(m).contains("loaded=77")
+            assert store_on_main.lookup("cm_step") is .Some(_)
+            assert store_on_root.lookup("cm_step") is .None
+        }
+    }
+}
+
+test "deferred tool_search activates matching MCP tool schema on next turn" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(
+                pi_coding_agent.tests.harness.HarnessOptions {
+                    prefix: "rt_deferred_search",
+                    tools_csv: .Some("read,tool_search,bloodmode"),
+                },
+            )?
+            h.runtime.catalog_state.register_tool(
+                pi_coding_agent.core.tools.catalog.CatalogToolEntry.mcp(
+                    pi_ai.types.ToolSpec {
+                        name: "mcp__linear__get_issue",
+                        description: "Fetch a Linear issue by identifier",
+                        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
+                    },
+                    "linear",
+                    "Linear MCP",
+                    .Deferred,
+                    [],
+                ),
+            )
+            h.set_responses([
+                pi_coding_agent.tests.harness.tool_call_step(
+                    "searching tools",
+                    [pi_ai.faux.FauxToolCall {
+                        id: "ts1",
+                        name: "tool_search",
+                        arguments_json: "{\"query\":\"linear issue\"}",
+                    }],
+                ),
+                pi_coding_agent.tests.harness.reply_step("linear tool ready"),
+            ])
+
+            let _ = h.prompt("find linear issue tool")
+
+            let reqs = h.recorded_requests()
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+
+            assert reqs.len() == 2u64
+            assert !reqs[0u64].body.contains("mcp__linear__get_issue")
+            assert reqs[1u64].body.contains("mcp__linear__get_issue")
+        }
+    }
+}

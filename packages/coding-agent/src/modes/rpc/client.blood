@@ -1,0 +1,644 @@
+// Owns the typed NDJSON RPC subprocess client mirroring upstream-pi's RpcClient over std.sys.IoChild and LfLineReader.
+namespace pi_coding_agent.modes.rpc.client
+
+pub struct RpcClientOptions {
+    pub executable: str,
+    pub cwd: Option<str> = .None,
+    pub env: Vec<(str, str)> = [],
+    pub provider: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub args: Vec<str> = [],
+    pub request_timeout_ms: u64 = 30_000u64,
+}
+
+@derive(Eq, Show)
+pub enum RpcClientError {
+    NotRunning,
+    SpawnFailed { detail: str },
+    Io { detail: str },
+    Malformed { detail: str },
+    Timeout { command: str },
+    RemoteError { command: str, message: str },
+    ProcessExited,
+}
+
+@derive(Eq, Show)
+pub struct ParsedRpcResponse {
+    pub id: Option<str>,
+    pub command: str,
+    pub success: bool,
+    pub data_json: Option<str>,
+    pub error: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct RpcStateSnapshot {
+    pub thinking_level: str,
+    pub is_streaming: bool,
+    pub is_compacting: bool,
+    pub steering_mode: str,
+    pub follow_up_mode: str,
+    pub session_id: str,
+    pub session_file: Option<str>,
+    pub session_name: Option<str>,
+    pub auto_compaction_enabled: bool,
+    pub auto_retry_enabled: bool,
+    pub message_count: u64,
+    pub pending_message_count: u64,
+}
+
+@derive(Eq, Show)
+pub struct RpcBashResponse {
+    pub output: str,
+    pub exit_code: i64,
+    pub cancelled: bool,
+    pub truncated: bool,
+    pub excluded_from_context: bool,
+}
+
+@derive(Eq, Show)
+pub struct RpcQueueSnapshot {
+    pub steering: Vec<str>,
+    pub follow_up: Vec<str>,
+}
+
+/// Linear handle to one spawned RPC subprocess; must be closed with `close()`.
+pub linear struct RpcClient {
+    priv children: Vec<std.sys.IoChild>,
+    priv reader: pi_coding_agent.modes.rpc.framing.LfLineReader,
+    priv pending_lines: Vec<str>,
+    priv next_request_id: u64,
+    priv request_timeout_ms: u64,
+}
+
+const DEFAULT_TIMEOUT_MS: u64 = 30_000u64
+const SHUTDOWN_GRACE_NS: u64 = 500_000_000u64
+const EINTR_CODE: i32 = 4i32
+
+/// Spawns `opts.executable --mode rpc` with optional `--provider`, `--model`, and extra CLI arguments.
+pub fn RpcClient.start(
+    opts: RpcClientOptions,
+) -> Result<RpcClient, RpcClientError> needs { std.sys.Env, std.sys.Process } {
+    let argv: Vec<str> = ["--mode", "rpc"]
+    if opts.provider is .Some(p) {
+        argv.push("--provider")
+        argv.push(p.clone())
+    }
+    if opts.model is .Some(m) {
+        argv.push("--model")
+        argv.push(m.clone())
+    }
+    for a in opts.args {
+        argv.push(a.clone())
+    }
+    RpcClient.start_command(opts.executable, argv.view_of(), opts.cwd, opts.env.view_of(), opts.request_timeout_ms)
+}
+
+/// Spawns an arbitrary executable and argument list talking the NDJSON RPC wire protocol over stdin/stdout.
+pub fn RpcClient.start_command(
+    program: str,
+    args: [str],
+    cwd: Option<str>,
+    env: [(str, str)],
+    request_timeout_ms: u64,
+) -> Result<RpcClient, RpcClientError> needs { std.sys.Env, std.sys.Process } {
+    let argv: Vec<str> = [program.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    if cwd is .Some(dir) {
+        cmd.cwd = dir.clone()
+    }
+    if build_child_env(env) is .Some(env_list) {
+        cmd.env = .Some(move env_list)
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, spawn_opts)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err(.SpawnFailed { detail: "${kind.message()} (${path})" }),
+    }
+    let children = std.Vec.new_linear<std.sys.IoChild>()
+    children.push_linear(move child)
+    let timeout_ms = if request_timeout_ms == 0u64 { DEFAULT_TIMEOUT_MS } else { request_timeout_ms }
+    .Ok(RpcClient {
+        children: move children,
+        reader: pi_coding_agent.modes.rpc.framing.LfLineReader.new(),
+        pending_lines: [],
+        next_request_id: 1u64,
+        request_timeout_ms: timeout_ms,
+    })
+}
+
+pub fn RpcClient.pid(c: RpcClient) -> Option<u32> {
+    let view = c.children.view_linear()
+    if view.len() > 0u64 { .Some(view[0u64].pid()) } else { .None }
+}
+
+pub fn RpcClient.is_alive(mut c: RpcClient) -> bool needs { std.sys.Process } {
+    let ch = c.children.pop_linear() catch { std.NotFound { .. } => return false }
+    let exited = try {
+        ch.try_wait()?.is_some()
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    if exited {
+        stop_child(move ch)
+        false
+    } else {
+        c.children.push_linear(move ch)
+        true
+    }
+}
+
+/// Parses one NDJSON line as an RPC response; returns `.None` for events or non-response lines.
+pub fn parse_rpc_response(line: str) -> Option<ParsedRpcResponse> {
+    let .Some(doc) = pi_ai.parse_json_obj(line.trim()) else { return .None }
+    if pi_ai.json_str(doc, "type") != Option<str>.Some("response") { return .None }
+    let id = pi_ai.json_str(doc, "id")
+    let command = pi_ai.json_str(doc, "command") ?? ""
+    let success = pi_ai.json_bool(doc, "success") ?? false
+    let data_json = match doc.get_view("data") {
+        .Some(v) => Option<str>.Some(std.json.encode(v)),
+        .None => Option<str>.None,
+    }
+    let error = pi_ai.json_str(doc, "error")
+    .Some(ParsedRpcResponse {
+        id: move id,
+        command: move command,
+        success: success,
+        data_json: move data_json,
+        error: move error,
+    })
+}
+
+/// Sends one raw RPC command with an auto-incremented `id`, forwarding interleaved event lines to `on_event`.
+pub fn RpcClient.request(
+    mut c: RpcClient,
+    command: str,
+    body_fields_json: Option<str>,
+    on_event: |str| -> (),
+) -> Result<ParsedRpcResponse, RpcClientError> needs { std.sys.Process } {
+    let req_id = "req_${c.next_request_id}"
+    c.next_request_id += 1u64
+    let frame = encode_request_json(req_id, command, body_fields_json)?
+    write_line(mut c, frame)?
+    let deadline_ns = std.perf.now_ns() + c.request_timeout_ms * 1_000_000u64
+    loop {
+        match next_line(mut c, deadline_ns)? {
+            .Some(line) => {
+                if parse_rpc_response(line) is .Some(resp) {
+                    if resp.id == Option<str>.Some(req_id.clone()) {
+                        return .Ok(move resp)
+                    }
+                }
+                on_event(line)
+            },
+            .None => return .Err(.Timeout { command: command.clone() }),
+        }
+    }
+}
+
+pub fn RpcClient.prompt(
+    mut c: RpcClient,
+    message: str,
+    images: [pi_ai.types.ContentBlock],
+    streaming_behavior: Option<pi_coding_agent.modes.rpc.protocol.StreamingBehavior>,
+    on_event: |str| -> (),
+) -> Result<str, RpcClientError> needs { std.sys.Process } {
+    let body = std.bytes.Bytes.new()
+    push_kv(mut body, "\"message\":", message)
+    push_images_field(mut body, images)
+    if streaming_behavior is .Some(b) {
+        let label = match b { .Steer => "steer", .FollowUp => "followUp" }
+        push_kv(mut body, ",\"streamingBehavior\":", label)
+    }
+    let fields = bytes_to_str(move body)?
+    let resp = c.request("prompt", .Some(move fields), on_event)?
+    let data = expect_ok_data(resp)?
+    let .Some(doc) = pi_ai.parse_json_obj(data) else {
+        return .Err(.Malformed { detail: "Invalid prompt response JSON" })
+    }
+    .Ok(pi_ai.json_str(doc, "disposition") ?? "started")
+}
+
+pub fn RpcClient.prompt_and_wait(
+    mut c: RpcClient,
+    message: str,
+    images: [pi_ai.types.ContentBlock],
+    timeout_ms: u64,
+) -> Result<Vec<str>, RpcClientError> needs { std.sys.Process } {
+    let events: Vec<str> = []
+    let disp = c.prompt(message, images, .None, |ev| { events.push(ev.clone()) })?
+    let already_settled = false
+    for ev in events {
+        if is_settled_event(ev) { already_settled = true }
+    }
+    if disp == "handled" || already_settled {
+        return .Ok(move events)
+    }
+    let rest = c.wait_for_settled(timeout_ms, |_| {})?
+    for ev in rest {
+        events.push(ev.clone())
+    }
+    .Ok(move events)
+}
+
+pub fn RpcClient.wait_for_settled(
+    mut c: RpcClient,
+    timeout_ms: u64,
+    on_event: |str| -> (),
+) -> Result<Vec<str>, RpcClientError> {
+    let ms = if timeout_ms == 0u64 { c.request_timeout_ms } else { timeout_ms }
+    let deadline_ns = std.perf.now_ns() + ms * 1_000_000u64
+    let collected: Vec<str> = []
+    loop {
+        match next_line(mut c, deadline_ns)? {
+            .Some(line) => {
+                on_event(line)
+                let done = is_settled_event(line)
+                collected.push(move line)
+                if done { return .Ok(move collected) }
+            },
+            .None => return .Err(.Timeout { command: "wait_for_settled" }),
+        }
+    }
+}
+
+pub fn RpcClient.steer(
+    mut c: RpcClient,
+    message: str,
+    on_event: |str| -> (),
+) -> Result<str, RpcClientError> needs { std.sys.Process } {
+    let body = std.bytes.Bytes.new()
+    push_kv(mut body, "\"message\":", message)
+    let resp = c.request("steer", .Some(bytes_to_str(move body)?), on_event)?
+    let data = expect_ok_data(resp)?
+    let .Some(doc) = pi_ai.parse_json_obj(data) else {
+        return .Err(.Malformed { detail: "Invalid steer response JSON" })
+    }
+    .Ok(pi_ai.json_str(doc, "disposition") ?? "queued")
+}
+
+pub fn RpcClient.follow_up(
+    mut c: RpcClient,
+    message: str,
+    on_event: |str| -> (),
+) -> Result<str, RpcClientError> needs { std.sys.Process } {
+    let body = std.bytes.Bytes.new()
+    push_kv(mut body, "\"message\":", message)
+    let resp = c.request("follow_up", .Some(bytes_to_str(move body)?), on_event)?
+    let data = expect_ok_data(resp)?
+    let .Some(doc) = pi_ai.parse_json_obj(data) else {
+        return .Err(.Malformed { detail: "Invalid follow_up response JSON" })
+    }
+    .Ok(pi_ai.json_str(doc, "disposition") ?? "queued")
+}
+
+pub fn RpcClient.abort(mut c: RpcClient, on_event: |str| -> ()) -> Result<(), RpcClientError> needs { std.sys.Process } {
+    expect_ok_unit(c.request("abort", .None, on_event)?)
+}
+
+pub fn RpcClient.abort_bash(mut c: RpcClient, on_event: |str| -> ()) -> Result<(), RpcClientError> needs { std.sys.Process } {
+    expect_ok_unit(c.request("abort_bash", .None, on_event)?)
+}
+
+pub fn RpcClient.abort_retry(mut c: RpcClient, on_event: |str| -> ()) -> Result<(), RpcClientError> needs { std.sys.Process } {
+    expect_ok_unit(c.request("abort_retry", .None, on_event)?)
+}
+
+pub fn RpcClient.get_state(
+    mut c: RpcClient,
+    on_event: |str| -> (),
+) -> Result<RpcStateSnapshot, RpcClientError> needs { std.sys.Process } {
+    let data = expect_ok_data(c.request("get_state", .None, on_event)?)?
+    let .Some(doc) = pi_ai.parse_json_obj(data) else {
+        return .Err(.Malformed { detail: "Invalid get_state response JSON" })
+    }
+    .Ok(RpcStateSnapshot {
+        thinking_level: pi_ai.json_str(doc, "thinkingLevel") ?? "off",
+        is_streaming: pi_ai.json_bool(doc, "isStreaming") ?? false,
+        is_compacting: pi_ai.json_bool(doc, "isCompacting") ?? false,
+        steering_mode: pi_ai.json_str(doc, "steeringMode") ?? "one-at-a-time",
+        follow_up_mode: pi_ai.json_str(doc, "followUpMode") ?? "one-at-a-time",
+        session_id: pi_ai.json_str(doc, "sessionId") ?? "",
+        session_file: pi_ai.json_str(doc, "sessionFile"),
+        session_name: pi_ai.json_str(doc, "sessionName"),
+        auto_compaction_enabled: pi_ai.json_bool(doc, "autoCompactionEnabled") ?? false,
+        auto_retry_enabled: pi_ai.json_bool(doc, "autoRetryEnabled") ?? false,
+        message_count: pi_ai.json_u64(doc, "messageCount") ?? 0u64,
+        pending_message_count: pi_ai.json_u64(doc, "pendingMessageCount") ?? 0u64,
+    })
+}
+
+pub fn RpcClient.bash(
+    mut c: RpcClient,
+    command: str,
+    exclude_from_context: bool,
+    timeout_ms: Option<u64>,
+    on_event: |str| -> (),
+) -> Result<RpcBashResponse, RpcClientError> needs { std.sys.Process } {
+    let body = std.bytes.Bytes.new()
+    push_kv(mut body, "\"command\":", command)
+    if exclude_from_context {
+        body.push_str(",\"excludeFromContext\":true")
+    }
+    if timeout_ms is .Some(ms) {
+        body.push_str(",\"timeoutMs\":${ms}")
+    }
+    let data = expect_ok_data(c.request("bash", .Some(bytes_to_str(move body)?), on_event)?)?
+    let .Some(doc) = pi_ai.parse_json_obj(data) else {
+        return .Err(.Malformed { detail: "Invalid bash response JSON" })
+    }
+    let exit_code = match doc.get_view("exitCode") {
+        .Some(v) => v.as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+    .Ok(RpcBashResponse {
+        output: pi_ai.json_str(doc, "output") ?? "",
+        exit_code: exit_code,
+        cancelled: pi_ai.json_bool(doc, "cancelled") ?? false,
+        truncated: pi_ai.json_bool(doc, "truncated") ?? false,
+        excluded_from_context: pi_ai.json_bool(doc, "excludedFromContext") ?? false,
+    })
+}
+
+pub fn RpcClient.clear_queue(
+    mut c: RpcClient,
+    on_event: |str| -> (),
+) -> Result<RpcQueueSnapshot, RpcClientError> needs { std.sys.Process } {
+    let data = expect_ok_data(c.request("clear_queue", .None, on_event)?)?
+    let .Some(doc) = pi_ai.parse_json_obj(data) else {
+        return .Err(.Malformed { detail: "Invalid clear_queue response JSON" })
+    }
+    .Ok(RpcQueueSnapshot {
+        steering: parse_str_array(doc, "steering"),
+        follow_up: parse_str_array(doc, "followUp"),
+    })
+}
+
+pub fn RpcClient.set_session_name(
+    mut c: RpcClient,
+    name: str,
+    on_event: |str| -> (),
+) -> Result<(), RpcClientError> needs { std.sys.Process } {
+    let body = std.bytes.Bytes.new()
+    push_kv(mut body, "\"name\":", name)
+    expect_ok_unit(c.request("set_session_name", .Some(bytes_to_str(move body)?), on_event)?)
+}
+
+pub fn RpcClient.new_session(
+    mut c: RpcClient,
+    parent_session: Option<str>,
+    on_event: |str| -> (),
+) -> Result<bool, RpcClientError> needs { std.sys.Process } {
+    let body_opt: Option<str> = if parent_session is .Some(ps) {
+        let body = std.bytes.Bytes.new()
+        push_kv(mut body, "\"parentSession\":", ps)
+        .Some(bytes_to_str(move body)?)
+    } else {
+        .None
+    }
+    let data = expect_ok_data(c.request("new_session", body_opt, on_event)?)?
+    let .Some(doc) = pi_ai.parse_json_obj(data) else {
+        return .Err(.Malformed { detail: "Invalid new_session response JSON" })
+    }
+    .Ok(pi_ai.json_bool(doc, "cancelled") ?? false)
+}
+
+pub fn RpcClient.get_last_assistant_text(
+    mut c: RpcClient,
+    on_event: |str| -> (),
+) -> Result<Option<str>, RpcClientError> needs { std.sys.Process } {
+    let data = expect_ok_data(c.request("get_last_assistant_text", .None, on_event)?)?
+    let .Some(doc) = pi_ai.parse_json_obj(data) else {
+        return .Err(.Malformed { detail: "Invalid get_last_assistant_text response JSON" })
+    }
+    .Ok(pi_ai.json_str(doc, "text"))
+}
+
+pub fn RpcClient.get_messages_json(
+    mut c: RpcClient,
+    on_event: |str| -> (),
+) -> Result<str, RpcClientError> needs { std.sys.Process } {
+    expect_ok_data(c.request("get_messages", .None, on_event)?)
+}
+
+/// Closes stdin, waits up to the shutdown grace period, and forcibly aborts the child if it does not exit.
+pub fn RpcClient.close(move c: RpcClient) needs { std.sys.Process } {
+    let RpcClient { children, .. } = move c
+    children.drain_with(|move ch| {
+        stop_child(move ch)
+    })
+}
+
+priv fn expect_ok_unit(resp: ParsedRpcResponse) -> Result<(), RpcClientError> {
+    if resp.success {
+        .Ok(())
+    } else {
+        .Err(.RemoteError { command: resp.command.clone(), message: resp.error.clone() ?? "RPC error" })
+    }
+}
+
+priv fn expect_ok_data(resp: ParsedRpcResponse) -> Result<str, RpcClientError> {
+    if resp.success {
+        .Ok(resp.data_json.clone() ?? "{}")
+    } else {
+        .Err(.RemoteError { command: resp.command.clone(), message: resp.error.clone() ?? "RPC error" })
+    }
+}
+
+priv fn encode_request_json(id: str, command: str, body_fields_json: Option<str>) -> Result<str, RpcClientError> {
+    let out = std.bytes.Bytes.new()
+    push_kv(mut out, "{\"id\":", id)
+    push_kv(mut out, ",\"type\":", command)
+    if body_fields_json is .Some(fields) {
+        let trimmed = fields.trim()
+        if !trimmed.is_empty() {
+            out.push_byte(44u8)
+            out.push_str(trimmed)
+        }
+    }
+    out.push_byte(125u8)
+    bytes_to_str(move out)
+}
+
+priv fn push_images_field(mut out: std.bytes.Bytes, images: [pi_ai.types.ContentBlock]) {
+    if images.is_empty() { return }
+    out.push_str(",\"images\":[")
+    let first = true
+    for block in images {
+        if block is .Image { data, mime_type } {
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("{\"type\":\"image\"")
+            push_kv(mut out, ",\"data\":", data)
+            push_kv(mut out, ",\"mimeType\":", mime_type)
+            out.push_byte(125u8)
+        }
+    }
+    out.push_str("]")
+}
+
+priv fn is_settled_event(line: str) -> bool {
+    if pi_ai.parse_json_obj(line.trim()) is .Some(doc) {
+        return pi_ai.json_str(doc, "type") == .Some("agent_settled")
+    }
+    false
+}
+
+priv fn write_line(mut c: RpcClient, line: str) -> Result<(), RpcClientError> needs { std.sys.Process } {
+    let ch = c.children.pop_linear() catch { std.NotFound { .. } => return .Err(.NotRunning) }
+    let payload = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    payload.push_str(line)
+    payload.push_byte(10u8)
+    let res = try {
+        ch.write_all(payload.view_of())?
+        Result<(), str>.Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => Result<(), str>.Err("${kind.message()} (${path})"),
+    }
+    match move res {
+        .Ok(()) => {
+            c.children.push_linear(move ch)
+            .Ok(())
+        },
+        .Err(detail) => {
+            stop_child(move ch)
+            .Err(.Io { detail: move detail })
+        },
+    }
+}
+
+priv fn next_line(mut c: RpcClient, deadline_ns: u64) -> Result<Option<str>, RpcClientError> {
+    loop {
+        if !c.pending_lines.is_empty() {
+            let line = c.pending_lines[0u64].clone()
+            let rest: Vec<str> = []
+            for i in 1u64..c.pending_lines.len() {
+                rest.push(c.pending_lines[i].clone())
+            }
+            c.pending_lines = move rest
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                return .Ok(.Some(move trimmed))
+            }
+            continue
+        }
+        let ch = c.children.pop_linear() catch { std.NotFound { .. } => return .Err(.NotRunning) }
+        let now_ns = std.perf.now_ns()
+        if now_ns >= deadline_ns {
+            c.children.push_linear(move ch)
+            return .Ok(.None)
+        }
+        let buf = std.bytes.Bytes.new()
+        let rem_ns = deadline_ns - now_ns
+        let read_res = try {
+            let n = ch.read_stdout_within(mut buf, rem_ns)?
+            Result<u64, std.sys.IoKind>.Ok(n)
+        } catch {
+            std.sys.IoError { kind, .. } => Result<u64, std.sys.IoKind>.Err(kind),
+        }
+        c.children.push_linear(move ch)
+        match read_res {
+            .Ok(0u64) => {
+                let tail = try {
+                    c.reader.flush_remaining()?
+                } catch {
+                    std.Malformed { .. } => return .Err(.Malformed { detail: "Invalid UTF-8 in trailing RPC output" }),
+                }
+                if tail is .Some(last) {
+                    let trimmed = last.trim()
+                    if !trimmed.is_empty() {
+                        return .Ok(.Some(move trimmed))
+                    }
+                }
+                return .Err(.ProcessExited)
+            },
+            .Ok(_) => {
+                let lines = try {
+                    c.reader.feed_bytes(buf.view_of())?
+                } catch {
+                    std.Malformed { .. } => return .Err(.Malformed { detail: "Invalid UTF-8 in RPC output" }),
+                }
+                for l in lines {
+                    c.pending_lines.push(l.clone())
+                }
+            },
+            .Err(.TimedOut) => return .Ok(.None),
+            .Err(.WouldBlock) => continue,
+            .Err(.Other { code }) if code == EINTR_CODE => continue,
+            .Err(_) => return .Err(.ProcessExited),
+        }
+    }
+}
+
+priv fn build_child_env(env: [(str, str)]) -> Option<Vec<str>> needs { std.sys.Env } {
+    if env.is_empty() { return .None }
+    let override_keys: Set<str> = Set.new<str>()
+    for kv in env {
+        let _ = override_keys.insert(kv.0.clone())
+    }
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_slice(entry.key.view_of()) catch { std.Malformed { .. } => continue }
+        let val = std.text.from_utf8_slice(entry.value.view_of()) catch { std.Malformed { .. } => continue }
+        if key.is_empty() || key.contains("=") || key.contains("\0") || val.contains("\0") { continue }
+        if override_keys.contains(key) { continue }
+        out.push("${key}=${val}")
+    }
+    for kv in env {
+        if kv.0.is_empty() || kv.0.contains("=") || kv.0.contains("\0") || kv.1.contains("\0") { continue }
+        out.push("${kv.0}=${kv.1}")
+    }
+    .Some(move out)
+}
+
+priv fn stop_child(move ch: std.sys.IoChild) needs { std.sys.Process } {
+    ch.close_stdin()
+    let exited = try {
+        ch.wait_within(SHUTDOWN_GRACE_NS)?.is_some()
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exited {
+        let _ = try { let _ = ch.close_exit()?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        ch.abort()
+    }
+}
+
+priv fn parse_str_array(doc: std.json.Value, field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(val) = doc.get_view(field) else { return out }
+    if !val.is_array() { return out }
+    for i in 0u64..val.len() {
+        if val.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) {
+                out.push(move s)
+            }
+        }
+    }
+    out
+}
+
+priv fn push_kv(mut out: std.bytes.Bytes, prefix: str, val: str) {
+    out.push_str(prefix)
+    pi_ai.types.push_json_str(mut out, val)
+}
+
+priv fn bytes_to_str(move out: std.bytes.Bytes) -> Result<str, RpcClientError> {
+    try {
+        Result<str, RpcClientError>.Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => Result<str, RpcClientError>.Err(.Malformed { detail: "Invalid UTF-8 in RPC request JSON" }),
+    }
+}

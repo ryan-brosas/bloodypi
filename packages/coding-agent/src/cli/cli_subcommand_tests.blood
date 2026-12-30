@@ -1,0 +1,560 @@
+// Owns unit and TempDir tests for pi_coding_agent.cli.* subcommand parsing, routing, trust gating, Redacted auth, and parity.
+namespace pi_coding_agent.cli.cli_subcommand_tests
+
+fn read_captured() -> (str, str) needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    let err = std.sys.Stdio.Capture.stderr_text()?
+    (move out, move err)
+}
+
+fn write_test_mcp_server(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script_path = std.path.join(dir, "mock_mcp.sh")
+    let script = """
+        #!/bin/sh
+        while IFS= read -r line; do
+          id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+          case "$$line" in
+            *'"method":"initialize"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{}}}}\\n' "$$id"
+              ;;
+            *'"method":"notifications/initialized"'*)
+              ;;
+            *'"method":"tools/list"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping","description":"Ping test tool","inputSchema":{"type":"object","properties":{}}}]}}\\n' "$$id"
+              ;;
+            *'"method":"tools/call"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"pong-from-cli-mcp"}],"isError":false}}\\n' "$$id"
+              ;;
+            *'"method":"resources/list"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[{"uri":"doc://guide","name":"guide","mimeType":"text/plain"}]}}\\n' "$$id"
+              ;;
+            *'"method":"resources/templates/list"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"resourceTemplates":[]}}\\n' "$$id"
+              ;;
+          esac
+        done
+        """
+    std.sys.write_text(script_path, script)?
+    script_path
+}
+
+fn run_git_cmd(cwd: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .None,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status == (std.sys.Exit.Code { code: 0u8 })
+}
+
+test "cli router maps CliArgs to typed CliCommand variants and help/error paths" {
+    let lm_offline = pi_coding_agent.cli.args.parse_args(["--offline", "--list-models", "gpt"])?
+    let cmd_lm = pi_coding_agent.cli.from_cli_args(lm_offline)
+    assert cmd_lm is .Some(.ListModels { search: .Some("gpt"), refresh: .Offline })
+
+    let doc_args = pi_coding_agent.cli.args.parse_args(["--doctor"])?
+    assert pi_coding_agent.cli.from_cli_args(doc_args) is .Some(.Doctor)
+
+    let inst_local = pi_coding_agent.cli.args.parse_args(["install", "my-pkg", "-l"])?
+    assert pi_coding_agent.cli.from_cli_args(inst_local) is .Some(.PackagesInstall { scope: .Local, .. })
+
+    let rem_global = pi_coding_agent.cli.args.parse_args(["remove", "my-pkg"])?
+    assert pi_coding_agent.cli.from_cli_args(rem_global) is .Some(.PackagesRemove { scope: .Global, .. })
+
+    let plain_prompt = pi_coding_agent.cli.args.parse_args(["hello world"])?
+    assert pi_coding_agent.cli.from_cli_args(plain_prompt) is .None
+
+    assert pi_coding_agent.cli.auth.parse_auth_action(["bogus"]) is .Err(_)
+    assert pi_coding_agent.cli.auth.parse_auth_action(["login"]) is .Err(_)
+    assert pi_coding_agent.cli.auth.parse_auth_action(["login", "openai", "--api-key"]) is .Err(_)
+    assert pi_coding_agent.cli.mcp.parse_mcp_action(["bogus"]) is .Err(_)
+    assert pi_coding_agent.cli.mcp.parse_mcp_action(["call"]) is .Err(_)
+    assert pi_coding_agent.cli.config.parse_config_action(["unknown"]) is .Err(_)
+    assert pi_coding_agent.cli.config.parse_trust_action(["unknown"]) is .Err(_)
+    assert pi_coding_agent.cli.bloodmode.parse_bloodmode_action([]) is .Err(_)
+    assert pi_coding_agent.cli.bloodmode.parse_bloodmode_action(["unknown"]) is .Err(_)
+    assert pi_coding_agent.cli.map.parse_map_action([]) is .Err(_)
+    assert pi_coding_agent.cli.map.parse_map_action(["dwell", "x", "--depth", "-2.0"]) is .Err(_)
+
+    match pi_coding_agent.cli.jobs.parse_jobs_action(["__supervise", "too", "few"]) {
+        .Err(err) => assert err.exit_code == 2u8,
+        .Ok(_) => assert false,
+    }
+
+    let formatted = pi_coding_agent.cli.io.format_cli_error(.InvalidFlag { flag: "--budget", detail: "bad" })
+    assert formatted.contains("--budget")
+}
+
+test "cli models --list-models enforces strict auth-only gating (OPENAI_API_KEY must not unlock openai-codex)" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("pi_cli_models_gate", |dir| {
+            let auth_path = std.path.join(dir, "auth.json")
+            std.sys.write_text(auth_path, "{}")?
+
+            provide { std.sys.Env.Test } {
+                // 1. No auth anywhere -> auth_guidance message, exit 0
+                let (rc_none, out_none) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                    let rc = pi_coding_agent.cli.models.run_list_models(.None, .Some(dir.clone()))
+                    let (out, _) = read_captured()?
+                    (rc, move out)
+                }
+                assert rc_none == 0u8
+                assert out_none.contains("No models available")
+                assert out_none.contains("bloodypi auth login")
+
+                // 2. OPENAI_API_KEY unlocks openai models ONLY, never openai-codex
+                std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-key-only")
+                let (rc_openai, out_openai) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                    let rc = pi_coding_agent.cli.models.run_list_models(.None, .Some(dir.clone()))
+                    let (out, _) = read_captured()?
+                    (rc, move out)
+                }
+                assert rc_openai == 0u8
+                assert out_openai.contains("provider")
+                assert out_openai.contains("openai")
+                assert !out_openai.contains("openai-codex")
+
+                let (rc_codex_miss, out_codex_miss) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                    let rc = pi_coding_agent.cli.models.run_list_models(.Some("openai-codex"), .Some(dir.clone()))
+                    let (out, _) = read_captured()?
+                    (rc, move out)
+                }
+                assert rc_codex_miss == 0u8
+                assert out_codex_miss.contains("No models matching \"openai-codex\"")
+
+                // 3. Explicit OAuth credential for openai-codex in auth.json unlocks openai-codex
+                std.sys.write_text(
+                    auth_path,
+                    "{\"openai-codex\":{\"type\":\"oauth\",\"access\":\"tok\",\"refresh\":\"ref\",\"expires\":9999999999999}}",
+                )?
+                let (rc_codex_ok, out_codex_ok) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                    let rc = pi_coding_agent.cli.models.run_list_models(.Some("openai-codex"), .Some(dir.clone()))
+                    let (out, _) = read_captured()?
+                    (rc, move out)
+                }
+                assert rc_codex_ok == 0u8
+                assert out_codex_ok.contains("openai-codex")
+                assert out_codex_ok.contains("context")
+                assert out_codex_ok.contains("max-out")
+            }
+        })?
+    }
+}
+
+test "cli auth login, status, check, logout use std.Redacted<str> and auth_guidance" {
+    let parsed = pi_coding_agent.cli.auth.parse_auth_action(["login", "deepseek", "--api-key=sk-secret-value", "--no-browser"])
+    match move parsed {
+        .Ok(.Login { provider, api_key, browser }) => {
+            assert provider == "deepseek"
+            assert browser == .Suppress
+            match move api_key {
+                .Some(sec) => assert sec.expose() == "sk-secret-value",
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert pi_coding_agent.cli.auth.oauth_provider_config("openai-codex") is .Some(_)
+    assert pi_coding_agent.cli.auth.oauth_provider_config("unknown-provider") is .None
+
+    // OAuth error responses must redact embedded secrets and credentials before printing.
+    let err_http = pi_coding_agent.cli.auth.format_oauth_error(
+        .HttpFailed("HTTP 401: {\"access_token\":\"eyJsecret.tok.123\",\"error\":\"bad\"} Authorization: Basic dXNlcjpwYXNz OPENAI_API_KEY=custom_leak_99"),
+    )
+    assert !err_http.contains("eyJsecret.tok.123")
+    assert !err_http.contains("dXNlcjpwYXNz")
+    assert !err_http.contains("custom_leak_99")
+    assert err_http.contains("[REDACTED]")
+    let err_denied = pi_coding_agent.cli.auth.format_oauth_error(
+        .Denied("Bearer super_secret_oauth_token"),
+    )
+    assert !err_denied.contains("super_secret_oauth_token")
+    assert err_denied.contains("Bearer [REDACTED]")
+
+    provide { std.sys.Host } {
+    provide { http.Client.Host } {
+        std.test.with_temp_dir("pi_cli_auth_flow", |dir| {
+            provide { std.sys.Env.Test } {
+                let (rc_chk0, _) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                    let rc = pi_coding_agent.cli.auth.run_auth(["check"], .Some(dir.clone()))
+                    let (out, _) = read_captured()?
+                    (rc, move out)
+                }
+                assert rc_chk0 == 1u8
+
+                let (rc_missing, err_missing) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                    let rc = pi_coding_agent.cli.auth.run_auth(["login", "deepseek"], .Some(dir.clone()))
+                    let (_, err) = read_captured()?
+                    (rc, move err)
+                }
+                assert rc_missing == 1u8
+                assert err_missing.contains("deepseek")
+                assert err_missing.contains("DEEPSEEK_API_KEY")
+
+                let (rc_login, out_login) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                    let rc = pi_coding_agent.cli.auth.run_auth(["login", "deepseek", "--api-key", "sk-ds-123"], .Some(dir.clone()))
+                    let (out, _) = read_captured()?
+                    (rc, move out)
+                }
+                assert rc_login == 0u8
+                assert out_login.contains("Saved credentials for deepseek")
+                assert !out_login.contains("sk-ds-123")
+
+                let (rc_chk1, out_chk1) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                    let rc = pi_coding_agent.cli.auth.run_auth(["check"], .Some(dir.clone()))
+                    let (out, _) = read_captured()?
+                    (rc, move out)
+                }
+                assert rc_chk1 == 0u8
+                assert out_chk1.contains("deepseek: configured (api_key, source=auth.json)")
+                assert !out_chk1.contains("sk-ds-123")
+
+                let (rc_logout, out_logout) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                    let rc = pi_coding_agent.cli.auth.run_auth(["logout", "deepseek"], .Some(dir.clone()))
+                    let (out, _) = read_captured()?
+                    (rc, move out)
+                }
+                assert rc_logout == 0u8
+                assert out_logout.contains("Removed credentials for deepseek")
+
+                let (rc_chk2, _) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                    let rc = pi_coding_agent.cli.auth.run_auth(["check"], .Some(dir.clone()))
+                    let (out, _) = read_captured()?
+                    (rc, move out)
+                }
+                assert rc_chk2 == 1u8
+            }
+        })?
+    }
+    }
+}
+
+test "cli mcp respects project trust and executes list, status, tools, call, resources without leaking secrets" {
+    provide { std.sys.Host } {
+    provide { http.Client.Host } {
+        std.test.with_temp_dir("pi_cli_mcp_trust", |dir| {
+            let agent_dir = std.path.join(dir, "agent")
+            let proj_dir = std.path.join(dir, "project")
+            let proj_dot = std.path.join(proj_dir, ".bloodypi")
+            std.sys.Fs.make_dir_all(agent_dir)?
+            std.sys.Fs.make_dir_all(proj_dot)?
+
+            let server_script = write_test_mcp_server(dir)?
+            let proj_mcp = "{\"mcpServers\":{\"demo\":{\"command\":\"/bin/sh\",\"args\":[\"${server_script}\"],\"env\":{\"API_SECRET\":\"super-secret-do-not-print\"}}}}"
+            std.sys.write_text(std.path.join(proj_dot, "mcp.json"), proj_mcp)?
+
+            // 1. Untrusted project: project MCP server MUST NOT be loaded or spawned
+            let (rc_untrusted, out_untrusted) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.mcp.run_mcp(["list"], .Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_untrusted == 0u8
+            assert out_untrusted.contains("(untrusted)")
+            assert out_untrusted.contains("Skipped untrusted project MCP config")
+            assert !out_untrusted.contains("demo:")
+            assert !out_untrusted.contains("super-secret-do-not-print")
+
+            let (rc_status_u, out_status_u) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.mcp.run_mcp(["status"], .Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_status_u == 0u8
+            assert out_status_u.contains("MCP servers: 0")
+            assert out_status_u.contains("Skipped untrusted project MCP config")
+
+            // 2. Trust the project -> mcp list/tools/call/resources work cleanly
+            let (rc_trust, out_trust) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.config.run_trust(["allow"], .Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_trust == 0u8
+            assert out_trust.contains("Trusted project:")
+
+            let (rc_list_t, out_list_t) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.mcp.run_mcp(["list"], .Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_list_t == 0u8
+            assert out_list_t.contains("(trusted)")
+            assert out_list_t.contains("demo: stdio (/bin/sh)")
+            assert !out_list_t.contains("super-secret-do-not-print")
+
+            let (rc_tools, out_tools) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.mcp.run_mcp(["tools"], .Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_tools == 0u8
+            assert out_tools.contains("mcp__demo__ping")
+
+            let (rc_call, out_call) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.mcp.run_mcp(["call", "mcp__demo__ping", "{}"], .Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_call == 0u8
+            assert out_call.contains("pong-from-cli-mcp")
+
+            let (rc_res, out_res) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.mcp.run_mcp(["resources"], .Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_res == 0u8
+            assert out_res.contains("doc://guide")
+        })?
+    }
+    }
+}
+
+test "cli config, trust, packages, and dispatch_cli_args manage settings, trust, and packages" {
+    provide { std.sys.Host } {
+    provide { http.Client.Host } {
+        std.test.with_temp_dir("pi_cli_cfg_pkg", |dir| {
+            let agent_dir = std.path.join(dir, "agent")
+            let proj_dir = std.path.join(dir, "proj")
+            std.sys.Fs.make_dir_all(agent_dir)?
+            std.sys.Fs.make_dir_all(proj_dir)?
+            std.sys.write_text(std.path.join(agent_dir, "settings.json"), "{\"theme\":\"light\",\"unknownField\":1}")?
+
+            let (rc_cfg, out_cfg) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.config.run_config([], .Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_cfg == 0u8
+            assert out_cfg.contains("theme: light")
+            assert out_cfg.contains("projectTrust: prompt")
+            assert out_cfg.contains("diagnostics: 1")
+
+            let (rc_deny, _) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.config.run_config(["trust", "deny"], .Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_deny == 0u8
+
+            let (rc_st, out_st) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.config.run_trust(["status"], .Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_st == 0u8
+            assert out_st.contains("decision: untrusted")
+
+            let (rc_clr, _) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.config.run_trust(["clear"], .Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_clr == 0u8
+
+            let parsed_inst = pi_coding_agent.cli.args.parse_args(["--agent-dir", agent_dir.clone(), "install", "local/sample-pkg", "-l"])?
+            let (rc_inst, out_inst) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.dispatch_cli_args(parsed_inst, proj_dir) ?? 99u8
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_inst == 0u8
+            assert out_inst.contains("local/sample-pkg")
+
+            let (rc_lst, out_lst) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.packages.run_list(.Some(agent_dir.clone()), proj_dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_lst == 0u8
+            assert out_lst.contains("local/sample-pkg (local)")
+
+            let (rc_rm, out_rm) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.packages.run_remove(["local/sample-pkg"], .Some(agent_dir.clone()), proj_dir, .Local)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_rm == 0u8
+            assert out_rm.contains("Removed local/sample-pkg")
+        })?
+    }
+    }
+}
+
+test "cli bloodmode, jobs, map, and review preserve behavioral parity" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("pi_cli_tools_parity", |dir| {
+            // 1. bloodmode mesh + memory + declarations
+            let state_dir = std.path.join(dir, "rt")
+            std.sys.Fs.make_dir_all(state_dir)?
+            assert pi_coding_agent.cli.bloodmode.run_bloodmode(["mesh", "put", "k1", "{\"v\":1}", "--expected-version", "any", "--state-dir", state_dir.clone()], dir) == 0u8
+            assert pi_coding_agent.cli.bloodmode.run_bloodmode(["memory", "put", "m1", "note body", "--tags", "a,b", "--state-dir", state_dir.clone()], dir) == 0u8
+            assert pi_coding_agent.cli.bloodmode.run_bloodmode(["memory", "get", "m1", "--state-dir", state_dir.clone()], dir) == 0u8
+            assert pi_coding_agent.cli.bloodmode.run_bloodmode(["declarations", "--state-dir", state_dir.clone()], dir) == 0u8
+
+            // 2. jobs __supervise + serve JSONL (self-contained without rpc_mode)
+            assert pi_coding_agent.cli.jobs.run_jobs(["__supervise", dir.clone(), "j-cli-1", "5000", "echo jobs_ok"], dir) == 0u8
+            let (rc_srv, srv_out) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                std.sys.Stdio.Capture.feed_text("{\"id\":1,\"op\":\"ping\"}\n{\"id\":2,\"op\":\"quit\"}\n")
+                let rc = pi_coding_agent.cli.jobs.run_jobs(["serve", "--state-dir", dir.clone(), "--max-concurrent", "2"], dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_srv == 0u8
+            assert srv_out.contains("\"pong\":true")
+            assert srv_out.contains("\"quitting\":true")
+
+            // 3. map sketch + focus + error
+            let src_dir = std.path.join(dir, "src")
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.write_text(std.path.join(src_dir, "app.blood"), "namespace demo.app\n\npub fn boot() { () }\n")?
+            assert pi_coding_agent.cli.map.run_map(["sketch", "--budget", "512"], dir) == 0u8
+            assert pi_coding_agent.cli.map.run_map(["focus", "boot", "--root", "."], dir) == 0u8
+            assert pi_coding_agent.cli.map.run_map(["unknown"], dir) == 1u8
+
+            // 4. review --help + conflict + git repo boundary violation (exit 2)
+            let (rc_help, out_help) = provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+                let rc = pi_coding_agent.cli.review.run_review(["--help"], dir)
+                let (out, _) = read_captured()?
+                (rc, move out)
+            }
+            assert rc_help == 0u8
+            assert out_help.contains("Usage: bloodypi review")
+            assert pi_coding_agent.cli.review.run_review(["--install-hook", "--uninstall-hook"], dir) == 1u8
+
+            assert run_git_cmd(dir, ["init"])
+            assert run_git_cmd(dir, ["config", "user.email", "test@example.com"])
+            assert run_git_cmd(dir, ["config", "user.name", "Test User"])
+            std.sys.write_text(std.path.join(src_dir, "b.blood"), "namespace demo.b\n\npub fn leaf() { () }\n")?
+            std.sys.write_text(std.path.join(src_dir, "a.blood"), "namespace demo.a\n\nimport demo.b\n\npub fn run() { demo.b.leaf() }\n")?
+            assert run_git_cmd(dir, ["add", "src/a.blood", "src/b.blood"])
+            assert pi_coding_agent.cli.review.run_review(["--staged", "--boundary", "src/a.blood:src/b.blood:no import", "--json"], dir) == 2u8
+        })?
+    }
+}
+
+fn process_in(dir: str, args: [str]) -> Result<pi_coding_agent.cli.file_processor.ProcessedFileArgs, str> needs { std.sys.Env, std.sys.Fs } {
+    pi_coding_agent.cli.file_processor.process_file_args(dir, args, pi_coding_agent.core.tools.context.ImageResizeConfig {})
+}
+
+test "file_processor inlines text files and attaches real PNG files as image blocks" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("pi_cli_file_processor", |dir| {
+            std.sys.write_text(std.path.join(dir, "note.txt"), "hello attachment\n")?
+            let pixels: Vec<u8> = [255u8, 0u8, 128u8, 255u8]
+            let png = image.png_encode(image.Image { w: 1u32, h: 1u32, pixels: move pixels })?
+            std.sys.Fs.write(std.path.join(dir, "photo.png"), png)?
+
+            let .Ok(text_only) = process_in(dir, ["note.txt"]) else {
+                assert false
+                return
+            }
+            assert text_only.text_prefix == "<file name=\"${dir}/note.txt\">\nhello attachment\n</file>\n"
+            assert text_only.images.is_empty()
+
+            let .Ok(mixed) = process_in(dir, ["note.txt", "photo.png"]) else {
+                assert false
+                return
+            }
+            assert mixed.text_prefix.contains("<file name=\"${dir}/photo.png\">")
+            assert mixed.images.len() == 1u64
+            assert mixed.images[0u64] is .Image { mime_type, .. } && mime_type == "image/png"
+        })?
+    }
+}
+
+test "file_processor returns clean errors for missing files and non-image binary files" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("pi_cli_file_processor_err", |dir| {
+            let junk: Vec<u8> = [0xFFu8, 0xFEu8, 0x00u8, 0x80u8]
+            std.sys.Fs.write(std.path.join(dir, "blob.bin"), junk)?
+
+            let .Err(missing) = process_in(dir, ["nope.txt"]) else {
+                assert false
+                return
+            }
+            assert missing.contains("nope.txt")
+
+            let .Err(binary) = process_in(dir, ["blob.bin"]) else {
+                assert false
+                return
+            }
+            assert binary.contains("blob.bin") && binary.contains("UTF-8")
+        })?
+    }
+}
+
+fn run_schemas_captured(args: [str], cwd: str) -> (u8, str, str) needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Stdio = std.sys.Stdio.Capture, std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture } {
+        let rc = pi_coding_agent.cli.schemas.run_schemas(args, cwd)
+        let (out, err) = read_captured()?
+        (rc, move out, move err)
+    }
+}
+
+test "schemas subcommand parses actions, defaults, and rejects bad input" {
+    let parsed = pi_coding_agent.cli.args.parse_args(["schemas", "list"])?
+    assert parsed.subcommand == .Schemas
+    assert pi_coding_agent.cli.from_cli_args(parsed) is .Some(.Schemas { .. })
+    assert pi_coding_agent.cli.args.help_text().contains("bloodypi schemas")
+
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["list"]) is .Ok(.List)
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["--help"]) is .Ok(.Help)
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["print", "mcp"]) is .Ok(.Print { kind: .Mcp })
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["generate"]) is .Ok(.Generate { out_dir: "packages/coding-agent/schemas" })
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["generate", "--out", "x"]) is .Ok(.Generate { out_dir: "x" })
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["check"]) is .Ok(.Check { dir: "packages/coding-agent/schemas" })
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["check", "--dir", "y"]) is .Ok(.Check { dir: "y" })
+
+    assert pi_coding_agent.cli.schemas.parse_schemas_action([]) is .Err(_)
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["bogus"]) is .Err(_)
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["list", "extra"]) is .Err(_)
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["print"]) is .Err(_)
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["print", "nope"]) is .Err(_)
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["generate", "--out"]) is .Err(_)
+    assert pi_coding_agent.cli.schemas.parse_schemas_action(["check", "--out", "y"]) is .Err(_)
+}
+
+test "schemas run lists, prints, generates, and checks documents" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("pi_cli_schemas", |dir| {
+            let (rc_list, out_list, _) = run_schemas_captured(["list"], dir)?
+            assert rc_list == 0u8
+            assert out_list.contains("settings\tsettings.schema.json\n")
+            assert out_list.contains("theme\ttheme.schema.json\n")
+
+            let (rc_print, out_print, _) = run_schemas_captured(["print", "settings"], dir)?
+            assert rc_print == 0u8
+            assert out_print == pi_coding_agent.core.schemas.render_schema_document(.Settings)
+
+            let (rc_bad, _, err_bad) = run_schemas_captured(["print", "nope"], dir)?
+            assert rc_bad == 2u8
+            assert err_bad.contains("Unknown schema name: nope") && err_bad.contains("Usage: bloodypi schemas")
+
+            let (rc_missing, _, err_missing) = run_schemas_captured(["check", "--dir", "out"], dir)?
+            assert rc_missing == 1u8
+            assert err_missing.contains("settings.schema.json")
+
+            let (rc_gen, out_gen, _) = run_schemas_captured(["generate", "--out", "out"], dir)?
+            assert rc_gen == 0u8
+            assert out_gen.contains(std.path.join(dir, "out/mcp.schema.json"))
+
+            let (rc_ok, out_ok, _) = run_schemas_captured(["check", "--dir", "out"], dir)?
+            assert rc_ok == 0u8
+            assert out_ok.contains("up to date")
+
+            std.sys.write_text(std.path.join(dir, "out/theme.schema.json"), "{}\n")?
+            let (rc_drift, _, err_drift) = run_schemas_captured(["check", "--dir", "out"], dir)?
+            assert rc_drift == 1u8
+            assert err_drift.contains("theme.schema.json") && !err_drift.contains("mcp.schema.json")
+        })?
+    }
+}

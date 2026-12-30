@@ -4,7 +4,7 @@ Structured spans, metrics, trace context propagation, in-memory recording, and n
 
 ## Purpose and layer
 
-`pi_telemetry` sits in the foundational layer of the 12-package workspace (`workspace.blood`). It has no internal `pi_*` dependencies and is consumed by `pi_durable`, `pi_chord`, `pi_coding_agent`, and `pi_evals`.
+`pi_telemetry` sits in the foundational layer of the 15-package workspace (`workspace.blood`). It has no internal `pi_*` dependencies and is consumed by `pi_durable`, `pi_chord`, `pi_coding_agent`, and `pi_evals`.
 
 ## Dependencies and capability grants
 

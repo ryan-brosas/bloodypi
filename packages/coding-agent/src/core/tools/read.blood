@@ -1,0 +1,738 @@
+// File reader tool with streaming line selection, image sniffing/processing, and structured outputs.
+namespace pi_coding_agent.core.tools.read
+
+pub const STREAM_CHUNK_BYTES: u64 = 65536u64
+
+struct ParsedReadArgs {
+    path: str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+}
+
+struct StreamTextState {
+    start_line: u64,
+    line_cap: u64,
+    max_lines: u64,
+    max_bytes: u64,
+    total_lines: u64,
+    total_bytes: u64,
+    cur_line: str,
+    cur_line_bytes: u64,
+    cur_line_started: bool,
+    output_text: str,
+    output_lines: u64,
+    output_bytes: u64,
+    first_line_bytes: u64,
+    first_line_exceeds_limit: bool,
+    truncated: bool,
+    truncated_by: pi_coding_agent.core.tools.truncate.TruncatedBy,
+    stopped_collecting: bool,
+    hit_user_limit: bool,
+}
+
+enum StreamStopReason {
+    Completed,
+    Cancelled,
+    IoFailed { message: str },
+}
+
+@derive(Copy, Eq)
+enum HeadReadState {
+    Eof,
+    More,
+}
+
+pub fn input_schema() -> pi_schema.types.Schema {
+    let props: Vec<pi_schema.types.Property> = []
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "path",
+        pi_schema.builders.str_schema(),
+        "Path to the file to read (relative or absolute)",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "offset",
+        pi_schema.builders.nullable(pi_schema.builders.num_schema()),
+        "Line number to start reading from (1-indexed)",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "limit",
+        pi_schema.builders.nullable(pi_schema.builders.num_schema()),
+        "Maximum number of lines to read",
+    ))
+    let req: Vec<str> = []
+    req.push("path")
+    pi_schema.builders.obj_schema(move props, move req, .Allow)
+}
+
+pub fn output_schema() -> pi_schema.types.Schema {
+    let img_props: Vec<pi_schema.types.Property> = []
+    img_props.push(pi_coding_agent.core.tools.result.schema_prop(
+        "type",
+        pi_schema.builders.lit_schema(std.json.Value.Str { value: "image" }),
+    ))
+    img_props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "data",
+        pi_schema.builders.str_schema(),
+        "Base64-encoded image bytes",
+    ))
+    img_props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "mimeType",
+        pi_schema.builders.str_schema(),
+        "MIME type of the encoded image",
+    ))
+    img_props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "note",
+        pi_schema.builders.str_schema(),
+        "Human-readable read and resize note",
+    ))
+    let img_req: Vec<str> = ["type", "data", "mimeType", "note"]
+    let img_schema = pi_schema.builders.obj_schema(move img_props, move img_req, .Deny)
+    let branches: Vec<pi_schema.types.Schema> = []
+    branches.push(pi_schema.builders.str_schema())
+    branches.push(move img_schema)
+    pi_schema.builders.one_of(move branches)
+}
+
+pub fn output_schema_json() -> str {
+    pi_schema.builders.to_json_schema(output_schema())
+}
+
+pub fn tool_spec() -> pi_ai.types.ToolSpec {
+    pi_ai.types.ToolSpec {
+        name: "read",
+        description: "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+        parameters_schema_json: pi_schema.builders.to_json_schema(input_schema()),
+        output_schema_json: .Some(output_schema_json()),
+    }
+}
+
+pub fn execute(
+    path: str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    cwd: str,
+) -> pi_ai.types.ToolResult needs { std.sys.Env, std.sys.Fs } {
+    let ctx = pi_coding_agent.core.tools.context.ToolContext.for_cwd(cwd)
+    execute_core(path, offset, limit, ctx) { false }
+}
+
+pub fn execute_json(
+    args_json: str,
+    cwd: str,
+) -> pi_ai.types.ToolResult needs { std.sys.Env, std.sys.Fs } {
+    match parse_read_args(args_json) {
+        .Ok(parsed) => execute(parsed.path, parsed.offset, parsed.limit, cwd),
+        .Err(msg) => pi_coding_agent.core.tools.result.tool_result_error(move msg),
+    }
+}
+
+pub fn execute_with_ctx(
+    path: str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+) -> pi_ai.types.ToolResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    execute_core(path, offset, limit, ctx) { ctx.is_cancelled() }
+}
+
+pub fn execute_read_with_ctx(
+    args_json: str,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+) -> pi_ai.types.ToolResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    match parse_read_args(args_json) {
+        .Ok(parsed) => execute_with_ctx(parsed.path, parsed.offset, parsed.limit, ctx),
+        .Err(msg) => pi_coding_agent.core.tools.result.tool_result_error(move msg),
+    }
+}
+
+fn parse_read_args(args_json: str) -> Result<ParsedReadArgs, str> {
+    let obj = match pi_coding_agent.core.tools.result.parse_args_object(args_json) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(move msg),
+    }
+    let path = match pi_coding_agent.core.tools.result.require_str(obj, "path") {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(move msg),
+    }
+    let offset = pi_coding_agent.core.tools.result.parse_opt_u64(obj, "offset")
+    let limit = pi_coding_agent.core.tools.result.parse_opt_u64(obj, "limit")
+    .Ok(ParsedReadArgs {
+        path: move path,
+        offset: offset,
+        limit: limit,
+    })
+}
+
+fn execute_core(
+    path: str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+    is_cancelled: () -> bool,
+) -> pi_ai.types.ToolResult needs { std.sys.Env, std.sys.Fs } {
+    if is_cancelled() {
+        return pi_coding_agent.core.tools.result.tool_result_error("Read operation aborted")
+    }
+
+    let candidates = pi_coding_agent.core.tools.path_utils.read_candidates(path, ctx.cwd)
+    let (shown_path, abs_path) = match pi_coding_agent.core.tools.path_utils.find_existing_file(candidates.view_of()) {
+        .Some(cand) => (cand.display_path, cand.abs_path),
+        .None => {
+            if candidates.len() > 0u64 {
+                (candidates[0u64].display_path.clone(), candidates[0u64].abs_path.clone())
+            } else {
+                (path.clone(), pi_coding_agent.core.tools.path_utils.resolve_to_cwd(path, ctx.cwd))
+            }
+        },
+    }
+
+    let fd_res: Result<std.os.Fd, str> = try {
+        let opened = std.sys.Fs.open(abs_path, .Read)?
+        Result<std.os.Fd, str>.Ok(move opened)
+    } catch {
+        std.sys.IoError { kind, .. } => Result<std.os.Fd, str>.Err(std.text.show(kind)),
+    }
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(err_msg) => return read_failed_error(path, err_msg),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let max_file_bytes = match read_regular_file_bound(fd) {
+        .Ok(bound) => bound,
+        .Err(err_msg) => return read_failed_error(path, err_msg),
+    }
+
+    let head = std.bytes.Bytes.with_capacity(pi_coding_agent.core.tools.image_process.IMAGE_TYPE_SNIFF_BYTES)
+    let sniff_limit = match max_file_bytes {
+        .Some(total) => if total < pi_coding_agent.core.tools.image_process.IMAGE_TYPE_SNIFF_BYTES {
+            total
+        } else {
+            pi_coding_agent.core.tools.image_process.IMAGE_TYPE_SNIFF_BYTES
+        },
+        .None => pi_coding_agent.core.tools.image_process.IMAGE_TYPE_SNIFF_BYTES,
+    }
+    let head_state = HeadReadState.More
+    while head.len() < sniff_limit {
+        if is_cancelled() {
+            return pi_coding_agent.core.tools.result.tool_result_error("Read operation aborted")
+        }
+        let want = sniff_limit - head.len()
+        let read_res: Result<u64, str> = try {
+            let n = std.sys.Fs.read_some_max(fd, mut head, want)?
+            Result<u64, str>.Ok(n)
+        } catch {
+            std.sys.IoError { kind, .. } => Result<u64, str>.Err(std.text.show(kind)),
+        }
+        match read_res {
+            .Ok(0u64) => {
+                head_state = .Eof
+                break
+            },
+            .Ok(_) => (),
+            .Err(err_msg) => return read_failed_error(path, err_msg),
+        }
+    }
+
+    if pi_coding_agent.core.tools.image_process.detect_supported_image_mime(head.view_of()) is .Some(mime) {
+        return finish_image_read(fd, move head, head_state, mime, shown_path, path, ctx, is_cancelled)
+    }
+
+    finish_streaming_text_read(
+        fd,
+        head.view_of(),
+        head_state,
+        max_file_bytes,
+        shown_path,
+        offset,
+        limit,
+        is_cancelled,
+    )
+}
+
+fn read_regular_file_bound(fd: std.os.Fd) -> Result<Option<u64>, str> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind == .Dir {
+            return .Err("IsDir")
+        }
+        // Bound regular non-empty files to their stat length so actively growing logs still terminate.
+        if st.kind == .File && st.len > 0u64 {
+            return .Ok(.Some(st.len))
+        }
+        .Ok(.None)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(std.text.show(kind)),
+    }
+}
+
+fn finish_image_read(
+    fd: std.os.Fd,
+    move raw: std.bytes.Bytes,
+    head_state: HeadReadState,
+    mime: pi_coding_agent.core.tools.image_process.ImageMime,
+    shown_path: str,
+    orig_path: str,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+    is_cancelled: () -> bool,
+) -> pi_ai.types.ToolResult needs { std.sys.Fs } {
+    if head_state == .More {
+        while true {
+            if is_cancelled() {
+                return pi_coding_agent.core.tools.result.tool_result_error("Read operation aborted")
+            }
+            let read_res: Result<u64, str> = try {
+                let n = std.sys.Fs.read_some_max(fd, mut raw, STREAM_CHUNK_BYTES)?
+                Result<u64, str>.Ok(n)
+            } catch {
+                std.sys.IoError { kind, .. } => Result<u64, str>.Err(std.text.show(kind)),
+            }
+            match read_res {
+                .Ok(0u64) => break,
+                .Ok(_) => (),
+                .Err(err_msg) => return read_failed_error(orig_path, err_msg),
+            }
+        }
+    }
+
+    if is_cancelled() {
+        return pi_coding_agent.core.tools.result.tool_result_error("Read operation aborted")
+    }
+
+    let opts = pi_coding_agent.core.tools.image_process.ImageProcessOptions.from_config(ctx.image_resize)
+    let details_json = build_image_details_json(ctx)
+
+    match pi_coding_agent.core.tools.image_process.process_image(raw.view_of(), mime, opts) {
+        .Ready { data, mime_type, note, .. } => {
+            let full_note = "Read image file "
+            full_note.push(shown_path)
+            full_note.push(" [")
+            full_note.push(mime_type)
+            full_note.push("]")
+            if !note.is_empty() {
+                full_note.push("\n")
+                full_note.push(note)
+            }
+            let structured = build_structured_image_json(data, mime_type, full_note)
+            let blocks: Vec<pi_ai.types.ContentBlock> = []
+            blocks.push(.Text { text: move full_note })
+            blocks.push(.Image { data: move data, mime_type: move mime_type })
+            pi_ai.types.ToolResult {
+                content: move blocks,
+                details_json: move details_json,
+                is_error: false,
+                structured_content_json: .Some(move structured),
+            }
+        },
+        .Failed { message } => {
+            let structured = std.json.encode(message)
+            let blocks: Vec<pi_ai.types.ContentBlock> = []
+            blocks.push(.Text { text: move message })
+            pi_ai.types.ToolResult {
+                content: move blocks,
+                details_json: move details_json,
+                is_error: false,
+                structured_content_json: .Some(move structured),
+            }
+        },
+    }
+}
+
+fn finish_streaming_text_read(
+    fd: std.os.Fd,
+    head_bytes: [u8],
+    head_state: HeadReadState,
+    max_file_bytes: Option<u64>,
+    shown_path: str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    is_cancelled: () -> bool,
+) -> pi_ai.types.ToolResult needs { std.sys.Fs } {
+    let start_line = match offset {
+        .Some(off) => if off > 0u64 { off - 1u64 } else { 0u64 },
+        .None => 0u64,
+    }
+    let line_cap = match limit {
+        .Some(lim) => lim,
+        .None => std.u64.MAX,
+    }
+    let state = StreamTextState {
+        start_line: start_line,
+        line_cap: line_cap,
+        max_lines: pi_coding_agent.core.tools.truncate.MAX_LINES,
+        max_bytes: pi_coding_agent.core.tools.truncate.MAX_BYTES,
+        total_lines: 0u64,
+        total_bytes: 0u64,
+        cur_line: "",
+        cur_line_bytes: 0u64,
+        cur_line_started: false,
+        output_text: "",
+        output_lines: 0u64,
+        output_bytes: 0u64,
+        first_line_bytes: 0u64,
+        first_line_exceeds_limit: false,
+        truncated: false,
+        truncated_by: .None,
+        stopped_collecting: line_cap == 0u64,
+        hit_user_limit: false,
+    }
+    let pending_utf8: Vec<u8> = []
+    let bytes_read = head_bytes.len
+
+    if head_bytes.len > 0u64 {
+        ingest_stream_bytes(mut state, mut pending_utf8, head_bytes)
+    }
+
+    let stop = if head_state == .Eof {
+        StreamStopReason.Completed
+    } else {
+        stream_remaining_text(fd, mut state, mut pending_utf8, bytes_read, max_file_bytes, is_cancelled)
+    }
+
+    match stop {
+        .Cancelled => return pi_coding_agent.core.tools.result.tool_result_error("Read operation aborted"),
+        .IoFailed { message } => return read_failed_error(shown_path, message),
+        .Completed => (),
+    }
+
+    finalize_stream_text(mut state, mut pending_utf8)
+    format_text_read_result(move state, shown_path, offset, limit)
+}
+
+fn stream_remaining_text(
+    fd: std.os.Fd,
+    mut state: StreamTextState,
+    mut pending_utf8: Vec<u8>,
+    bytes_read_init: u64,
+    max_file_bytes: Option<u64>,
+    is_cancelled: () -> bool,
+) -> StreamStopReason needs { std.sys.Fs } {
+    let chunk = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
+    let bytes_read = bytes_read_init
+    while true {
+        if is_cancelled() {
+            return .Cancelled
+        }
+        let want = match max_file_bytes {
+            .Some(total) => {
+                if bytes_read >= total {
+                    return .Completed
+                }
+                let rem = total - bytes_read
+                if rem < STREAM_CHUNK_BYTES { rem } else { STREAM_CHUNK_BYTES }
+            },
+            .None => STREAM_CHUNK_BYTES,
+        }
+        chunk.clear()
+        let read_res: Result<u64, str> = try {
+            let n = std.sys.Fs.read_some_max(fd, mut chunk, want)?
+            Result<u64, str>.Ok(n)
+        } catch {
+            std.sys.IoError { kind, .. } => Result<u64, str>.Err(std.text.show(kind)),
+        }
+        match move read_res {
+            .Ok(0u64) => return .Completed,
+            .Ok(n) => {
+                bytes_read += n
+                ingest_stream_bytes(mut state, mut pending_utf8, chunk.view_of())
+            },
+            .Err(err_msg) => return .IoFailed { message: err_msg.clone() },
+        }
+    }
+    .Completed
+}
+
+fn ingest_stream_bytes(
+    mut state: StreamTextState,
+    mut pending_utf8: Vec<u8>,
+    chunk: [u8],
+) {
+    // Once we have stopped collecting lines, count newlines directly on raw bytes in O(1) RAM.
+    if state.stopped_collecting && !state.first_line_exceeds_limit {
+        if !pending_utf8.is_empty() {
+            state.total_bytes += pending_utf8.len()
+            pending_utf8.clear()
+        }
+        state.total_bytes += chunk.len
+        for i in 0u64..chunk.len {
+            if chunk[i] == 10u8 {
+                state.total_lines += 1u64
+                state.cur_line_started = false
+            } else {
+                state.cur_line_started = true
+            }
+        }
+        return
+    }
+
+    let combined = std.bytes.Bytes.with_capacity(pending_utf8.len() + chunk.len)
+    if !pending_utf8.is_empty() {
+        combined.push_bytes(pending_utf8.view_of())
+        pending_utf8.clear()
+    }
+    combined.push_bytes(chunk)
+
+    let view = combined.view_of()
+    let held = pi_coding_agent.core.tools.output_accumulator.held_utf8_len(view)
+    let ready_len = view.len - held
+    let k = ready_len
+    while k < view.len {
+        pending_utf8.push(view[k])
+        k += 1u64
+    }
+    if ready_len == 0u64 {
+        return
+    }
+    let decoded = std.text.from_utf8_lossy(view[0u64..ready_len])
+    ingest_decoded_text(mut state, decoded)
+}
+
+fn ingest_decoded_text(mut state: StreamTextState, decoded: str) {
+    let n = decoded.len()
+    state.total_bytes += n
+    let seg_start = 0u64
+    for i in 0u64..n {
+        if decoded.byte(i) == 10u8 {
+            if i > seg_start {
+                append_line_fragment(mut state, decoded[seg_start..i])
+            }
+            complete_current_line(mut state)
+            seg_start = i + 1u64
+        }
+    }
+    if seg_start < n {
+        append_line_fragment(mut state, decoded[seg_start..n])
+    }
+}
+
+fn append_line_fragment(mut state: StreamTextState, frag: str) {
+    state.cur_line_started = true
+    if state.total_lines < state.start_line {
+        return
+    }
+    if state.stopped_collecting {
+        if state.first_line_exceeds_limit && state.total_lines == state.start_line {
+            state.first_line_bytes += frag.len()
+        }
+        return
+    }
+
+    if state.output_lines >= state.max_lines {
+        state.truncated = true
+        state.truncated_by = .Lines
+        state.stopped_collecting = true
+        state.cur_line = ""
+        return
+    }
+
+    state.cur_line_bytes += frag.len()
+    let sep_bytes = if state.output_lines > 0u64 { 1u64 } else { 0u64 }
+    if state.output_lines == 0u64 && state.cur_line_bytes > state.max_bytes {
+        state.first_line_exceeds_limit = true
+        state.first_line_bytes = state.cur_line_bytes
+        state.truncated = true
+        state.truncated_by = .Bytes
+        state.stopped_collecting = true
+        state.cur_line = ""
+        return
+    }
+    if state.output_bytes + sep_bytes + state.cur_line_bytes > state.max_bytes {
+        state.truncated = true
+        state.truncated_by = .Bytes
+        state.stopped_collecting = true
+        state.cur_line = ""
+        return
+    }
+    state.cur_line.push(frag)
+}
+
+fn complete_current_line(mut state: StreamTextState) {
+    let line_idx = state.total_lines
+    if line_idx >= state.start_line && !state.stopped_collecting {
+        if state.output_lines >= state.line_cap {
+            state.hit_user_limit = true
+            state.stopped_collecting = true
+        } else if state.output_lines >= state.max_lines {
+            state.truncated = true
+            state.truncated_by = .Lines
+            state.stopped_collecting = true
+        } else {
+            let sep_bytes = if state.output_lines > 0u64 { 1u64 } else { 0u64 }
+            let next_bytes = state.output_bytes + sep_bytes + state.cur_line.len()
+            if state.output_lines == 0u64 && state.cur_line.len() > state.max_bytes {
+                state.first_line_exceeds_limit = true
+                state.first_line_bytes = state.cur_line.len()
+                state.truncated = true
+                state.truncated_by = .Bytes
+                state.stopped_collecting = true
+            } else if next_bytes > state.max_bytes {
+                state.truncated = true
+                state.truncated_by = .Bytes
+                state.stopped_collecting = true
+            } else {
+                if state.output_lines > 0u64 {
+                    state.output_text.push("\n")
+                }
+                state.output_text.push(state.cur_line)
+                state.output_bytes = next_bytes
+                state.output_lines += 1u64
+                if state.output_lines >= state.line_cap {
+                    state.hit_user_limit = true
+                    state.stopped_collecting = true
+                }
+            }
+        }
+    }
+    state.cur_line = ""
+    state.cur_line_bytes = 0u64
+    state.cur_line_started = false
+    state.total_lines += 1u64
+}
+
+fn finalize_stream_text(mut state: StreamTextState, mut pending_utf8: Vec<u8>) {
+    if !pending_utf8.is_empty() {
+        let trailing = std.text.from_utf8_lossy(pending_utf8.view_of())
+        pending_utf8.clear()
+        if !trailing.is_empty() {
+            ingest_decoded_text(mut state, trailing)
+        }
+    }
+    if state.cur_line_started {
+        complete_current_line(mut state)
+    }
+    // Treat a 0-byte empty file as a single empty line so offset=1 succeeds and offset=2 errors.
+    if state.total_lines == 0u64 {
+        state.total_lines = 1u64
+    }
+}
+
+fn format_text_read_result(
+    move state: StreamTextState,
+    shown_path: str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> pi_ai.types.ToolResult {
+    let start_line_display = state.start_line + 1u64
+    if state.start_line >= state.total_lines {
+        let off_val = offset ?? 1u64
+        let msg = "Offset "
+        msg.push(std.text.show(off_val))
+        msg.push(" is beyond end of file (")
+        msg.push(std.text.show(state.total_lines))
+        msg.push(" lines total)")
+        return pi_coding_agent.core.tools.result.tool_result_error(move msg)
+    }
+
+    let output_text = ""
+    let details_json = "{}"
+
+    if state.first_line_exceeds_limit {
+        output_text.push("[Line ")
+        output_text.push(std.text.show(start_line_display))
+        output_text.push(" is ")
+        output_text.push(pi_coding_agent.core.tools.truncate.format_size(state.first_line_bytes))
+        output_text.push(", exceeds ")
+        output_text.push(pi_coding_agent.core.tools.truncate.format_size(state.max_bytes))
+        output_text.push(" limit. Use bash: sed -n '")
+        output_text.push(std.text.show(start_line_display))
+        output_text.push("p' ")
+        output_text.push(shown_path)
+        output_text.push(" | head -c ")
+        output_text.push(std.text.show(state.max_bytes))
+        output_text.push("]")
+        details_json = build_truncation_details_json(state)
+    } else if state.truncated {
+        let end_line_display = if state.output_lines > 0u64 {
+            start_line_display + state.output_lines - 1u64
+        } else {
+            start_line_display
+        }
+        let next_offset = end_line_display + 1u64
+        output_text.push(state.output_text)
+        output_text.push("\n\n[Showing lines ")
+        output_text.push(std.text.show(start_line_display))
+        output_text.push("-")
+        output_text.push(std.text.show(end_line_display))
+        output_text.push(" of ")
+        output_text.push(std.text.show(state.total_lines))
+        if state.truncated_by == .Lines {
+            output_text.push(". Use offset=")
+        } else {
+            output_text.push(" (")
+            output_text.push(pi_coding_agent.core.tools.truncate.format_size(state.max_bytes))
+            output_text.push(" limit). Use offset=")
+        }
+        output_text.push(std.text.show(next_offset))
+        output_text.push(" to continue.]")
+        details_json = build_truncation_details_json(state)
+    } else if limit is .Some(_) && state.start_line + state.output_lines < state.total_lines {
+        let end_line = state.start_line + state.output_lines
+        let remaining = state.total_lines - end_line
+        let next_offset = end_line + 1u64
+        output_text.push(state.output_text)
+        output_text.push("\n\n[")
+        output_text.push(std.text.show(remaining))
+        output_text.push(" more lines in file. Use offset=")
+        output_text.push(std.text.show(next_offset))
+        output_text.push(" to continue.]")
+    } else {
+        output_text = move state.output_text
+    }
+
+    let structured = std.json.encode(output_text)
+    pi_coding_agent.core.tools.result.ok_structured(move output_text, move details_json, move structured)
+        .into_tool_result()
+}
+
+fn build_truncation_details_json(state: StreamTextState) -> str {
+    let tr = pi_coding_agent.core.tools.truncate.TruncationResult {
+        content: "",
+        truncated: state.truncated,
+        truncated_by: state.truncated_by.as_opt_str(),
+        truncated_by_kind: state.truncated_by,
+        total_lines: state.total_lines,
+        total_bytes: state.total_bytes,
+        output_lines: state.output_lines,
+        output_bytes: state.output_bytes,
+        last_line_partial: false,
+        first_line_exceeds_limit: state.first_line_exceeds_limit,
+        max_lines: state.max_lines,
+        max_bytes: state.max_bytes,
+    }
+    let out = "{\"truncation\":"
+    out.push(pi_coding_agent.core.tools.truncate.truncation_to_json(tr))
+    out.push("}")
+    out
+}
+
+fn build_image_details_json(ctx: pi_coding_agent.core.tools.context.ToolContext) -> str {
+    if ctx.model_supports_images {
+        return "{}"
+    }
+    let model_id = ctx.session.model ?? "current-model"
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"imageUnsupportedByModel\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut out, model_id)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn build_structured_image_json(data: str, mime_type: str, note: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() + mime_type.len() + note.len() + 64u64)
+    out.push_str("{\"type\":\"image\",\"data\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut out, data)
+    out.push_str(",\"mimeType\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut out, mime_type)
+    out.push_str(",\"note\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut out, note)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn read_failed_error(path: str, err_msg: str) -> pi_ai.types.ToolResult {
+    let msg = "Failed to read file "
+    msg.push(path)
+    msg.push(": ")
+    msg.push(err_msg)
+    pi_coding_agent.core.tools.result.tool_result_error(move msg)
+}

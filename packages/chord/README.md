@@ -4,7 +4,7 @@ Cross-process object hosting contracts, versioned documents, ownership-claimed s
 
 ## Purpose and layer
 
-`pi_chord` sits in the execution, durability, and object-hosting layer of the 12-package workspace (`workspace.blood`). It depends on `pi_telemetry` and `jsonrpc`.
+`pi_chord` sits in the execution, durability, and object-hosting layer of the 15-package workspace (`workspace.blood`). It depends on `pi_telemetry` and `jsonrpc`.
 
 ## Dependencies and capability grants
 

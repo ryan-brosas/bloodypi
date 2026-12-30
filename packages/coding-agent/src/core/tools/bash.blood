@@ -1,0 +1,734 @@
+// Streaming bash tool execution with process-group isolation, cancellation, bounded spill, and 1 MiB structured output.
+namespace pi_coding_agent.core.tools.bash
+
+@derive(Copy)
+struct ShellExitInfo {
+    exit: std.sys.Exit,
+    after_ms: u64,
+}
+
+enum RunOutcome {
+    Completed {
+        exit: std.sys.Exit,
+        elapsed_ms: u64,
+    },
+    Aborted,
+    TimedOut {
+        shell_exit: Option<ShellExitInfo>,
+    },
+    SpawnFailed {
+        error: str,
+    },
+}
+
+@derive(Copy)
+enum EmptyDisplayMode {
+    Placeholder,
+    Blank,
+}
+
+pub fn input_schema() -> pi_schema.types.Schema {
+    let props: Vec<pi_schema.types.Property> = []
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "command",
+        pi_schema.builders.str_schema(),
+        "Bash command to execute",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "timeout",
+        pi_schema.builders.nullable(pi_schema.builders.num_schema()),
+        "Timeout in seconds (optional, no default timeout)",
+    ))
+    let req: Vec<str> = []
+    req.push("command")
+    pi_schema.builders.obj_schema(move props, move req, .Allow)
+}
+
+pub fn output_schema() -> pi_schema.types.Schema {
+    let props: Vec<pi_schema.types.Property> = []
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "output",
+        pi_schema.builders.str_schema(),
+        "Combined stdout and stderr, possibly truncated",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop(
+        "truncated",
+        pi_schema.builders.bool_schema(),
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "full_output_path",
+        pi_schema.builders.nullable(pi_schema.builders.str_schema()),
+        "Full output, when truncated",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop_desc(
+        "full_output_error",
+        pi_schema.builders.nullable(pi_schema.builders.str_schema()),
+        "Why the full output could not be saved, when truncated and saving failed",
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop(
+        "exit_code",
+        pi_schema.builders.int_schema(),
+    ))
+    props.push(pi_coding_agent.core.tools.result.schema_prop(
+        "wall_time_seconds",
+        pi_schema.builders.num_schema(),
+    ))
+    let req: Vec<str> = []
+    req.push("output")
+    req.push("truncated")
+    req.push("exit_code")
+    req.push("wall_time_seconds")
+    pi_schema.builders.obj_schema(move props, move req, .Allow)
+}
+
+pub fn output_schema_json() -> str {
+    pi_schema.builders.to_json_schema(output_schema())
+}
+
+pub fn prompt_guidelines() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("You can inspect PI_* environment variables for current model and session details.")
+    out
+}
+
+pub fn tool_spec() -> pi_ai.types.ToolSpec {
+    pi_ai.types.ToolSpec {
+        name: "bash",
+        description: "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
+        parameters_schema_json: pi_schema.builders.to_json_schema(input_schema()),
+        output_schema_json: .Some(output_schema_json()),
+    }
+}
+
+pub fn execute_bash_with_ctx(
+    command: str,
+    timeout_secs: Option<f64>,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    execute_bash_core(command, timeout_secs, ctx) { ctx.is_cancelled() }
+}
+
+pub fn execute_json_with_ctx(
+    args_json: str,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let v = match pi_coding_agent.core.tools.result.parse_args_object(args_json) {
+        .Ok(parsed) => parsed,
+        .Err(msg) => return pi_coding_agent.core.tools.result.err_text(move msg),
+    }
+    let command = match pi_coding_agent.core.tools.result.require_str(v, "command") {
+        .Ok(cmd) => cmd,
+        .Err(msg) => return pi_coding_agent.core.tools.result.err_text(move msg),
+    }
+    let timeout = pi_coding_agent.core.tools.result.parse_opt_f64(v, "timeout")
+    execute_bash_with_ctx(command, timeout, ctx)
+}
+
+pub fn execute_json(
+    args_json: str,
+    cwd: str,
+) -> pi_ai.types.ToolResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ctx = pi_coding_agent.core.tools.context.ToolContext.for_cwd(cwd)
+    execute_json_core(args_json, ctx) { false }.into_tool_result()
+}
+
+fn execute_json_core(
+    args_json: str,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+    is_cancelled: || -> bool,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let v = match pi_coding_agent.core.tools.result.parse_args_object(args_json) {
+        .Ok(parsed) => parsed,
+        .Err(msg) => return pi_coding_agent.core.tools.result.err_text(move msg),
+    }
+    let command = match pi_coding_agent.core.tools.result.require_str(v, "command") {
+        .Ok(cmd) => cmd,
+        .Err(msg) => return pi_coding_agent.core.tools.result.err_text(move msg),
+    }
+    let timeout = pi_coding_agent.core.tools.result.parse_opt_f64(v, "timeout")
+    execute_bash_core(command, timeout, ctx, is_cancelled)
+}
+
+fn execute_bash_core(
+    command: str,
+    timeout_secs: Option<f64>,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+    is_cancelled: || -> bool,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let timeout_ns = match resolve_timeout_ns(timeout_secs) {
+        .Ok(ns) => ns,
+        .Err(msg) => return pi_coding_agent.core.tools.result.err_text(move msg),
+    }
+
+    if is_cancelled() {
+        return pi_coding_agent.core.tools.result.err_text("Command aborted")
+    }
+
+    let abs_cwd = pi_coding_agent.core.tools.path_utils.resolve_to_cwd(".", ctx.cwd)
+    if validate_working_dir(abs_cwd) is .Err(msg) {
+        return pi_coding_agent.core.tools.result.err_text(move msg)
+    }
+
+    let acc_opts = pi_coding_agent.core.tools.output_accumulator.OutputAccumulatorOptions {
+        max_lines: pi_coding_agent.core.tools.output_accumulator.DISPLAY_MAX_LINES,
+        max_bytes: pi_coding_agent.core.tools.output_accumulator.DISPLAY_MAX_BYTES,
+        temp_file_prefix: "bloodypi-bash",
+        temp_dir_override: .None,
+    }
+    let acc = pi_coding_agent.core.tools.output_accumulator.OutputAccumulator.new(move acc_opts)
+    defer acc.close()
+
+    let outcome = run_streaming_command(command, abs_cwd, timeout_ns, ctx, mut acc, is_cancelled)
+    let snap = acc.finalize_snapshot()
+
+    match outcome {
+        .SpawnFailed { error } => {
+            let msg = "Failed to execute bash command: "
+            msg.push(error)
+            pi_coding_agent.core.tools.result.err_text(move msg)
+        },
+        .Aborted => {
+            let (formatted, details_json) = format_display_output(snap, .Blank)
+            let msg = append_status_line(formatted, "Command aborted")
+            pi_coding_agent.core.tools.result.ToolExecutionResult.err_with_details(move msg, move details_json)
+        },
+        .TimedOut { shell_exit } => {
+            let (formatted, details_json) = format_display_output(snap, .Blank)
+            let status = format_timeout_status(timeout_secs ?? 0.0, shell_exit)
+            let msg = append_status_line(formatted, status)
+            pi_coding_agent.core.tools.result.ToolExecutionResult.err_with_details(move msg, move details_json)
+        },
+        .Completed { exit, elapsed_ms } => {
+            finish_completed_command(exit, elapsed_ms, snap, mut acc)
+        },
+    }
+}
+
+const MAX_TIMEOUT_SECONDS: f64 = 2147483.647
+
+fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+fn resolve_timeout_ns(timeout_secs: Option<f64>) -> Result<u64, str> {
+    match timeout_secs {
+        .None => .Ok(0u64),
+        .Some(secs) => {
+            if !is_finite_f64(secs) || secs <= 0.0 {
+                return .Err("Invalid timeout: must be a positive number of seconds")
+            }
+            if secs > MAX_TIMEOUT_SECONDS {
+                return .Err("Invalid timeout: maximum is 2147483.647 seconds")
+            }
+            let ns = (secs * 1000000000.0).to_u64()
+            if ns == 0u64 {
+                return .Ok(1u64)
+            }
+            .Ok(ns)
+        },
+    }
+}
+
+fn validate_working_dir(abs_cwd: str) -> Result<(), str> needs { std.sys.Fs } {
+    let resolved = try {
+        let target = std.sys.Fs.resolve(abs_cwd)?
+        let st = std.sys.Fs.stat(target)?
+        Result<std.sys.FileKind, str>.Ok(st.kind)
+    } catch {
+        std.sys.IoError { .. } => {
+            let msg = "Working directory does not exist: "
+            msg.push(abs_cwd)
+            msg.push("\nCannot execute bash commands.")
+            Result<std.sys.FileKind, str>.Err(move msg)
+        },
+    }
+    match resolved {
+        .Err(msg) => .Err(move msg),
+        .Ok(kind) => {
+            if kind != .Dir {
+                let msg = "Working directory is not a directory: "
+                msg.push(abs_cwd)
+                msg.push("\nCannot execute bash commands.")
+                return .Err(move msg)
+            }
+            .Ok(())
+        },
+    }
+}
+
+const POLL_SLICE_NS: u64 = 50000000u64
+const READ_CHUNK_CAPACITY: u64 = 16384u64
+const EINTR_CODE: i32 = 4i32
+
+fn run_streaming_command(
+    command: str,
+    abs_cwd: str,
+    timeout_ns: u64,
+    ctx: pi_coding_agent.core.tools.context.ToolContext,
+    mut acc: pi_coding_agent.core.tools.output_accumulator.OutputAccumulator,
+    is_cancelled: || -> bool,
+) -> RunOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let resolved_command = apply_command_prefix(command, ctx.shell.command_prefix)
+    let shell_program = resolve_shell_program(ctx.shell.shell_path)
+    let env_opt = build_command_env(ctx)
+
+    let args: Vec<str> = []
+    args.push("-c")
+    args.push(move resolved_command)
+
+    let cmd = std.sys.Command {
+        program: move shell_program,
+        args: move args,
+        cwd: abs_cwd.clone(),
+        env: move env_opt,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        std.sys.IoError { kind, .. } => return .SpawnFailed { error: std.text.show(kind) },
+    }
+
+    // Measure wall time and timeout deadline from process start.
+    let started_ns = std.perf.now_ns()
+    let deadline_ns = if timeout_ns > 0u64 { started_ns + timeout_ns } else { 0u64 }
+    let next_wait_poll_ns = started_ns + POLL_SLICE_NS
+
+    let pipe_eof = false
+    let shell_exit: Option<ShellExitInfo> = .None
+    let aborted = false
+    let timed_out = false
+    let chunk_buf = std.bytes.Bytes.with_capacity(READ_CHUNK_CAPACITY)
+
+    while !(pipe_eof && shell_exit is .Some(_)) {
+        if is_cancelled() {
+            aborted = true
+            break
+        }
+        let now_ns = std.perf.now_ns()
+        if deadline_ns > 0u64 && now_ns >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let slice_ns = compute_poll_slice_ns(now_ns, deadline_ns)
+
+        if !pipe_eof {
+            chunk_buf.clear()
+            let read_res = try {
+                let n = child.read_stdout_within(mut chunk_buf, slice_ns)?
+                Result<u64, std.sys.IoKind>.Ok(n)
+            } catch {
+                std.sys.IoError { kind, .. } => Result<u64, std.sys.IoKind>.Err(kind),
+            }
+            match read_res {
+                .Ok(n) => {
+                    if n > 0u64 {
+                        acc.append(chunk_buf.view_of())
+                    } else {
+                        pipe_eof = true
+                    }
+                },
+                .Err(kind) => {
+                    if !is_retryable_read_error(kind) {
+                        pipe_eof = true
+                    }
+                },
+            }
+
+            let after_read_ns = std.perf.now_ns()
+            if shell_exit is .None && (pipe_eof || after_read_ns >= next_wait_poll_ns) {
+                next_wait_poll_ns = after_read_ns + POLL_SLICE_NS
+                if poll_child_exit(mut child) is .Some(ex) {
+                    shell_exit = .Some(ShellExitInfo {
+                        exit: ex,
+                        after_ms: elapsed_millis(started_ns, after_read_ns),
+                    })
+                }
+            }
+        } else {
+            let waited = try {
+                child.wait_within(slice_ns)?
+            } catch {
+                std.sys.IoError { .. } => Option<std.sys.Exit>.Some(.Unknown),
+            }
+            if waited is .Some(ex) {
+                shell_exit = .Some(ShellExitInfo {
+                    exit: ex,
+                    after_ms: elapsed_millis(started_ns, std.perf.now_ns()),
+                })
+            }
+        }
+    }
+
+    if aborted {
+        child.abort()
+        return .Aborted
+    }
+    if timed_out {
+        if shell_exit is .None {
+            if poll_child_exit(mut child) is .Some(ex) {
+                shell_exit = .Some(ShellExitInfo {
+                    exit: ex,
+                    after_ms: elapsed_millis(started_ns, std.perf.now_ns()),
+                })
+            }
+        }
+        // Signals -pgid even when the leader already exited so background descendants holding pipes are killed.
+        child.abort()
+        return .TimedOut { shell_exit: shell_exit }
+    }
+
+    let final_exit = try {
+        child.close_exit()?
+    } catch {
+        std.sys.IoError { .. } => match shell_exit {
+            .Some(info) => info.exit,
+            .None => std.sys.Exit.Unknown,
+        },
+    }
+    let resolved_exit = match shell_exit {
+        .Some(info) => info.exit,
+        .None => final_exit,
+    }
+    let elapsed_ms = elapsed_millis(started_ns, std.perf.now_ns())
+    .Completed {
+        exit: resolved_exit,
+        elapsed_ms: elapsed_ms,
+    }
+}
+
+fn apply_command_prefix(command: str, prefix_opt: Option<str>) -> str {
+    if prefix_opt is .Some(prefix) {
+        if !prefix.trim().is_empty() {
+            let combined = ""
+            combined.push(prefix)
+            combined.push("\n")
+            combined.push(command)
+            return combined
+        }
+    }
+    command.clone()
+}
+
+fn resolve_shell_program(shell_path: Option<str>) -> str {
+    if shell_path is .Some(sp) {
+        let trimmed = sp.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    "bash"
+}
+
+fn is_pi_session_env_key(key: str) -> bool {
+    key == "PI_SESSION_ID"
+        || key == "PI_SESSION_FILE"
+        || key == "PI_PROVIDER"
+        || key == "PI_MODEL"
+        || key == "PI_REASONING_LEVEL"
+}
+
+fn has_inherited_pi_session_env() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("PI_SESSION_ID").is_some()
+        || std.sys.Env.var("PI_SESSION_FILE").is_some()
+        || std.sys.Env.var("PI_PROVIDER").is_some()
+        || std.sys.Env.var("PI_MODEL").is_some()
+        || std.sys.Env.var("PI_REASONING_LEVEL").is_some()
+}
+
+fn push_env_if_present(mut entries: Vec<str>, key: str, val_opt: Option<str>) {
+    if val_opt is .Some(val) {
+        if !val.is_empty() && !val.contains("\0") {
+            let kv = ""
+            kv.push(key)
+            kv.push("=")
+            kv.push(val)
+            entries.push(move kv)
+        }
+    }
+}
+
+fn build_command_env(ctx: pi_coding_agent.core.tools.context.ToolContext) -> Option<Vec<str>> needs { std.sys.Env } {
+    let expose = ctx.shell.expose_session_env
+    if !expose && !has_inherited_pi_session_env() {
+        return .None
+    }
+
+    let entries: Vec<str> = []
+    let raw_vars = std.sys.Env.vars_bytes()
+    for entry in raw_vars {
+        let key = std.text.from_utf8_slice(entry.key.view_of()) catch {
+            std.Malformed { .. } => continue,
+        }
+        let val = std.text.from_utf8_slice(entry.value.view_of()) catch {
+            std.Malformed { .. } => continue,
+        }
+        if key.is_empty() || key.contains("=") || key.contains("\0") || val.contains("\0") {
+            continue
+        }
+        if is_pi_session_env_key(key) {
+            continue
+        }
+        let kv = ""
+        kv.push(key)
+        kv.push("=")
+        kv.push(val)
+        entries.push(move kv)
+    }
+
+    if expose {
+        push_env_if_present(mut entries, "PI_SESSION_ID", ctx.session.session_id)
+        push_env_if_present(mut entries, "PI_SESSION_FILE", ctx.session.session_file)
+        push_env_if_present(mut entries, "PI_PROVIDER", ctx.session.provider)
+        push_env_if_present(mut entries, "PI_MODEL", ctx.session.model)
+        push_env_if_present(mut entries, "PI_REASONING_LEVEL", ctx.session.reasoning_level)
+    }
+    .Some(move entries)
+}
+
+fn compute_poll_slice_ns(now_ns: u64, deadline_ns: u64) -> u64 {
+    if deadline_ns == 0u64 {
+        return POLL_SLICE_NS
+    }
+    let rem = if deadline_ns > now_ns { deadline_ns - now_ns } else { 0u64 }
+    if rem < POLL_SLICE_NS { rem } else { POLL_SLICE_NS }
+}
+
+fn is_retryable_read_error(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .TimedOut => true,
+        .WouldBlock => true,
+        .Other { code } => code == EINTR_CODE,
+        _ => false,
+    }
+}
+
+fn poll_child_exit(mut child: std.sys.IoChild) -> Option<std.sys.Exit> {
+    child.try_wait() catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn elapsed_millis(started_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= started_ns {
+        (now_ns - started_ns) / 1000000u64
+    } else {
+        0u64
+    }
+}
+
+fn exit_code_of(exit: std.sys.Exit) -> Option<i64> {
+    match exit {
+        .Code { code } => .Some(code.to_i64()),
+        .Signal { number } => .Some(128i64 + number.to_i64()),
+        .Unknown => .None,
+    }
+}
+
+fn finish_completed_command(
+    exit: std.sys.Exit,
+    elapsed_ms: u64,
+    snap: pi_coding_agent.core.tools.output_accumulator.OutputSnapshot,
+    mut acc: pi_coding_agent.core.tools.output_accumulator.OutputAccumulator,
+) -> pi_coding_agent.core.tools.result.ToolExecutionResult needs { std.sys.Env, std.sys.Fs } {
+    let (formatted, details_json) = format_display_output(snap, .Placeholder)
+    let code_opt = exit_code_of(exit)
+    let exit_code = match code_opt {
+        .Some(c) => c,
+        .None => {
+            let msg = append_status_line(formatted, "Command terminated without an exit code")
+            return pi_coding_agent.core.tools.result.ToolExecutionResult.err_with_details(move msg, move details_json)
+        },
+    }
+
+    let full = acc.read_full_output(pi_coding_agent.core.tools.output_accumulator.STRUCTURED_OUTPUT_MAX_BYTES)
+    let structured_json = encode_structured_output(full, exit_code, elapsed_ms)
+
+    if exit_code == 0i64 {
+        return pi_coding_agent.core.tools.result.ok_structured(
+            move formatted,
+            move details_json,
+            move structured_json,
+        )
+    }
+
+    let status = "Command exited with code "
+    status.push(std.text.show(exit_code))
+    let msg = append_status_line(formatted, status)
+    pi_coding_agent.core.tools.result.err_structured(move msg, move details_json, move structured_json)
+}
+
+fn format_display_output(
+    snap: pi_coding_agent.core.tools.output_accumulator.OutputSnapshot,
+    empty_mode: EmptyDisplayMode,
+) -> (str, str) {
+    let trunc = snap.truncation
+    if !trunc.truncated {
+        if trunc.content.is_empty() {
+            let empty_text = match empty_mode {
+                .Placeholder => "(no output)",
+                .Blank => "",
+            }
+            return (empty_text, "{}")
+        }
+        return (trunc.content.clone(), "{}")
+    }
+
+    let details_json = encode_details_json(snap)
+    let full_output_note = match snap.full_output_file {
+        .Saved { path } => {
+            let note = "Full output: "
+            note.push(path)
+            note
+        },
+        .Failed { error } => {
+            let note = "Could not save the full output: "
+            note.push(error)
+            note
+        },
+        .None => "Full output unavailable",
+    }
+
+    let start_line = if trunc.total_lines >= trunc.output_lines {
+        trunc.total_lines - trunc.output_lines + 1u64
+    } else {
+        1u64
+    }
+    let end_line = trunc.total_lines
+
+    let out = ""
+    out.push(trunc.content)
+    if trunc.last_line_partial {
+        out.push("\n\n[Showing last ")
+        out.push(pi_coding_agent.core.tools.truncate.format_size(trunc.output_bytes))
+        out.push(" of line ")
+        out.push(std.text.show(start_line))
+        out.push(". ")
+        out.push(full_output_note)
+        out.push("]")
+    } else if trunc.kind() == .Lines {
+        out.push("\n\n[Showing lines ")
+        out.push(std.text.show(start_line))
+        out.push("-")
+        out.push(std.text.show(end_line))
+        out.push(" of ")
+        out.push(std.text.show(trunc.total_lines))
+        out.push(". ")
+        out.push(full_output_note)
+        out.push("]")
+    } else {
+        out.push("\n\n[Showing lines ")
+        out.push(std.text.show(start_line))
+        out.push("-")
+        out.push(std.text.show(end_line))
+        out.push(" of ")
+        out.push(std.text.show(trunc.total_lines))
+        out.push(" (")
+        out.push(pi_coding_agent.core.tools.truncate.format_size(pi_coding_agent.core.tools.output_accumulator.DISPLAY_MAX_BYTES))
+        out.push(" limit). ")
+        out.push(full_output_note)
+        out.push("]")
+    }
+    (out, details_json)
+}
+
+fn encode_details_json(snap: pi_coding_agent.core.tools.output_accumulator.OutputSnapshot) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"truncated\":true,\"truncation\":")
+    buf.push_str(pi_coding_agent.core.tools.truncate.truncation_to_json(snap.truncation))
+    match snap.full_output_file {
+        .Saved { path } => {
+            buf.push_str(",\"fullOutputPath\":")
+            pi_coding_agent.core.tools.result.push_json_str(mut buf, path)
+        },
+        .Failed { error } => {
+            buf.push_str(",\"fullOutputError\":")
+            pi_coding_agent.core.tools.result.push_json_str(mut buf, error)
+        },
+        .None => (),
+    }
+    buf.push_str("}")
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn encode_structured_output(
+    full: pi_coding_agent.core.tools.output_accumulator.FullOutput,
+    exit_code: i64,
+    elapsed_ms: u64,
+) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"output\":")
+    pi_coding_agent.core.tools.result.push_json_str(mut buf, full.content)
+    buf.push_str(",\"truncated\":")
+    buf.push_str(if full.truncated { "true" } else { "false" })
+    if full.truncated {
+        match full.full_output_file {
+            .Saved { path } => {
+                buf.push_str(",\"full_output_path\":")
+                pi_coding_agent.core.tools.result.push_json_str(mut buf, path)
+            },
+            .Failed { error } => {
+                buf.push_str(",\"full_output_error\":")
+                pi_coding_agent.core.tools.result.push_json_str(mut buf, error)
+            },
+            .None => (),
+        }
+    }
+    buf.push_str(",\"exit_code\":")
+    buf.push_i64(exit_code)
+    buf.push_str(",\"wall_time_seconds\":")
+    push_wall_time_tenths(mut buf, elapsed_ms)
+    buf.push_str("}")
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn push_wall_time_tenths(mut buf: std.bytes.Bytes, elapsed_ms: u64) {
+    let tenths = (elapsed_ms + 50u64) / 100u64
+    let whole = tenths / 10u64
+    let frac = tenths - whole * 10u64
+    buf.push_u64(whole)
+    buf.push_str(".")
+    buf.push_u64(frac)
+}
+
+fn format_timeout_status(timeout_secs: f64, shell_exit: Option<ShellExitInfo>) -> str {
+    let msg = "Command timed out after "
+    msg.push(std.text.show(timeout_secs))
+    msg.push(" seconds")
+    if shell_exit is .Some(info) {
+        if exit_code_of(info.exit) is .Some(code) {
+            let tenths = (info.after_ms + 50u64) / 100u64
+            let whole = tenths / 10u64
+            let frac = tenths - whole * 10u64
+            msg.push(". The shell exited with code ")
+            msg.push(std.text.show(code))
+            msg.push(" after ")
+            msg.push(std.text.show(whole))
+            msg.push(".")
+            msg.push(std.text.show(frac))
+            msg.push(" seconds, but background processes it started kept writing output until the timeout.")
+        }
+    }
+    msg
+}
+
+fn append_status_line(body: str, status: str) -> str {
+    if body.is_empty() || body == "(no output)" {
+        return status.clone()
+    }
+    let out = ""
+    out.push(body)
+    out.push("\n\n")
+    out.push(status)
+    out
+}

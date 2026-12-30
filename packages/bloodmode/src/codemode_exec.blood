@@ -1,0 +1,1529 @@
+// Full codemode.md parity Lua 5.1 script execution engine with CodemodeHostBridge, ModelBridge, WorkerGate, cancellation, and hard caps.
+namespace pi_bloodmode.sandbox
+
+const EXIT_SENTINEL: str = "__BM_EXIT__"
+const PENDING_NAMESPACE_WAIT_CAP_MS: u64 = 60_000u64
+
+/// Structured return value from a host tool execution.
+pub struct ToolCallReturn {
+    pub ok: bool,
+    pub text: str,
+    pub structured_json: Option<str> = .None,
+}
+
+/// Shareable effect service bridging codemode Lua scripts to host tools and dynamic namespaces.
+pub shareable service CodemodeHostBridge {
+    fn call_tool(name: str, args_json: str, cancel: std.tasks.CancelToken) -> ToolCallReturn
+    fn wait_pending_namespace(ns: str, timeout_ms: u64, cancel: std.tasks.CancelToken) -> Result<(), str>
+    fn refresh_catalog() -> pi_bloodmode.discovery.DiscoveryCatalog
+}
+
+/// Configuration for executing one codemode script.
+pub struct CodemodeExecOptions {
+    pub catalog: pi_bloodmode.discovery.DiscoveryCatalog = pi_bloodmode.discovery.DiscoveryCatalog {},
+    pub initial_store: Map<str, str> = Map.new<str, str>(),
+    pub policy: pi_bloodmode.policy.ToolPolicy = pi_bloodmode.policy.ToolPolicy.default(),
+    pub max_steps: u64 = pi_bloodmode.budget.CODEMODE_DEFAULT_MAX_STEPS,
+    pub max_mem_bytes: u64 = pi_bloodmode.budget.CODEMODE_VM_MEMORY_BYTES,
+    pub max_output_chars: u64 = pi_bloodmode.output.HARD_MAX_OUTPUT_CHARS,
+    pub max_output_items: u64 = pi_bloodmode.output.HARD_MAX_OUTPUT_ITEMS,
+    pub default_max_output_tokens: u64 = pi_bloodmode.source.DEFAULT_MAX_OUTPUT_TOKENS,
+    pub default_timeout_ms: Option<u64> = .None,
+    pub temp_dir: Option<str> = .None,
+    pub run_nonce: str = "run",
+    pub cancel: std.tasks.CancelToken,
+    pub mesh_path: Option<str> = .None,
+    pub db_path: Option<str> = .None,
+    pub sidecar_dir: Option<str> = .None,
+    pub task_store_dir: Option<str> = .None,
+    pub task_wal_dir: Option<str> = .None,
+    pub self_exe: str = "",
+}
+
+/// Full structured outcome of `execute_codemode_script`.
+pub struct CodemodeExecResult {
+    pub ok: bool,
+    pub formatted: pi_bloodmode.output.FormattedOutput,
+    pub emitted: Vec<pi_bloodmode.output.EmittedItem> = [],
+    pub calls: Vec<SandboxCall> = [],
+    pub store_writes: pi_bloodmode.store.StoreWrites = pi_bloodmode.store.StoreWrites {},
+    pub model_usage: Option<pi_ai.types.Usage> = .None,
+    pub generated_images: u64 = 0u64,
+    pub wall_ms: u64 = 0u64,
+    pub error_message: Option<str> = .None,
+    pub error_kind: str = "",
+    pub peak_model_concurrency: u64 = 0u64,
+    pub audit_json: str = "",
+}
+
+/// Executes a `codemode.md`-parity Lua 5.1 script with line-1 `@options`, worker slot gating,
+/// 256 MiB VM memory cap, cancellation/timeout enforcement, `tools.*`, `models.*`, `store`/`load`,
+/// `api(...)` discovery, `text`/`image`/`console`/`exit`, and exact output formatting + spilling.
+pub fn execute_codemode_script(
+    script: str,
+    opts: CodemodeExecOptions,
+) -> CodemodeExecResult needs {
+    CodemodeHostBridge,
+    pi_bloodmode.models_bridge.ModelBridge,
+    pi_bloodmode.workers.WorkerGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Env,
+    std.tasks.Tasks,
+} {
+    let start_ns = std.sys.Clock.now()
+
+    // 1. Parse line-1-only @options before reserving a worker or touching the VM.
+    let parsed = match pi_bloodmode.source.parse_script_source(script) {
+        .Ok(p) => p,
+        .Err(err_msg) => {
+            return make_early_failure(
+                start_ns,
+                err_msg,
+                "options",
+                opts.default_max_output_tokens,
+                opts.temp_dir,
+                opts.run_nonce,
+            )
+        },
+    }
+
+    let max_output_tokens = parsed.options.max_output_tokens ?? opts.default_max_output_tokens
+    let timeout_ms: Option<u64> = match parsed.options.timeout_ms {
+        .Some(v) => .Some(v),
+        .None => opts.default_timeout_ms,
+    }
+    let deadline_ns: Option<u64> = match timeout_ms {
+        .Some(ms) => .Some(start_ns + ms * 1_000_000u64),
+        .None => .None,
+    }
+
+    // 2. Acquire a process-wide worker slot (FIFO queue, 60s / timeout_ms cap).
+    let ticket = match pi_bloodmode.workers.reserve_from_env(timeout_ms, opts.cancel) {
+        .Reserved { ticket } => ticket,
+        .TimedOut { waited_ms, max_workers } => {
+            return make_early_failure(
+                start_ns,
+                "Timed out waiting for a codemode worker after ${waited_ms}ms (max workers: ${max_workers})",
+                "timeout",
+                max_output_tokens,
+                opts.temp_dir,
+                opts.run_nonce,
+            )
+        },
+        .Aborted { .. } => {
+            return make_early_failure(
+                start_ns,
+                "Script aborted while waiting for a codemode worker",
+                "aborted",
+                max_output_tokens,
+                opts.temp_dir,
+                opts.run_nonce,
+            )
+        },
+    }
+    defer pi_bloodmode.workers.WorkerGate.release(ticket)
+
+    if opts.cancel.is_cancelled() {
+        return make_early_failure(
+            start_ns,
+            "Script cancelled before execution",
+            "aborted",
+            max_output_tokens,
+            opts.temp_dir,
+            opts.run_nonce,
+        )
+    }
+    if deadline_exceeded(deadline_ns) {
+        return make_early_failure(
+            start_ns,
+            "Script exceeded timeout_ms deadline before execution",
+            "timeout",
+            max_output_tokens,
+            opts.temp_dir,
+            opts.run_nonce,
+        )
+    }
+
+    // 3. Configure Lua 5.1 VM with 256 MiB memory cap and realistic step cap.
+    let lua_limits = lua.Limits.standard()
+    lua_limits.max_mem_bytes = opts.max_mem_bytes
+    lua_limits.max_steps = opts.max_steps
+
+    let vm = match try lua.Vm.with_limits(lua_limits) {
+        .Ok(v) => v,
+        .Err(e) => {
+            return make_early_failure(
+                start_ns,
+                e.message,
+                "sandbox",
+                max_output_tokens,
+                opts.temp_dir,
+                opts.run_nonce,
+            )
+        },
+    }
+
+    if register_codemode_host_fns(mut vm) is .Err(e) {
+        return make_early_failure(
+            start_ns,
+            e.message,
+            "sandbox",
+            max_output_tokens,
+            opts.temp_dir,
+            opts.run_nonce,
+        )
+    }
+
+    let prelude_chunk = match try lua.compile(pi_bloodmode.prelude.LUA_PRELUDE_SOURCE, lua_limits) {
+        .Ok(c) => c,
+        .Err(e) => {
+            return make_early_failure(
+                start_ns,
+                "internal prelude compile error: ${e.message}",
+                "sandbox",
+                max_output_tokens,
+                opts.temp_dir,
+                opts.run_nonce,
+            )
+        },
+    }
+
+    let user_chunk = match try lua.compile(parsed.code, lua_limits) {
+        .Ok(c) => c,
+        .Err(e) => {
+            return make_early_failure(
+                start_ns,
+                e.message,
+                "script",
+                max_output_tokens,
+                opts.temp_dir,
+                opts.run_nonce,
+            )
+        },
+    }
+
+    let model_runner = pi_bloodmode.models_bridge.ModelRunner.new()
+    defer pi_bloodmode.models_bridge.ModelRunner.close(move model_runner)
+
+    let state = std.sync.Shared.new_mutex(CodemodeHostState {
+        catalog: clone_catalog(opts.catalog),
+        store: pi_bloodmode.store.ScriptStore.from_snapshot(clone_str_map(opts.initial_store)),
+        collector: pi_bloodmode.output.OutputCollector.with_caps(opts.max_output_chars, opts.max_output_items),
+        calls: [],
+        policy: pi_bloodmode.policy.ToolPolicy {
+            model_only_tools: opts.policy.model_only_tools.clone(),
+            self_tool_names: opts.policy.self_tool_names.clone(),
+        },
+        actors: pi_bloodmode.actors.ActorRegistry.new(opts.db_path, opts.mesh_path),
+        mesh_path: opts.mesh_path.clone(),
+        db_path: opts.db_path.clone(),
+        audit: pi_bloodmode.audit.AuditLog.new(),
+        sidecar_dir: opts.sidecar_dir.clone(),
+        task_store_dir: opts.task_store_dir.clone(),
+        task_wal_dir: opts.task_wal_dir.clone(),
+        self_exe: opts.self_exe.clone(),
+        deadline_ns: deadline_ns,
+        exited_cleanly: false,
+        hard_error_kind: "",
+    })
+    defer std.sync.Shared.release_mutex(move state)
+
+    let run_cancel = std.tasks.CancelSource.new()
+    defer run_cancel.close()
+    if opts.cancel.is_cancelled() {
+        run_cancel.cancel()
+    }
+    let done_flag = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move done_flag)
+    let done_watch = done_flag.share()
+    defer std.sync.Shared.release_atomic(move done_watch)
+
+    let prelude_res_box: Result<lua.Value, lua.Error> = .Ok(lua.Value.Nil)
+    let eval_res: Result<lua.Value, lua.Error> = .Ok(lua.Value.Nil)
+
+    scope {
+        let watcher = fork {
+            loop {
+                if opts.cancel.is_cancelled() {
+                    run_cancel.cancel()
+                    break
+                }
+                let finished = done_watch.with { a => a.load(.SeqCst) }
+                if finished > 0u64 {
+                    break
+                }
+                if opts.cancel.wait_timeout(2_000_000u64) {
+                    run_cancel.cancel()
+                    break
+                }
+            }
+        }
+        prelude_res_box = provide { CodemodeLuaHost(state, model_runner, run_cancel) } {
+            try vm.run_with_host(prelude_chunk)
+        }
+        if prelude_res_box is .Ok(_) {
+            eval_res = provide { CodemodeLuaHost(state, model_runner, run_cancel) } {
+                try vm.run_with_host(user_chunk)
+            }
+        }
+        done_flag.with { a => a.store(1u64, .SeqCst) }
+        watcher.join_ok()
+    }
+
+    if prelude_res_box is .Err(e) {
+        return make_early_failure(
+            start_ns,
+            "internal prelude runtime error: ${e.message}",
+            "sandbox",
+            max_output_tokens,
+            opts.temp_dir,
+            opts.run_nonce,
+        )
+    }
+
+    // 4. Evaluate completion vs uncatchable exit() vs error (preserving partial output!).
+    let ok = true
+    let err_msg: Option<str> = .None
+    let err_kind = ""
+
+    match eval_res {
+        .Ok(val) => {
+            if !val.is_nil() {
+                let text_val = pi_bloodmode.lua_json.lua_format_text(val)
+                let push_res = std.sync.Shared.with_mutex(state) { mut st =>
+                    st.collector.push_text(text_val)
+                }
+                if push_res is .Err(cap_err) {
+                    ok = false
+                    err_msg = .Some(cap_err)
+                    err_kind = "limit"
+                }
+            }
+        },
+        .Err(e) => {
+            let (was_exit, recorded_kind) = std.sync.Shared.with_mutex(state) { st =>
+                (st.exited_cleanly, st.hard_error_kind.clone())
+            }
+            if was_exit && e.kind == .Limit {
+                ok = true
+            } else {
+                ok = false
+                err_msg = .Some(e.message.clone())
+                err_kind = if !recorded_kind.is_empty() {
+                    recorded_kind
+                } else if e.kind == .Limit {
+                    "limit"
+                } else {
+                    "script"
+                }
+            }
+        },
+    }
+
+    let wall_ms = elapsed_ms_since(start_ns)
+    let (emitted, recorded_calls, store_writes, audit_json) = std.sync.Shared.with_mutex(state) { mut st =>
+        let dummy = pi_bloodmode.output.OutputCollector.new()
+        let col = std.mem.replace(mut st.collector, move dummy)
+        let items = pi_bloodmode.output.OutputCollector.into_items(move col)
+        let calls = std.mem.take(mut st.calls)
+        // Store writes are committed ONLY on script success.
+        let writes = if ok { st.store.take_writes() } else { pi_bloodmode.store.StoreWrites {} }
+        let audit = st.audit.to_json()
+        (move items, move calls, move writes, move audit)
+    }
+
+    let call_summaries: Vec<pi_bloodmode.output.NestedCallSummary> = []
+    for i in 0u64..recorded_calls.len() {
+        let c = recorded_calls[i]
+        call_summaries.push(pi_bloodmode.output.NestedCallSummary {
+            name: c.name.clone(),
+            ok: c.ok,
+            error_message: if c.ok { .None } else { .Some(c.result_json.clone()) },
+        })
+    }
+
+    let gen_images = model_runner.generated_images()
+    let model_usage = model_runner.total_usage()
+    let peak_model = model_runner.peak_in_flight()
+
+    let formatted_raw = pi_bloodmode.output.format_script_output(
+        pi_bloodmode.output.FormatRequest {
+            ok: ok,
+            wall_ms: wall_ms,
+            error_text: err_msg.clone(),
+            generated_images: gen_images,
+            max_output_tokens: max_output_tokens,
+        },
+        emitted.view_of(),
+        call_summaries.view_of(),
+    )
+
+    let formatted = match opts.temp_dir {
+        .Some(td) => match pi_bloodmode.output.materialize_output(formatted_raw, td, opts.run_nonce) {
+            .Ok(m) => m,
+            .Err(_) => pi_bloodmode.output.format_script_output(
+                pi_bloodmode.output.FormatRequest {
+                    ok: ok,
+                    wall_ms: wall_ms,
+                    error_text: err_msg.clone(),
+                    generated_images: gen_images,
+                    max_output_tokens: max_output_tokens,
+                },
+                emitted.view_of(),
+                call_summaries.view_of(),
+            ),
+        },
+        .None => formatted_raw,
+    }
+
+    CodemodeExecResult {
+        ok: ok,
+        formatted: move formatted,
+        emitted: move emitted,
+        calls: move recorded_calls,
+        store_writes: move store_writes,
+        model_usage: model_usage,
+        generated_images: gen_images,
+        wall_ms: wall_ms,
+        error_message: err_msg,
+        error_kind: err_kind,
+        peak_model_concurrency: peak_model,
+        audit_json: audit_json,
+    }
+}
+
+/// Convenience wrapper running `execute_codemode_script` with `sb`'s persistence paths and tool policy.
+pub fn BloodmodeSandbox.execute_codemode(
+    sb: BloodmodeSandbox,
+    script: str,
+    opts: CodemodeExecOptions,
+) -> CodemodeExecResult needs {
+    CodemodeHostBridge,
+    pi_bloodmode.models_bridge.ModelBridge,
+    pi_bloodmode.workers.WorkerGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Env,
+    std.tasks.Tasks,
+} {
+    let merged_catalog = if opts.catalog.tools.len() == 0u64 && opts.catalog.namespaces.len() == 0u64 {
+        pi_bloodmode.discovery.catalog_from_tool_specs(sb.tools.view_of())
+    } else {
+        clone_catalog(opts.catalog)
+    }
+    let merged = CodemodeExecOptions {
+        catalog: move merged_catalog,
+        initial_store: clone_str_map(opts.initial_store),
+        policy: pi_bloodmode.policy.ToolPolicy {
+            model_only_tools: sb.policy.model_only_tools.clone(),
+            self_tool_names: sb.policy.self_tool_names.clone(),
+        },
+        max_steps: opts.max_steps,
+        max_mem_bytes: opts.max_mem_bytes,
+        max_output_chars: opts.max_output_chars,
+        max_output_items: opts.max_output_items,
+        default_max_output_tokens: opts.default_max_output_tokens,
+        default_timeout_ms: opts.default_timeout_ms,
+        temp_dir: opts.temp_dir.clone(),
+        run_nonce: opts.run_nonce.clone(),
+        cancel: opts.cancel,
+        mesh_path: opt_str_or(opts.mesh_path, sb.mesh_path),
+        db_path: opt_str_or(opts.db_path, sb.db_path),
+        sidecar_dir: opt_str_or(opts.sidecar_dir, sb.sidecar_dir),
+        task_store_dir: opt_str_or(opts.task_store_dir, sb.task_store_dir),
+        task_wal_dir: opt_str_or(opts.task_wal_dir, sb.task_wal_dir),
+        self_exe: if !opts.self_exe.is_empty() { opts.self_exe.clone() } else { sb.self_exe.clone() },
+    }
+    execute_codemode_script(script, merged)
+}
+
+priv struct CodemodeHostState {
+    priv catalog: pi_bloodmode.discovery.DiscoveryCatalog,
+    priv store: pi_bloodmode.store.ScriptStore,
+    priv collector: pi_bloodmode.output.OutputCollector,
+    priv calls: Vec<SandboxCall>,
+    priv policy: pi_bloodmode.policy.ToolPolicy,
+    priv actors: pi_bloodmode.actors.ActorRegistry,
+    priv mesh_path: Option<str>,
+    priv db_path: Option<str>,
+    priv audit: pi_bloodmode.audit.AuditLog,
+    priv sidecar_dir: Option<str>,
+    priv task_store_dir: Option<str>,
+    priv task_wal_dir: Option<str>,
+    priv self_exe: str,
+    priv deadline_ns: Option<u64>,
+    priv exited_cleanly: bool,
+    priv hard_error_kind: str,
+}
+
+priv enum ParallelJob {
+    Tool { name: str, args_json: str },
+    Classify { provider: str, id: str, ctx: pi_ai.classifiers.ClassifierContext },
+    GenerateImages {
+        provider: str,
+        id: str,
+        ctx: pi_ai.images.ImagesContext,
+        opts: pi_ai.images.ImagesOptions,
+    },
+    Invalid { message: str },
+}
+
+priv enum ParallelOutcome {
+    ToolResult { name: str, args_json: str, ret: ToolCallReturn },
+    ClassifyResult { res: pi_ai.classifiers.ClassifierResult },
+    ImagesResult { res: pi_ai.images.AssistantImages },
+    Error { message: str },
+}
+
+priv layer CodemodeLuaHost(
+    state: std.sync.Shared<std.sync.Mutex<CodemodeHostState>>,
+    model_runner: pi_bloodmode.models_bridge.ModelRunner,
+    cancel: std.tasks.CancelSource,
+): lua.Host needs {
+    CodemodeHostBridge,
+    pi_bloodmode.models_bridge.ModelBridge,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    fn call(fn_name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        check_cancel_and_deadline(state, cancel)?
+
+        if fn_name == "__bm_exit" {
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.exited_cleanly = true
+            }
+            fail lua.Error { kind: .Limit, message: EXIT_SENTINEL }
+        }
+
+        if fn_name == "__bm_text" {
+            let val = if args.len() > 0u64 { args[0u64] } else { lua.Value.Nil }
+            let rendered = pi_bloodmode.lua_json.lua_format_text(val)
+            let res = std.sync.Shared.with_mutex(state) { mut st =>
+                st.collector.push_text(rendered)
+            }
+            if res is .Err(msg) {
+                set_hard_error_kind(state, "limit")
+                fail lua.Error { kind: .Limit, message: msg }
+            }
+            return []
+        }
+
+        if fn_name == "__bm_image" {
+            if args.len() == 0u64 {
+                fail lua.Error.host("image(): value is required")
+            }
+            let validated = match pi_bloodmode.image.validate_image_lua(args[0u64]) {
+                .Ok(v) => v,
+                .Err(msg) => fail lua.Error.host(msg),
+            }
+            let res = std.sync.Shared.with_mutex(state) { mut st =>
+                st.collector.push_image(validated)
+            }
+            if res is .Err(msg) {
+                set_hard_error_kind(state, "limit")
+                fail lua.Error { kind: .Limit, message: msg }
+            }
+            return []
+        }
+
+        if fn_name == "__bm_console" {
+            let parts: Vec<str> = []
+            for i in 0u64..args.len() {
+                parts.push(pi_bloodmode.lua_json.lua_format_console_arg(args[i]))
+            }
+            let line = std.text.join(parts, " ")
+            let res = std.sync.Shared.with_mutex(state) { mut st =>
+                st.collector.push_console(line)
+            }
+            if res is .Err(msg) {
+                set_hard_error_kind(state, "limit")
+                fail lua.Error { kind: .Limit, message: msg }
+            }
+            return []
+        }
+
+        if fn_name == "__bm_store" {
+            let key = arg_str(args, 0u64, "store() key")?
+            let has_val = args.len() >= 2u64 && !args[1u64].is_nil()
+            if !has_val {
+                std.sync.Shared.with_mutex(state) { mut st =>
+                    st.store.delete_key(key)
+                }
+                return []
+            }
+            let val_json = match pi_bloodmode.lua_json.lua_to_json_str(args[1u64]) {
+                .Ok(j) => j,
+                .Err(e) => fail lua.Error.host("store(): ${e}"),
+            }
+            let res = std.sync.Shared.with_mutex(state) { mut st =>
+                st.store.set_json(key, val_json)
+            }
+            if res is .Err(msg) {
+                fail lua.Error.host(msg)
+            }
+            return []
+        }
+
+        if fn_name == "__bm_load" {
+            let key = arg_str(args, 0u64, "load() key")?
+            let stored = std.sync.Shared.with_mutex(state) { st =>
+                st.store.load_json(key)
+            }
+            return match stored {
+                .None => [lua.Value.Nil],
+                .Some(raw) => match pi_bloodmode.lua_json.json_str_to_lua(raw) {
+                    .Ok(v) => [move v],
+                    .Err(e) => fail lua.Error.host("load(): stored JSON corrupted: ${e}"),
+                },
+            }
+        }
+
+        if fn_name == "__bm_tool_lookup" {
+            let candidate = arg_str(args, 0u64, "tool name")?
+            let (kind, a, b) = std.sync.Shared.with_mutex(state) { st =>
+                lookup_tool_or_namespace(st.catalog, st.policy, candidate)
+            }
+            return [lua.Value.from_str(kind), lua.Value.from_str(a), lua.Value.from_str(b)]
+        }
+
+        if fn_name == "__bm_call_tool" {
+            let tool_name = arg_str(args, 0u64, "tool name")?
+            let args_json = encode_tool_args(args, 1u64)?
+            let ret = invoke_checked_tool(state, cancel, tool_name, args_json)?
+            check_cancel_and_deadline(state, cancel)?
+            return [tool_return_to_lua(ret)]
+        }
+
+        if fn_name == "__bm_call_pending_tool" {
+            let ns_name = arg_str(args, 0u64, "pending namespace")?
+            let candidate = arg_str(args, 1u64, "pending tool name")?
+            let args_json = encode_tool_args(args, 2u64)?
+            wait_and_refresh_namespace(state, cancel, ns_name)?
+            let resolved_or_err = std.sync.Shared.with_mutex(state) { st =>
+                resolve_single_tool(st.catalog, st.policy, candidate)
+            }
+            let resolved = match resolved_or_err {
+                .Ok(name) => name,
+                .Err(msg) => fail lua.Error.host(msg),
+            }
+            let ret = invoke_checked_tool(state, cancel, resolved, args_json)?
+            check_cancel_and_deadline(state, cancel)?
+            return [tool_return_to_lua(ret)]
+        }
+
+        if fn_name == "__bm_all_tools" {
+            let summaries = std.sync.Shared.with_mutex(state) { st =>
+                pi_bloodmode.discovery.all_tools_list(st.catalog)
+            }
+            return [tool_summaries_to_lua(summaries.view_of())]
+        }
+
+        if fn_name == "__bm_search_tools" {
+            let query = arg_str(args, 0u64, "searchTools() query")?
+            let limit = pi_bloodmode.discovery.DEFAULT_SEARCH_LIMIT
+            let ns_filter: Option<str> = .None
+            if args.len() >= 2u64 && !args[1u64].is_nil() {
+                let opts_val = args[1u64]
+                if !(opts_val is .Table(_)) {
+                    fail lua.Error.host("searchTools(): options must be a table")
+                }
+                if opts_val.get_view("limit") is .Some(lv) {
+                    if lv.as_i64() is .Some(n) && n > 0i64 {
+                        limit = n.to_u64()
+                    }
+                }
+                if opts_val.get_view("namespace") is .Some(nv) {
+                    ns_filter = nv.to_str()
+                }
+            }
+            let hits = std.sync.Shared.with_mutex(state) { st =>
+                pi_bloodmode.discovery.search_tools(st.catalog, query, limit, ns_filter)
+            }
+            return [tool_summaries_to_lua(hits.view_of())]
+        }
+
+        if fn_name == "__bm_describe_tool" {
+            let name = arg_str(args, 0u64, "describeTool() name")?
+            let doc = std.sync.Shared.with_mutex(state) { st =>
+                pi_bloodmode.discovery.describe_tool(st.catalog, name)
+            }
+            return match doc {
+                .Some(s) => [lua.Value.from_str(s)],
+                .None => [lua.Value.Nil],
+            }
+        }
+
+        if fn_name == "__bm_describe_namespace" {
+            let name = arg_str(args, 0u64, "describeNamespace() name")?
+            let pending_to_wait = std.sync.Shared.with_mutex(state) { st =>
+                match pi_bloodmode.discovery.find_namespace(st.catalog, name) {
+                    .Some(ns) if ns.pending => Option.Some(ns.name),
+                    _ => Option.None,
+                }
+            }
+            if pending_to_wait is .Some(ns_name) {
+                wait_and_refresh_namespace(state, cancel, ns_name)?
+            }
+            let json_opt = std.sync.Shared.with_mutex(state) { st =>
+                pi_bloodmode.discovery.describe_namespace_json(st.catalog, name)
+            }
+            return match json_opt {
+                .None => [lua.Value.Nil],
+                .Some(j) => match pi_bloodmode.lua_json.json_str_to_lua(j) {
+                    .Ok(v) => [move v],
+                    .Err(e) => fail lua.Error.host(e),
+                },
+            }
+        }
+
+        if fn_name == "__bm_api" {
+            let json_args: Vec<std.json.Value> = []
+            for i in 0u64..args.len() {
+                match pi_bloodmode.lua_json.lua_to_json_value(args[i]) {
+                    .Ok(jv) => json_args.push(move jv),
+                    .Err(e) => fail lua.Error.host("api(): ${e}"),
+                }
+            }
+            let pending_targets = std.sync.Shared.with_mutex(state) { st =>
+                pi_bloodmode.discovery.named_pending_namespaces(st.catalog, json_args.view_of())
+            }
+            for i in 0u64..pending_targets.len() {
+                wait_and_refresh_namespace(state, cancel, pending_targets[i])?
+            }
+            let answer = std.sync.Shared.with_mutex(state) { st =>
+                pi_bloodmode.discovery.answer_api(st.catalog, json_args.view_of())
+            }
+            return [lua.Value.from_str(answer)]
+        }
+
+        if fn_name == "__bm_models_get_of_type" {
+            let type_str = arg_str(args, 0u64, "models type")?
+            let .Some(mtype) = pi_bloodmode.models_bridge.parse_model_type(type_str) else {
+                fail lua.Error.host("models: invalid model type '${type_str}' (expected 'chat', 'image', or 'classifier')")
+            }
+            let provider = opt_arg_str(args, 1u64)
+            let avail_only = if args.len() >= 3u64 { args[2u64].as_bool() ?? false } else { false }
+            let list = if avail_only {
+                pi_bloodmode.models_bridge.ModelBridge.get_available_of_type(mtype, provider)
+            } else {
+                pi_bloodmode.models_bridge.ModelBridge.get_models_of_type(mtype, provider)
+            }
+            let entries: Vec<lua.Entry> = []
+            for i in 0u64..list.len() {
+                entries.push(lua.Entry {
+                    key: lua.Value.from_i64((i + 1u64).to_i64()),
+                    value: pi_bloodmode.models_bridge.model_info_to_lua(list[i]),
+                })
+            }
+            return [lua.Value.Table(move entries)]
+        }
+
+        if fn_name == "__bm_models_get_one" {
+            let type_str = arg_str(args, 0u64, "models.getModelOfType type")?
+            let .Some(mtype) = pi_bloodmode.models_bridge.parse_model_type(type_str) else {
+                fail lua.Error.host("models.getModelOfType: invalid model type '${type_str}'")
+            }
+            let provider = arg_str(args, 1u64, "models.getModelOfType provider")?
+            let id = arg_str(args, 2u64, "models.getModelOfType id")?
+            return match pi_bloodmode.models_bridge.ModelBridge.get_model_of_type(mtype, provider, id) {
+                .Some(info) => [pi_bloodmode.models_bridge.model_info_to_lua(info)],
+                .None => [lua.Value.Nil],
+            }
+        }
+
+        if fn_name == "__bm_models_classify" {
+            if args.len() < 2u64 {
+                fail lua.Error.host("models.classify(model, context): both model and context are required")
+            }
+            let (provider, id) = match pi_bloodmode.models_bridge.extract_model_ref(args[0u64]) {
+                .Ok(pair) => pair,
+                .Err(msg) => fail lua.Error.host(msg),
+            }
+            let ctx = match pi_bloodmode.models_bridge.parse_classifier_context(args[1u64]) {
+                .Ok(c) => c,
+                .Err(msg) => fail lua.Error.host(msg),
+            }
+            let res = model_runner.run_classify(provider, id, ctx)
+            check_cancel_and_deadline(state, cancel)?
+            return [pi_bloodmode.models_bridge.classifier_result_to_lua(res)]
+        }
+
+        if fn_name == "__bm_models_generate_images" {
+            if args.len() < 2u64 {
+                fail lua.Error.host("models.generateImages(model, context, options?): model and context are required")
+            }
+            let (provider, id) = match pi_bloodmode.models_bridge.extract_model_ref(args[0u64]) {
+                .Ok(pair) => pair,
+                .Err(msg) => fail lua.Error.host(msg),
+            }
+            let ctx = match pi_bloodmode.models_bridge.parse_images_context(args[1u64]) {
+                .Ok(c) => c,
+                .Err(msg) => fail lua.Error.host(msg),
+            }
+            let opt_arg: Option<lua.Value> = if args.len() >= 3u64 { .Some(clone_lua_val(args[2u64])) } else { .None }
+            let img_opts = match pi_bloodmode.models_bridge.parse_images_options(opt_arg) {
+                .Ok(o) => o,
+                .Err(msg) => fail lua.Error.host(msg),
+            }
+            let res = model_runner.run_generate_images(provider, id, ctx, img_opts)
+            check_cancel_and_deadline(state, cancel)?
+            return [pi_bloodmode.models_bridge.images_result_to_lua(res)]
+        }
+
+        if fn_name == "__bm_parallel" {
+            if args.len() == 0u64 {
+                fail lua.Error.host("parallel/all_settled requires a list of call descriptors")
+            }
+            let fail_fast = if args.len() >= 2u64 { args[1u64].as_bool() ?? false } else { false }
+            let jobs = parse_parallel_jobs(state, args[0u64])?
+            let outcomes = std.tasks.par_map(jobs.view_of(), { job =>
+                run_parallel_job(job, cancel, model_runner)
+            })
+            check_cancel_and_deadline(state, cancel)?
+            let out_entries: Vec<lua.Entry> = []
+            for i in 0u64..outcomes.len() {
+                let idx = (i + 1u64).to_i64()
+                match outcomes[i] {
+                    .ToolResult { name, args_json, ret } => {
+                        record_tool_call_in_state(state, name, args_json, ret)
+                        if ret.ok {
+                            let lv = tool_return_to_lua(ret)
+                            if fail_fast {
+                                out_entries.push(lua.Entry { key: lua.Value.from_i64(idx), value: move lv })
+                            } else {
+                                out_entries.push(lua.Entry {
+                                    key: lua.Value.from_i64(idx),
+                                    value: lua.Value.Table([
+                                        lua.Entry { key: lua.Value.from_str("ok"), value: lua.Value.Bool(true) },
+                                        lua.Entry { key: lua.Value.from_str("value"), value: move lv },
+                                    ]),
+                                })
+                            }
+                        } else {
+                            if fail_fast {
+                                fail lua.Error.host(ret.text)
+                            }
+                            out_entries.push(lua.Entry {
+                                key: lua.Value.from_i64(idx),
+                                value: lua.Value.Table([
+                                    lua.Entry { key: lua.Value.from_str("ok"), value: lua.Value.Bool(false) },
+                                    lua.Entry { key: lua.Value.from_str("error"), value: lua.Value.from_str(ret.text) },
+                                ]),
+                            })
+                        }
+                    },
+                    .ClassifyResult { res } => {
+                        let lv = pi_bloodmode.models_bridge.classifier_result_to_lua(res)
+                        if fail_fast {
+                            out_entries.push(lua.Entry { key: lua.Value.from_i64(idx), value: move lv })
+                        } else {
+                            out_entries.push(lua.Entry {
+                                key: lua.Value.from_i64(idx),
+                                value: lua.Value.Table([
+                                    lua.Entry { key: lua.Value.from_str("ok"), value: lua.Value.Bool(true) },
+                                    lua.Entry { key: lua.Value.from_str("value"), value: move lv },
+                                ]),
+                            })
+                        }
+                    },
+                    .ImagesResult { res } => {
+                        let lv = pi_bloodmode.models_bridge.images_result_to_lua(res)
+                        if fail_fast {
+                            out_entries.push(lua.Entry { key: lua.Value.from_i64(idx), value: move lv })
+                        } else {
+                            out_entries.push(lua.Entry {
+                                key: lua.Value.from_i64(idx),
+                                value: lua.Value.Table([
+                                    lua.Entry { key: lua.Value.from_str("ok"), value: lua.Value.Bool(true) },
+                                    lua.Entry { key: lua.Value.from_str("value"), value: move lv },
+                                ]),
+                            })
+                        }
+                    },
+                    .Error { message } => {
+                        if fail_fast {
+                            fail lua.Error.host(message)
+                        }
+                        out_entries.push(lua.Entry {
+                            key: lua.Value.from_i64(idx),
+                            value: lua.Value.Table([
+                                lua.Entry { key: lua.Value.from_str("ok"), value: lua.Value.Bool(false) },
+                                lua.Entry { key: lua.Value.from_str("error"), value: lua.Value.from_str(message) },
+                            ]),
+                        })
+                    },
+                }
+            }
+            return [lua.Value.Table(move out_entries)]
+        }
+
+        // Legacy compatibility builtins (`call_tool`, `mesh_*`, `decision_*`, `recall_rank`, `entropy_compact`, `actor_*`, `memory_*`, `task_*`).
+        if fn_name == "call_tool" {
+            let tool_name = arg_str(args, 0u64, "call_tool tool_name")?
+            let args_json = encode_tool_args(args, 1u64)?
+            let resolved = std.sync.Shared.with_mutex(state) { st =>
+                resolve_single_tool(st.catalog, st.policy, tool_name)
+            }
+            let canonical = match resolved {
+                .Ok(n) => n,
+                .Err(e) => fail lua.Error.host(e),
+            }
+            let ret = invoke_checked_tool(state, cancel, canonical, args_json)?
+            check_cancel_and_deadline(state, cancel)?
+            return [lua.Value.from_str(ret.text)]
+        }
+
+        if fn_name == "recall_rank" {
+            let query = arg_str(args, 0u64, "recall_rank query")?
+            let limit = opt_arg_u64(args, 1u64, 5u64)
+            let ranked = std.sync.Shared.with_mutex(state) { st =>
+                let specs = specs_from_catalog(st.catalog)
+                pi_bloodmode.recall_lex.rank_tools(specs.view_of(), query, limit)
+            }
+            let out = "["
+            for i in 0u64..ranked.len() {
+                if i > 0u64 { out.push(",") }
+                out.push("{\"name\":${std.json.encode(ranked[i].name)},\"score\":${ranked[i].score},\"index\":${ranked[i].index}}")
+            }
+            out.push("]")
+            return [lua.Value.from_str(out)]
+        }
+
+        if fn_name == "entropy_compact" {
+            let input = arg_str(args, 0u64, "entropy_compact input")?
+            let max_chars = opt_arg_u64(args, 1u64, 1024u64)
+            return [lua.Value.from_str(pi_bloodmode.entropy_form.entropy_compact(input, max_chars))]
+        }
+
+        fail lua.Error.host("unknown host function: ${fn_name}")
+    }
+
+    fn print(line: str) {
+        let _ = std.sync.Shared.with_mutex(state) { mut st =>
+            let _ = st.collector.push_console(line)
+        }
+    }
+}
+
+priv fn register_codemode_host_fns(mut vm: lua.Vm) -> Result<(), lua.Error> {
+    let names: Vec<str> = [
+        "__bm_tool_lookup",
+        "__bm_call_tool",
+        "__bm_call_pending_tool",
+        "__bm_text",
+        "__bm_image",
+        "__bm_console",
+        "__bm_exit",
+        "__bm_store",
+        "__bm_load",
+        "__bm_api",
+        "__bm_all_tools",
+        "__bm_search_tools",
+        "__bm_describe_tool",
+        "__bm_describe_namespace",
+        "__bm_models_get_of_type",
+        "__bm_models_get_one",
+        "__bm_models_classify",
+        "__bm_models_generate_images",
+        "__bm_parallel",
+        "call_tool",
+        "recall_rank",
+        "entropy_compact",
+    ]
+    for name in names {
+        let r = try vm.register_fn(name)
+        if r is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+priv fn run_parallel_job(
+    job: ParallelJob,
+    cancel: std.tasks.CancelSource,
+    model_runner: pi_bloodmode.models_bridge.ModelRunner,
+) -> ParallelOutcome needs {
+    CodemodeHostBridge,
+    pi_bloodmode.models_bridge.ModelBridge,
+} {
+    if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+        return .Error { message: "Script cancelled" }
+    }
+    match job {
+        .Tool { name, args_json } => {
+            let ret = CodemodeHostBridge.call_tool(name, args_json, cancel.token())
+            .ToolResult { name: name.clone(), args_json: args_json.clone(), ret: move ret }
+        },
+        .Classify { provider, id, ctx } => {
+            let res = model_runner.run_classify(provider, id, ctx)
+            .ClassifyResult { res: move res }
+        },
+        .GenerateImages { provider, id, ctx, opts } => {
+            let res = model_runner.run_generate_images(provider, id, ctx, opts)
+            .ImagesResult { res: move res }
+        },
+        .Invalid { message } => .Error { message: message.clone() },
+    }
+}
+
+priv fn parse_parallel_jobs(
+    state: std.sync.Shared<std.sync.Mutex<CodemodeHostState>>,
+    list_val: lua.Value,
+) -> Vec<ParallelJob> fails { lua.Error } {
+    let .Table(entries) = list_val else {
+        fail lua.Error.host("parallel/all_settled expects a table list")
+    }
+    // Sort by integer keys 1..N
+    let order: Vec<u64> = []
+    for i in 0u64..entries.len() {
+        order.push(i)
+    }
+    for i in 1u64..order.len() {
+        let j = i
+        while j > 0u64 {
+            let prev_k = entries[order[j - 1u64]].key.as_i64() ?? std.i64.MAX
+            let cur_k = entries[order[j]].key.as_i64() ?? std.i64.MAX
+            if prev_k > cur_k {
+                let tmp = order[j - 1u64]
+                order[j - 1u64] = order[j]
+                order[j] = tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    let jobs: Vec<ParallelJob> = []
+    for idx in order {
+        let item = entries[idx].value
+        if item.is_nil() { continue }
+        if !(item is .Table(_)) {
+            jobs.push(.Invalid { message: "parallel descriptor must be a table" })
+            continue
+        }
+        let kind = match item.get_view("kind") {
+            .Some(kv) => kv.to_str() ?? "tool",
+            .None => if item.get_view("tool").is_some() || item.get_view("name").is_some() {
+                "tool"
+            } else {
+                ""
+            },
+        }
+        if kind == "tool" {
+            let raw_name: Option<str> = match item.get_view("name") {
+                .Some(nv) => nv.to_str(),
+                .None => match item.get_view("tool") {
+                    .Some(tv) => tv.to_str(),
+                    .None => .None,
+                },
+            }
+            let .Some(tname) = raw_name else {
+                jobs.push(.Invalid { message: "parallel tool descriptor requires 'name' or 'tool'" })
+                continue
+            }
+            let resolved = std.sync.Shared.with_mutex(state) { st =>
+                resolve_single_tool(st.catalog, st.policy, tname)
+            }
+            let canonical = match resolved {
+                .Ok(n) => n,
+                .Err(e) => {
+                    jobs.push(.Invalid { message: e })
+                    continue
+                },
+            }
+            let args_json = match item.get_view("args") {
+                .Some(av) if !av.is_nil() => match av {
+                    .Str(_) => av.to_str() ?? "{}",
+                    _ => match pi_bloodmode.lua_json.lua_to_json_str(av) {
+                        .Ok(j) => j,
+                        .Err(e) => {
+                            jobs.push(.Invalid { message: e })
+                            continue
+                        },
+                    },
+                },
+                _ => "{}",
+            }
+            jobs.push(.Tool { name: canonical, args_json: move args_json })
+        } else if kind == "classify" {
+            let .Some(mv) = item.get_view("model") else {
+                jobs.push(.Invalid { message: "parallel classify descriptor requires 'model'" })
+                continue
+            }
+            let .Some(cv) = item.get_view("context") else {
+                jobs.push(.Invalid { message: "parallel classify descriptor requires 'context'" })
+                continue
+            }
+            let (provider, id) = match pi_bloodmode.models_bridge.extract_model_ref(mv) {
+                .Ok(pair) => pair,
+                .Err(e) => {
+                    jobs.push(.Invalid { message: e })
+                    continue
+                },
+            }
+            let ctx = match pi_bloodmode.models_bridge.parse_classifier_context(cv) {
+                .Ok(c) => c,
+                .Err(e) => {
+                    jobs.push(.Invalid { message: e })
+                    continue
+                },
+            }
+            jobs.push(.Classify { provider: provider, id: id, ctx: move ctx })
+        } else if kind == "generateImages" || kind == "generate_images" {
+            let .Some(mv) = item.get_view("model") else {
+                jobs.push(.Invalid { message: "parallel generateImages descriptor requires 'model'" })
+                continue
+            }
+            let .Some(cv) = item.get_view("context") else {
+                jobs.push(.Invalid { message: "parallel generateImages descriptor requires 'context'" })
+                continue
+            }
+            let (provider, id) = match pi_bloodmode.models_bridge.extract_model_ref(mv) {
+                .Ok(pair) => pair,
+                .Err(e) => {
+                    jobs.push(.Invalid { message: e })
+                    continue
+                },
+            }
+            let ctx = match pi_bloodmode.models_bridge.parse_images_context(cv) {
+                .Ok(c) => c,
+                .Err(e) => {
+                    jobs.push(.Invalid { message: e })
+                    continue
+                },
+            }
+            let opt_v: Option<lua.Value> = match item.get_view("options") {
+                .Some(ov) => .Some(clone_lua_val(ov)),
+                .None => .None,
+            }
+            let img_opts = match pi_bloodmode.models_bridge.parse_images_options(opt_v) {
+                .Ok(o) => o,
+                .Err(e) => {
+                    jobs.push(.Invalid { message: e })
+                    continue
+                },
+            }
+            jobs.push(.GenerateImages { provider: provider, id: id, ctx: move ctx, opts: move img_opts })
+        } else {
+            jobs.push(.Invalid { message: "unsupported parallel descriptor kind '${kind}'" })
+        }
+    }
+    jobs
+}
+
+priv fn clone_lua_val(v: lua.Value) -> lua.Value {
+    match v {
+        .Nil => .Nil,
+        .Bool(b) => .Bool(b),
+        .Num(n) => .Num(n),
+        .Str(bs) => .Str(bs.clone()),
+        .Function => .Function,
+        .Table(entries) => {
+            let out: Vec<lua.Entry> = []
+            for i in 0u64..entries.len() {
+                out.push(lua.Entry {
+                    key: clone_lua_val(entries[i].key),
+                    value: clone_lua_val(entries[i].value),
+                })
+            }
+            .Table(move out)
+        },
+    }
+}
+
+priv fn invoke_checked_tool(
+    state: std.sync.Shared<std.sync.Mutex<CodemodeHostState>>,
+    cancel: std.tasks.CancelSource,
+    tool_name: str,
+    args_json: str,
+) -> ToolCallReturn needs { CodemodeHostBridge, std.sys.Clock } fails { lua.Error } {
+    if pi_bloodmode.workers.is_recursive_codemode_tool(tool_name) {
+        fail lua.Error.host("bloodmode self-recursion blocked: ${tool_name}")
+    }
+    check_cancel_and_deadline(state, cancel)?
+    let ret = CodemodeHostBridge.call_tool(tool_name, args_json, cancel.token())
+    record_tool_call_in_state(state, tool_name, args_json, ret)
+    check_cancel_and_deadline(state, cancel)?
+    if !ret.ok {
+        fail lua.Error.host(ret.text)
+    }
+    ret
+}
+
+priv fn record_tool_call_in_state(
+    state: std.sync.Shared<std.sync.Mutex<CodemodeHostState>>,
+    tool_name: str,
+    args_json: str,
+    ret: ToolCallReturn,
+) {
+    let recorded = ret.structured_json.clone() ?? ret.text.clone()
+    let outcome = if ret.ok {
+        pi_bloodmode.audit.ExecutionOutcome.Succeeded
+    } else {
+        pi_bloodmode.audit.ExecutionOutcome.Failed
+    }
+    let stage: Option<pi_bloodmode.audit.FailureStage> = if ret.ok {
+        .None
+    } else {
+        .Some(.Invoke)
+    }
+    let err_opt: Option<str> = if ret.ok { .None } else { .Some(ret.text.clone()) }
+    let _ = std.sync.Shared.with_mutex(state) { mut st =>
+        st.calls.push(SandboxCall {
+            name: tool_name.clone(),
+            args_json: args_json.clone(),
+            result_json: recorded.clone(),
+            ok: ret.ok,
+        })
+        let seq = st.audit.operations.len() + 1u64
+        if st.audit.operations.len() < pi_bloodmode.audit.MAX_AUDIT_OPERATIONS {
+            st.audit.operations.push(pi_bloodmode.audit.AuditRecord {
+                sequence: seq,
+                tool_name: tool_name.clone(),
+                args_json: args_json.clone(),
+                outcome: outcome,
+                failure_stage: stage,
+                error: err_opt.clone(),
+                result_preview: .Some(recorded.clone()),
+                result_truncated: false,
+                sidecar_path: .None,
+            })
+        }
+        true
+    }
+}
+
+priv fn tool_return_to_lua(ret: ToolCallReturn) -> lua.Value {
+    if ret.structured_json is .Some(sjson) {
+        match pi_bloodmode.lua_json.json_str_to_lua(sjson) {
+            .Ok(v) => return v,
+            .Err(_) => {},
+        }
+    }
+    lua.Value.from_str(ret.text)
+}
+
+priv fn encode_tool_args(args: [lua.Value], idx: u64) -> str fails { lua.Error } {
+    if idx >= args.len() || args[idx].is_nil() {
+        return "{}"
+    }
+    if args[idx] is .Str(_) {
+        return args[idx].to_str() ?? "{}"
+    }
+    match pi_bloodmode.lua_json.lua_to_json_str(args[idx]) {
+        .Ok(j) => j,
+        .Err(e) => fail lua.Error.host("invalid tool arguments: ${e}"),
+    }
+}
+
+priv fn wait_and_refresh_namespace(
+    state: std.sync.Shared<std.sync.Mutex<CodemodeHostState>>,
+    cancel: std.tasks.CancelSource,
+    ns_name: str,
+) needs { CodemodeHostBridge, std.sys.Clock } fails { lua.Error } {
+    check_cancel_and_deadline(state, cancel)?
+    let deadline_ns = std.sync.Shared.with_mutex(state) { st => st.deadline_ns }
+    let wait_ms = match deadline_ns {
+        .Some(dl) => {
+            let now = std.sys.Clock.now()
+            if now >= dl {
+                set_hard_error_kind(state, "timeout")
+                fail lua.Error { kind: .Limit, message: "Script exceeded timeout_ms deadline" }
+            }
+            std.num.min((dl - now) / 1_000_000u64, PENDING_NAMESPACE_WAIT_CAP_MS)
+        },
+        .None => PENDING_NAMESPACE_WAIT_CAP_MS,
+    }
+    let wait_res = CodemodeHostBridge.wait_pending_namespace(ns_name, wait_ms, cancel.token())
+    check_cancel_and_deadline(state, cancel)?
+    match wait_res {
+        .Ok(()) => {
+            let fresh = CodemodeHostBridge.refresh_catalog()
+            let _ = std.sync.Shared.with_mutex(state) { mut st =>
+                st.catalog = clone_catalog(fresh)
+                true
+            }
+        },
+        .Err(e) => fail lua.Error.host(e),
+    }
+}
+
+priv fn lookup_tool_or_namespace(
+    catalog: pi_bloodmode.discovery.DiscoveryCatalog,
+    policy: pi_bloodmode.policy.ToolPolicy,
+    candidate: str,
+) -> (str, str, str) {
+    if pi_bloodmode.workers.is_recursive_codemode_tool(candidate) {
+        return ("err", "bloodmode self-recursion blocked: ${candidate}", "")
+    }
+    if policy.is_allowed(candidate) is .Err(deny_msg) {
+        return ("err", deny_msg, "")
+    }
+
+    // 1. Exact or normalized identifier match against ready tools.
+    let cand_ident = pi_bloodmode.names.to_bloodmode_identifier(candidate)
+    for i in 0u64..catalog.tools.len() {
+        let t = catalog.tools[i]
+        if t.name == candidate || pi_bloodmode.names.to_bloodmode_identifier(t.name) == cand_ident {
+            return ("tool", t.name.clone(), "")
+        }
+    }
+
+    // 2. Unique case + punctuation fuzzy match (e.g. tools.Bash -> bash, tools.MCP.Blender.Render -> mcp__blender__render).
+    let cand_cmp = pi_bloodmode.names.comparable_name(candidate)
+    let matched: Vec<str> = []
+    for i in 0u64..catalog.tools.len() {
+        let t = catalog.tools[i]
+        if pi_bloodmode.names.comparable_name(t.name) == cand_cmp {
+            matched.push(t.name.clone())
+        }
+    }
+    if matched.len() == 1u64 {
+        return ("tool", matched[0u64].clone(), "")
+    }
+    if matched.len() > 1u64 {
+        return ("err", "ambiguous tool name '${candidate}' (matches: ${std.text.join(matched, ", ")})", "")
+    }
+
+    // 3. Pending (connecting) namespace match or pending tool prefix match.
+    for i in 0u64..catalog.namespaces.len() {
+        let ns = catalog.namespaces[i]
+        if !ns.pending { continue }
+        let ns_cmp = pi_bloodmode.names.comparable_name(ns.name)
+        let ns_loose = pi_bloodmode.discovery.loose_name(ns.name)
+        let cand_loose = pi_bloodmode.discovery.loose_name(candidate)
+        if pi_bloodmode.names.comparable_name(candidate) == ns_cmp || (!ns_loose.is_empty() && cand_loose == ns_loose) {
+            return ("pending", ns.name.clone(), ns.name.clone())
+        }
+        // Check aliases
+        for j in 0u64..ns.aliases.len() {
+            if pi_bloodmode.names.comparable_name(ns.aliases[j]) == cand_cmp {
+                return ("pending", ns.name.clone(), ns.name.clone())
+            }
+        }
+        // Direct call to a tool under a pending namespace (e.g. tools.mcp__blender__render)
+        let prefix = "${ns.name}__"
+        if candidate.starts_with(prefix) || (!ns_cmp.is_empty() && cand_cmp.starts_with(ns_cmp) && cand_cmp.len() > ns_cmp.len()) {
+            return ("pending_tool", ns.name.clone(), candidate.clone())
+        }
+    }
+
+    // 4. Ready namespace or `__`-delimited namespace prefix (e.g. tools.MCP -> "mcp", tools.MCP.Blender -> "mcp__blender").
+    if pi_bloodmode.discovery.find_namespace(catalog, candidate) is .Some(ns) {
+        return ("ns", ns.name.clone(), "")
+    }
+    if find_namespace_prefix(catalog, cand_cmp) is .Some(prefix) {
+        return ("ns", prefix, "")
+    }
+
+    ("err", "unknown tool or namespace: ${candidate}", "")
+}
+
+priv fn find_namespace_prefix(catalog: pi_bloodmode.discovery.DiscoveryCatalog, cand_cmp: str) -> Option<str> {
+    if cand_cmp.is_empty() {
+        return .None
+    }
+    for i in 0u64..catalog.tools.len() {
+        let parts = catalog.tools[i].name.split("__")
+        if parts.len() > 1u64 {
+            let prefix = ""
+            for p in 0u64..(parts.len() - 1u64) {
+                if p > 0u64 { prefix.push("__") }
+                prefix.push(parts[p])
+                if pi_bloodmode.names.comparable_name(prefix) == cand_cmp {
+                    return .Some(prefix)
+                }
+            }
+        }
+    }
+    for i in 0u64..catalog.namespaces.len() {
+        let parts = catalog.namespaces[i].name.split("__")
+        if parts.len() > 1u64 {
+            let prefix = ""
+            for p in 0u64..parts.len() {
+                if p > 0u64 { prefix.push("__") }
+                prefix.push(parts[p])
+                if pi_bloodmode.names.comparable_name(prefix) == cand_cmp {
+                    return .Some(prefix)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_single_tool(
+    catalog: pi_bloodmode.discovery.DiscoveryCatalog,
+    policy: pi_bloodmode.policy.ToolPolicy,
+    candidate: str,
+) -> Result<str, str> {
+    let (kind, a, _) = lookup_tool_or_namespace(catalog, policy, candidate)
+    if kind == "tool" {
+        return .Ok(a)
+    }
+    if kind == "ns" {
+        return .Err("tools.${a} is a namespace, not a tool")
+    }
+    .Err(if a.is_empty() { "unknown tool: ${candidate}" } else { a })
+}
+
+priv fn tool_summaries_to_lua(summaries: [pi_bloodmode.discovery.ToolSummary]) -> lua.Value {
+    let entries: Vec<lua.Entry> = []
+    for i in 0u64..summaries.len() {
+        entries.push(lua.Entry {
+            key: lua.Value.from_i64((i + 1u64).to_i64()),
+            value: lua.Value.Table([
+                lua.Entry { key: lua.Value.from_str("name"), value: lua.Value.from_str(summaries[i].name) },
+                lua.Entry { key: lua.Value.from_str("description"), value: lua.Value.from_str(summaries[i].description) },
+            ]),
+        })
+    }
+    lua.Value.Table(move entries)
+}
+
+priv fn check_cancel_and_deadline(
+    state: std.sync.Shared<std.sync.Mutex<CodemodeHostState>>,
+    cancel: std.tasks.CancelSource,
+) needs { std.sys.Clock } fails { lua.Error } {
+    let deadline_ns = std.sync.Shared.with_mutex(state) { st => st.deadline_ns }
+    if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+        set_hard_error_kind(state, "aborted")
+        fail lua.Error { kind: .Limit, message: "Script cancelled" }
+    }
+    if deadline_exceeded(deadline_ns) {
+        set_hard_error_kind(state, "timeout")
+        fail lua.Error { kind: .Limit, message: "Script exceeded timeout_ms deadline" }
+    }
+}
+
+priv fn set_hard_error_kind(state: std.sync.Shared<std.sync.Mutex<CodemodeHostState>>, kind: str) {
+    let _ = std.sync.Shared.with_mutex(state) { mut st =>
+        st.hard_error_kind = kind.clone()
+        true
+    }
+}
+
+priv fn deadline_exceeded(deadline_ns: Option<u64>) -> bool needs { std.sys.Clock } {
+    match deadline_ns {
+        .Some(dl) => std.sys.Clock.now() >= dl,
+        .None => false,
+    }
+}
+
+priv fn elapsed_ms_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= start_ns { (now - start_ns) / 1_000_000u64 } else { 0u64 }
+}
+
+priv fn make_early_failure(
+    start_ns: u64,
+    err_msg: str,
+    err_kind: str,
+    max_output_tokens: u64,
+    temp_dir: Option<str>,
+    run_nonce: str,
+) -> CodemodeExecResult needs { std.sys.Clock, std.sys.Fs } {
+    let wall_ms = elapsed_ms_since(start_ns)
+    let empty_items: Vec<pi_bloodmode.output.EmittedItem> = []
+    let empty_calls: Vec<pi_bloodmode.output.NestedCallSummary> = []
+    let raw = pi_bloodmode.output.format_script_output(
+        pi_bloodmode.output.FormatRequest {
+            ok: false,
+            wall_ms: wall_ms,
+            error_text: .Some(err_msg.clone()),
+            generated_images: 0u64,
+            max_output_tokens: max_output_tokens,
+        },
+        empty_items.view_of(),
+        empty_calls.view_of(),
+    )
+    let formatted = match temp_dir {
+        .Some(td) => match pi_bloodmode.output.materialize_output(raw, td, run_nonce) {
+            .Ok(m) => m,
+            .Err(_) => pi_bloodmode.output.format_script_output(
+                pi_bloodmode.output.FormatRequest {
+                    ok: false,
+                    wall_ms: wall_ms,
+                    error_text: .Some(err_msg.clone()),
+                    generated_images: 0u64,
+                    max_output_tokens: max_output_tokens,
+                },
+                empty_items.view_of(),
+                empty_calls.view_of(),
+            ),
+        },
+        .None => raw,
+    }
+    CodemodeExecResult {
+        ok: false,
+        formatted: move formatted,
+        wall_ms: wall_ms,
+        error_message: .Some(err_msg.clone()),
+        error_kind: err_kind.clone(),
+    }
+}
+
+priv fn specs_from_catalog(catalog: pi_bloodmode.discovery.DiscoveryCatalog) -> Vec<pi_ai.types.ToolSpec> {
+    let out: Vec<pi_ai.types.ToolSpec> = []
+    for i in 0u64..catalog.tools.len() {
+        let t = catalog.tools[i]
+        out.push(pi_ai.types.ToolSpec {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters_schema_json: t.input_schema_json.clone(),
+        })
+    }
+    out
+}
+
+priv fn clone_catalog(c: pi_bloodmode.discovery.DiscoveryCatalog) -> pi_bloodmode.discovery.DiscoveryCatalog {
+    let tools: Vec<pi_bloodmode.discovery.DiscoveryTool> = []
+    for i in 0u64..c.tools.len() {
+        let t = c.tools[i]
+        tools.push(pi_bloodmode.discovery.DiscoveryTool {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            input_schema_json: t.input_schema_json.clone(),
+            output_schema_json: t.output_schema_json.clone(),
+            ns: t.ns.clone(),
+            guidelines: t.guidelines.clone(),
+        })
+    }
+    let namespaces: Vec<pi_bloodmode.discovery.DiscoveryNamespace> = []
+    for i in 0u64..c.namespaces.len() {
+        let ns = c.namespaces[i]
+        namespaces.push(pi_bloodmode.discovery.DiscoveryNamespace {
+            name: ns.name.clone(),
+            description: ns.description.clone(),
+            instructions: ns.instructions.clone(),
+            aliases: ns.aliases.clone(),
+            pending: ns.pending,
+        })
+    }
+    pi_bloodmode.discovery.DiscoveryCatalog {
+        tools: move tools,
+        namespaces: move namespaces,
+    }
+}
+
+priv fn clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if m.get_view(k) is .Some(v) {
+            out.insert(k.clone(), v.to_owned())
+        }
+    }
+    out
+}
+
+priv fn opt_str_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(v) => .Some(v.clone()),
+        .None => b.clone(),
+    }
+}

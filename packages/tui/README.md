@@ -4,7 +4,7 @@ Interactive terminal UI state, rendering, keyboard input, theming, markdown, dif
 
 ## Purpose and layer
 
-`pi_tui` sits in the terminal UI layer of the 12-package workspace (`workspace.blood`). It depends on `pi_ai` and `pi_agent` (never `pi_coding_agent`) and is consumed by `pi_coding_agent`.
+`pi_tui` sits in the terminal UI layer of the 15-package workspace (`workspace.blood`). It depends on `pi_ai` and `pi_agent` (never `pi_coding_agent`) and is consumed by `pi_coding_agent`.
 
 ## Dependencies and capability grants
 

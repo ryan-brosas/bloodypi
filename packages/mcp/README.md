@@ -1,10 +1,10 @@
 # pi_mcp
 
-Model Context Protocol (MCP) client supporting stdio and HTTP transports, server discovery, and tool execution.
+Model Context Protocol (MCP) client supporting persistent stdio child processes, HTTP transport with `std.Redacted` credentials, JSON-RPC 2.0 tool execution, and MCP resource access.
 
 ## Purpose and layer
 
-`pi_mcp` sits in the provider and protocol layer of the 12-package workspace (`workspace.blood`), alongside `pi_ai`. It is consumed by `pi_agent`, `pi_coding_agent`, and `pi_evals`.
+`pi_mcp` sits in the provider and protocol layer of the 15-package workspace (`workspace.blood`), alongside `pi_ai`. It is consumed by `pi_agent`, `pi_coding_agent`, and `pi_evals`.
 
 ## Dependencies and capability grants
 
@@ -23,14 +23,24 @@ Functions in `src/*.blood` declare the following `needs` capabilities:
 - `std.sys.Fs`
 - `std.sys.Process`
 
-## Source files and exports
+## Concept-first module layout
 
-- `src/lib.blood`: Package root exporting `ready`.
-- `src/client.blood`: MCP transport, discovery, and manager types `McpTransport`, `McpServerConfig`, `McpToolEntry`, `McpManager`, `McpManager.new`, `McpManager.disabled`, `McpManager.from_configs`, `qualified_tool_name`, `load_mcp_configs`, `McpManager.connect_all`, `McpManager.load_and_connect`, `McpManager.specs`, `McpManager.has_tool`, `McpManager.call_tool`, and `McpManager.shutdown`.
+| File | Concept and key exports |
+| --- | --- |
+| `src/lib.blood` | Package root exporting `ready` |
+| `src/types.blood` | Core types and secret containers: `McpSecretPair` (`std.Redacted<str>`), `McpServerState`, `SecureTransport`, `SecureServerConfig`, `McpServerCapabilities`, `McpToolRecord`, `McpResource`, `McpResourceTemplate`, `McpResourceContent`, `ReadResourceResult`, and `CallToolResult` |
+| `src/protocol.blood` | JSON-RPC 2.0 encoding and response decoding: `RpcParseError`, `format_qualified_tool_name`, `build_rpc_request`, `build_rpc_notification`, `initialize_params_json`, `parse_initialize_capabilities`, `parse_tools_list`, `parse_call_tool_result`, `parse_resources_list`, `parse_resource_templates_list`, `parse_read_resource_result`, and `extract_json_from_sse_or_body` |
+| `src/stdio_client.blood` | Persistent stdio child transport (`StdioConnectSpec`, `PersistentStdioClient`) keeping one child process alive across calls with `spawn_count`, `child_pid`, `is_alive`, `reconnect`, `list_tools`, `call_tool`, resource methods, and `shutdown` |
+| `src/http_client.blood` | HTTP MCP transport (`HttpConnectSpec`, `HttpMcpClient`) with `std.Redacted` headers, session tracking, `list_tools`, `call_tool`, resource methods, and `shutdown` |
+| `src/client.blood` | Legacy-compatible manager (`McpTransport`, `McpServerConfig`, `McpToolEntry`, `McpManager`, `load_mcp_configs`, `qualified_tool_name`, `call_tool`, `call_tool_structured`, `shutdown`) |
+| `src/mcp_pkg_tests.blood` | Unit and real-process tests for persistent stdio reuse, HTTP headers, protocol parsing, and resources |
 
 ## Check and test
 
 ```bash
-TMPDIR=/var/tmp blood --db $(mktemp -d /var/tmp/blood-XXXX) check packages/mcp/src/lib.blood
-TMPDIR=/var/tmp blood --db $(mktemp -d /var/tmp/blood-XXXX) test -k pi_mcp
+export TMPDIR=/var/tmp
+DB_DIR=$(mktemp -d /var/tmp/blood-XXXX)
+blood --db "$DB_DIR" check packages/mcp/src/lib.blood
+blood --db "$DB_DIR" lint packages/mcp
+blood --db "$DB_DIR" test -k pi_mcp
 ```

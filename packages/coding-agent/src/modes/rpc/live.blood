@@ -1,0 +1,190 @@
+// Owns the state the RPC stdin reader shares with the command worker: serialized stdout, the active CancelSource, and mid-turn queues.
+namespace pi_coding_agent.modes.rpc.live
+
+struct LiveState {
+    cancel: Option<std.tasks.CancelSource> = .None,
+    streaming: bool = false,
+    turn_queues: Option<pi_agent.loop.LiveQueues> = .None,
+    templates: Vec<pi_coding_agent.core.resources.PromptTemplate> = [],
+    steer: Vec<str> = [],
+    follow_up: Vec<str> = [],
+}
+
+/// Messages queued by the reader during a turn, drained by the worker when the turn ends.
+pub struct PendingQueues {
+    pub steer: Vec<str>,
+    pub follow_up: Vec<str>,
+}
+
+enum PromptRoute { Start, Queued { disposition: str }, Rejected }
+
+pub struct RpcLive {
+    priv state: std.sync.Shared<std.sync.Mutex<LiveState>>,
+    priv out: std.sync.Shared<std.sync.Mutex<u8>>,
+}
+
+pub fn RpcLive.new() -> RpcLive {
+    RpcLive {
+        state: std.sync.Shared.new_mutex<LiveState>(LiveState {}),
+        out: std.sync.Shared.new_mutex<u8>(0u8),
+    }
+}
+
+pub fn RpcLive.share(live: RpcLive) -> RpcLive {
+    RpcLive { state: live.state.share(), out: live.out.share() }
+}
+
+pub fn RpcLive.close(move live: RpcLive) {
+    let RpcLive { state, out } = move live
+    std.sync.Shared.release_mutex_with(move state, |move s| {
+        let LiveState { cancel, turn_queues, .. } = move s
+        close_cancel(move cancel)
+        close_live_queues(move turn_queues)
+    })
+    std.sync.Shared.release_mutex(move out)
+}
+
+/// Writes one NDJSON line; the lock keeps reader replies and worker events from interleaving.
+pub fn RpcLive.write(live: RpcLive, line: str) -> bool needs { std.sys.Stdio } {
+    std.sync.Shared.with_mutex(live.out) { mut _guard =>
+        pi_coding_agent.modes.rpc.framing.write_jsonl_line(line)
+    }
+}
+
+/// Publishes `cancel` as the abort target for the next command, replacing it first if an earlier abort left it cancelled.
+pub fn RpcLive.arm(live: RpcLive, mut cancel: std.tasks.CancelSource) {
+    if cancel.is_cancelled() {
+        let old = std.mem.replace(mut cancel, std.tasks.CancelSource.new())
+        old.close()
+    }
+    let handle = cancel.share()
+    std.sync.Shared.with_mutex(live.state) { mut s =>
+        let prev = std.mem.replace(mut s.cancel, .Some(move handle))
+        close_cancel(move prev)
+    }
+}
+
+const QUEUED: str = "{\"disposition\":\"queued\"}"
+
+/// Answers abort commands and mid-turn queueing itself; `.None` means the worker must run the request.
+pub fn RpcLive.intercept(live: RpcLive, req: pi_coding_agent.modes.rpc.protocol.RpcRequest) -> Option<str> {
+    let id = req.id.clone()
+    match req.command {
+        .Abort => { live.cancel_active(); .Some(reply(id, "abort", .None)) },
+        .AbortBash => { live.cancel_active(); .Some(reply(id, "abort_bash", .None)) },
+        .AbortRetry => { live.cancel_active(); .Some(reply(id, "abort_retry", .None)) },
+        .Steer { message, .. } => if live.queue_if_streaming(.Steer, message) { .Some(reply(id, "steer", .Some(QUEUED))) } else { .None },
+        .FollowUp { message, .. } => if live.queue_if_streaming(.FollowUp, message) { .Some(reply(id, "follow_up", .Some(QUEUED))) } else { .None },
+        .Prompt { message, streaming_behavior, .. } => match live.route_prompt(message, streaming_behavior) {
+            .Start => .None,
+            .Queued { disposition } => .Some(reply(id, "prompt", .Some(disposition))),
+            .Rejected => .Some(pi_coding_agent.modes.rpc.protocol.encode_response_err(id, "prompt", "Agent is already streaming; specify streamingBehavior ('steer' or 'followUp')")),
+        },
+        _ => .None,
+    }
+}
+
+/// Opens the active turn's `LiveQueues`, flushing any messages that arrived after `route_prompt`
+/// but before the worker started executing the prompt.
+pub fn RpcLive.begin_turn(
+    live: RpcLive,
+    move templates: Vec<pi_coding_agent.core.resources.PromptTemplate>,
+) -> pi_agent.loop.LiveQueues {
+    let q = pi_agent.loop.LiveQueues.new()
+    let handle = q.share()
+    std.sync.Shared.with_mutex(live.state) { mut s =>
+        for raw in std.mem.take(mut s.steer) {
+            q.push_steering(expand_with_templates(templates.view_of(), raw))
+        }
+        for raw in std.mem.take(mut s.follow_up) {
+            q.push_follow_up(expand_with_templates(templates.view_of(), raw))
+        }
+        s.templates = move templates
+        let prev = std.mem.replace(mut s.turn_queues, .Some(move handle))
+        close_live_queues(move prev)
+    }
+    q
+}
+
+/// Ends the streaming window opened by an intercepted prompt and returns any raw messages not yet in `LiveQueues`.
+pub fn RpcLive.end_turn(live: RpcLive) -> PendingQueues {
+    std.sync.Shared.with_mutex(live.state) { mut s =>
+        s.streaming = false
+        let prev = std.mem.replace(mut s.turn_queues, .None)
+        close_live_queues(move prev)
+        s.templates.clear()
+        PendingQueues { steer: std.mem.take(mut s.steer), follow_up: std.mem.take(mut s.follow_up) }
+    }
+}
+
+priv fn RpcLive.cancel_active(live: RpcLive) {
+    std.sync.Shared.with_mutex(live.state) { mut s =>
+        if s.cancel is .Some(cs) { cs.cancel() }
+    }
+}
+
+priv fn RpcLive.queue_if_streaming(live: RpcLive, behavior: pi_coding_agent.modes.rpc.protocol.StreamingBehavior, message: str) -> bool {
+    std.sync.Shared.with_mutex(live.state) { mut s =>
+        if s.streaming { push_pending(mut s, behavior, message) }
+        s.streaming
+    }
+}
+
+priv fn RpcLive.route_prompt(
+    live: RpcLive,
+    message: str,
+    behavior: Option<pi_coding_agent.modes.rpc.protocol.StreamingBehavior>,
+) -> PromptRoute {
+    std.sync.Shared.with_mutex(live.state) { mut s =>
+        if !s.streaming {
+            s.streaming = true
+            PromptRoute.Start
+        } else {
+            match behavior {
+                .Some(b) => {
+                    push_pending(mut s, b, message)
+                    PromptRoute.Queued { disposition: if b == .Steer { "{\"disposition\":\"steered\"}" } else { QUEUED } }
+                },
+                .None => PromptRoute.Rejected,
+            }
+        }
+    }
+}
+
+priv fn push_pending(mut s: LiveState, behavior: pi_coding_agent.modes.rpc.protocol.StreamingBehavior, message: str) {
+    match s.turn_queues {
+        .Some(q) => {
+            let expanded = expand_with_templates(s.templates.view_of(), message)
+            match behavior {
+                .Steer => q.push_steering(expanded),
+                .FollowUp => q.push_follow_up(expanded),
+            }
+        },
+        .None => match behavior {
+            .Steer => s.steer.push(message.clone()),
+            .FollowUp => s.follow_up.push(message.clone()),
+        },
+    }
+}
+
+priv fn expand_with_templates(templates: [pi_coding_agent.core.resources.PromptTemplate], raw: str) -> str {
+    pi_coding_agent.core.resources.expand_prompt_template(raw, templates) ?? raw.clone()
+}
+
+priv fn reply(id: Option<str>, command: str, data_json: Option<str>) -> str {
+    pi_coding_agent.modes.rpc.protocol.encode_response_ok(id, command, data_json)
+}
+
+priv fn close_cancel(move cancel: Option<std.tasks.CancelSource>) {
+    match move cancel {
+        .Some(cs) => std.tasks.CancelSource.close(move cs),
+        .None => (),
+    }
+}
+
+priv fn close_live_queues(move queues: Option<pi_agent.loop.LiveQueues>) {
+    match move queues {
+        .Some(q) => pi_agent.loop.LiveQueues.close(move q),
+        .None => (),
+    }
+}

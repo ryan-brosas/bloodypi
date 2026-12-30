@@ -1,0 +1,592 @@
+// Owns usage-based compaction triggers, tool-pair-safe cut-point selection, and session compaction execution.
+namespace pi_coding_agent.core.compaction.engine
+
+@derive(Copy, Eq, Show)
+pub enum CompactionReason {
+    Threshold,
+    Overflow,
+    Manual,
+}
+
+@derive(Eq, Show)
+pub enum CompactionError {
+    NothingToCompact,
+    Aborted,
+    ModelError { message: str },
+    EmptySummary,
+}
+
+pub struct SummarizerRequest {
+    pub model: pi_ai.models.ModelSpec,
+    pub system_prompt: str,
+    pub user_prompt: str,
+    pub api_key: Option<std.Redacted<str>> = .None,
+    pub auth_path: Option<str> = .None,
+    pub max_tokens: Option<u64> = .None,
+}
+
+pub struct SummarizerResponse {
+    pub text: str,
+    pub usage: Option<pi_ai.types.Usage> = .None,
+    pub stop_reason: pi_ai.types.StopReason = .Stop,
+    pub error_message: Option<str> = .None,
+}
+
+pub struct CompactRequest {
+    pub model: pi_ai.models.ModelSpec,
+    pub api_key: Option<std.Redacted<str>> = .None,
+    pub auth_path: Option<str> = .None,
+    pub settings: pi_coding_agent.core.settings.defaults.CompactionSettings = pi_coding_agent.core.settings.defaults.CompactionSettings {},
+    pub custom_instructions: Option<str> = .None,
+    pub reason: CompactionReason = .Manual,
+    pub from_hook: bool = false,
+}
+
+pub struct CompactionPlan {
+    pub first_kept_entry_id: str,
+    pub tokens_before: u64,
+    pub file_lists: pi_coding_agent.core.compaction.file_ops.FileLists,
+    pub request: SummarizerRequest,
+    pub reason: CompactionReason,
+    pub from_hook: bool,
+}
+
+pub struct CompactionOutcome {
+    pub entry_id: str,
+    pub data: pi_coding_agent.core.session.CompactionEntryData,
+    pub read_files: Vec<str> = [],
+    pub modified_files: Vec<str> = [],
+}
+
+pub fn CompactionReason.as_str(r: CompactionReason) -> str {
+    match r {
+        .Threshold => "threshold",
+        .Overflow => "overflow",
+        .Manual => "manual",
+    }
+}
+
+pub fn calculate_context_tokens(usage: pi_ai.types.Usage) -> u64 {
+    if usage.total_tokens > 0u64 {
+        return usage.total_tokens
+    }
+    usage.input + usage.output + usage.cache_read + usage.cache_write
+}
+
+pub fn estimate_text_tokens(text: str) -> u64 {
+    let bytes = text.len()
+    if bytes == 0u64 {
+        return 0u64
+    }
+    (bytes + 3u64) / 4u64
+}
+
+pub fn estimate_message_tokens(msg: pi_ai.types.Message) -> u64 {
+    let chars = 0u64
+    for block in msg.content {
+        match block {
+            .Text { text, .. } => chars += text.len(),
+            .Thinking { thinking, .. } => chars += thinking.len(),
+            .ToolCall { name, arguments_json, .. } => {
+                chars += name.len() + arguments_json.len()
+            },
+            .Image { .. } => chars += 4800u64,
+        }
+    }
+    if chars == 0u64 {
+        return 0u64
+    }
+    (chars + 3u64) / 4u64
+}
+
+pub fn estimate_context_tokens(msgs: [pi_ai.types.Message]) -> u64 {
+    let last_usage_idx: Option<u64> = .None
+    let last_usage_tokens = 0u64
+    let i = msgs.len()
+    while i > 0u64 {
+        i -= 1
+        let m = msgs[i]
+        if m.role == .Assistant
+            && m.stop_reason != .Some(.Aborted)
+            && m.stop_reason != .Some(.Error)
+        {
+            if m.usage is .Some(u) {
+                let tok = calculate_context_tokens(u)
+                if tok > 0u64 {
+                    last_usage_idx = .Some(i)
+                    last_usage_tokens = tok
+                    break
+                }
+            }
+        }
+    }
+
+    match last_usage_idx {
+        .Some(idx) => {
+            let total = last_usage_tokens
+            let start = idx + 1u64
+            for j in start..msgs.len() {
+                total += estimate_message_tokens(msgs[j])
+            }
+            total
+        },
+        .None => {
+            let total = 0u64
+            for m in msgs {
+                total += estimate_message_tokens(m)
+            }
+            total
+        },
+    }
+}
+
+pub fn should_compact(
+    context_tokens: u64,
+    context_window: u64,
+    settings: pi_coding_agent.core.settings.defaults.CompactionSettings,
+) -> bool {
+    if !settings.enabled {
+        return false
+    }
+    if context_window <= settings.reserve_tokens {
+        return false
+    }
+    context_tokens > context_window - settings.reserve_tokens
+}
+
+pub fn find_cut_point(
+    entries: [pi_coding_agent.core.session.SessionEntry],
+    keep_recent_tokens: u64,
+) -> Option<u64> {
+    let n = entries.len()
+    if n <= 1u64 {
+        return .None
+    }
+
+    let acc = 0u64
+    let candidate = n - 1u64
+    let reached_budget = false
+    let i = n
+    while i > 0u64 {
+        i -= 1
+        acc += estimate_entry_tokens(entries[i])
+        candidate = i
+        if acc >= keep_recent_tokens {
+            reached_budget = true
+            break
+        }
+    }
+    if !reached_budget || candidate == 0u64 {
+        return .None
+    }
+
+    // Walk backward until we reach a valid boundary that does not split any tool call from its tool results.
+    let cut = candidate
+    while cut > 0u64 {
+        if is_valid_cut_entry(entries[cut]) && !splits_tool_call_pair(entries, cut) {
+            return .Some(cut)
+        }
+        cut -= 1
+    }
+    .None
+}
+
+pub fn prepare_compaction(
+    session: pi_coding_agent.core.session.SessionManager,
+    req: CompactRequest,
+) -> Result<CompactionPlan, CompactionError> {
+    let ctx = session.build_session_context()
+    let tokens_before = estimate_context_tokens(ctx.messages.view_of())
+
+    let branch = session.get_branch(.None)
+    let edits = collect_branch_context_edits(branch.view_of())
+    let (active_entries, prev_summary, prev_details) = collect_active_compaction_window(branch.view_of())
+
+    let .Some(cut_idx) = find_cut_point(active_entries.view_of(), req.settings.keep_recent_tokens) else {
+        return .Err(.NothingToCompact)
+    }
+
+    let first_kept_entry_id = active_entries[cut_idx].id.clone()
+    let to_summarize: Vec<pi_coding_agent.core.session.SessionEntry> = []
+    for i in 0u64..cut_idx {
+        to_summarize.push(active_entries[i].clone())
+    }
+
+    let ops = pi_coding_agent.core.compaction.file_ops.FileOperations.new()
+    pi_coding_agent.core.compaction.file_ops.extract_file_ops_from_details_json(prev_details, mut ops)
+    pi_coding_agent.core.compaction.file_ops.extract_file_ops_from_entries(to_summarize.view_of(), mut ops)
+    let file_lists = pi_coding_agent.core.compaction.file_ops.compute_file_lists(ops)
+
+    let msgs = entries_to_context_messages(to_summarize.view_of(), edits)
+    if msgs.is_empty() && prev_summary is .None {
+        return .Err(.NothingToCompact)
+    }
+
+    let serialized = pi_coding_agent.core.compaction.summary.serialize_conversation(msgs.view_of())
+    let user_prompt = pi_coding_agent.core.compaction.summary.build_compaction_prompt(
+        pi_coding_agent.core.compaction.summary.CompactionPromptRequest {
+            serialized_conversation: move serialized,
+            previous_summary: move prev_summary,
+            custom_instructions: req.custom_instructions.clone(),
+        },
+    )
+
+    let max_tokens = summary_max_tokens(req.settings.reserve_tokens)
+    let sum_req = SummarizerRequest {
+        model: req.model.clone(),
+        system_prompt: pi_coding_agent.core.compaction.summary.SUMMARIZATION_SYSTEM_PROMPT,
+        user_prompt: move user_prompt,
+        api_key: clone_opt_redacted(req.api_key),
+        auth_path: req.auth_path.clone(),
+        max_tokens: .Some(max_tokens),
+    }
+
+    .Ok(CompactionPlan {
+        first_kept_entry_id: move first_kept_entry_id,
+        tokens_before: tokens_before,
+        file_lists: move file_lists,
+        request: move sum_req,
+        reason: req.reason,
+        from_hook: req.from_hook,
+    })
+}
+
+pub fn summarize_with_pi_ai(
+    req: SummarizerRequest,
+    cancel: std.tasks.CancelToken,
+) -> SummarizerResponse needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    let req_msgs: Vec<pi_ai.types.Message> = []
+    req_msgs.push(pi_ai.types.text_message(.User, req.user_prompt.clone(), now_ms))
+
+    let model_ctx = pi_ai.types.ModelContext {
+        system_prompt: req.system_prompt.clone(),
+        messages: move req_msgs,
+        tools: [],
+    }
+    let stream_opts = pi_ai.StreamOptions {
+        api_key_secret: clone_opt_redacted(req.api_key),
+        auth_path: req.auth_path.clone(),
+        max_tokens: req.max_tokens,
+        thinking: .Off,
+    }
+
+    let msg = pi_ai.client.stream_cancellable(
+        req.model,
+        model_ctx,
+        stream_opts,
+        cancel,
+        { _delta, _usage => !cancel.is_cancelled() },
+    )
+
+    let stop = if cancel.is_cancelled() {
+        pi_ai.types.StopReason.Aborted
+    } else {
+        msg.stop_reason ?? .Stop
+    }
+    SummarizerResponse {
+        text: pi_ai.types.message_plain_text(msg),
+        usage: msg.usage,
+        stop_reason: stop,
+        error_message: msg.error_message.clone(),
+    }
+}
+
+pub fn compact_session_with(
+    mut session: pi_coding_agent.core.session.SessionManager,
+    req: CompactRequest,
+    cancel: std.tasks.CancelToken,
+    on_event: pi_agent.events.AgentEvent -> (),
+    summarize: (SummarizerRequest, std.tasks.CancelToken) -> SummarizerResponse from { summarize },
+) -> Result<CompactionOutcome, CompactionError> needs { std.sys.Clock, std.sys.Fs } {
+    on_event(.AutoCompactionStart { reason: req.reason.as_str() })
+    let plan = match prepare_compaction(session, req) {
+        .Ok(p) => p,
+        .Err(err) => {
+            on_event(.AutoCompactionEnd { summary: .None, aborted: false, will_retry: false })
+            return .Err(move err)
+        },
+    }
+    let resp = summarize(plan.request, cancel)
+    finish_compaction(mut session, move plan, move resp, on_event)
+}
+
+pub fn compact_session(
+    mut session: pi_coding_agent.core.session.SessionManager,
+    req: CompactRequest,
+    cancel: std.tasks.CancelToken,
+    on_event: pi_agent.events.AgentEvent -> (),
+) -> Result<CompactionOutcome, CompactionError> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    compact_session_with(mut session, req, cancel, on_event, { sreq, ctok => summarize_with_pi_ai(sreq, ctok) })
+}
+
+pub fn clone_opt_redacted(opt: Option<std.Redacted<str>>) -> Option<std.Redacted<str>> {
+    match opt {
+        .Some(sec) => {
+            let copied = ""
+            copied.push(sec.expose())
+            .Some(std.Redacted.new(move copied))
+        },
+        .None => .None,
+    }
+}
+
+pub fn collect_branch_context_edits(
+    branch: [pi_coding_agent.core.session.SessionEntry],
+) -> Map<str, Option<str>> {
+    let edits: Map<str, Option<str>> = Map.new()
+    for e in branch {
+        if e.kind is .ContextEdit { target_id, replacement_content_json } {
+            edits.insert(target_id.clone(), replacement_content_json.clone())
+        }
+    }
+    edits
+}
+
+pub fn entries_to_context_messages(
+    entries: [pi_coding_agent.core.session.SessionEntry],
+    edits: Map<str, Option<str>>,
+) -> Vec<pi_ai.types.Message> {
+    let out: Vec<pi_ai.types.Message> = []
+    for e in entries {
+        match e.kind {
+            .Message { message } => {
+                if apply_context_edit(message.clone(), e.id, edits) is .Some(m) {
+                    out.push(move m)
+                }
+            },
+            .CustomMessage { custom_type, content_json, display, .. } => {
+                let msg = pi_ai.types.Message {
+                    role: .User,
+                    content: parse_replacement_blocks(content_json),
+                    custom_type: .Some(custom_type.clone()),
+                    display: display,
+                }
+                if apply_context_edit(move msg, e.id, edits) is .Some(m) {
+                    out.push(move m)
+                }
+            },
+            .BranchSummary { summary, .. } => {
+                let s = "[Branch Summary]\n${summary}"
+                let msg = pi_ai.types.text_message(.User, move s, 0i64)
+                if apply_context_edit(move msg, e.id, edits) is .Some(m) {
+                    out.push(move m)
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn summary_max_tokens(reserve_tokens: u64) -> u64 {
+    let scaled = (reserve_tokens * 4u64) / 5u64
+    if scaled < 1024u64 {
+        return 1024u64
+    }
+    scaled
+}
+
+priv fn finish_compaction(
+    mut session: pi_coding_agent.core.session.SessionManager,
+    move plan: CompactionPlan,
+    move resp: SummarizerResponse,
+    on_event: pi_agent.events.AgentEvent -> (),
+) -> Result<CompactionOutcome, CompactionError> needs { std.sys.Clock, std.sys.Fs } {
+    if resp.stop_reason == .Aborted {
+        on_event(.AutoCompactionEnd { summary: .None, aborted: true, will_retry: false })
+        return .Err(.Aborted)
+    }
+    if resp.stop_reason == .Error {
+        let msg = resp.error_message ?? "summarization failed"
+        on_event(.AutoCompactionEnd { summary: .None, aborted: false, will_retry: false })
+        return .Err(.ModelError { message: move msg })
+    }
+    if resp.text.trim().is_empty() {
+        on_event(.AutoCompactionEnd { summary: .None, aborted: false, will_retry: false })
+        return .Err(.EmptySummary)
+    }
+
+    let final_summary = pi_coding_agent.core.compaction.summary.finalize_summary(resp.text, plan.file_lists)
+    let details_json = pi_coding_agent.core.compaction.file_ops.file_lists_to_details_json(plan.file_lists)
+    let data = pi_coding_agent.core.session.CompactionEntryData {
+        summary: final_summary.clone(),
+        first_kept_entry_id: plan.first_kept_entry_id,
+        tokens_before: plan.tokens_before,
+        from_hook: plan.from_hook,
+        details_json: .Some(move details_json),
+        usage: resp.usage,
+    }
+
+    let wall_ns = std.time.wall_ns()
+    let ts_ms = wall_ns / 1_000_000i64
+    let ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: wall_ns })
+    let entry_id = session.append_compaction(data.clone(), ts_str, ts_ms.to_u64())
+    let _saved = try {
+        session.save()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    on_event(.AutoCompactionEnd {
+        summary: .Some(move final_summary),
+        aborted: false,
+        will_retry: false,
+    })
+
+    .Ok(CompactionOutcome {
+        entry_id: move entry_id,
+        data: move data,
+        read_files: plan.file_lists.read_files,
+        modified_files: plan.file_lists.modified_files,
+    })
+}
+
+priv fn collect_active_compaction_window(
+    branch: [pi_coding_agent.core.session.SessionEntry],
+) -> (Vec<pi_coding_agent.core.session.SessionEntry>, Option<str>, Option<str>) {
+    let last_compaction_idx: Option<u64> = .None
+    for i in 0u64..branch.len() {
+        if branch[i].kind is .Compaction { .. } {
+            last_compaction_idx = .Some(i)
+        }
+    }
+
+    let active: Vec<pi_coding_agent.core.session.SessionEntry> = []
+    match last_compaction_idx {
+        .Some(cidx) => {
+            let prev_summary: Option<str> = .None
+            let prev_details: Option<str> = .None
+            if branch[cidx].kind is .Compaction { summary, first_kept_entry_id, details_json, .. } {
+                prev_summary = .Some(summary.clone())
+                prev_details = details_json.clone()
+                let keeping = false
+                for i in 0u64..cidx {
+                    if !first_kept_entry_id.is_empty() && branch[i].id == first_kept_entry_id {
+                        keeping = true
+                    }
+                    if keeping {
+                        active.push(branch[i].clone())
+                    }
+                }
+            }
+            let after = cidx + 1u64
+            for i in after..branch.len() {
+                active.push(branch[i].clone())
+            }
+            (move active, move prev_summary, move prev_details)
+        },
+        .None => {
+            for e in branch {
+                active.push(e.clone())
+            }
+            (move active, .None, .None)
+        },
+    }
+}
+
+priv fn estimate_entry_tokens(entry: pi_coding_agent.core.session.SessionEntry) -> u64 {
+    match entry.kind {
+        .Message { message } => estimate_message_tokens(message),
+        .BranchSummary { summary, .. } => estimate_text_tokens(summary),
+        .CustomMessage { content_json, .. } => estimate_text_tokens(content_json),
+        _ => 0u64,
+    }
+}
+
+priv fn is_valid_cut_entry(entry: pi_coding_agent.core.session.SessionEntry) -> bool {
+    match entry.kind {
+        .Message { message } => message.role != .ToolResult,
+        .BranchSummary { .. } | .CustomMessage { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn splits_tool_call_pair(
+    entries: [pi_coding_agent.core.session.SessionEntry],
+    cut_idx: u64,
+) -> bool {
+    let prefix_call_ids: Set<str> = Set.new()
+    let prefix_has_tool_call = false
+    for i in 0u64..cut_idx {
+        if entries[i].kind is .Message { message } {
+            if message.role == .Assistant {
+                for block in message.content {
+                    if block is .ToolCall { id, .. } {
+                        prefix_has_tool_call = true
+                        if !id.is_empty() {
+                            let _ = prefix_call_ids.insert(id.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let saw_first_message = false
+    for i in cut_idx..entries.len() {
+        if entries[i].kind is .Message { message } {
+            if message.role == .ToolResult {
+                if !saw_first_message {
+                    return true
+                }
+                if message.tool_call_id is .Some(tcid) {
+                    if prefix_call_ids.contains(tcid) {
+                        return true
+                    }
+                } else if prefix_has_tool_call {
+                    return true
+                }
+            }
+            saw_first_message = true
+        }
+    }
+    false
+}
+
+priv fn apply_context_edit(
+    move msg: pi_ai.types.Message,
+    entry_id: str,
+    edits: Map<str, Option<str>>,
+) -> Option<pi_ai.types.Message> {
+    match edits.lookup(entry_id) {
+        .None => .Some(move msg),
+        .Some(.None) => .None,
+        .Some(.Some(repl_json)) => {
+            let edited = msg
+            edited.content = parse_replacement_blocks(repl_json)
+            .Some(move edited)
+        },
+    }
+}
+
+priv fn parse_replacement_blocks(raw_json: str) -> Vec<pi_ai.types.ContentBlock> {
+    let blocks: Vec<pi_ai.types.ContentBlock> = []
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed_opt {
+        .Some(v) => {
+            if v.as_str() is .Some(s) {
+                blocks.push(.Text { text: move s })
+            } else if v.is_array() {
+                for i in 0u64..v.len() {
+                    if v.at_view(i) is .Some(item) {
+                        if pi_ai.types.parse_content_block_value(item) is .Some(b) {
+                            blocks.push(move b)
+                        } else if item.as_str() is .Some(s) {
+                            blocks.push(.Text { text: move s })
+                        }
+                    }
+                }
+            } else {
+                blocks.push(.Text { text: std.json.encode(v) })
+            }
+        },
+        .None => blocks.push(.Text { text: raw_json.clone() }),
+    }
+    blocks
+}

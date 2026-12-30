@@ -12,7 +12,7 @@
 
 ## Built-in `map` tool
 
-The `map` tool is registered in `pi_coding_agent.tools.registry` and can be called directly by the model or from Lua inside `bloodmode` via `call_tool("map", ...)`.
+The `map` tool is registered in `pi_coding_agent.core.tools.registry` and can be called directly by the model or from Lua inside `bloodmode` via `call_tool("map", ...)`.
 
 Parameters:
 

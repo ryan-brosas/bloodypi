@@ -4,7 +4,7 @@ Event-sourced durable conversation entries, document snapshots and deltas, task 
 
 ## Purpose and layer
 
-`pi_durable` sits in the execution, durability, and object-hosting layer of the 12-package workspace (`workspace.blood`). It depends on `pi_ai`, `pi_agent`, and `pi_telemetry`.
+`pi_durable` sits in the execution, durability, and object-hosting layer of the 15-package workspace (`workspace.blood`). It depends on `pi_ai`, `pi_agent`, and `pi_telemetry`.
 
 ## Dependencies and capability grants
 
