@@ -15,6 +15,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - [Packages, MCP, and bloodmode](packages-mcp-codemode.md): Package manager (`install`, `remove`, `list`, `update`), skills, prompt templates, MCP servers, `bloodmode` Lua sandbox, CAS mesh, SQLite index, project trust, and containerization.
 - [Background jobs](packages-jobs.md): Native `pi_jobs` runner, 1 MiB stream spooler, built-in `jobs` tool, and `bloodypi jobs` CLI.
 - [Repository cartography](packages-repomap.md): Native `pi_repomap` extractor, heat-diffusion `substrate`, built-in `map` tool, and `bloodypi map` CLI.
+- [Structural review](packages-review.md): Native `pi_review` structural analysis, policy gating, built-in `review` tool, and `bloodypi review` CLI.
 
 ## Package READMEs
 
@@ -28,6 +29,7 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - [packages/bloodmode/README.md](../packages/bloodmode/README.md) (`pi_bloodmode`)
 - [packages/jobs/README.md](../packages/jobs/README.md) (`pi_jobs`)
 - [packages/repomap/README.md](../packages/repomap/README.md) (`pi_repomap`)
+- [packages/review/README.md](../packages/review/README.md) (`pi_review`)
 - [packages/durable/README.md](../packages/durable/README.md) (`pi_durable`)
 - [packages/chord/README.md](../packages/chord/README.md) (`pi_chord`)
 - [packages/coding-agent/README.md](../packages/coding-agent/README.md) (`pi_coding_agent`)
@@ -69,6 +71,12 @@ Read only your task's row in order and in full. **Never read whole:** `upstream-
 - **Docs:** core plus [packages-repomap.md](packages-repomap.md) and [slices.md](slices.md) (`pi_repomap` row).
 - **Recipes:** "I want to sketch, focus, dwell, or compute change impact on a repository", "I want to update `.blood` symbol/call extraction or `pi_repomap.substrate`".
 - **Reference code:** `packages/repomap/src/ops.blood` (`sketch`, `focus`, `dwell`, `impact`, `sync`, `status`), `packages/repomap/src/extract.blood`, `packages/repomap/src/heat.blood`, `packages/repomap/src/substrate.blood` (`assemble_fact_graph`, `diffuse_mass`, `certify_diffusion`, `solve_diffusion`), `packages/coding-agent/src/tools/map.blood`.
+- **Skip:** `packages/tui`, `packages/ai`, `packages/chord`, `packages/durable`, `packages/evals`.
+
+### `review` (`packages/review` (`pi_review`) and `review` tool)
+- **Docs:** core plus [packages-review.md](packages-review.md) and [slices.md](slices.md) (`pi_review` row).
+- **Recipes:** "I want to run structural review on staged, working-tree, or range diffs", "I want to enforce architectural boundary policies or update `.blood` callable metrics".
+- **Reference code:** `packages/review/src/engine.blood` (`ReviewEngine`), `packages/review/src/review.blood` (`review_models`, `validate_options`), `packages/review/src/policy.blood` (`budget`, `evidence`, `fit`, `matching_boundaries`), `packages/review/src/metrics.blood` (`extract_metrics`, `MetricsCache`), `packages/review/src/snapshot.blood` (`SnapshotReader`), `packages/review/src/render.blood` (`render_report`, `render_json`), `packages/coding-agent/src/tools/review.blood`.
 - **Skip:** `packages/tui`, `packages/ai`, `packages/chord`, `packages/durable`, `packages/evals`.
 
 ### `durable` (`packages/durable` — `pi_durable`)
