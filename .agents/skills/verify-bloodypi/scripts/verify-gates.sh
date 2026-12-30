@@ -38,10 +38,11 @@ run_step() {
 
 run_step "blood check" blood --db "$DB" check
 run_step "blood lint" blood --db "$DB" lint
-run_step "blood test (debug)" blood --db "$DB" test
+run_step "Pi suite coverage" ./test.sh scripts/test-suite.test.sh
+run_step "blood test (debug)" ./test.sh blood --db "$DB" test
 
 if [[ "$FAST" -eq 0 ]]; then
-  run_step "blood test (release)" blood --db "$DB" test --release
+  run_step "blood test (release)" ./test.sh blood --db "$DB" test --release
   run_step "blood build (release)" blood --db "$DB" build pi_coding_agent.main --release -o ./bloodypi
   strip ./bloodypi
   BIN_BYTES="$(wc -c < ./bloodypi)"

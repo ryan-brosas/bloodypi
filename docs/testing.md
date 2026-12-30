@@ -2,6 +2,25 @@
 
 BloodyPi validates behavior on real filesystems, real OS processes, loopback HTTP servers, and real VT/ANSI PTYs without paying full-binary cost for every rule. Pick the cheapest real tier that proves the rule under test.
 
+## Pi test scripts
+
+From the repository root, [test.sh](../test.sh) runs the workspace or a supplied command with a fresh home, temporary directory and Blood database. It passes through the toolchain cache and omits provider credentials. It uses `tini` or `docker-init` when available to reap detached processes in containers. This isolates configuration and leaves normal filesystem and network access in place.
+
+```bash
+./test.sh
+./test.sh --release
+./test.sh scripts/test-suite.sh coding-agent --list
+./test.sh scripts/test-suite.test.sh
+./test.sh scripts/test-suite.sh durable
+./test.sh scripts/test-suite.sh chord
+./test.sh scripts/test-suite.sh other
+./test.sh blood test packages/coding-agent/src/core/tools/read_tests.blood
+```
+
+[scripts/test-suite.sh](../scripts/test-suite.sh) follows Pi's suite names. `other` discovers the remaining packages from their manifests. Blood discovers inline, sibling and cross-module tests itself. Keep one native copy of each case and record its original Pi test path in the parity ledger.
+
+CI runs [scripts/test-suite.test.sh](../scripts/test-suite.test.sh) to compare the four groups with workspace discovery. A missing or overlapping test fails the check.
+
 ## Real-runtime test ladder
 
 | Tier | What runs | Typical files and harnesses | Use when the rule is about |
@@ -16,7 +35,7 @@ BloodyPi validates behavior on real filesystems, real OS processes, loopback HTT
 
 ## Current suite baseline
 
-In `packages/coding-agent`, 333/333 tests pass in debug and `--release` (326 tests across `*_tests.blood` plus 7 inline tests in `src/cli/args.blood`, `src/core/crash_log.blood`, `src/core/model_defaults.blood`, and `src/core/secrets.blood`). `packages/coding-agent/package.blood` declares `verify` in `test_deps` for `src/tests/model_verify_tests.blood` (4/4 passing in debug and `--release`).
+Run `blood --db "$DB_DIR" test --list packages/coding-agent` to count both sibling and inline tests using the isolated database below. `packages/coding-agent/package.blood` declares `verify` in `test_deps` for `src/tests/model_verify_tests.blood` (4/4 passing in debug and `--release`).
 
 - `packages/coding-agent/scripts/verify-sanitizers.sh` passes ASan `--release` (`83/83`), TSan `--release` (`1/1` `FileMutationQueue` and `16/16` `agent` and `rpc`), and `--fuzz 100` (`5/5` seeded `std.Tape` properties in `src/tests/property_fuzz_tests.blood`, with 1 non-seeded concurrency test skipped by `--fuzz`).
 - `packages/coding-agent/scripts/run-mcp-conformance.py --bin ./bloodypi` verifies `packages/coding-agent/scripts/mcp-conformance-baseline.json` across 24 scenarios and 3 MCP protocol revisions (`2025-03-26`, `2025-06-18`, `2025-11-25`) with 96/98 checks passing and 0 regressions.
@@ -32,6 +51,24 @@ Measured builds in an isolated sandbox compared three layouts for `packages/codi
 | Separate workspace package (`packages/coding-agent-tests`) | 1,103 ms (+64%) | 1,139 ms (+165%) | `unwired_export=1` false positive, splits package test discovery, blocks `priv` white-box tests |
 
 Keeping sibling `*_tests.blood` modules and `src/tests/` gives the fastest incremental rebuilds, avoids `unwired_export` false positives, and preserves single-target test filtering.
+
+## Pi coding-agent test coverage
+
+The [parity ledger](../packages/coding-agent/scripts/parity-ledger.json) maps upstream files to Blood modules. Its checker verifies file coverage and target existence. To check behavior, run the focused suites.
+
+```bash
+./test.sh blood test packages/coding-agent/src/core/tools/{read,truncate,bash}_tests.blood
+./test.sh scripts/test-suite.sh coding-agent -k "CLI end of options"
+```
+
+The following cases come from [Pi's coding-agent tests](https://github.com/earendil-works/pi/tree/6549fef836a13f6e9e8a073761c809616e5dd19a/packages/coding-agent/test).
+
+| Pi test | Native coverage |
+| --- | --- |
+| `suite/regressions/7269-cli-end-of-options.test.ts` | `suite_prompt_tests.blood` checks that dash-prefixed prompts reach the session unchanged after `--` and `@file` still names an attachment. |
+| `read-streaming.test.ts` | `read_tests.blood` compares streamed reads against whole-file selection for 12 inputs, 5 offsets and 4 limits (240 cases). Both paths use `truncate_head`. Separate assertions cover selected byte and line counts, continuation offsets, empty rows, UTF-8 boundaries and both output caps. BloodyPi sends text separately from truncation metadata and omits the duplicate `truncation.content` field. |
+| `truncate-surrogates.test.ts` | `truncate_tests.blood` checks grep at and across the 500-unit cutoff. `property_fuzz_tests.blood` compares the retained prefix to Blood's UTF-16 codec. |
+| `tools.test.ts` | `bash_tests.blood` checks line-only spills and the tail of a long line followed by a blank CRLF row. `truncate_tests.blood` covers blank rows and UTF-8 byte limits. |
 
 ## Test fixtures
 
@@ -140,7 +177,7 @@ python3 ./.agents/skills/verify-bloodypi/scripts/verify-review-e2e.py --bin ./bl
 | `src/core/session/session_tests.blood` | Store / FS | JSONL v3 persistence, UUIDv4 filenames, branching, `codemode-store` isolation, all 11 entry kinds, v1 to v3 migration, session ops, and usage rollup (20 tests) |
 | `src/core/settings/settings_tests.blood` | Pure / Store | Typed `settings.json` schema diagnostics and canonical ancestor-walk `ProjectTrustStore` (8 tests) |
 | `src/tests/suite_compaction_tests.blood` | Agent / Loopback | Chained compaction file-ops, branch summary, thinking-level preservation across `branch_to`, and `fixtures/before-compaction.jsonl` and `fixtures/large-session.jsonl` (5 tests) |
-| `src/tests/suite_prompt_tests.blood` | Agent / Loopback | Single and multi-turn turns, thinking deltas, 429 `Retry-After`, overflow compaction retry, tool allowlists, and print text/JSON (8 tests) |
+| `src/tests/suite_prompt_tests.blood` | Agent / Loopback | Single and multi-turn prompts, CLI end-of-options handling, thinking deltas, 429 `Retry-After`, overflow compaction retry, tool allowlists, and print text/JSON |
 | `src/tests/suite_queue_tests.blood` | Agent / Loopback | Mid-turn steering skip with synthetic error tool results, `follow_up` single `agent_settled`, and `one-at-a-time` vs `all` `DeliveryMode` (6 tests) |
 | `src/tests/suite_runtime_tests.blood` | Agent / Loopback | Lifecycle and `reload_services`, `run_bash`, virtual model failover across two `FauxServer` instances, `bloodmode` branch store, and deferred `tool_search` activation (5 tests) |
 | `src/modes/interactive/interactive_tests.blood` | Store / Agent | Trust-gated themes, session projections, and slash-command handlers on `SessionRuntime` (7 tests) |
@@ -148,8 +185,10 @@ python3 ./.agents/skills/verify-bloodypi/scripts/verify-review-e2e.py --bin ./bl
 | `src/core/tools/bloodmode/bloodmode_tests.blood` | Agent / Loopback | `bloodmode` codemode parity, `CatalogModelBridge`, branch store commit/rollback, MCP namespaces, and output rendering |
 | `src/core/tools/edit_write_tests.blood` | Store / Concurrent | `edit_diff`, atomic multi-op `edit`, `write`, file-symlink target preservation, and concurrent `FileMutationQueue` serialization (8 tests) |
 | `src/core/tools/foundation_tests.blood` | Pure / Concurrent | `result`, `context`, `path_utils`, `truncate`, `output_accumulator`, and `FileMutationQueue` |
+| `src/core/tools/read_tests.blood` | Store / FS | Streaming text selection, continuation notices and truncation metadata |
 | `src/core/tools/read_image_tests.blood` | Store / FS | Pure-Blood magic-byte sniffing, EXIF orientation, BMP conversion, Lanczos resizing, and streaming `read` |
 | `src/core/tools/search_catalog_tests.blood` | Pure / Store | `ToolCatalog`, deferred `tool_search` activation, `grep`, `find`, and `ls` |
+| `src/core/tools/truncate_tests.blood` | Pure | Grep character limits and Bash tail byte and line boundaries |
 | `src/core/tools/tools_tests.blood` | Store / Agent | Built-in `ToolRegistry`, `BuiltinTool` dispatch, schema validation, and catalog wiring |
 
 ### `packages/bloodmode` (`pi_bloodmode`)

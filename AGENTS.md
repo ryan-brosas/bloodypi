@@ -1,5 +1,13 @@
 # Development Rules
 
+## Start here
+
+BloodyPi ports Pi's coding agent to native Blood 0.0.26. **Invoke [`$blood`](.agents/skills/blood/SKILL.md) first for development.** Read its language and testing guidance before editing Blood code or manifests. Keep runtime behavior and regression tests in Blood.
+
+Use Codex Cloud's `$poteto-mode` (Poteto Mode) when explicitly requested or working on an active engineering goal. Read `.codex/skills/engineering/poteto-mode/SKILL.md` or its user-installed equivalent, then follow the matching playbook. Keep the private workflow outside Git. If it is unavailable, say so and continue with the project skills.
+
+For Pi comparisons, start with `packages/coding-agent/scripts/parity-ledger.json`. Check behavior against the upstream case and add the Blood test beside its owner. Use [coding-agent-layout](.agents/skills/coding-agent-layout/SKILL.md) for placement and [verify-bloodypi](.agents/skills/verify-bloodypi/SKILL.md) for verification.
+
 ## Conversational Style
 
 - Keep answers short and concise.
@@ -16,7 +24,7 @@
 - **No `let mut`:** Blood 0.0.26 does not have `let mut`. Use immutable `let` bindings, `mut param: T` function parameters, or struct/collection methods.
 - **Pattern matching:** Use `if x is .Some(v)` and `match` with leading-dot enum variants (`.Some(v)`, `.None`, `.Ok(v)`, `.Err(e)`).
 - **Dot paths only:** Use `.` for all module, type, and associated-function paths (`pi_ai.types.Message`, `std.sys.Fs`, `Decoder.new`), never `::`.
-- **CLI arguments:** Read program arguments via `std.os.args()` (`std.os.args()[0]` is the executable name).
+- **CLI arguments:** Read program arguments via `std.os.args()` (`std.os.args()[0]` is the first user argument when present).
 - **Secrets:** Wrap API keys, bearer tokens, and credentials in `std.Redacted` so they cannot be printed or logged accidentally.
 - **Capabilities and errors:** Declare explicit `needs { ... }` effect capabilities and `fails { ... }` error types on functions that perform I/O or can fail. Keep `workspace.blood` grants minimal.
 - **No stubs or unrequested defensive checks:** Validate at trust boundaries (CLI args, JSON/SSE wire input, filesystem/RPC boundaries). Do not add redundant runtime guards between typed internal callers, and do not leave `TODO` stubs.
@@ -41,8 +49,8 @@ Run commands from the repository root. Use `--db $(mktemp -d)` when multiple age
 
 - **Type and effect check:** `blood check` (or `blood --db $(mktemp -d) check`)
 - **Lint:** `blood lint`
-- **Tests (debug):** `blood test`
-- **Tests (release):** `blood test --release`
+- **Isolated tests:** `./test.sh` or `./test.sh --release`
+- **Pi suites:** `./test.sh scripts/test-suite.sh coding-agent` (also `durable`, `chord`, `other`). Pass `--list` to inspect selection.
 - **Release binary:** `blood build pi_coding_agent.main --release -o ./bloodypi`
 
 Never use `sleep N` to wait for a command. Start background commands with a PID and log file and wait on process exit or a log pattern under a hard timeout:
