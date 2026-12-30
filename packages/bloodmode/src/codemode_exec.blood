@@ -94,7 +94,10 @@ pub fn execute_codemode_script(
         .None => opts.default_timeout_ms,
     }
     let deadline_ns: Option<u64> = match timeout_ms {
-        .Some(ms) => .Some(start_ns + ms * 1_000_000u64),
+        .Some(ms) => {
+            let clamped_ms = std.num.min(ms, pi_bloodmode.source.MAX_TIMEOUT_MS)
+            .Some(start_ns + clamped_ms * 1_000_000u64)
+        },
         .None => .None,
     }
 
@@ -231,7 +234,12 @@ pub fn execute_codemode_script(
 
     let run_cancel = std.tasks.CancelSource.new()
     defer run_cancel.close()
+    let ext_cancelled = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move ext_cancelled)
+    let ext_cancelled_watch = ext_cancelled.share()
+    defer std.sync.Shared.release_atomic(move ext_cancelled_watch)
     if opts.cancel.is_cancelled() {
+        ext_cancelled.with { a => a.store(1u64, .SeqCst) }
         run_cancel.cancel()
     }
     let done_flag = std.sync.Shared.new_atomic(0u64)
@@ -246,6 +254,11 @@ pub fn execute_codemode_script(
         let watcher = fork {
             loop {
                 if opts.cancel.is_cancelled() {
+                    ext_cancelled_watch.with { a => a.store(1u64, .SeqCst) }
+                    run_cancel.cancel()
+                    break
+                }
+                if deadline_exceeded(deadline_ns) {
                     run_cancel.cancel()
                     break
                 }
@@ -253,17 +266,29 @@ pub fn execute_codemode_script(
                 if finished > 0u64 {
                     break
                 }
-                if opts.cancel.wait_timeout(2_000_000u64) {
+                let wait_ns = match deadline_ns {
+                    .Some(dl) => {
+                        let now = std.sys.Clock.now()
+                        if now >= dl {
+                            run_cancel.cancel()
+                            break
+                        }
+                        std.num.min(dl - now, 2_000_000u64)
+                    },
+                    .None => 2_000_000u64,
+                }
+                if opts.cancel.wait_timeout(wait_ns) {
+                    ext_cancelled_watch.with { a => a.store(1u64, .SeqCst) }
                     run_cancel.cancel()
                     break
                 }
             }
         }
-        prelude_res_box = provide { CodemodeLuaHost(state, model_runner, run_cancel) } {
+        prelude_res_box = provide { CodemodeLuaHost(state, model_runner, run_cancel, ext_cancelled) } {
             try vm.run_with_host(prelude_chunk)
         }
         if prelude_res_box is .Ok(_) {
-            eval_res = provide { CodemodeLuaHost(state, model_runner, run_cancel) } {
+            eval_res = provide { CodemodeLuaHost(state, model_runner, run_cancel, ext_cancelled) } {
                 try vm.run_with_host(user_chunk)
             }
         }
@@ -480,6 +505,7 @@ priv layer CodemodeLuaHost(
     state: std.sync.Shared<std.sync.Mutex<CodemodeHostState>>,
     model_runner: pi_bloodmode.models_bridge.ModelRunner,
     cancel: std.tasks.CancelSource,
+    external_cancel: std.sync.Shared<std.sync.Atomic<u64>>,
 ): lua.Host needs {
     CodemodeHostBridge,
     pi_bloodmode.models_bridge.ModelBridge,
@@ -487,7 +513,7 @@ priv layer CodemodeLuaHost(
     std.tasks.Tasks,
 } {
     fn call(fn_name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
-        check_cancel_and_deadline(state, cancel)?
+        check_cancel_and_deadline(state, cancel, external_cancel)?
 
         if fn_name == "__bm_exit" {
             std.sync.Shared.with_mutex(state) { mut st =>
@@ -590,8 +616,8 @@ priv layer CodemodeLuaHost(
         if fn_name == "__bm_call_tool" {
             let tool_name = arg_str(args, 0u64, "tool name")?
             let args_json = encode_tool_args(args, 1u64)?
-            let ret = invoke_checked_tool(state, cancel, tool_name, args_json)?
-            check_cancel_and_deadline(state, cancel)?
+            let ret = invoke_checked_tool(state, cancel, external_cancel, tool_name, args_json)?
+            check_cancel_and_deadline(state, cancel, external_cancel)?
             return [tool_return_to_lua(ret)]
         }
 
@@ -599,7 +625,7 @@ priv layer CodemodeLuaHost(
             let ns_name = arg_str(args, 0u64, "pending namespace")?
             let candidate = arg_str(args, 1u64, "pending tool name")?
             let args_json = encode_tool_args(args, 2u64)?
-            wait_and_refresh_namespace(state, cancel, ns_name)?
+            wait_and_refresh_namespace(state, cancel, external_cancel, ns_name)?
             let resolved_or_err = std.sync.Shared.with_mutex(state) { st =>
                 resolve_single_tool(st.catalog, st.policy, candidate)
             }
@@ -607,8 +633,8 @@ priv layer CodemodeLuaHost(
                 .Ok(name) => name,
                 .Err(msg) => fail lua.Error.host(msg),
             }
-            let ret = invoke_checked_tool(state, cancel, resolved, args_json)?
-            check_cancel_and_deadline(state, cancel)?
+            let ret = invoke_checked_tool(state, cancel, external_cancel, resolved, args_json)?
+            check_cancel_and_deadline(state, cancel, external_cancel)?
             return [tool_return_to_lua(ret)]
         }
 
@@ -663,7 +689,7 @@ priv layer CodemodeLuaHost(
                 }
             }
             if pending_to_wait is .Some(ns_name) {
-                wait_and_refresh_namespace(state, cancel, ns_name)?
+                wait_and_refresh_namespace(state, cancel, external_cancel, ns_name)?
             }
             let json_opt = std.sync.Shared.with_mutex(state) { st =>
                 pi_bloodmode.discovery.describe_namespace_json(st.catalog, name)
@@ -689,7 +715,7 @@ priv layer CodemodeLuaHost(
                 pi_bloodmode.discovery.named_pending_namespaces(st.catalog, json_args.view_of())
             }
             for i in 0u64..pending_targets.len() {
-                wait_and_refresh_namespace(state, cancel, pending_targets[i])?
+                wait_and_refresh_namespace(state, cancel, external_cancel, pending_targets[i])?
             }
             let answer = std.sync.Shared.with_mutex(state) { st =>
                 pi_bloodmode.discovery.answer_api(st.catalog, json_args.view_of())
@@ -745,7 +771,7 @@ priv layer CodemodeLuaHost(
                 .Err(msg) => fail lua.Error.host(msg),
             }
             let res = model_runner.run_classify(provider, id, ctx)
-            check_cancel_and_deadline(state, cancel)?
+            check_cancel_and_deadline(state, cancel, external_cancel)?
             return [pi_bloodmode.models_bridge.classifier_result_to_lua(res)]
         }
 
@@ -767,7 +793,7 @@ priv layer CodemodeLuaHost(
                 .Err(msg) => fail lua.Error.host(msg),
             }
             let res = model_runner.run_generate_images(provider, id, ctx, img_opts)
-            check_cancel_and_deadline(state, cancel)?
+            check_cancel_and_deadline(state, cancel, external_cancel)?
             return [pi_bloodmode.models_bridge.images_result_to_lua(res)]
         }
 
@@ -780,13 +806,18 @@ priv layer CodemodeLuaHost(
             let outcomes = std.tasks.par_map(jobs.view_of(), { job =>
                 run_parallel_job(job, cancel, model_runner)
             })
-            check_cancel_and_deadline(state, cancel)?
+            // Record every executed tool call before cancel/deadline or fail_fast can abort.
+            for i in 0u64..outcomes.len() {
+                if outcomes[i] is .ToolResult { name, args_json, ret } {
+                    record_tool_call_in_state(state, name, args_json, ret)
+                }
+            }
+            check_cancel_and_deadline(state, cancel, external_cancel)?
             let out_entries: Vec<lua.Entry> = []
             for i in 0u64..outcomes.len() {
                 let idx = (i + 1u64).to_i64()
                 match outcomes[i] {
-                    .ToolResult { name, args_json, ret } => {
-                        record_tool_call_in_state(state, name, args_json, ret)
+                    .ToolResult { ret, .. } => {
                         if ret.ok {
                             let lv = tool_return_to_lua(ret)
                             if fail_fast {
@@ -862,15 +893,8 @@ priv layer CodemodeLuaHost(
         if fn_name == "call_tool" {
             let tool_name = arg_str(args, 0u64, "call_tool tool_name")?
             let args_json = encode_tool_args(args, 1u64)?
-            let resolved = std.sync.Shared.with_mutex(state) { st =>
-                resolve_single_tool(st.catalog, st.policy, tool_name)
-            }
-            let canonical = match resolved {
-                .Ok(n) => n,
-                .Err(e) => fail lua.Error.host(e),
-            }
-            let ret = invoke_checked_tool(state, cancel, canonical, args_json)?
-            check_cancel_and_deadline(state, cancel)?
+            let ret = invoke_checked_tool(state, cancel, external_cancel, tool_name, args_json)?
+            check_cancel_and_deadline(state, cancel, external_cancel)?
             return [lua.Value.from_str(ret.text)]
         }
 
@@ -1137,16 +1161,24 @@ priv fn clone_lua_val(v: lua.Value) -> lua.Value {
 priv fn invoke_checked_tool(
     state: std.sync.Shared<std.sync.Mutex<CodemodeHostState>>,
     cancel: std.tasks.CancelSource,
+    external_cancel: std.sync.Shared<std.sync.Atomic<u64>>,
     tool_name: str,
     args_json: str,
 ) -> ToolCallReturn needs { CodemodeHostBridge, std.sys.Clock } fails { lua.Error } {
-    if pi_bloodmode.workers.is_recursive_codemode_tool(tool_name) {
-        fail lua.Error.host("bloodmode self-recursion blocked: ${tool_name}")
+    let resolved = std.sync.Shared.with_mutex(state) { st =>
+        resolve_single_tool(st.catalog, st.policy, tool_name)
     }
-    check_cancel_and_deadline(state, cancel)?
-    let ret = CodemodeHostBridge.call_tool(tool_name, args_json, cancel.token())
-    record_tool_call_in_state(state, tool_name, args_json, ret)
-    check_cancel_and_deadline(state, cancel)?
+    let canonical = match resolved {
+        .Ok(n) => n,
+        .Err(msg) => fail lua.Error.host(msg),
+    }
+    if pi_bloodmode.workers.is_recursive_codemode_tool(canonical) {
+        fail lua.Error.host("bloodmode self-recursion blocked: ${canonical}")
+    }
+    check_cancel_and_deadline(state, cancel, external_cancel)?
+    let ret = CodemodeHostBridge.call_tool(canonical, args_json, cancel.token())
+    record_tool_call_in_state(state, canonical, args_json, ret)
+    check_cancel_and_deadline(state, cancel, external_cancel)?
     if !ret.ok {
         fail lua.Error.host(ret.text)
     }
@@ -1222,9 +1254,10 @@ priv fn encode_tool_args(args: [lua.Value], idx: u64) -> str fails { lua.Error }
 priv fn wait_and_refresh_namespace(
     state: std.sync.Shared<std.sync.Mutex<CodemodeHostState>>,
     cancel: std.tasks.CancelSource,
+    external_cancel: std.sync.Shared<std.sync.Atomic<u64>>,
     ns_name: str,
 ) needs { CodemodeHostBridge, std.sys.Clock } fails { lua.Error } {
-    check_cancel_and_deadline(state, cancel)?
+    check_cancel_and_deadline(state, cancel, external_cancel)?
     let deadline_ns = std.sync.Shared.with_mutex(state) { st => st.deadline_ns }
     let wait_ms = match deadline_ns {
         .Some(dl) => {
@@ -1238,7 +1271,7 @@ priv fn wait_and_refresh_namespace(
         .None => PENDING_NAMESPACE_WAIT_CAP_MS,
     }
     let wait_res = CodemodeHostBridge.wait_pending_namespace(ns_name, wait_ms, cancel.token())
-    check_cancel_and_deadline(state, cancel)?
+    check_cancel_and_deadline(state, cancel, external_cancel)?
     match wait_res {
         .Ok(()) => {
             let fresh = CodemodeHostBridge.refresh_catalog()
@@ -1387,15 +1420,21 @@ priv fn tool_summaries_to_lua(summaries: [pi_bloodmode.discovery.ToolSummary]) -
 priv fn check_cancel_and_deadline(
     state: std.sync.Shared<std.sync.Mutex<CodemodeHostState>>,
     cancel: std.tasks.CancelSource,
+    external_cancel: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { std.sys.Clock } fails { lua.Error } {
     let deadline_ns = std.sync.Shared.with_mutex(state) { st => st.deadline_ns }
-    if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+    let ext_aborted = external_cancel.with { a => a.load(.SeqCst) } > 0u64
+    if ext_aborted || std.tasks.scope_cancelled() {
         set_hard_error_kind(state, "aborted")
         fail lua.Error { kind: .Limit, message: "Script cancelled" }
     }
     if deadline_exceeded(deadline_ns) {
         set_hard_error_kind(state, "timeout")
         fail lua.Error { kind: .Limit, message: "Script exceeded timeout_ms deadline" }
+    }
+    if cancel.is_cancelled() {
+        set_hard_error_kind(state, "aborted")
+        fail lua.Error { kind: .Limit, message: "Script cancelled" }
     }
 }
 
@@ -1525,5 +1564,101 @@ priv fn opt_str_or(a: Option<str>, b: Option<str>) -> Option<str> {
     match a {
         .Some(v) => .Some(v.clone()),
         .None => b.clone(),
+    }
+}
+
+priv layer RecordingDenyHostBridge(
+    calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): CodemodeHostBridge {
+    fn call_tool(name: str, _args_json: str, _cancel: std.tasks.CancelToken) -> ToolCallReturn {
+        let _ = std.sync.Shared.with_mutex(calls) { mut v =>
+            v.push(name.clone())
+            true
+        }
+        ToolCallReturn { ok: true, text: "ran:${name}" }
+    }
+
+    fn wait_pending_namespace(_ns: str, _timeout_ms: u64, _cancel: std.tasks.CancelToken) -> Result<(), str> {
+        .Ok(())
+    }
+
+    fn refresh_catalog() -> pi_bloodmode.discovery.DiscoveryCatalog {
+        pi_bloodmode.discovery.DiscoveryCatalog {}
+    }
+}
+
+test "regression #4: __bm_call_tool enforces ToolPolicy and DiscoveryCatalog host-side" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+        let catalog = pi_bloodmode.discovery.DiscoveryCatalog {
+            tools: [
+                pi_bloodmode.discovery.DiscoveryTool {
+                    name: "bash",
+                    description: "Shell",
+                    input_schema_json: "{}",
+                },
+                pi_bloodmode.discovery.DiscoveryTool {
+                    name: "read",
+                    description: "Read file",
+                    input_schema_json: "{}",
+                },
+            ],
+            namespaces: [],
+        }
+        let state = std.sync.Shared.new_mutex(CodemodeHostState {
+            catalog: move catalog,
+            store: pi_bloodmode.store.ScriptStore.new(),
+            collector: pi_bloodmode.output.OutputCollector.new(),
+            calls: [],
+            policy: pi_bloodmode.policy.ToolPolicy.with_model_only(["bash"]),
+            actors: pi_bloodmode.actors.ActorRegistry.new(.None, .None),
+            mesh_path: .None,
+            db_path: .None,
+            audit: pi_bloodmode.audit.AuditLog.new(),
+            sidecar_dir: .None,
+            task_store_dir: .None,
+            task_wal_dir: .None,
+            self_exe: "",
+            deadline_ns: .None,
+            exited_cleanly: false,
+            hard_error_kind: "",
+        })
+        defer std.sync.Shared.release_mutex(move state)
+
+        let model_runner = pi_bloodmode.models_bridge.ModelRunner.new()
+        defer pi_bloodmode.models_bridge.ModelRunner.close(move model_runner)
+        let run_cancel = std.tasks.CancelSource.new()
+        defer run_cancel.close()
+        let ext_cancel = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ext_cancel)
+
+        provide {
+            RecordingDenyHostBridge(calls),
+            pi_bloodmode.models_bridge.NullModelBridge,
+        } {
+            provide { CodemodeLuaHost(state, model_runner, run_cancel, ext_cancel) } {
+                let deny_policy = try lua.Host.call(
+                    "__bm_call_tool",
+                    [lua.Value.from_str("bash"), lua.Value.from_str("{}")],
+                )
+                assert deny_policy is .Err(e1) && e1.message.contains("model-only")
+
+                let deny_unlisted = try lua.Host.call(
+                    "__bm_call_tool",
+                    [lua.Value.from_str("mcp__res__read_resource"), lua.Value.from_str("{}")],
+                )
+                assert deny_unlisted is .Err(e2) && e2.message.contains("unknown tool")
+
+                let allow_read = try lua.Host.call(
+                    "__bm_call_tool",
+                    [lua.Value.from_str("read"), lua.Value.from_str("{}")],
+                )
+                assert allow_read is .Ok(vals) && vals.len() == 1u64
+            }
+        }
+
+        let invoked = std.sync.Shared.with_mutex(calls) { v => v.clone() }
+        assert invoked.len() == 1u64 && invoked[0u64] == "read"
     }
 }

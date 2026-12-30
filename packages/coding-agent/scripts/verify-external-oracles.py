@@ -5,7 +5,7 @@ Oracles:
   1. Standalone Draft 2020-12 JSON Schema subset validator (zero pi_schema dependency)
      checking all 5 schemas/*.schema.json plus valid/invalid fixture agreement with
      `<bin> schemas validate <kind> <file>` and `<bin> schemas check`.
-  2. Differential RPC check against /home/utopia/.local/bin/pi (when installed) in
+  2. Differential RPC check against upstream `pi` (when installed) in
      isolated tempdirs with zero network and fake HOME/agent dirs.
   3. Doc graph integrity (port of upstream documentation.test.ts) plus
      packages/coding-agent/scripts/generate-references.sh --check.
@@ -1162,7 +1162,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root", default=str(default_root), help="Repository root directory")
     ap.add_argument("--bin", dest="bin_path", default=default_bin, help="Path to bloodypi binary")
-    ap.add_argument("--pi-bin", default="/home/utopia/.local/bin/pi", help="Path to upstream pi binary")
+    default_pi = shutil.which("pi") or str(pathlib.Path.home() / ".local/bin/pi")
+    ap.add_argument("--pi-bin", default=default_pi, help="Path to upstream pi binary")
     args = ap.parse_args()
 
     root = pathlib.Path(args.root).resolve()

@@ -1265,3 +1265,680 @@ test "SessionRuntime places codemode-store entries after user_msg so fork exclud
         }
     }
 }
+
+fn serve_raw_http_sequence_and_capture(
+    listener: std.os.Fd,
+    raw_responses: [str],
+    captured: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) needs { std.sys.Net } {
+    for raw_resp in raw_responses {
+        let accepted = try {
+            let c = std.sys.Net.accept(listener)?
+            Option<std.os.Fd>.Some(move c)
+        } catch {
+            std.sys.IoError { .. } => Option<std.os.Fd>.None,
+        }
+        match move accepted {
+            .Some(conn) => {
+                defer std.sys.Net.close_quiet(move conn)
+                let raw_req = read_http_request(conn)
+                std.sync.Shared.with_mutex(captured) { mut list =>
+                    list.push(raw_req.clone())
+                }
+                let _sent_ok = try {
+                    std.sys.Net.send(conn, raw_resp)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+test "SessionRuntime keeps models.json apiKey separate from explicit_api_key and resolves dynamically on model switch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("model_key_sep")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let base_url = "http://127.0.0.1:${port}/v1"
+        let models_json = """
+{
+  "providers": {
+    "prov-a": {
+      "baseUrl": "${base_url}",
+      "api": "openai-completions",
+      "apiKey": "!printf sk-cmd-prov-a",
+      "models": [
+        { "id": "model-a", "name": "Model A" }
+      ]
+    },
+    "prov-b": {
+      "baseUrl": "${base_url}",
+      "api": "openai-completions",
+      "apiKey": "sk-lit-prov-b",
+      "models": [
+        { "id": "model-b", "name": "Model B" }
+      ]
+    },
+    "prov-c": {
+      "baseUrl": "${base_url}",
+      "api": "openai-completions",
+      "models": [
+        { "id": "model-c", "name": "Model C" }
+      ]
+    }
+  }
+}
+"""
+        std.sys.write_text(std.path.join(agent_dir, "models.json"), models_json)?
+        std.sys.write_text(
+            std.path.join(agent_dir, "auth.json"),
+            "{\"prov-c\":{\"type\":\"api_key\",\"key\":\"sk-auth-prov-c\"}}",
+        )?
+
+        let ok_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.memory.MemoryTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let rt = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    model_pattern: .Some("prov-a/model-a"),
+                    persist_session: false,
+                },
+            )
+            // models.json apiKey must NEVER pollute rt.explicit_api_key.
+            assert rt.explicit_api_key is .None
+
+            scope {
+                let server_task = fork {
+                    let cap_ref = captured.share()
+                    let resps = [ok_sse.clone(), ok_sse.clone(), ok_sse.clone()]
+                    serve_sse_and_capture(listener, resps, cap_ref)
+                    std.sync.Shared.release_mutex(move cap_ref)
+                }
+
+                let cs = std.tasks.CancelSource.new()
+                defer cs.close()
+                let cancel = cs.token()
+
+                let _ = rt.prompt_with_images("turn on prov-a", [], cancel, |_| {})
+
+                let sw_b = rt.set_model_by_pattern("model-b", .Some("prov-b"))
+                assert sw_b is .Ok(_)
+                let _ = rt.prompt_with_images("turn on prov-b", [], cancel, |_| {})
+
+                let sw_c = rt.set_model_by_pattern("model-c", .Some("prov-c"))
+                assert sw_c is .Ok(_)
+                let _ = rt.prompt_with_images("turn on prov-c", [], cancel, |_| {})
+
+                let _ = server_task.join_ok()
+            }
+
+            let reqs = std.sync.Shared.with_mutex(captured) { list =>
+                let out: Vec<str> = []
+                for r in list { out.push(r.clone()) }
+                out
+            }
+            assert reqs.len() == 3u64
+            assert reqs[0u64].contains("Bearer sk-cmd-prov-a")
+            assert reqs[1u64].contains("Bearer sk-lit-prov-b")
+            assert !reqs[1u64].contains("sk-cmd-prov-a")
+            assert reqs[2u64].contains("Bearer sk-auth-prov-c")
+            assert !reqs[2u64].contains("sk-cmd-prov-a")
+            assert !reqs[2u64].contains("sk-lit-prov-b")
+
+            rt.shutdown()
+        }
+    }
+}
+
+test "SessionRuntime scopes CLI explicit_api_key to chat provider so bloodmode CatalogModelBridge never leaks it cross-provider" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("bm_key_scope")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let chat_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move chat_listener)
+        let chat_port = std.sys.Net.local_port(chat_listener)?
+
+        let cls_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move cls_listener)
+        let cls_port = std.sys.Net.local_port(cls_listener)?
+
+        let cls_models_json = """
+{
+  "providers": {
+    "other-cls": {
+      "baseUrl": "http://127.0.0.1:${cls_port}/v1",
+      "api": "openai-decisions",
+      "models": [
+        { "id": "cls-1", "name": "Other Classifier", "type": "classifier" }
+      ]
+    }
+  }
+}
+"""
+        std.sys.write_text(std.path.join(agent_dir, "models.json"), cls_models_json)?
+        std.sys.write_text(
+            std.path.join(agent_dir, "auth.json"),
+            "{\"other-cls\":{\"type\":\"api_key\",\"key\":\"sk-other-cls-real\"}}",
+        )?
+
+        let script = std.json.encode("local cls = models.getModelOfType('classifier', 'other-cls', 'cls-1'); assert(cls ~= nil, 'missing cls'); local r = models.classify(cls, { state = { text = 'hello' }, questions = { safe = { type = 'bool', instructions = 'Is it safe?', criteria = { ['true'] = 'safe', ['false'] = 'unsafe' } } } }); return tostring(r.stopReason or 'done')")
+        let turn1_sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_bm_cls\",\"function\":{\"name\":\"bloodmode\",\"arguments\":${script}}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+        let turn2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"classified\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let cls_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"id\":\"dec_1\",\"answers\":{\"safe\":{\"probability\":0.95}}}"
+
+        let chat_captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move chat_captured)
+        let cls_captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move cls_captured)
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.memory.MemoryTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let rt = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        explicit_api_key: .Some(std.Redacted.new("sk-cli-openai-only")),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    persist_session: false,
+                    explicit_model: .Some(make_loopback_model("gpt-chat", "openai", "http://127.0.0.1:${chat_port}/v1")),
+                },
+            )
+
+            scope {
+                let chat_task = fork {
+                    let cap_ref = chat_captured.share()
+                    let resps = [turn1_sse.clone(), turn2_sse.clone()]
+                    serve_sse_and_capture(chat_listener, resps, cap_ref)
+                    std.sync.Shared.release_mutex(move cap_ref)
+                }
+                let cls_task = fork {
+                    let cap_ref = cls_captured.share()
+                    let resps = [cls_resp.clone()]
+                    serve_raw_http_sequence_and_capture(cls_listener, resps, cap_ref)
+                    std.sync.Shared.release_mutex(move cap_ref)
+                }
+
+                let cs = std.tasks.CancelSource.new()
+                defer cs.close()
+                let _ = rt.prompt_with_images("classify via bloodmode", [], cs.token(), |_| {})
+                let _ = chat_task.join_ok()
+                let _ = cls_task.join_ok()
+            }
+
+            let cls_reqs = std.sync.Shared.with_mutex(cls_captured) { list =>
+                let out: Vec<str> = []
+                for r in list { out.push(r.clone()) }
+                out
+            }
+            assert cls_reqs.len() == 1u64
+            assert cls_reqs[0u64].contains("Bearer sk-other-cls-real")
+            assert !cls_reqs[0u64].contains("sk-cli-openai-only")
+
+            rt.shutdown()
+        }
+    }
+}
+
+test "SessionRuntime virtual_models fallback preserves completed tool exchanges when post-tool model call fails with 503" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("vmodel_tool_fb")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 6 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let base_url = "http://127.0.0.1:${port}/v1"
+        let models_json = """
+{
+  "providers": {
+    "openai": {
+      "baseUrl": "${base_url}",
+      "api": "openai-completions",
+      "models": [
+        { "id": "primary-tool", "name": "Primary Tool" },
+        { "id": "backup-finish", "name": "Backup Finish" }
+      ]
+    }
+  },
+  "virtualModels": {
+    "smart": ["openai/primary-tool", "openai/backup-finish"]
+  }
+}
+"""
+        std.sys.write_text(std.path.join(agent_dir, "models.json"), models_json)?
+        std.sys.write_text(std.path.join(agent_dir, "auth.json"), "{\"openai\":{\"type\":\"api_key\",\"key\":\"sk-virt-tool\"}}")?
+
+        let out_file = std.path.join(tmp, "once.txt")
+        let write_args = std.json.encode("{\"path\":${std.json.encode(out_file)},\"content\":\"written-once\"}")
+        let resp_1_tool = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w1\",\"function\":{\"name\":\"write\",\"arguments\":${write_args}}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+        let resp_2_503 = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"service temporarily unavailable\"}}"
+        let resp_3_backup = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"Completed on backup after tool\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_telemetry.memory.MemoryTelemetry,
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let rt = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    model_pattern: .Some("smart"),
+                    tools_csv: .Some("write"),
+                    persist_session: true,
+                },
+            )
+
+            let tool_starts = 0u64
+            scope {
+                let server_task = fork {
+                    let cap_ref = captured.share()
+                    // pi_ai.client retries HTTP 503 up to max_retries (3), so 4 consecutive 503s
+                    // exhaust per-model retries and trigger virtual fallback to backup-finish.
+                    let resps = [
+                        resp_1_tool.clone(),
+                        resp_2_503.clone(),
+                        resp_2_503.clone(),
+                        resp_2_503.clone(),
+                        resp_2_503.clone(),
+                        resp_3_backup.clone(),
+                    ]
+                    serve_raw_http_sequence_and_capture(listener, resps, cap_ref)
+                    std.sync.Shared.release_mutex(move cap_ref)
+                }
+
+                let cs = std.tasks.CancelSource.new()
+                defer cs.close()
+                let msgs = rt.prompt_with_images("Create once.txt", [], cs.token(), |ev| {
+                    if ev is .ToolExecutionStart { .. } {
+                        tool_starts = tool_starts + 1u64
+                    }
+                })
+                let _ = server_task.join_ok()
+
+                assert tool_starts == 1u64
+                assert msgs.len() == 4u64
+                assert msgs[0u64].role == .User
+                assert msgs[1u64].role == .Assistant
+                assert msgs[2u64].role == .ToolResult
+                assert msgs[3u64].role == .Assistant
+                assert pi_ai.types.message_plain_text(msgs[3u64]).contains("Completed on backup after tool")
+            }
+
+            let reqs = std.sync.Shared.with_mutex(captured) { list =>
+                let out: Vec<str> = []
+                for r in list { out.push(r.clone()) }
+                out
+            }
+            assert reqs.len() == 6u64
+            // Backup request must target backup-finish and carry the completed tool call + tool result context.
+            assert reqs[5u64].contains("\"model\":\"backup-finish\"")
+            assert reqs[5u64].contains("call_w1")
+            assert reqs[5u64].contains("once.txt")
+            assert rt.model.id == "backup-finish"
+
+            // Combined completed messages must be persisted on the session branch without the dropped 503 error.
+            let persisted = rt.messages()
+            assert persisted.len() == 4u64
+            assert persisted[1u64].role == .Assistant
+            assert persisted[2u64].role == .ToolResult
+            assert pi_ai.types.message_plain_text(persisted[3u64]).contains("Completed on backup after tool")
+
+            rt.shutdown()
+        }
+    }
+}
+
+test "SessionRuntime recomputes SYSTEM.md and APPEND_SYSTEM.md on reload_services and switch_session across cwds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("prompt_reload")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        let proj_a = std.path.join(tmp, "proj_a")
+        let proj_b = std.path.join(tmp, "proj_b")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(proj_a, ".bloodypi"))?
+        std.sys.Fs.make_dir_all(std.path.join(proj_b, ".bloodypi"))?
+
+        let trust_store = pi_coding_agent.core.trust.ProjectTrustStore.new(std.path.join(agent_dir, "trust.json"))
+        trust_store.set_decision(proj_a, .Trusted) catch { _ => assert false }
+        trust_store.set_decision(proj_b, .Trusted) catch { _ => assert false }
+
+        std.sys.write_text(std.path.join(proj_a, ".bloodypi/SYSTEM.md"), "SYSTEM_FROM_A_V1")?
+        std.sys.write_text(std.path.join(proj_a, ".bloodypi/APPEND_SYSTEM.md"), "APPEND_FROM_A")?
+        std.sys.write_text(std.path.join(proj_b, ".bloodypi/SYSTEM.md"), "SYSTEM_FROM_B")?
+
+        let sess_b_path = std.path.join(tmp, "proj_b.jsonl")
+        let sm_b = pi_coding_agent.core.session.SessionManager.create_with(pi_coding_agent.core.session.CreateOptions {
+            session_file: sess_b_path.clone(),
+            cwd: proj_b.clone(),
+            id: "sess-proj-b",
+            timestamp: "2026-01-01T00:00:00Z",
+        })
+        sm_b.save()?
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+        provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let rt = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: proj_a.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        trust_override: .StorePolicy,
+                        mcp_startup: .Disabled,
+                    },
+                    append_system_prompt: .Some("CLI_EXPLICIT_APPEND"),
+                    persist_session: false,
+                    explicit_model: .Some(make_loopback_model("gpt-prompt", "openai", "http://127.0.0.1:1/v1")),
+                },
+            )
+            defer rt.shutdown()
+
+            assert rt.system_prompt.contains("SYSTEM_FROM_A_V1")
+            assert rt.system_prompt.contains("APPEND_FROM_A")
+            assert rt.system_prompt.contains("CLI_EXPLICIT_APPEND")
+
+            // Edit proj_a SYSTEM.md and remove APPEND_SYSTEM.md, then reload_services.
+            std.sys.write_text(std.path.join(proj_a, ".bloodypi/SYSTEM.md"), "SYSTEM_FROM_A_V2")?
+            std.sys.Fs.remove(std.path.join(proj_a, ".bloodypi/APPEND_SYSTEM.md"))?
+            rt.reload_services()
+            assert rt.system_prompt.contains("SYSTEM_FROM_A_V2")
+            assert !rt.system_prompt.contains("SYSTEM_FROM_A_V1")
+            assert !rt.system_prompt.contains("APPEND_FROM_A")
+            assert rt.system_prompt.contains("CLI_EXPLICIT_APPEND")
+
+            // Switch to proj_b session -> prompt must pick up SYSTEM_FROM_B and keep CLI append only.
+            let sw = rt.switch_session(sess_b_path)
+            assert sw is .Ok(_)
+            if sw is .Ok(tr) {
+                assert tr.cwd_changed
+            }
+            assert rt.system_prompt.contains("SYSTEM_FROM_B")
+            assert !rt.system_prompt.contains("SYSTEM_FROM_A_V2")
+            assert rt.system_prompt.contains("CLI_EXPLICIT_APPEND")
+        }
+    }
+}
+
+test "SessionRuntime persists session metadata on set_model, set_model_by_pattern, set_thinking_level, and set_session_name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("meta_persist")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let models_json = """
+{
+  "providers": {
+    "openai": {
+      "baseUrl": "http://127.0.0.1:1/v1",
+      "api": "openai-completions",
+      "models": [
+        { "id": "m-one", "name": "M One", "reasoning": true },
+        { "id": "m-two", "name": "M Two", "reasoning": true }
+      ]
+    }
+  }
+}
+"""
+        std.sys.write_text(std.path.join(agent_dir, "models.json"), models_json)?
+        std.sys.write_text(std.path.join(agent_dir, "auth.json"), "{\"openai\":{\"type\":\"api_key\",\"key\":\"sk-persist\"}}")?
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+        provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let rt = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    model_pattern: .Some("openai/m-one"),
+                    persist_session: true,
+                },
+            )
+            let fp = rt.session.file_path.clone() ?? ""
+            assert !fp.is_empty()
+
+            rt.set_model(make_loopback_model("m-direct", "openai", "http://127.0.0.1:1/v1"))
+            let d1 = pi_coding_agent.core.session.SessionManager.open_file_strict(fp, tmp)
+            assert d1 is .Ok(_)
+            if d1 is .Ok(sm) {
+                assert sm.build_session_context().model_id == .Some("m-direct")
+            }
+
+            let pat_res = rt.set_model_by_pattern("m-two", .Some("openai"))
+            assert pat_res is .Ok(_)
+            let d2 = pi_coding_agent.core.session.SessionManager.open_file_strict(fp, tmp)
+            assert d2 is .Ok(_)
+            if d2 is .Ok(sm) {
+                assert sm.build_session_context().model_id == .Some("m-two")
+            }
+
+            rt.set_thinking_level(.High)
+            let d3 = pi_coding_agent.core.session.SessionManager.open_file_strict(fp, tmp)
+            assert d3 is .Ok(_)
+            if d3 is .Ok(sm) {
+                assert sm.build_session_context().thinking_level == "high"
+            }
+
+            rt.set_session_name("Persisted Session Title")
+            let d4 = pi_coding_agent.core.session.SessionManager.open_file_strict(fp, tmp)
+            assert d4 is .Ok(_)
+            if d4 is .Ok(sm) {
+                assert sm.get_session_name() == .Some("Persisted Session Title")
+            }
+
+            rt.shutdown()
+        }
+    }
+}
+
+test "SessionRuntime.export_html sanitizes traversal session header.id in fallback filename" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("export_sanitize")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        let work_dir = std.path.join(tmp, "work")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        std.sys.Fs.make_dir_all(work_dir)?
+
+        let bad_sm = pi_coding_agent.core.session.SessionManager.in_memory(work_dir, "../../escape/pwned", "2026-01-01T00:00:00Z")
+        let reactor_cfg = http.ClientReactorConfig.default()
+        provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let rt = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: work_dir.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    persist_session: false,
+                    initial_session: .Some(move bad_sm),
+                    explicit_model: .Some(make_loopback_model("gpt-exp", "openai", "http://127.0.0.1:1/v1")),
+                },
+            )
+            defer rt.shutdown()
+
+            let exp = rt.export_html(.None, .Some("dark"))
+            assert exp is .Ok(_)
+            if exp is .Ok(out_path) {
+                assert !out_path.contains("..")
+                let parent = std.path.parent(out_path)?
+                assert parent == work_dir
+                assert std.sys.Fs.exists(out_path) ?? false
+            }
+            assert !(std.sys.Fs.exists(std.path.join(tmp, "pwned.html")) ?? false)
+        }
+    }
+}
+
+test "SessionRuntime routes settings.defaultModel virtual model and clears/never resurrects virtual state on switch_session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("vmodel_default_switch")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let models_json = """
+{
+  "providers": {
+    "openai": {
+      "baseUrl": "http://127.0.0.1:1/v1",
+      "api": "openai-completions",
+      "models": [
+        { "id": "primary-v", "name": "Primary V" },
+        { "id": "backup-v", "name": "Backup V" }
+      ]
+    }
+  },
+  "virtualModels": {
+    "smart": ["openai/primary-v", "openai/backup-v"]
+  }
+}
+"""
+        std.sys.write_text(std.path.join(agent_dir, "models.json"), models_json)?
+        std.sys.write_text(std.path.join(agent_dir, "auth.json"), "{\"openai\":{\"type\":\"api_key\",\"key\":\"sk-virt-def\"}}")?
+        std.sys.write_text(std.path.join(agent_dir, "settings.json"), "{\"defaultModel\":\"smart\"}")?
+
+        // Session B: had virtual model state earlier, then switched to physical model openai/backup-v.
+        let sess_abandoned_path = std.path.join(tmp, "abandoned_virt.jsonl")
+        let sm_abandoned = pi_coding_agent.core.session.SessionManager.create_with(pi_coding_agent.core.session.CreateOptions {
+            session_file: sess_abandoned_path.clone(),
+            cwd: tmp.clone(),
+            id: "sess-abandoned-virt",
+            timestamp: "2026-01-01T00:00:00Z",
+        })
+        let _ = sm_abandoned.append_model_change("virtual", "smart", "2026-01-01T00:00:01Z", 1u64)
+        let _ = pi_coding_agent.core.session.append_virtual_model_state(
+            mut sm_abandoned,
+            "{\"virtualName\":\"smart\",\"activeIndex\":0,\"activeTarget\":\"openai/primary-v\",\"reason\":\"user\",\"failedTargets\":[]}",
+            "2026-01-01T00:00:02Z",
+            2u64,
+        )
+        let _ = sm_abandoned.append_model_change("openai", "backup-v", "2026-01-01T00:00:03Z", 3u64)
+        sm_abandoned.save()?
+
+        // Session C: plain empty session with no virtual model state.
+        let sess_plain_path = std.path.join(tmp, "plain.jsonl")
+        let sm_plain = pi_coding_agent.core.session.SessionManager.create_with(pi_coding_agent.core.session.CreateOptions {
+            session_file: sess_plain_path.clone(),
+            cwd: tmp.clone(),
+            id: "sess-plain",
+            timestamp: "2026-01-01T00:00:00Z",
+        })
+        sm_plain.save()?
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+        provide {
+            http.Client.Reactor(reactor_cfg),
+            pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+        } {
+            let rt = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    persist_session: false,
+                },
+            )
+            // settings.defaultModel = "smart" must route cleanly to the physical candidate.
+            assert rt.virtual_model_name == .Some("smart")
+            assert rt.virtual_model_state is .Some(_)
+            assert rt.model.provider == "openai"
+            assert rt.model.id == "primary-v"
+
+            // Switching to session B must NOT resurrect abandoned virtual model "smart".
+            assert rt.switch_session(sess_abandoned_path) is .Ok(_)
+            assert rt.virtual_model_name == .None
+            assert rt.virtual_model_state is .None
+
+            // Re-enable virtual model, then switch to plain session C -> stale virtual_model_name must be cleared.
+            assert rt.set_model_by_pattern("smart", .None) is .Ok(_)
+            assert rt.virtual_model_name == .Some("smart")
+            assert rt.switch_session(sess_plain_path) is .Ok(_)
+            assert rt.virtual_model_name == .None
+            assert rt.virtual_model_state is .None
+
+            rt.shutdown()
+        }
+    }
+}

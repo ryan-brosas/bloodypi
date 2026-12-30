@@ -1258,3 +1258,259 @@ test "client_identity formats User-Agent and scopes attribution headers by host"
 
     assert pi_coding_agent.core.client_identity.attribution_headers(short_id, "openrouter", "https://openrouter.ai/api/v1").is_empty()
 }
+
+/// Scripted raw-byte stdin/stdout so tests can inject invalid UTF-8 frames into `run_rpc_loop`.
+layer ScriptedRawStdio(inbox: std.sync.Channel<Vec<u8>>, outbox: std.sync.Sink<str>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let chunk = inbox.recv() catch {
+            std.sync.ChannelClosed { .. } => return 0u64,
+        }
+        into.push_bytes(chunk.view_of())
+        chunk.len()
+    }
+
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let text = std.text.from_utf8_slice(bytes) catch {
+            std.Malformed { .. } => "<malformed>",
+        }
+        let _ = outbox.send(text)
+    }
+
+    ..
+}
+
+test "LfLineReader advances past malformed UTF-8 LF so subsequent lines succeed without poisoning" {
+    // 1. feed_bytes_results reports Err for invalid UTF-8 and Ok for valid line in the same chunk.
+    let r1 = pi_coding_agent.modes.rpc.framing.LfLineReader.new()
+    let mixed = std.bytes.Bytes.new()
+    mixed.push_byte(0xFFu8)
+    mixed.push_byte(0xFEu8)
+    mixed.push_byte(10u8)
+    mixed.push_str("{\"id\":\"1\",\"type\":\"get_state\"}\n")
+    let items = r1.feed_bytes_results(mixed.view_of())
+    assert items.len() == 2u64
+    assert items[0u64] is .Err(_)
+    assert items[1u64] == .Ok("{\"id\":\"1\",\"type\":\"get_state\"}")
+    assert r1.pending.is_empty()
+
+    // 2. feed_bytes advances pending past the malformed LF before failing, so later chunks work.
+    let r2 = pi_coding_agent.modes.rpc.framing.LfLineReader.new()
+    let bad_then_good = std.bytes.Bytes.new()
+    bad_then_good.push_byte(0xFFu8)
+    bad_then_good.push_byte(10u8)
+    bad_then_good.push_str("{\"id\":\"2\",\"type\":\"get_state\"}\n")
+    assert (try r2.feed_bytes(bad_then_good.view_of())) is .Err(_)
+    let empty: Vec<u8> = []
+    let recovered = r2.feed_bytes(empty.view_of())?
+    assert recovered == ["{\"id\":\"2\",\"type\":\"get_state\"}"]
+    assert r2.pending.is_empty()
+
+    // 3. flush_remaining clears pending even when trailing bytes are invalid UTF-8.
+    let r3 = pi_coding_agent.modes.rpc.framing.LfLineReader.new()
+    let tail_bad: Vec<u8> = [0x80u8, 0x81u8]
+    assert (try r3.feed_bytes(tail_bad.view_of())) is .Ok(_)
+    assert (try r3.flush_remaining()) is .Err(_)
+    assert r3.pending.is_empty()
+    assert r3.flush_remaining()? == .None
+}
+
+fn drive_invalid_utf8_recovery(
+    inbox: std.sync.Channel<Vec<u8>>,
+    outbox: std.sync.Channel<str>,
+) -> (Option<str>, Option<str>, Option<str>, Option<str>) {
+    // Chunk 1: invalid UTF-8 line + valid command in the same chunk.
+    let c1 = std.bytes.Bytes.new()
+    c1.push_byte(0xFFu8)
+    c1.push_byte(0xFEu8)
+    c1.push_byte(10u8)
+    c1.push_str("{\"id\":\"ok1\",\"type\":\"get_state\"}\n")
+    let _ = inbox.send(c1.into_vec())
+    let err1 = read_until(outbox, "Invalid UTF-8 in RPC input")
+    let resp1 = read_until(outbox, "\"id\":\"ok1\"")
+
+    // Chunk 2: invalid UTF-8 line alone, followed by Chunk 3: valid command.
+    let c2: Vec<u8> = [0x80u8, 0x81u8, 10u8]
+    let _ = inbox.send(move c2)
+    let err2 = read_until(outbox, "Invalid UTF-8 in RPC input")
+
+    let c3 = std.bytes.of_str("{\"id\":\"ok2\",\"type\":\"get_state\"}\n")
+    let _ = inbox.send(move c3)
+    let resp2 = read_until(outbox, "\"id\":\"ok2\"")
+
+    inbox.close()
+    (move err1, move resp1, move err2, move resp2)
+}
+
+test "RPC loop recovers from invalid UTF-8 lines in same and subsequent chunks" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+        let tmp = make_temp_dir("rpc_utf8_rec")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let inbox = std.sync.Channel.unbounded<Vec<u8>>()
+        defer std.sync.Channel.release(move inbox)
+        let outbox = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move outbox)
+        let out_sink = outbox.sink()
+        defer std.sync.Sink.release(move out_sink)
+
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let rt = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        explicit_api_key: .Some(std.Redacted.new("sk-rpc-utf8")),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    persist_session: false,
+                    explicit_model: .Some(make_test_model("gpt-utf8", "openai", "http://127.0.0.1:1/v1", false)),
+                },
+            )
+            scope {
+                let driver = fork { drive_invalid_utf8_recovery(inbox, outbox) }
+                let rc = provide { ScriptedRawStdio(inbox, out_sink) } { pi_coding_agent.modes.rpc.loop.run_rpc_loop(move rt) }
+                assert rc == 0u8
+                let (err1, resp1, err2, resp2) = driver.join_ok()
+                assert err1 is .Some(e) && e.contains("\"success\":false")
+                assert resp1 is .Some(r) && r.contains("\"success\":true") && r.contains("\"command\":\"get_state\"")
+                assert err2 is .Some(e) && e.contains("\"success\":false")
+                assert resp2 is .Some(r) && r.contains("\"success\":true") && r.contains("\"command\":\"get_state\"")
+            }
+        }
+    }
+}
+
+fn drive_back_to_back_prompts(
+    inbox: std.sync.Channel<str>,
+    outbox: std.sync.Channel<str>,
+    count: u64,
+) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in 0u64..count {
+        send_line(inbox, "{\"id\":\"p${i}\",\"type\":\"prompt\",\"message\":\"turn ${i}\"}")
+        let (lines, settled) = read_all_until(outbox, "\"type\":\"agent_settled\"")
+        for l in lines { all.push(l.clone()) }
+        if !settled { break }
+    }
+    inbox.close()
+    all
+}
+
+test "RPC defers agent_settled until after live.end_turn so immediate follow-up prompts are never rejected" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+        let tmp = make_temp_dir("rpc_settled_race")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+
+        let server = pi_ai.faux.FauxServer.start()?
+        server.set_responses([
+            .Reply { response: pi_ai.faux.FauxResponse { text: "direct turn", stop_reason: .Stop } },
+            .Reply { response: pi_ai.faux.FauxResponse { text: "reply 0", stop_reason: .Stop } },
+            .Reply { response: pi_ai.faux.FauxResponse { text: "reply 1", stop_reason: .Stop } },
+            .Reply { response: pi_ai.faux.FauxResponse { text: "reply 2", stop_reason: .Stop } },
+            .Reply { response: pi_ai.faux.FauxResponse { text: "reply 3", stop_reason: .Stop } },
+        ])
+
+        // 1. Deterministic boundary proof: exec_prompt via execute_rpc_command_streaming_live
+        // never emits agent_settled into the live callback while RpcLive still reports streaming=true.
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let rt_direct = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        explicit_api_key: .Some(std.Redacted.new("sk-rpc-settled-1")),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    persist_session: false,
+                    explicit_model: .Some(server.model("faux-settled")),
+                },
+            )
+            defer rt_direct.shutdown()
+
+            let live = pi_coding_agent.modes.rpc.live.RpcLive.new()
+            defer live.close()
+            let p1 = match pi_coding_agent.modes.rpc.protocol.parse_rpc_command("{\"id\":\"d1\",\"type\":\"prompt\",\"message\":\"hello\"}") {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            let p2 = match pi_coding_agent.modes.rpc.protocol.parse_rpc_command("{\"id\":\"d2\",\"type\":\"prompt\",\"message\":\"next\"}") {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert live.intercept(p1).is_none()
+            let live_q = live.begin_turn([])
+            let state = pi_coding_agent.modes.rpc.handler.RpcExecutionState {}
+            let cs = std.tasks.CancelSource.new()
+            defer cs.close()
+            let emitted: Vec<str> = []
+            let deferred = pi_coding_agent.modes.rpc.handler.execute_rpc_command_streaming_live(
+                mut rt_direct, mut state, mut cs, move p1, live_q, |line| { emitted.push(line.clone()) },
+            )
+            for l in emitted {
+                assert !l.contains("\"type\":\"agent_settled\"")
+            }
+            assert deferred is .Some(s) && s.contains("\"type\":\"agent_settled\"")
+            // Before live.end_turn(), streaming is still true so p2 without streamingBehavior is rejected.
+            assert live.intercept(p2) is .Some(rej) && rej.contains("already streaming")
+            let _pending = live.end_turn()
+            pi_agent.loop.LiveQueues.close(move live_q)
+            // After live.end_turn(), p2 is accepted cleanly before agent_settled would be written.
+            assert live.intercept(p2).is_none()
+        }
+
+        // 2. End-to-end through run_rpc_loop: send 4 back-to-back prompts immediately on agent_settled.
+        let inbox = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move inbox)
+        let outbox = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move outbox)
+        let out_sink = outbox.sink()
+        defer std.sync.Sink.release(move out_sink)
+
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let rt_loop = pi_coding_agent.core.runtime.create_session_runtime(
+                pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                    init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                        cwd: tmp.clone(),
+                        agent_dir: .Some(agent_dir.clone()),
+                        explicit_api_key: .Some(std.Redacted.new("sk-rpc-settled-2")),
+                        trust_override: .ForceUntrusted,
+                        mcp_startup: .Disabled,
+                    },
+                    persist_session: false,
+                    explicit_model: .Some(server.model("faux-settled")),
+                },
+            )
+            scope {
+                let driver = fork { drive_back_to_back_prompts(inbox, outbox, 4u64) }
+                let rc = provide { ScriptedStdio(inbox, out_sink) } { pi_coding_agent.modes.rpc.loop.run_rpc_loop(move rt_loop) }
+                assert rc == 0u8
+                let lines = driver.join_ok()
+                let joined = std.text.join(lines, "\n")
+                assert !joined.contains("Agent is already streaming")
+                assert joined.contains("\"id\":\"p0\"")
+                assert joined.contains("\"id\":\"p1\"")
+                assert joined.contains("\"id\":\"p2\"")
+                assert joined.contains("\"id\":\"p3\"")
+                assert joined.contains("reply 0")
+                assert joined.contains("reply 1")
+                assert joined.contains("reply 2")
+                assert joined.contains("reply 3")
+                let settled_count = 0u64
+                for l in lines {
+                    if l.contains("\"type\":\"agent_settled\"") { settled_count += 1u64 }
+                }
+                assert settled_count == 4u64
+            }
+        }
+
+        let reqs = server.recorded_requests()
+        server.shutdown()
+        assert reqs.len() == 5u64
+    }
+}

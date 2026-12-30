@@ -16,7 +16,7 @@ pub fn execute_rpc_command_streaming(
     emit: |str| -> (),
 ) needs { http.Client, pi_coding_agent.core.tools.mutation_queue.FileMutationQueue, pi_telemetry.memory.Telemetry, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let live = pi_agent.loop.LiveQueues.new()
-    execute_rpc_command_streaming_live(mut runtime, mut state, mut cancel_source, move req, live, emit)
+    let settled = execute_rpc_command_streaming_live(mut runtime, mut state, mut cancel_source, move req, live, emit)
     for s in live.drain_steering() {
         runtime.steer(s)
     }
@@ -24,9 +24,13 @@ pub fn execute_rpc_command_streaming(
         runtime.follow_up(f)
     }
     pi_agent.loop.LiveQueues.close(move live)
+    if settled is .Some(line) {
+        emit(line)
+    }
 }
 
 /// Runs one command against a caller-owned `LiveQueues` so mid-turn `steer`/`follow_up` reach the active agent loop.
+/// Returns a deferred terminal `agent_settled` line for prompts so callers can clear streaming state before emitting it.
 pub fn execute_rpc_command_streaming_live(
     mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
     mut state: RpcExecutionState,
@@ -34,10 +38,14 @@ pub fn execute_rpc_command_streaming_live(
     move req: pi_coding_agent.modes.rpc.protocol.RpcRequest,
     live: pi_agent.loop.LiveQueues,
     emit: |str| -> (),
-) needs { http.Client, pi_coding_agent.core.tools.mutation_queue.FileMutationQueue, pi_telemetry.memory.Telemetry, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+) -> Option<str> needs { http.Client, pi_coding_agent.core.tools.mutation_queue.FileMutationQueue, pi_telemetry.memory.Telemetry, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    if req.command is .Prompt { message, images, streaming_behavior } {
+        return exec_prompt(mut runtime, mut state, mut cancel_source, live, req.id, message, images.view_of(), streaming_behavior, emit)
+    }
     for line in run_command(mut runtime, mut state, mut cancel_source, move req, live, emit) {
         emit(line)
     }
+    .None
 }
 
 /// Queues messages the reader received mid-turn once the turn is over, so they reach the next prompt.
@@ -63,8 +71,11 @@ priv fn run_command(
     let id = req.id
     match move req.command {
         .Prompt { message, images, streaming_behavior } => {
-            exec_prompt(mut runtime, mut state, mut cancel_source, live, id, message, images.view_of(), streaming_behavior, emit)
-            []
+            if exec_prompt(mut runtime, mut state, mut cancel_source, live, id, message, images.view_of(), streaming_behavior, emit) is .Some(settled) {
+                [settled]
+            } else {
+                []
+            }
         },
         .Steer { message, .. } => {
             let text = expand_message(runtime, message)
@@ -178,27 +189,46 @@ priv fn exec_prompt(
     images: [pi_ai.types.ContentBlock],
     streaming_behavior: Option<pi_coding_agent.modes.rpc.protocol.StreamingBehavior>,
     emit: |str| -> (),
-) needs { http.Client, pi_coding_agent.core.tools.mutation_queue.FileMutationQueue, pi_telemetry.memory.Telemetry, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+) -> Option<str> needs { http.Client, pi_coding_agent.core.tools.mutation_queue.FileMutationQueue, pi_telemetry.memory.Telemetry, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let message = expand_message(runtime, raw_message)
     if state.is_streaming {
         emit(queue_while_streaming(mut runtime, id, message, streaming_behavior))
-        return
+        return .None
     }
     emit(ok(id, "prompt", .Some("{\"disposition\":\"started\"}")))
     state.is_streaming = true
     let bus_ref = runtime.event_bus.share()
     defer bus_ref.close()
     let sub = bus_ref.subscribe("agent_event")
-    let saw_settled = false
-    let _msgs = runtime.prompt_with_images_live(message, images, live, cancel_source.token(), |ev| {
-        if ev is .AgentSettled { .. } { saw_settled = true }
+    // Hold agent_settled so the RPC loop can clear streaming state and drain trailing queues
+    // before telling the client it may send the next prompt.
+    let held_settled: Option<str> = .None
+    let _msgs = runtime.prompt_with_images_live(message, images, live, cancel_source.token(), |_ev| {
         for json in bus_ref.drain(sub) {
-            emit(json)
+            if is_agent_settled_line(json) {
+                held_settled = .Some(json.clone())
+            } else {
+                emit(json)
+            }
         }
     })
+    for json in bus_ref.drain(sub) {
+        if is_agent_settled_line(json) {
+            held_settled = .Some(json.clone())
+        } else {
+            emit(json)
+        }
+    }
     bus_ref.unsubscribe(sub)
     state.is_streaming = false
-    if !saw_settled { emit("{\"type\":\"agent_settled\",\"aborted\":false}") }
+    match move held_settled {
+        .Some(line) => .Some(move line),
+        .None => .Some("{\"type\":\"agent_settled\",\"aborted\":false}"),
+    }
+}
+
+priv fn is_agent_settled_line(line: str) -> bool {
+    line.starts_with("{\"type\":\"agent_settled\"")
 }
 
 priv fn queue_while_streaming(
@@ -330,7 +360,7 @@ priv fn exec_cycle_model(
     mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
     direction: pi_coding_agent.core.runtime.session_runtime.ModelCycleDirection,
     id: Option<str>,
-) -> str needs { std.sys.Clock } {
+) -> str needs { std.sys.Clock, std.sys.Fs } {
     let pool_len = if !runtime.services.available_chat_models.is_empty() { runtime.services.available_chat_models.len() } else { runtime.services.full_chat_models.len() }
     if pool_len <= 1u64 { return ok(id, "cycle_model", .Some("null")) }
     match runtime.cycle_model(direction) {
@@ -351,7 +381,7 @@ priv fn exec_get_available_models(runtime: pi_coding_agent.core.runtime.session_
     ok_bytes(id, "get_available_models", move out, "{\"models\":[]}")
 }
 
-priv fn exec_cycle_thinking_level(mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, id: Option<str>) -> str needs { std.sys.Clock } {
+priv fn exec_cycle_thinking_level(mut runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime, id: Option<str>) -> str needs { std.sys.Clock, std.sys.Fs } {
     if !runtime.model.reasoning { return ok(id, "cycle_thinking_level", .Some("null")) }
     let next: pi_ai.types.ThinkingLevel = match runtime.thinking {
         .Off => .Minimal, .Minimal => .Low, .Low => .Medium, .Medium => .High, .High | .XHigh | .Max => .Off,

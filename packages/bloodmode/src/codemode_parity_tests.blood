@@ -1059,3 +1059,231 @@ return "all-tools-fresh"
         }
     }
 }
+
+test "regression #4: prelude hides __bm_* globals and enforces ToolPolicy + DiscoveryCatalog" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let host_st = std.sync.Shared.new_mutex(MockHostState {})
+        defer std.sync.Shared.release_mutex(move host_st)
+        let model_st = std.sync.Shared.new_mutex(MockModelState {})
+        defer std.sync.Shared.release_mutex(move model_st)
+        let pool = pi_bloodmode.workers.WorkerPool.new()
+        defer pi_bloodmode.workers.WorkerPool.close(move pool)
+        let cs = std.tasks.CancelSource.new()
+        defer cs.close()
+
+        provide {
+            MockCodemodeBridge(host_st),
+            MockModelBridge(model_st),
+            pi_bloodmode.workers.LiveWorkerGate(pool),
+        } {
+            let hidden_check = """
+local internals = {
+  "__bm_tool_lookup", "__bm_call_tool", "__bm_call_pending_tool",
+  "__bm_text", "__bm_image", "__bm_console", "__bm_exit",
+  "__bm_store", "__bm_load", "__bm_api", "__bm_all_tools",
+  "__bm_search_tools", "__bm_describe_tool", "__bm_describe_namespace",
+  "__bm_models_get_of_type", "__bm_models_get_one",
+  "__bm_models_classify", "__bm_models_generate_images", "__bm_parallel",
+}
+for i = 1, #internals do
+  local name = internals[i]
+  assert(_G[name] == nil, "internal global leaked: " .. name)
+end
+assert(__bm_call_tool == nil, "__bm_call_tool must not be global")
+local b = tools.bash({ command = "echo ok" })
+store("k", b.output)
+text(load("k"))
+return "hidden-ok"
+"""
+            let opts = pi_bloodmode.sandbox.CodemodeExecOptions {
+                catalog: build_test_catalog(true),
+                cancel: cs.token(),
+            }
+            let res = pi_bloodmode.sandbox.execute_codemode_script(hidden_check, opts)
+            assert res.ok
+
+            let policy_opts = pi_bloodmode.sandbox.CodemodeExecOptions {
+                catalog: build_test_catalog(true),
+                policy: pi_bloodmode.policy.ToolPolicy.with_model_only(["bash"]),
+                cancel: cs.token(),
+            }
+            let r_model_only = pi_bloodmode.sandbox.execute_codemode_script(
+                "return call_tool('bash', '{}')",
+                policy_opts,
+            )
+            assert !r_model_only.ok && r_model_only.error_message is .Some(m1) && m1.contains("model-only")
+
+            let r_unlisted = pi_bloodmode.sandbox.execute_codemode_script(
+                "return call_tool('mcp__res__read_resource', '{}')",
+                policy_opts,
+            )
+            assert !r_unlisted.ok && r_unlisted.error_message is .Some(m2) && m2.contains("unknown tool")
+
+            // Only the first script's allowed tools.bash call should have reached the host bridge.
+            let total_calls = std.sync.Shared.with_mutex(host_st) { st => st.tool_calls.len() }
+            assert total_calls == 1u64
+        }
+    }
+}
+
+test "regression #9: timeout_ms cancels blocking cancellable tools promptly and reports error_kind=timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let model_st = std.sync.Shared.new_mutex(MockModelState {})
+        defer std.sync.Shared.release_mutex(move model_st)
+        let pool = pi_bloodmode.workers.WorkerPool.new()
+        defer pi_bloodmode.workers.WorkerPool.close(move pool)
+        let cs = std.tasks.CancelSource.new()
+        defer cs.close()
+
+        // 1. Direct blocking tool call aborts promptly when timeout_ms expires and cannot be caught by pcall.
+        let entered1 = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release_with(move entered1) { move wf => wf.close() }
+        let cap1 = std.sync.Shared.new_mutex(CancelCaptureState {})
+        defer std.sync.Shared.release_mutex(move cap1)
+        provide {
+            CancellingHostBridge(cap1, entered1, true, false),
+            MockModelBridge(model_st),
+            pi_bloodmode.workers.LiveWorkerGate(pool),
+        } {
+            let opts = pi_bloodmode.sandbox.CodemodeExecOptions {
+                catalog: build_test_catalog(true),
+                cancel: cs.token(),
+            }
+            let res = pi_bloodmode.sandbox.execute_codemode_script(
+                "-- @options: {\"timeout_ms\": 80}\npcall(function() tools.bash({ command = 'block' }) end)\ntools.bash({ command = 'after' })\nreturn 'never'",
+                opts,
+            )
+            assert !res.ok
+            assert res.error_kind == "timeout"
+            assert res.wall_ms < 1500u64
+            let (saw_cancel, call_count) = std.sync.Shared.with_mutex(cap1) { st => (st.saw_tool_cancel, st.tool_calls.len()) }
+            assert saw_cancel
+            assert call_count == 1u64
+        }
+
+        // 2. Blocking parallel tool call aborts on timeout_ms, reports timeout, and preserves executed call audit.
+        let entered2 = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release_with(move entered2) { move wf => wf.close() }
+        let cap2 = std.sync.Shared.new_mutex(CancelCaptureState {})
+        defer std.sync.Shared.release_mutex(move cap2)
+        provide {
+            CancellingHostBridge(cap2, entered2, true, false),
+            MockModelBridge(model_st),
+            pi_bloodmode.workers.LiveWorkerGate(pool),
+        } {
+            let opts = pi_bloodmode.sandbox.CodemodeExecOptions {
+                catalog: build_test_catalog(true),
+                cancel: cs.token(),
+            }
+            let res = pi_bloodmode.sandbox.execute_codemode_script(
+                "-- @options: {\"timeout_ms\": 80}\nreturn parallel({ { tool = 'bash', args = { command = 'block' } } })",
+                opts,
+            )
+            assert !res.ok
+            assert res.error_kind == "timeout"
+            assert res.wall_ms < 1500u64
+            assert res.calls.len() == 1u64 && res.calls[0u64].name == "bash"
+            assert res.audit_json.contains("bash")
+            let saw_cancel = std.sync.Shared.with_mutex(cap2) { st => st.saw_tool_cancel }
+            assert saw_cancel
+        }
+    }
+}
+
+test "regression #20b: parallel fail_fast records all executed par_map tool outcomes in calls, audit, and summary" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let host_st = std.sync.Shared.new_mutex(MockHostState {})
+        defer std.sync.Shared.release_mutex(move host_st)
+        let model_st = std.sync.Shared.new_mutex(MockModelState {})
+        defer std.sync.Shared.release_mutex(move model_st)
+        let pool = pi_bloodmode.workers.WorkerPool.new()
+        defer pi_bloodmode.workers.WorkerPool.close(move pool)
+        let cs = std.tasks.CancelSource.new()
+        defer cs.close()
+
+        provide {
+            MockCodemodeBridge(host_st),
+            MockModelBridge(model_st),
+            pi_bloodmode.workers.LiveWorkerGate(pool),
+        } {
+            let opts = pi_bloodmode.sandbox.CodemodeExecOptions {
+                catalog: build_test_catalog(true),
+                cancel: cs.token(),
+            }
+            let script = """
+return parallel({
+  { tool = "fail_tool", args = {} },
+  { tool = "bash", args = { command = "echo ran" } },
+})
+"""
+            let res = pi_bloodmode.sandbox.execute_codemode_script(script, opts)
+            assert !res.ok
+            assert res.calls.len() == 2u64
+            assert res.calls[0u64].name == "fail_tool" && !res.calls[0u64].ok
+            assert res.calls[1u64].name == "bash" && res.calls[1u64].ok
+            assert res.audit_json.contains("fail_tool") && res.audit_json.contains("bash")
+            let summary = pi_bloodmode.output.render_text_blocks(res.formatted)
+            assert summary.contains("- fail_tool: failed")
+            assert summary.contains("- bash: ok")
+        }
+    }
+}
+
+test "regression #20c: huge max_output_tokens clamps safely without u64 overflow" {
+    let huge = 4611686018427387904u64
+    let parsed = pi_bloodmode.source.parse_script_source(
+        "-- @options: {\"max_output_tokens\": 4611686018427387904}\nreturn 'ok'",
+    )
+    assert parsed is .Ok(p) && p.options.max_output_tokens == .Some(pi_bloodmode.source.MAX_OUTPUT_TOKENS)
+
+    let items: Vec<pi_bloodmode.output.EmittedItem> = [.Text { text: "hello" }]
+    let calls: Vec<pi_bloodmode.output.NestedCallSummary> = []
+    let f1 = pi_bloodmode.output.format_script_output(
+        pi_bloodmode.output.FormatRequest {
+            ok: true,
+            wall_ms: 10u64,
+            max_output_tokens: huge,
+        },
+        items.view_of(),
+        calls.view_of(),
+    )
+    assert !f1.truncated
+
+    let f2 = pi_bloodmode.output.format_script_output(
+        pi_bloodmode.output.FormatRequest {
+            ok: true,
+            wall_ms: 10u64,
+            max_output_tokens: std.u64.MAX,
+        },
+        items.view_of(),
+        calls.view_of(),
+    )
+    assert !f2.truncated
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let host_st = std.sync.Shared.new_mutex(MockHostState {})
+        defer std.sync.Shared.release_mutex(move host_st)
+        let model_st = std.sync.Shared.new_mutex(MockModelState {})
+        defer std.sync.Shared.release_mutex(move model_st)
+        let pool = pi_bloodmode.workers.WorkerPool.new()
+        defer pi_bloodmode.workers.WorkerPool.close(move pool)
+        let cs = std.tasks.CancelSource.new()
+        defer cs.close()
+        provide {
+            MockCodemodeBridge(host_st),
+            MockModelBridge(model_st),
+            pi_bloodmode.workers.LiveWorkerGate(pool),
+        } {
+            let opts = pi_bloodmode.sandbox.CodemodeExecOptions {
+                catalog: build_test_catalog(true),
+                cancel: cs.token(),
+            }
+            let res = pi_bloodmode.sandbox.execute_codemode_script(
+                "-- @options: {\"max_output_tokens\": 4611686018427387904}\nreturn 'no-overflow'",
+                opts,
+            )
+            assert res.ok && !res.formatted.truncated
+            assert pi_bloodmode.output.render_text_blocks(res.formatted).contains("no-overflow")
+        }
+    }
+}

@@ -691,3 +691,207 @@ return tostring(r[1].ok) .. "|" .. tostring(r[2].ok) .. "|" .. tostring(r[2].err
         }
     }
 }
+
+priv fn make_loopback_catalog_snap(
+    base_url: str,
+    auth_path: str,
+) -> pi_coding_agent.core.model_catalog.ModelCatalogSnapshot {
+    pi_coding_agent.core.model_catalog.ModelCatalogSnapshot {
+        catalog: pi_ai.non_chat_catalog.ModelCatalog {
+            classifier: [
+                pi_ai.classifiers.ClassifierModelSpec {
+                    id: "cls-test",
+                    name: "Cls Test",
+                    api: .TypeSafeSystemOne,
+                    provider: "typesafe",
+                    base_url: base_url.clone(),
+                },
+            ],
+            image: [
+                pi_ai.images.ImageModelSpec {
+                    id: "img-test",
+                    name: "Img Test",
+                    api: .OpenRouterChatImages,
+                    provider: "openrouter",
+                    base_url: base_url.clone(),
+                },
+            ],
+        },
+        auth_path: .Some(auth_path.clone()),
+    }
+}
+
+test "regression #2: CatalogModelBridge scopes explicit_key to explicit_key_provider and never leaks across providers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = make_temp_dir("scoped_explicit_key")?
+        defer cleanup_dir(tmp)
+        let agent_dir = std.path.join(tmp, "agent")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        let auth_path = std.path.join(agent_dir, "auth.json")
+        std.sys.Fs.write_atomic(
+            auth_path,
+            std.bytes.of_str(
+                "{\"typesafe\":{\"type\":\"api_key\",\"key\":\"sk-typesafe-auth\"},\"openrouter\":{\"type\":\"api_key\",\"key\":\"sk-openrouter-auth\"}}",
+            ).view_of(),
+        )?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+        let captured_srv = std.sync.Shared.share(captured)
+        defer std.sync.Shared.release_mutex(move captured_srv)
+
+        let cls_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"id\":\"r-cls\",\"answers\":{\"safe\":{\"type\":\"noul\",\"noul\":0.91}}}"
+        let img_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"id\":\"r-img\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"ok\",\"images\":[{\"image_url\":{\"url\":\"data:image/png;base64,${TINY_PNG_B64}\"}}]}}]}"
+
+        let base_url = "http://127.0.0.1:${port}"
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        let cls_ctx = pi_ai.classifiers.ClassifierContext {
+            state_json: "{\"text\":\"hi\"}",
+            questions: [("safe", .Bool { instructions: "safe?" })],
+        }
+        let img_ctx = pi_ai.images.ImagesContext {
+            input: [.Text { text: "red dot" }],
+        }
+
+        scope {
+            let server_task = fork {
+                for req_i in 0u64..4u64 {
+                    let accepted = try {
+                        Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    match move accepted {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let req_buf = std.bytes.Bytes.new()
+                            let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+                                std.sys.IoError { .. } => 0u64,
+                            }
+                            let raw_req = req_buf.to_str() catch { std.Malformed { .. } => "<malformed-utf8>" }
+                            let _ = std.sync.Shared.with_mutex(captured_srv) { mut v =>
+                                v.push(move raw_req)
+                                true
+                            }
+                            let body = if req_i == 0u64 || req_i == 2u64 { cls_resp } else { img_resp }
+                            let sent_ok = try {
+                                std.sys.Net.send(conn, body)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            if !sent_ok { break }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+
+            provide { http.Client.Reactor(reactor_cfg) } {
+                // 1. Cross-provider explicit_key (anthropic) MUST NOT leak to typesafe or openrouter.
+                let mismatch_cfg = pi_coding_agent.core.tools.bloodmode.models.ModelBridgeConfig {
+                    snapshot: make_loopback_catalog_snap(base_url, auth_path),
+                    env_snap: pi_coding_agent.core.tools.bloodmode.exec.EnvSnapshot {},
+                    explicit_key: .Some(std.Redacted.new("sk-chat-anthropic-secret")),
+                    explicit_key_provider: .Some("anthropic"),
+                }
+                provide { pi_coding_agent.core.tools.bloodmode.models.CatalogModelBridge(mismatch_cfg) } {
+                    let r1 = pi_bloodmode.models_bridge.ModelBridge.classify("typesafe", "cls-test", cls_ctx)
+                    assert r1.stop_reason == .Stop
+                    let r2 = pi_bloodmode.models_bridge.ModelBridge.generate_images(
+                        "openrouter",
+                        "img-test",
+                        img_ctx,
+                        pi_ai.images.ImagesOptions {},
+                    )
+                    assert r2.stop_reason == .Stop
+                }
+
+                // 2. Matching explicit_key_provider forwards explicit_key to that provider only.
+                let match_cls_cfg = pi_coding_agent.core.tools.bloodmode.models.ModelBridgeConfig {
+                    snapshot: make_loopback_catalog_snap(base_url, auth_path),
+                    env_snap: pi_coding_agent.core.tools.bloodmode.exec.EnvSnapshot {},
+                    explicit_key: .Some(std.Redacted.new("sk-explicit-typesafe")),
+                    explicit_key_provider: .Some("typesafe"),
+                }
+                provide { pi_coding_agent.core.tools.bloodmode.models.CatalogModelBridge(match_cls_cfg) } {
+                    let r3 = pi_bloodmode.models_bridge.ModelBridge.classify("typesafe", "cls-test", cls_ctx)
+                    assert r3.stop_reason == .Stop
+                }
+
+                let match_img_cfg = pi_coding_agent.core.tools.bloodmode.models.ModelBridgeConfig {
+                    snapshot: make_loopback_catalog_snap(base_url, auth_path),
+                    env_snap: pi_coding_agent.core.tools.bloodmode.exec.EnvSnapshot {},
+                    explicit_key: .Some(std.Redacted.new("sk-explicit-openrouter")),
+                    explicit_key_provider: .Some("openrouter"),
+                }
+                provide { pi_coding_agent.core.tools.bloodmode.models.CatalogModelBridge(match_img_cfg) } {
+                    let r4 = pi_bloodmode.models_bridge.ModelBridge.generate_images(
+                        "openrouter",
+                        "img-test",
+                        img_ctx,
+                        pi_ai.images.ImagesOptions {},
+                    )
+                    assert r4.stop_reason == .Stop
+                }
+            }
+            server_task.join_ok()
+        }
+
+        let reqs = std.sync.Shared.with_mutex(captured) { v => v.clone() }
+        assert reqs.len() == 4u64
+        let req0 = reqs[0u64].lower()
+        let req1 = reqs[1u64].lower()
+        let req2 = reqs[2u64].lower()
+        let req3 = reqs[3u64].lower()
+
+        assert req0.contains("authorization: bearer sk-typesafe-auth")
+        assert !req0.contains("sk-chat-anthropic-secret")
+        assert req1.contains("authorization: bearer sk-openrouter-auth")
+        assert !req1.contains("sk-chat-anthropic-secret")
+        assert req2.contains("authorization: bearer sk-explicit-typesafe")
+        assert req3.contains("authorization: bearer sk-explicit-openrouter")
+    }
+}
+
+test "regression #20a: LegacyToolBridge enforces max_calls host-side and cannot be bypassed in Lua" {
+    provide { std.sys.Host } {
+        let tmp = make_temp_dir("legacy_max_calls")?
+        defer cleanup_dir(tmp)
+        let state_dir = std.path.join(tmp, ".bm-state")
+        let script = """
+assert(__bm_calls == nil and __bm_max == nil and __bm_orig == nil, "no Lua wrapper globals should exist")
+__bm_calls = 0
+__bm_max = 999
+local r1 = call_tool("write", '{"path":"first.txt","content":"one"}')
+__bm_calls = 0
+local r2 = call_tool("write", '{"path":"second.txt","content":"two"}')
+return r1 .. "|" .. r2
+"""
+        let req = pi_coding_agent.core.tools.bloodmode.exec.CodemodeRunRequest {
+            script: script,
+            cwd: tmp.clone(),
+            state_dir: state_dir,
+            self_exe: "",
+            tool_ctx: pi_coding_agent.core.tools.context.ToolContext.for_cwd(tmp),
+            enabled_specs: default_specs(),
+            max_calls: .Some(1u64),
+        }
+        let res = pi_coding_agent.core.tools.bloodmode.exec.execute_legacy_lua_script(req)
+        assert !res.is_error
+        let txt = res.plain_text()
+        assert txt.contains("max_calls exceeded (1)")
+        assert std.sys.Fs.exists(std.path.join(tmp, "first.txt"))?
+        assert !(std.sys.Fs.exists(std.path.join(tmp, "second.txt"))?)
+    }
+}
