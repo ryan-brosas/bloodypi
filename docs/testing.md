@@ -44,7 +44,7 @@ Run `blood --db "$DB_DIR" test --list packages/coding-agent` to count coding-age
 
 [Upstream Pi](https://github.com/earendil-works/pi/tree/6549fef836a13f6e9e8a073761c809616e5dd19a/packages/coding-agent/test) keeps tests separate from production code. BloodyPi places the same groups under [packages/coding-agent/scripts/test/](../packages/coding-agent/scripts/test/). Put individual test files at that root, session-manager cases in `session-manager/`, agent sessions and their harness in `suite/`, regressions in `suite/regressions/`, and shared inputs in `fixtures/`.
 
-The [package manifest](../packages/coding-agent/package.blood) loads `src/` as the runtime batch and `scripts/test/` as a test-only batch. Tests can share a runtime namespace to call internal helpers without exporting them. Both `blood test packages/coding-agent` and the coding-agent suite select these cases. Use a test file path or `-k` to focus a run.
+The [package manifest](../packages/coding-agent/package.blood) loads `src/` as the runtime batch and `scripts/test/` as a test-only batch. Tests can share a runtime namespace to call private free functions by name. Private methods are file-local. Both `blood test packages/coding-agent` and the coding-agent suite select these cases. Use a test file path or `-k` to focus a run.
 
 ## Pi coding-agent test coverage
 
