@@ -199,10 +199,21 @@ fn attach_default_user_agent(mut headers: Vec<(str, str)>) {
     }
 }
 
-fn build_http_request(spec: pi_ai.HttpRequestSpec) -> http.ClientRequest fails { http.InvalidHeader } {
-    let req = http.ClientRequest.post(spec.url)
-        .with_json_body(spec.body_json)
-        .with_timeout(http.ClientTimeout.streaming())
+fn build_http_request(
+    spec: pi_ai.HttpRequestSpec,
+    compress_zstd: bool,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = if compress_zstd {
+        let compressed = pi_ai.api.openai_codex_responses.compress_request_body_zstd(spec.body_json)
+        http.ClientRequest.post(spec.url)
+            .with_bytes_body(move compressed)
+            .with_timeout(http.ClientTimeout.streaming())
+            .with_header("Content-Encoding", "zstd")?
+    } else {
+        http.ClientRequest.post(spec.url)
+            .with_json_body(spec.body_json)
+            .with_timeout(http.ClientTimeout.streaming())
+    }
     for h in spec.headers {
         req = req.with_header(h.0, h.1)?
     }
@@ -367,6 +378,108 @@ fn pump_sse_body(
     msg
 }
 
+fn read_and_parse_bedrock_chunk(
+    mut body: http.BodyHandle,
+    mut es_parser: pi_ai.api.bedrock_eventstream.Parser,
+    mut dec: pi_ai.bedrock.Decoder,
+) -> (bool, Option<str>, Vec<(pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage)>) needs { http.Client } {
+    let batch: Vec<(pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage)> = []
+    let chunk = try { http.Client.read_body(mut body, 16384u64)? } catch {
+        cerr => return (false, .Some(cerr.describe()), batch),
+    }
+    if !chunk.data.is_empty() {
+        let parse_err = try {
+            let _ = es_parser.feed(chunk.data.view_of(), |frame| {
+                dec.feed_eventstream_frame(frame, |delta, usage| {
+                    batch.push((delta.clone(), usage))
+                })
+                !dec.finished
+            })?
+            Option<str>.None
+        } catch {
+            err => Option<str>.Some(err.describe()),
+        }
+        if parse_err is .Some(pe) {
+            return (false, .Some(move pe), batch)
+        }
+    }
+    if chunk.done && !dec.finished {
+        let eof_err = try {
+            es_parser.finish()?
+            Option<str>.None
+        } catch {
+            err => Option<str>.Some(err.describe()),
+        }
+        if eof_err is .Some(ee) {
+            return (false, .Some(move ee), batch)
+        }
+    }
+    let keep = !chunk.done && !dec.finished
+    (keep, .None, batch)
+}
+
+fn pump_bedrock_eventstream_body(
+    model: pi_ai.models.ModelSpec,
+    now_ms: i64,
+    move body: http.BodyHandle,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> pi_ai.types.Message needs { http.Client, std.tasks.Tasks } {
+    let es_parser = pi_ai.api.bedrock_eventstream.Parser.new()
+    let dec = pi_ai.bedrock.Decoder.new(model, now_ms)
+    let user_aborted = false
+    let read_err: Option<str> = .None
+
+    loop {
+        if cancel.is_cancelled() {
+            user_aborted = true
+            break
+        }
+        let (keep, err_opt, batch) = read_and_parse_bedrock_chunk(mut body, mut es_parser, mut dec)
+        if err_opt is .Some(e) {
+            read_err = .Some(move e)
+        }
+        if !keep {
+            if user_aborted || cancel.is_cancelled() {
+                let aborted = new_error_message(model, now_ms, .Aborted, "Stream aborted")
+                batch.push((.Error { reason: .Aborted, error: aborted }, dec.usage))
+            } else if read_err is .Some(err_str) {
+                let err = new_error_message(model, now_ms, .Error, err_str.clone())
+                batch.push((.Error { reason: .Error, error: err }, dec.usage))
+            }
+        }
+        if !dispatch_batch(move batch, on_event) {
+            user_aborted = true
+            break
+        }
+        if !keep {
+            break
+        }
+        continue
+    }
+    http.Client.close_body_quiet(move body)
+
+    if user_aborted || cancel.is_cancelled() {
+        return new_error_message(model, now_ms, .Aborted, "Stream aborted")
+    }
+    if read_err is .Some(err_str) {
+        return new_error_message(model, now_ms, .Error, move err_str)
+    }
+    let needs_terminal = !dec.finished
+    let msg = dec.finish()
+    if needs_terminal {
+        let reason = msg.stop_reason ?? .Stop
+        let terminal = match reason {
+            .Error | .Aborted => pi_ai.types.MessageUpdateDelta.Error { reason: reason, error: msg.clone() },
+            _ => pi_ai.types.MessageUpdateDelta.Done { reason: reason, message: msg.clone() },
+        }
+        if !on_event(terminal, msg.usage ?? pi_ai.types.Usage {}) || cancel.is_cancelled() {
+            return new_error_message(model, now_ms, .Aborted, "Stream aborted")
+        }
+    }
+    msg
+}
+
 fn read_error_snippet(move body: http.BodyHandle) -> str needs { http.Client } {
     let buf = std.bytes.Bytes.new()
     loop {
@@ -437,24 +550,63 @@ pub fn stream_cancellable(
         .OpenAIResponses => {
             if model.api_raw == "azure-openai-responses" {
                 let azure_cfg = pi_ai.api.azure_openai_config.resolve_config_from_env(model)
-                pi_ai.openai_responses.build_request_with_azure(
+                pi_ai.api.azure_openai_responses.build_request(
                     model,
                     transformed_ctx,
                     options,
                     api_key_secret,
-                    azure_cfg,
+                    .Some(move azure_cfg),
+                    .None,
+                )
+            } else if model.api_raw == "openai-codex-responses" {
+                pi_ai.api.openai_codex_responses.build_request(
+                    model,
+                    transformed_ctx,
+                    options,
+                    api_key_secret,
                 )
             } else {
                 pi_ai.openai_responses.build_request(model, transformed_ctx, options, api_key_secret)
             }
         },
-        .GoogleGenerativeAI => pi_ai.google.build_request(model, transformed_ctx, options, api_key_secret),
+        .GoogleGenerativeAI => {
+            let is_vertex = model.api_raw == "google-vertex" || model.provider == "google-vertex"
+            if is_vertex && pi_ai.api.google_vertex.should_use_vertex_adc(api_key_secret.expose()) {
+                let adc_res: Result<pi_ai.api.google_vertex.VertexAccessToken, pi_ai.api.google_vertex.VertexAdcError> = try {
+                    .Ok(pi_ai.api.google_vertex.resolve_vertex_adc_access_token()?)
+                } catch {
+                    e => .Err(move e),
+                }
+                match move adc_res {
+                    .Ok(tok) => pi_ai.api.google_vertex.build_request(
+                        model,
+                        transformed_ctx,
+                        options,
+                        tok.access_token,
+                        .None,
+                        tok.quota_project_id,
+                    ),
+                    .Err(adc_err) => {
+                        let err = new_error_message(model, now_ms, .Error, adc_err.describe())
+                        let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
+                        return err
+                    },
+                }
+            } else {
+                pi_ai.google.build_request(model, transformed_ctx, options, api_key_secret)
+            }
+        },
         .PiMessages => pi_ai.pi_messages.build_request(model, transformed_ctx, options, api_key_secret),
         .GoogleInteractions => pi_ai.google_interactions.build_request(model, transformed_ctx, options, api_key_secret),
         .MistralConversations => pi_ai.mistral.build_request(model, transformed_ctx, options, api_key_secret),
-        .BedrockConverseStream => pi_ai.bedrock.build_request(model, transformed_ctx, options, api_key_secret),
+        .BedrockConverseStream => {
+            let wall_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+            let amz_date = pi_ai.bedrock.format_amz_date(wall_secs)
+            pi_ai.bedrock.build_request_from_env(model, transformed_ctx, options, api_key_secret, amz_date)
+        },
     }
     attach_default_user_agent(mut spec.headers)
+    let compress_zstd = model.api == .OpenAIResponses && model.api_raw == "openai-codex-responses"
 
     let attempt = 0u64
 
@@ -465,7 +617,7 @@ pub fn stream_cancellable(
             return aborted
         }
 
-        let req = try { build_http_request(spec)? } catch {
+        let req = try { build_http_request(spec, compress_zstd)? } catch {
             http.InvalidHeader.EmptyName
             | http.InvalidHeader.BadNameByte { .. }
             | http.InvalidHeader.BadValueByte { .. }
@@ -524,10 +676,21 @@ pub fn stream_cancellable(
                         }
                         continue
                     }
-                    let msg = format_http_error(status, raw_body)
+                    let base_msg = format_http_error(status, raw_body)
+                    let msg = if model.api == .OpenAIResponses {
+                        pi_ai.openai_responses.format_openai_responses_error(base_msg)
+                    } else {
+                        move base_msg
+                    }
                     let err = new_error_message(model, now_ms, .Error, move msg)
                     let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
                     return err
+                }
+
+                if model.api == .BedrockConverseStream
+                    && !pi_ai.api.bedrock_eventstream.is_sse_content_type(headers.get("content-type"))
+                {
+                    return pump_bedrock_eventstream_body(model, now_ms, move body, cancel, on_event)
                 }
 
                 return pump_sse_body(model, now_ms, transformed_ctx.tools.view_of(), move body, cancel, on_event)

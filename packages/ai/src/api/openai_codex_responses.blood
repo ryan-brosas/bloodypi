@@ -1,0 +1,987 @@
+// OpenAI Codex Responses API: WebSocket transport, session resource cleanup, SSE fallback, and zstd SSE body compression.
+namespace pi_ai.api.openai_codex_responses
+
+pub const DEFAULT_CODEX_BASE_URL: str = "https://chatgpt.com/backend-api"
+pub const OPENAI_BETA_RESPONSES_WEBSOCKETS: str = "responses_websockets=2026-02-06"
+pub const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009u16
+pub const WS_CONNECTION_LIMIT_REACHED_CODE: str = "websocket_connection_limit_reached"
+pub const PREVIOUS_RESPONSE_NOT_FOUND_CODE: str = "previous_response_not_found"
+pub const CODEX_WS_RESOURCE_KIND: str = "openai-codex-websocket"
+
+@derive(Copy, Eq, Show)
+pub enum CodexTransportMode {
+    Auto,
+    WebSocket,
+    Sse,
+}
+
+@derive(Eq, Show)
+pub enum CodexWsFailureKind {
+    CloseMessageTooBig,
+    ConnectionLimitReached { message: str },
+    PreviousResponseNotFound { message: str },
+    TransportError { message: str },
+    ApiError { code: Option<str>, message: str },
+    ProtocolError { message: str },
+    Aborted,
+}
+
+pub struct CompressedHttpRequest {
+    pub url: str,
+    pub headers: Vec<(str, str)> = [],
+    pub body_bytes: Vec<u8> = [],
+    pub compressed: bool = true,
+}
+
+pub struct CodexStreamOptions {
+    pub base: pi_ai.StreamOptions = pi_ai.StreamOptions {},
+    pub session_id: Option<str> = .None,
+    pub transport: CodexTransportMode = .Auto,
+    pub compress_sse_zstd: bool = true,
+    pub allow_insecure_ws: bool = false,
+    pub allow_private_ips: bool = false,
+    pub ws_connect_timeout_ms: u64 = 15_000u64,
+    pub ws_idle_timeout_ms: u64 = 30_000u64,
+    pub previous_response_id: Option<str> = .None,
+}
+
+pub struct CodexStreamResult {
+    pub message: pi_ai.types.Message,
+    pub used_transport: CodexTransportMode,
+    pub fell_back_to_sse: bool = false,
+    pub ws_failure_reason: Option<str> = .None,
+    pub ws_retries: u64 = 0u64,
+}
+
+pub fn resolve_codex_url(base_url: str) -> str {
+    let raw = base_url.trim()
+    let trimmed = if raw.is_empty() { DEFAULT_CODEX_BASE_URL } else { raw }
+    while trimmed.ends_with("/") && trimmed.len() > 1u64 {
+        trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    }
+    if trimmed.ends_with("/codex/responses") { return trimmed }
+    if trimmed.ends_with("/codex") { return "${trimmed}/responses" }
+    "${trimmed}/codex/responses"
+}
+
+pub fn resolve_codex_ws_url(base_url: str) -> str {
+    let http_url = resolve_codex_url(base_url)
+    if http_url.starts_with("https://") {
+        let rest = http_url[8u64..http_url.len()].clone()
+        return "wss://${rest}"
+    }
+    if http_url.starts_with("http://") {
+        let rest = http_url[7u64..http_url.len()].clone()
+        return "ws://${rest}"
+    }
+    http_url
+}
+
+/// Compresses a UTF-8 JSON request body using RFC 8878 Zstandard (`std.compress.zstd`).
+pub fn compress_request_body_zstd(body_json: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(body_json)
+    std.compress.zstd.compress(raw.view_of())
+}
+
+/// Builds the uncompressed Codex Responses JSON request spec and SSE headers.
+pub fn build_request(
+    model: pi_ai.models.ModelSpec,
+    ctx: pi_ai.types.ModelContext,
+    options: pi_ai.StreamOptions,
+    api_key: std.Redacted<str>,
+    session_id: Option<str> = .None,
+) -> pi_ai.HttpRequestSpec {
+    let url = resolve_codex_url(model.base_url)
+    let clamped_session = pi_ai.api.openai_prompt_cache.clamp_openai_prompt_cache_key(session_id)
+    let raw_key = ""
+    raw_key.push(api_key.expose())
+
+    let headers: Vec<(str, str)> = []
+    headers.push(("content-type", "application/json"))
+    if !raw_key.is_empty() {
+        headers.push(("authorization", "Bearer ${raw_key}"))
+    }
+    headers.push(("OpenAI-Beta", "responses=experimental"))
+    headers.push(("originator", "bloodypi"))
+    headers.push(("accept", "text/event-stream"))
+    if pi_ai.oauth.extract_chatgpt_account_id(raw_key) is .Some(aid) {
+        headers.push(("chatgpt-account-id", move aid))
+    }
+    for h in model.headers {
+        headers.push((h.0.clone(), h.1.clone()))
+    }
+    if clamped_session is .Some(sid) {
+        pi_ai.api.openai_responses_shared.apply_session_affinity_headers(model, sid, mut headers)
+    }
+    for h in options.headers {
+        headers.push((h.0.clone(), h.1.clone()))
+    }
+
+    let body_json = build_request_body_json(model, ctx, options, clamped_session)
+    pi_ai.HttpRequestSpec {
+        url: move url,
+        headers: move headers,
+        body_json: move body_json,
+    }
+}
+
+/// Builds a Codex SSE request with a zstd-compressed body and `Content-Encoding: zstd`.
+pub fn build_sse_request_zstd(
+    model: pi_ai.models.ModelSpec,
+    ctx: pi_ai.types.ModelContext,
+    options: pi_ai.StreamOptions,
+    api_key: std.Redacted<str>,
+    session_id: Option<str> = .None,
+) -> CompressedHttpRequest {
+    let spec = build_request(model, ctx, options, api_key, session_id)
+    let compressed_bytes = compress_request_body_zstd(spec.body_json)
+    let headers = pi_ai.utils.headers.merge_headers_ci(
+        spec.headers.view_of(),
+        [("Content-Encoding", "zstd")],
+    )
+    CompressedHttpRequest {
+        url: move spec.url,
+        headers: move headers,
+        body_bytes: move compressed_bytes,
+        compressed: true,
+    }
+}
+
+/// Builds WebSocket upgrade headers for Codex Responses WebSocket connections.
+pub fn build_ws_headers(
+    model: pi_ai.models.ModelSpec,
+    options: pi_ai.StreamOptions,
+    api_key: std.Redacted<str>,
+    session_id: Option<str> = .None,
+) -> Vec<(str, str)> {
+    let clamped_session = pi_ai.api.openai_prompt_cache.clamp_openai_prompt_cache_key(session_id)
+    let raw_key = ""
+    raw_key.push(api_key.expose())
+
+    let base: Vec<(str, str)> = [("originator", "bloodypi")]
+    let merged = pi_ai.utils.headers.merge_headers_ci(base.view_of(), model.headers.view_of())
+    let merged2 = pi_ai.utils.headers.merge_headers_ci(merged.view_of(), options.headers.view_of())
+
+    // Strip SSE-only headers and enforce WebSocket beta + auth + session routing.
+    let filtered: Vec<(str, str)> = []
+    for h in merged2 {
+        let low = std.text.ascii_lower_str(h.0.trim())
+        if low == "accept" || low == "content-type" || low == "content-encoding" || low == "openai-beta" {
+            continue
+        }
+        filtered.push((h.0.clone(), h.1.clone()))
+    }
+
+    let forced: Vec<(str, str)> = [("OpenAI-Beta", OPENAI_BETA_RESPONSES_WEBSOCKETS)]
+    if !raw_key.is_empty() {
+        forced.push(("Authorization", "Bearer ${raw_key}"))
+    }
+    if pi_ai.oauth.extract_chatgpt_account_id(raw_key) is .Some(aid) {
+        forced.push(("chatgpt-account-id", move aid))
+    }
+    if clamped_session is .Some(sid) && !sid.trim().is_empty() {
+        forced.push(("session-id", sid.clone()))
+        forced.push(("x-client-request-id", sid.clone()))
+    }
+    pi_ai.utils.headers.merge_headers_ci(filtered.view_of(), forced.view_of())
+}
+
+/// Wraps a Codex Responses request body JSON object into a `{"type":"response.create",...}` WS frame.
+pub fn build_ws_create_frame(body_json: str, previous_response_id: Option<str> = .None) -> str {
+    let trimmed = body_json.trim()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"response.create\"")
+    if previous_response_id is .Some(prev) && !prev.trim().is_empty() {
+        out.push_str(",\"previous_response_id\":")
+        pi_ai.types.push_json_str(mut out, prev.trim())
+    }
+    if trimmed.starts_with("{") && trimmed.ends_with("}") && trimmed.len() >= 2u64 {
+        let inner = trimmed[1u64..(trimmed.len() - 1u64)].trim()
+        if !inner.is_empty() {
+            out.push_str(",")
+            out.push_str(inner)
+        }
+    }
+    out.push_str("}")
+    pi_ai.bytes_to_str_lossy(move out)
+}
+
+/// Classifies a WebSocket close event into a Codex failure category.
+pub fn classify_ws_close(closed: http.WsClosed) -> CodexWsFailureKind {
+    match closed {
+        .Clean(.Status { code, reason }) => {
+            if code == WS_CLOSE_MESSAGE_TOO_BIG {
+                return .CloseMessageTooBig
+            }
+            let suffix = if reason.is_empty() { "" } else { " ${reason}" }
+            .TransportError { message: "WebSocket closed ${code}${suffix}" }
+        },
+        .Clean(.NoStatus) => .TransportError { message: "WebSocket closed without status" },
+        .Abnormal => .TransportError { message: "WebSocket closed abnormally" },
+    }
+}
+
+/// Inspects a parsed WS JSON message for Codex error/failure codes requiring retry or SSE fallback.
+pub fn classify_ws_event_error(doc: std.json.Value) -> Option<CodexWsFailureKind> {
+    let kind = pi_ai.json_str(doc, "type") ?? ""
+    if kind != "error" && kind != "response.failed" {
+        return .None
+    }
+    let code: Option<str> = .None
+    let msg: Option<str> = .None
+    if kind == "error" {
+        code = pi_ai.json_str(doc, "code")
+        msg = pi_ai.json_str(doc, "message")
+        if doc.get_view("error") is .Some(nested) {
+            if code is .None { code = pi_ai.json_str(nested, "code") }
+            if msg is .None { msg = pi_ai.json_str(nested, "message") }
+        }
+    } else if doc.get_view("response") is .Some(resp) {
+        if resp.get_view("error") is .Some(err) {
+            code = pi_ai.json_str(err, "code")
+            msg = pi_ai.json_str(err, "message")
+        }
+    }
+
+    let detail = match msg {
+        .Some(m) => m.clone(),
+        .None => match code {
+            .Some(c) => c.clone(),
+            .None => "Codex WebSocket error",
+        },
+    }
+    if code == .Some(WS_CONNECTION_LIMIT_REACHED_CODE) {
+        return .Some(.ConnectionLimitReached { message: move detail })
+    }
+    if code == .Some(PREVIOUS_RESPONSE_NOT_FOUND_CODE) {
+        return .Some(.PreviousResponseNotFound { message: move detail })
+    }
+    .Some(.ApiError { code: move code, message: move detail })
+}
+
+/// Returns whether a Codex WebSocket failure should trigger fallback to the zstd SSE endpoint.
+pub fn should_fallback_to_sse(kind: CodexWsFailureKind, events_emitted: bool) -> bool {
+    if events_emitted {
+        return false
+    }
+    match kind {
+        .CloseMessageTooBig => true,
+        .ConnectionLimitReached { .. } => true,
+        .PreviousResponseNotFound { .. } => true,
+        .TransportError { .. } => true,
+        .ApiError { .. } | .ProtocolError { .. } | .Aborted => false,
+    }
+}
+
+pub fn describe_ws_failure(kind: CodexWsFailureKind) -> str {
+    match kind {
+        .CloseMessageTooBig => "WebSocket closed 1009 message too big",
+        .ConnectionLimitReached { message } => "websocket_connection_limit_reached: ${message}",
+        .PreviousResponseNotFound { message } => "previous_response_not_found: ${message}",
+        .TransportError { message } => message.clone(),
+        .ApiError { code, message } => match code {
+            .Some(c) => "Codex error (${c}): ${message}",
+            .None => "Codex error: ${message}",
+        },
+        .ProtocolError { message } => "Invalid Codex WebSocket JSON: ${message}",
+        .Aborted => "Request aborted",
+    }
+}
+
+/// Registers an active Codex WebSocket connection in `SessionResourceRegistry`.
+pub fn register_ws_session_resource(
+    reg: pi_ai.session_resources.SessionResourceRegistry,
+    session_id: str,
+    ws_url: str,
+    created_at_ms: i64,
+) -> str {
+    let rid = "codex-ws-${session_id}-${created_at_ms}"
+    let meta = std.bytes.Bytes.new()
+    meta.push_str("{\"url\":")
+    pi_ai.types.push_json_str(mut meta, ws_url)
+    meta.push_str("}")
+    reg.register(
+        session_id,
+        pi_ai.session_resources.SessionResourceEntry {
+            id: rid.clone(),
+            kind: CODEX_WS_RESOURCE_KIND,
+            created_at_ms: created_at_ms,
+            metadata_json: pi_ai.bytes_to_str_lossy(move meta),
+        },
+    )
+    rid
+}
+
+/// Drains all Codex WebSocket resources registered for `session_id` and returns the cleaned count.
+pub fn cleanup_ws_session_resources(
+    reg: pi_ai.session_resources.SessionResourceRegistry,
+    session_id: str,
+) -> u64 {
+    let entries = reg.list_for_session(session_id)
+    let cleaned = 0u64
+    for entry in entries {
+        if entry.kind == CODEX_WS_RESOURCE_KIND {
+            if reg.unregister(session_id, entry.id).is_some() {
+                cleaned = cleaned + 1u64
+            }
+        }
+    }
+    cleaned
+}
+
+/// Streams a Codex Responses request using WebSocket first (when `.Auto` or `.WebSocket`),
+/// tracking session resources in `resources`, retrying once on `previous_response_not_found`
+/// or `websocket_connection_limit_reached`, and falling back to zstd-compressed SSE on close 1009
+/// or pre-start transport/limit failures.
+pub fn stream_codex_cancellable(
+    model: pi_ai.models.ModelSpec,
+    ctx: pi_ai.types.ModelContext,
+    options: CodexStreamOptions,
+    move resources: Option<pi_ai.session_resources.SessionResourceRegistry>,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> CodexStreamResult needs {
+    http.Client,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    std.sys.Env,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let result = stream_codex_inner(model, ctx, options, resources, cancel, on_event)
+    if move resources is .Some(reg) {
+        reg.close()
+    }
+    result
+}
+
+priv fn stream_codex_inner(
+    model: pi_ai.models.ModelSpec,
+    ctx: pi_ai.types.ModelContext,
+    options: CodexStreamOptions,
+    resources: Option<pi_ai.session_resources.SessionResourceRegistry>,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> CodexStreamResult needs {
+    http.Client,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    std.sys.Env,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    let api_key_secret = resolve_codex_key(model, options.base)
+    let transformed_msgs = pi_ai.transform_messages.transform_for_model(
+        ctx.messages.view_of(),
+        model.provider,
+        model.api_raw,
+        model.id,
+    )
+    let transformed_ctx = pi_ai.types.ModelContext {
+        system_prompt: ctx.system_prompt.clone(),
+        messages: move transformed_msgs,
+        tools: ctx.tools.clone(),
+    }
+
+    let ws_failure_reason: Option<str> = .None
+    let ws_retries = 0u64
+
+    if options.transport != .Sse {
+        let clamped_session = pi_ai.api.openai_prompt_cache.clamp_openai_prompt_cache_key(options.session_id)
+        let ws_url = resolve_codex_ws_url(model.base_url)
+        let ws_headers = build_ws_headers(model, options.base, api_key_secret, clamped_session)
+        let body_json = build_request_body_json(model, transformed_ctx, options.base, clamped_session)
+
+        let current_prev_id = options.previous_response_id.clone()
+        let retried_prev_not_found = false
+        let retried_conn_limit = false
+
+        loop {
+            if cancel.is_cancelled() {
+                let aborted = new_codex_error_msg(model, now_ms, .Aborted, "Request cancelled")
+                let _ = on_event(.Error { reason: .Aborted, error: aborted.clone() }, pi_ai.types.Usage {})
+                return CodexStreamResult {
+                    message: move aborted,
+                    used_transport: .WebSocket,
+                    ws_retries: ws_retries,
+                }
+            }
+
+            let reg_id: Option<str> = match resources {
+                .Some(reg) => match options.session_id {
+                    .Some(sid) if !sid.trim().is_empty() => {
+                        let ts = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+                        .Some(register_ws_session_resource(reg, sid, ws_url, ts))
+                    },
+                    _ => .None,
+                },
+                .None => .None,
+            }
+
+            let attempt = run_single_ws_attempt(
+                model,
+                transformed_ctx.tools.view_of(),
+                now_ms,
+                ws_url,
+                ws_headers.view_of(),
+                body_json,
+                current_prev_id,
+                options,
+                cancel,
+                on_event,
+            )
+
+            if resources is .Some(reg) {
+                if options.session_id is .Some(sid) && reg_id is .Some(rid) {
+                    let _ = reg.unregister(sid, rid)
+                }
+            }
+
+            match move attempt {
+                .Succeeded(msg) => {
+                    return CodexStreamResult {
+                        message: move msg,
+                        used_transport: .WebSocket,
+                        fell_back_to_sse: false,
+                        ws_retries: ws_retries,
+                    }
+                },
+                .Failed { kind, events_emitted } => {
+                    if !cancel.is_cancelled() {
+                        if kind is .PreviousResponseNotFound { .. } && !retried_prev_not_found && current_prev_id.is_some() {
+                            retried_prev_not_found = true
+                            current_prev_id = .None
+                            ws_retries = ws_retries + 1u64
+                            continue
+                        }
+                        if kind is .ConnectionLimitReached { .. } && !events_emitted && !retried_conn_limit {
+                            retried_conn_limit = true
+                            ws_retries = ws_retries + 1u64
+                            continue
+                        }
+                    }
+
+                    let reason_text = describe_ws_failure(kind)
+                    if options.transport == .Auto && should_fallback_to_sse(kind, events_emitted) {
+                        ws_failure_reason = .Some(move reason_text)
+                        break
+                    }
+
+                    let stop_r: pi_ai.types.StopReason = if kind is .Aborted { .Aborted } else { .Error }
+                    let err = new_codex_error_msg(model, now_ms, stop_r, reason_text.clone())
+                    let _ = on_event(.Error { reason: stop_r, error: err.clone() }, pi_ai.types.Usage {})
+                    return CodexStreamResult {
+                        message: move err,
+                        used_transport: .WebSocket,
+                        fell_back_to_sse: false,
+                        ws_failure_reason: .Some(move reason_text),
+                        ws_retries: ws_retries,
+                    }
+                },
+            }
+        }
+    }
+
+    let fell_back = options.transport != .Sse && ws_failure_reason.is_some()
+    let sse_msg = run_codex_sse_stream(
+        model,
+        transformed_ctx,
+        options,
+        api_key_secret,
+        now_ms,
+        cancel,
+        on_event,
+    )
+    CodexStreamResult {
+        message: move sse_msg,
+        used_transport: .Sse,
+        fell_back_to_sse: fell_back,
+        ws_failure_reason: move ws_failure_reason,
+        ws_retries: ws_retries,
+    }
+}
+
+priv enum WsAttemptOutcome {
+    Succeeded(pi_ai.types.Message),
+    Failed {
+        kind: CodexWsFailureKind,
+        events_emitted: bool,
+    },
+}
+
+priv fn run_single_ws_attempt(
+    model: pi_ai.models.ModelSpec,
+    tools: [pi_ai.types.ToolSpec],
+    now_ms: i64,
+    ws_url: str,
+    ws_headers: [(str, str)],
+    body_json: str,
+    previous_response_id: Option<str>,
+    options: CodexStreamOptions,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> WsAttemptOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    std.tasks.Tasks,
+} {
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure: options.allow_insecure_ws,
+        allow_private_ips: options.allow_private_ips,
+        connect_timeout_ms: options.ws_connect_timeout_ms,
+        client: http.WsClientConfig {},
+    }
+    let conn_res: Result<http.WsConn, http.WsConnError> = try {
+        let c = http.WsConn.connect(ws_url, ws_headers, .None, dial_cfg)?
+        Result<http.WsConn, http.WsConnError>.Ok(move c)
+    } catch {
+        e => Result<http.WsConn, http.WsConnError>.Err(move e),
+    }
+    let conn = match move conn_res {
+        .Ok(c) => move c,
+        .Err(e) => return .Failed {
+            kind: .TransportError { message: std.text.show(e) },
+            events_emitted: false,
+        },
+    }
+
+    let create_frame = build_ws_create_frame(body_json, previous_response_id)
+    let send_dl = http.read_deadline(std.sys.Clock.now(), options.ws_idle_timeout_ms)
+    let send_err: Option<str> = try {
+        conn.send_text(create_frame, send_dl)?
+        Option<str>.None
+    } catch {
+        e => Option<str>.Some(std.text.show(e)),
+    }
+    if send_err is .Some(err_msg) {
+        conn.abort()
+        return .Failed {
+            kind: .TransportError { message: move err_msg },
+            events_emitted: false,
+        }
+    }
+
+    let dec = pi_ai.api.openai_responses_shared.ResponsesStreamDecoder.new_with_tools(model, now_ms, tools)
+    let events_emitted = false
+    let failure: Option<CodexWsFailureKind> = .None
+    let aborted_by_callback = false
+
+    loop {
+        if cancel.is_cancelled() {
+            failure = .Some(.Aborted)
+            break
+        }
+        let read_dl = http.read_deadline(std.sys.Clock.now(), options.ws_idle_timeout_ms)
+        let ev_res: Result<Option<http.WsEvent>, http.WsConnError> = try {
+            let ev = conn.next_event(read_dl)?
+            Result<Option<http.WsEvent>, http.WsConnError>.Ok(move ev)
+        } catch {
+            e => Result<Option<http.WsEvent>, http.WsConnError>.Err(move e),
+        }
+        match move ev_res {
+            .Err(e) => {
+                failure = .Some(.TransportError { message: std.text.show(e) })
+                break
+            },
+            .Ok(.None) => {
+                if !dec.finished {
+                    failure = .Some(.TransportError { message: "WebSocket stream closed before response.completed" })
+                }
+                break
+            },
+            .Ok(.Some(ev)) => match move ev {
+                .Opened { .. } | .Ping(_) | .Pong(_) => continue,
+                .Closed(closed) => {
+                    if !dec.finished {
+                        failure = .Some(classify_ws_close(closed))
+                    }
+                    break
+                },
+                .Message(.Binary(raw_bytes)) => {
+                    let text = try { std.text.from_utf8(raw_bytes)? } catch {
+                        std.Malformed { .. } => {
+                            failure = .Some(.ProtocolError { message: "Invalid UTF-8 in WebSocket binary frame" })
+                            break
+                        },
+                    }
+                    if !handle_ws_payload(text, mut dec, mut events_emitted, mut failure, mut aborted_by_callback, on_event) {
+                        break
+                    }
+                },
+                .Message(.Text(text)) => {
+                    if !handle_ws_payload(text, mut dec, mut events_emitted, mut failure, mut aborted_by_callback, on_event) {
+                        break
+                    }
+                },
+            },
+        }
+        if dec.finished {
+            break
+        }
+        continue
+    }
+
+    if failure.is_some() || aborted_by_callback {
+        conn.abort()
+    } else {
+        conn.close(http.WsClose.normal(), 500u64)
+    }
+
+    if aborted_by_callback || cancel.is_cancelled() {
+        return .Failed { kind: .Aborted, events_emitted: events_emitted }
+    }
+    if failure is .Some(kind) {
+        return .Failed { kind: move kind, events_emitted: events_emitted }
+    }
+    let final_msg = dec.finish()
+    if final_msg.stop_reason == .Some(.Error) {
+        let em = final_msg.error_message ?? "Codex WebSocket stream failed"
+        return .Failed {
+            kind: .ApiError { code: .None, message: move em },
+            events_emitted: events_emitted,
+        }
+    }
+    .Succeeded(move final_msg)
+}
+
+priv fn handle_ws_payload(
+    text: str,
+    mut dec: pi_ai.api.openai_responses_shared.ResponsesStreamDecoder,
+    mut events_emitted: bool,
+    mut failure: Option<CodexWsFailureKind>,
+    mut aborted_by_callback: bool,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> bool {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let doc = match pi_ai.parse_json_obj(trimmed) {
+        .Some(v) => v,
+        .None => {
+            failure = .Some(.ProtocolError { message: "Malformed JSON frame" })
+            return false
+        },
+    }
+    if classify_ws_event_error(doc) is .Some(err_kind) {
+        failure = .Some(move err_kind)
+        return false
+    }
+    let batch: Vec<(pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage)> = []
+    dec.feed_json(doc, "", |delta, usage| {
+        batch.push((delta.clone(), usage))
+    })
+    for item in batch {
+        events_emitted = true
+        if !on_event(item.0.clone(), item.1) {
+            aborted_by_callback = true
+            return false
+        }
+    }
+    !dec.finished
+}
+
+priv fn run_codex_sse_stream(
+    model: pi_ai.models.ModelSpec,
+    ctx: pi_ai.types.ModelContext,
+    options: CodexStreamOptions,
+    api_key: std.Redacted<str>,
+    now_ms: i64,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> pi_ai.types.Message needs { http.Client, std.tasks.Tasks } {
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = if options.compress_sse_zstd {
+            let compressed = build_sse_request_zstd(model, ctx, options.base, api_key, options.session_id)
+            let cr = http.ClientRequest.post(compressed.url)
+                .with_bytes_body(move compressed.body_bytes)
+                .with_timeout(http.ClientTimeout.streaming())
+            for h in compressed.headers {
+                cr = cr.with_header(h.0, h.1)?
+            }
+            cr
+        } else {
+            let plain = build_request(model, ctx, options.base, api_key, options.session_id)
+            let cr = http.ClientRequest.post(plain.url)
+                .with_json_body(plain.body_json)
+                .with_timeout(http.ClientTimeout.streaming())
+            for h in plain.headers {
+                cr = cr.with_header(h.0, h.1)?
+            }
+            cr
+        }
+        Result<http.ClientRequest, http.InvalidHeader>.Ok(move r)
+    } catch {
+        e => Result<http.ClientRequest, http.InvalidHeader>.Err(move e),
+    }
+
+    let req = match move req_res {
+        .Ok(r) => move r,
+        .Err(_) => {
+            let err = new_codex_error_msg(model, now_ms, .Error, "Invalid HTTP header")
+            let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
+            return err
+        },
+    }
+
+    let opened_res: Result<http.OpenedResponse, http.ClientError> = try {
+        let o = http.Client.open(req)?
+        Result<http.OpenedResponse, http.ClientError>.Ok(move o)
+    } catch {
+        e => Result<http.OpenedResponse, http.ClientError>.Err(move e),
+    }
+    let opened = match move opened_res {
+        .Ok(o) => move o,
+        .Err(cerr) => {
+            let err = new_codex_error_msg(model, now_ms, .Error, cerr.describe())
+            let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
+            return err
+        },
+    }
+
+    let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
+    if status < 200u16 || status >= 300u16 {
+        let buf = std.bytes.Bytes.new()
+        loop {
+            if buf.len() >= 4096u64 { break }
+            let chunk = try { http.Client.read_body(mut body, 4096u64)? } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => break,
+            }
+            if !chunk.data.is_empty() { buf.push_bytes(chunk.data.view_of()) }
+            if chunk.done { break }
+        }
+        http.Client.close_body_quiet(move body)
+        let raw_err = pi_ai.bytes_to_str_lossy(move buf)
+        let err = new_codex_error_msg(model, now_ms, .Error, "HTTP ${status}: ${raw_err}")
+        let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
+        return err
+    }
+
+    pump_codex_sse_body(model, now_ms, ctx.tools.view_of(), move body, cancel, on_event)
+}
+
+priv fn dispatch_codex_batch(
+    move batch: Vec<(pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage)>,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> bool {
+    for item in batch {
+        if !on_event(item.0.clone(), item.1) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_codex_sse_chunk(
+    mut body: http.BodyHandle,
+    mut sse_parser: pi_ai.sse.Parser,
+    mut dec: pi_ai.api.openai_responses_shared.ResponsesStreamDecoder,
+) -> (bool, Option<str>, Vec<(pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage)>) needs { http.Client } {
+    let batch: Vec<(pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage)> = []
+    let chunk = try { http.Client.read_body(mut body, 16384u64)? } catch {
+        cerr => return (false, .Some(cerr.describe()), batch),
+    }
+    if !chunk.data.is_empty() {
+        let parse_err = try {
+            let _ = sse_parser.feed_bytes(chunk.data.view_of(), |ev| {
+                dec.feed_sse(ev, |delta, usage| {
+                    batch.push((delta.clone(), usage))
+                })
+                true
+            })?
+            Option<str>.None
+        } catch {
+            http.BadReply { at } => Option<str>.Some("Malformed SSE at byte ${at}"),
+        }
+        if parse_err is .Some(pe) {
+            return (false, .Some(move pe), batch)
+        }
+    }
+    let keep = !chunk.done && !dec.finished
+    (keep, .None, batch)
+}
+
+priv fn pump_codex_sse_body(
+    model: pi_ai.models.ModelSpec,
+    now_ms: i64,
+    tools: [pi_ai.types.ToolSpec],
+    move body: http.BodyHandle,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> pi_ai.types.Message needs { http.Client, std.tasks.Tasks } {
+    let sse_parser = pi_ai.sse.Parser.new()
+    let dec = pi_ai.api.openai_responses_shared.ResponsesStreamDecoder.new_with_tools(model, now_ms, tools)
+    let user_aborted = false
+    let read_err: Option<str> = .None
+
+    loop {
+        if cancel.is_cancelled() {
+            user_aborted = true
+            break
+        }
+        let (keep, err_opt, batch) = read_codex_sse_chunk(mut body, mut sse_parser, mut dec)
+        if err_opt is .Some(e) {
+            read_err = .Some(move e)
+        }
+        if !keep {
+            if user_aborted || cancel.is_cancelled() {
+                let aborted = new_codex_error_msg(model, now_ms, .Aborted, "Stream aborted")
+                batch.push((.Error { reason: .Aborted, error: aborted }, dec.usage))
+            } else if read_err is .Some(err_str) {
+                let err = new_codex_error_msg(model, now_ms, .Error, err_str.clone())
+                batch.push((.Error { reason: .Error, error: err }, dec.usage))
+            }
+        }
+        if !dispatch_codex_batch(move batch, on_event) {
+            user_aborted = true
+            break
+        }
+        if !keep {
+            break
+        }
+        continue
+    }
+    http.Client.close_body_quiet(move body)
+
+    if user_aborted || cancel.is_cancelled() {
+        return new_codex_error_msg(model, now_ms, .Aborted, "Stream aborted")
+    }
+    if read_err is .Some(err_str) {
+        return new_codex_error_msg(model, now_ms, .Error, move err_str)
+    }
+    let needs_terminal = !dec.finished
+    let msg = dec.finish()
+    if needs_terminal {
+        let reason = msg.stop_reason ?? .Error
+        let terminal = match reason {
+            .Error | .Aborted => pi_ai.types.MessageUpdateDelta.Error { reason: reason, error: msg.clone() },
+            _ => pi_ai.types.MessageUpdateDelta.Done { reason: reason, message: msg.clone() },
+        }
+        if !on_event(terminal, msg.usage ?? pi_ai.types.Usage {}) || cancel.is_cancelled() {
+            return new_codex_error_msg(model, now_ms, .Aborted, "Stream aborted")
+        }
+    }
+    msg
+}
+
+priv fn build_request_body_json(
+    model: pi_ai.models.ModelSpec,
+    ctx: pi_ai.types.ModelContext,
+    options: pi_ai.StreamOptions,
+    clamped_session: Option<str>,
+) -> str {
+    let prompt_opts = pi_ai.api.openai_responses_shared.ResponsesPromptOptions {
+        include_leading_developer_system: true,
+        supports_strict_mode: model.compat.supports_strict_mode == .Some(true),
+        supports_strict_tools: model.compat.supports_strict_tools == .Some(true),
+        supports_openai_grammar_tools: pi_ai.api.constrained_sampling.supports_openai_grammar_tools(model),
+        emit_explicit_strict_false: model.compat.supports_strict_mode == .Some(true),
+    }
+    let prepared = pi_ai.api.openai_responses_shared.prepare_responses_prompt(model, ctx, prompt_opts)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    pi_ai.types.push_json_str(mut out, model.id)
+    out.push_str(",\"stream\":true")
+    if model.compat.supports_max_output_tokens {
+        let max_tokens = pi_ai.simple_options.max_tokens(model, ctx, options)
+        out.push_str(",\"max_output_tokens\":")
+        out.push_u64(std.num.max(pi_ai.api.openai_responses_shared.OPENAI_RESPONSES_MIN_OUTPUT_TOKENS, max_tokens))
+    }
+    if (model.compat.supports_store ?? true) {
+        out.push_str(",\"store\":false")
+    }
+    if model.compat.prompt_cache_key_mode != .Some(.Disabled) {
+        if clamped_session is .Some(sid) && !sid.trim().is_empty() {
+            out.push_str(",\"prompt_cache_key\":")
+            pi_ai.types.push_json_str(mut out, sid.trim())
+        }
+    }
+    if (model.compat.supports_temperature ?? true) && options.temperature is .Some(temp) {
+        out.push_str(",\"temperature\":")
+        out.push_str(std.text.show(temp))
+    }
+    if model.reasoning {
+        if options.thinking != .Off {
+            let effort_opt: Option<str> = match model.thinking_level_map {
+                .Some(tlm) => {
+                    if tlm.is_hidden(options.thinking) {
+                        .None
+                    } else {
+                        .Some(tlm.resolve(options.thinking) ?? pi_ai.thinking_effort_str(options.thinking))
+                    }
+                },
+                .None => .Some(pi_ai.thinking_effort_str(options.thinking)),
+            }
+            if effort_opt is .Some(eff) {
+                out.push_str(",\"reasoning\":{\"effort\":")
+                pi_ai.types.push_json_str(mut out, eff)
+                out.push_str("}")
+            }
+        } else if model.thinking_level_map is .Some(tlm) && !tlm.is_hidden(.Off) {
+            if tlm.off is .Some(off_eff) {
+                out.push_str(",\"reasoning\":{\"effort\":")
+                pi_ai.types.push_json_str(mut out, off_eff)
+                out.push_str("}")
+            }
+        }
+    }
+    if prepared.tools_json is .Some(tools_raw) {
+        out.push_str(",\"tools\":")
+        out.push_str(tools_raw)
+    }
+    out.push_str(",\"input\":")
+    out.push_str(prepared.input_json)
+    out.push_str("}")
+    pi_ai.bytes_to_str_lossy(move out)
+}
+
+priv fn resolve_codex_key(
+    model: pi_ai.models.ModelSpec,
+    options: pi_ai.StreamOptions,
+) -> std.Redacted<str> needs { std.sys.Env, std.sys.Fs } {
+    if options.api_key_secret is .Some(sec) {
+        let s = ""
+        s.push(sec.expose())
+        return std.Redacted.new(move s)
+    }
+    let eff_key = match options.api_key {
+        .Some(k) => Option<str>.Some(k.clone()),
+        .None => model.api_key_override.clone(),
+    }
+    match pi_ai.auth.resolve_auth(model.provider, eff_key, options.auth_path) {
+        .Some(a) => a.token,
+        .None => std.Redacted.new(""),
+    }
+}
+
+priv fn new_codex_error_msg(
+    model: pi_ai.models.ModelSpec,
+    timestamp: i64,
+    reason: pi_ai.types.StopReason,
+    move detail: str,
+) -> pi_ai.types.Message {
+    pi_ai.types.Message {
+        role: .Assistant,
+        content: [],
+        timestamp: timestamp,
+        stop_reason: .Some(reason),
+        error_message: .Some(move detail),
+        provider: .Some(model.provider.clone()),
+        model: .Some(model.id.clone()),
+        api: .Some(model.api_raw.clone()),
+    }
+}
