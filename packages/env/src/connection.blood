@@ -1,0 +1,1390 @@
+// Multiplexed pi-env daemon connection, loopback/stdio transports, heartbeat, and ANSI-safe stderr capture.
+namespace pi_env.connection
+
+/// Daemon liveness ping interval (5 s), matching `upstream-pi/packages/env/src/connection.ts`.
+pub const PING_INTERVAL_MS: i64 = 5_000i64
+/// Post-`hello` silence threshold after which the connection is treated as lost (30 s).
+pub const SILENCE_LIMIT_MS: i64 = 30_000i64
+/// Maximum startup handshake wait before `hello` settles (60 s).
+pub const START_TIMEOUT_MS: u64 = 60_000u64
+/// Grace window waiting for a daemon answer to `Cancel` before settling as `aborted` (1 s).
+pub const ABORT_GRACE_MS: u64 = 1_000u64
+/// Maximum raw pre-ready stderr characters retained for startup diagnostics.
+pub const STDERR_TAIL_CHARS: u64 = 2_000u64
+/// Maximum sanitized stderr lines appended to a startup failure message.
+pub const STDERR_TAIL_LINES: u64 = 20u64
+
+/// Daemon protocol failure carrying its Node-style or execution error code and wire JSON fields.
+@derive(std.Eq, std.Show)
+pub struct RemoteError {
+    pub code: str,
+    pub message: str,
+    pub path: Option<str> = .None,
+    pub lost: bool = false,
+    pub fields: std.json.Value = std.json.Value.Object {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    },
+}
+
+/// Machine and protocol capabilities reported by the daemon's `hello` reply.
+@derive(std.Eq, std.Show)
+pub struct RemoteInfo {
+    pub protocol: u64,
+    pub version: str,
+    pub os: str,
+    pub arch: str,
+    pub home: str,
+    pub data_home: Option<str> = .None,
+    pub tmpdir: str,
+    pub separator: str,
+    pub cwd: str,
+    pub drive_cwds: Map<str, str> = Map.new<str, str>(),
+    pub pid: u32,
+    pub exe: Option<str> = .None,
+    pub features: Vec<str> = [],
+}
+
+/// Node-style platform/arch naming mapped from Rust `std::env::consts` values in `RemoteInfo`.
+@derive(std.Eq, std.Show)
+pub struct NodePlatform {
+    pub platform: str,
+    pub arch: str,
+}
+
+/// Reply returned by a finished daemon request, tagged with the session that produced it.
+@derive(std.Eq, std.Show)
+pub struct Reply {
+    pub json: std.json.Value,
+    pub payload: Vec<u8>,
+    pub session: u64,
+}
+
+/// Streaming progress event delivered while a daemon request is running.
+@derive(std.Eq, std.Show)
+pub struct EventFrame {
+    pub id: u32,
+    pub json: std.json.Value,
+    pub payload: Vec<u8>,
+}
+
+/// Handle returned when launching a request asynchronously on a `Connection`.
+@derive(Copy, std.Eq, std.Show)
+pub struct RequestHandle {
+    pub id: u32,
+    pub session: u64,
+}
+
+/// Options governing one daemon request (`payload`, session-bound handle guard, timeout, cancel).
+pub struct RequestOptions {
+    pub payload: Vec<u8> = [],
+    pub session: Option<u64> = .None,
+    pub timeout_ms: Option<u64> = .None,
+    pub abort_grace_ms: u64 = ABORT_GRACE_MS,
+}
+
+/// Result of waiting for the next event or completion of a streaming request.
+pub enum NextEvent {
+    Event(EventFrame),
+    Done(Reply),
+    Timeout,
+}
+
+/// One event crossing a byte-stream daemon transport.
+@derive(std.Eq, std.Show)
+pub enum TransportEvent {
+    Data { bytes: Vec<u8> },
+    Log { text: str },
+    End { reason: str },
+}
+
+/// Algebraic transport capability allowing effect-based injection of custom byte streams.
+pub service Transport {
+    fn write_bytes(data: [u8]) fails { RemoteError }
+    fn read_event(timeout_ms: u64) -> Option<TransportEvent> fails { RemoteError }
+    fn close_stream()
+}
+
+/// Deterministic in-memory bidirectional endpoint backed by unbounded channels.
+pub struct LoopbackEndpoint {
+    priv tx: std.sync.Sink<TransportEvent>,
+    priv rx: std.sync.Channel<TransportEvent>,
+}
+
+/// Live child-process stdio transport speaking the pi-env frame protocol on stdin/stdout.
+pub linear struct StdioPipeTransport {
+    priv child: std.sys.IoChild,
+    priv stdout_eof: bool = false,
+}
+
+/// Concrete transport owned by a `Connection` (either deterministic loopback or child stdio pipes).
+pub linear enum ConnectionTransport {
+    Loopback(LoopbackEndpoint),
+    Stdio(StdioPipeTransport),
+}
+
+/// Multiplexed connection to one pi-env daemon session with out-of-order reply routing and liveness tracking.
+pub linear struct Connection {
+    priv loopback: Vec<LoopbackEndpoint>,
+    priv stdio: Vec<StdioPipeTransport>,
+    priv token: str,
+    priv decoder: pi_env.frame.FrameDecoder,
+    priv session: u64,
+    priv next_id: u32,
+    priv live: bool,
+    priv closed: bool,
+    priv ready: bool,
+    priv info: Option<RemoteInfo>,
+    priv last_seen_ms: i64,
+    priv last_ping_ms: i64,
+    priv stderr_tail: str,
+    priv logs: Vec<str>,
+    priv pending: Set<u32>,
+    priv completed: Map<u32, Result<Reply, RemoteError>>,
+    priv events: Map<u32, Vec<EventFrame>>,
+}
+
+/// Construct a `RemoteError` representing a lost connection (`code: "unknown", lost: true`).
+pub fn RemoteError.lost(message: str) -> RemoteError {
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("code", std.json.Value.Str { value: "unknown" })
+    obj.push("message", std.json.Value.Str { value: message.clone() })
+    obj.push("lost", std.json.Value.Bool { value: true })
+    RemoteError {
+        code: "unknown",
+        message: message.clone(),
+        lost: true,
+        fields: obj.finish(),
+    }
+}
+
+/// Construct a `RemoteError` representing a locally closed connection.
+pub fn RemoteError.closed() -> RemoteError {
+    RemoteError {
+        code: "unknown",
+        message: "Connection closed",
+        lost: false,
+    }
+}
+
+/// Construct a `RemoteError` with code `"aborted"`.
+pub fn RemoteError.aborted() -> RemoteError {
+    RemoteError {
+        code: "aborted",
+        message: "aborted",
+        lost: false,
+    }
+}
+
+/// Construct a `RemoteError` with code `"not_supported"`.
+pub fn RemoteError.not_supported(message: str) -> RemoteError {
+    RemoteError {
+        code: "not_supported",
+        message: message.clone(),
+        lost: false,
+    }
+}
+
+/// Construct a `RemoteError` with an explicit wire code and message.
+pub fn RemoteError.with_code(code: str, message: str) -> RemoteError {
+    RemoteError {
+        code: code.clone(),
+        message: message.clone(),
+        lost: false,
+    }
+}
+
+/// Parse a daemon wire error JSON object `{ code, message, path?, ... }` into `RemoteError`.
+pub fn RemoteError.from_json(json: std.json.Value) -> RemoteError {
+    let code = match json.get_view("code") {
+        .Some(v) => v.as_str() ?? "unknown",
+        .None => "unknown",
+    }
+    let message = match json.get_view("message") {
+        .Some(v) => v.as_str() ?? "Remote operation failed",
+        .None => "Remote operation failed",
+    }
+    let path: Option<str> = match json.get_view("path") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let is_lost = match json.get_view("lost") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    RemoteError {
+        code: move code,
+        message: move message,
+        path: move path,
+        lost: is_lost,
+        fields: json.clone(),
+    }
+}
+
+/// Return whether `err` indicates that the daemon connection was lost rather than a normal RPC rejection.
+pub fn is_connection_lost(err: RemoteError) -> bool {
+    err.lost
+}
+
+/// Convert `RemoteError` into a typed `EnvError` using `fallback_path` when wire `path` is absent.
+pub fn RemoteError.to_env_error(err: RemoteError, fallback_path: str = "") -> pi_env.errors.EnvError {
+    let p = match err.path {
+        .Some(wire_p) => wire_p.clone(),
+        .None => fallback_path.clone(),
+    }
+    pi_env.errors.EnvError.from_remote_code(err.code, err.message, p, err.lost)
+}
+
+/// Format `err` concisely for diagnostics.
+pub fn RemoteError.describe(err: RemoteError) -> str {
+    if err.message.is_empty() {
+        err.code.clone()
+    } else {
+        "${err.code}: ${err.message}"
+    }
+}
+
+/// Return whether `info.features` lists `feature`.
+pub fn RemoteInfo.has_feature(info: RemoteInfo, feature: str) -> bool {
+    info.features.contains(feature)
+}
+
+/// Map Rust `os`/`arch` names in `info` to Node's `platform`/`arch` names (`win32`, `darwin`, `x64`, `arm64`).
+pub fn node_platform(info: RemoteInfo) -> NodePlatform {
+    let platform = match info.os {
+        "windows" => "win32",
+        "macos" => "darwin",
+        _ => info.os.clone(),
+    }
+    let arch = match info.arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        _ => info.arch.clone(),
+    }
+    NodePlatform { platform: move platform, arch: move arch }
+}
+
+/// Parse `RemoteInfo` from a daemon `hello` reply JSON object.
+pub fn RemoteInfo.from_json(json: std.json.Value) -> RemoteInfo fails { RemoteError } {
+    let protocol = match json.get_view("protocol") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    if protocol != 1u64 {
+        fail RemoteError.lost("Unsupported protocol ${protocol}")
+    }
+    let os = json_opt_str(json, "os") ?? "linux"
+    let separator = match json_opt_str(json, "separator") {
+        .Some(s) => move s,
+        .None => if os == "windows" { "\\" } else { "/" },
+    }
+    let drive_cwds: Map<str, str> = Map.new()
+    if json.get_view("driveCwds") is .Some(dc) {
+        if dc.to_owned() is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if values[i].as_str() is .Some(v) {
+                    drive_cwds.insert(keys[i].clone(), move v)
+                }
+            }
+        }
+    }
+    let features: Vec<str> = []
+    if json.get_view("features") is .Some(fs) {
+        if fs.to_owned() is .List { items } {
+            for i in 0u64..items.len() {
+                if items[i].as_str() is .Some(f) {
+                    features.push(move f)
+                }
+            }
+        }
+    }
+    RemoteInfo {
+        protocol: protocol,
+        version: json_opt_str(json, "version") ?? "",
+        os: move os,
+        arch: json_opt_str(json, "arch") ?? "",
+        home: json_opt_str(json, "home") ?? "",
+        data_home: json_opt_str(json, "dataHome"),
+        tmpdir: json_opt_str(json, "tmpdir") ?? "/tmp",
+        separator: move separator,
+        cwd: json_opt_str(json, "cwd") ?? "/",
+        drive_cwds: move drive_cwds,
+        pid: (json_opt_u64(json, "pid") ?? 0u64).to_u32(),
+        exe: json_opt_str(json, "exe"),
+        features: move features,
+    }
+}
+
+/// Sanitize remote stderr by stripping ANSI/VT escapes (via pure `ansi`), filtering control chars,
+/// normalizing CRLF/CR, trimming trailing spaces, and keeping the last `STDERR_TAIL_LINES` non-empty lines.
+pub fn sanitize_stderr(stderr: str) -> str {
+    if stderr.is_empty() {
+        return ""
+    }
+    // Normalize `\r\n` and bare `\r` to `\n` before ANSI stripping.
+    let norm = std.bytes.Bytes.with_capacity(stderr.len())
+    let i: u64 = 0u64
+    while i < stderr.len() {
+        let b = stderr.byte(i)
+        if b == 13u8 {
+            norm.push_byte(10u8)
+            if i + 1u64 < stderr.len() && stderr.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            norm.push_byte(b)
+            i += 1u64
+        }
+    }
+    let stripped = std.bytes.Bytes.with_capacity(norm.len())
+    let pending = ansi.Pending.None
+    ansi.strip_into(norm.view_of(), mut pending, ansi.Strip.All, mut stripped)
+    let stripped_str = stripped.into_str_lossy()
+
+    let clean = std.bytes.Bytes.with_capacity(stripped_str.len())
+    let pos: u64 = 0u64
+    while pos < stripped_str.len() {
+        let dec = std.text.decode_char(stripped_str, pos)
+        let cp: u32 = dec.c
+        if cp == 10u32 || cp == 9u32 || (cp >= 0x20u32 && (cp < 0x7Fu32 || cp > 0x9Fu32)) {
+            let slice = stripped_str[pos..pos + dec.len]
+            clean.push_str(slice)
+        }
+        pos += dec.len
+    }
+    let clean_str = clean.into_str_lossy()
+
+    let raw_lines = clean_str.split("\n")
+    let kept: Vec<str> = []
+    for k in 0u64..raw_lines.len() {
+        let trimmed = trim_end_ws(raw_lines[k])
+        if !trimmed.is_empty() {
+            kept.push(move trimmed)
+        }
+    }
+    if kept.is_empty() {
+        return ""
+    }
+    let start = if kept.len() > STDERR_TAIL_LINES { kept.len() - STDERR_TAIL_LINES } else { 0u64 }
+    let tail: Vec<str> = []
+    for k in start..kept.len() {
+        tail.push(kept[k].clone())
+    }
+    std.text.join(tail, "\n")
+}
+
+/// Append sanitized trailing stderr lines to `message`, matching `connection.ts` `withStderr`.
+pub fn with_stderr(message: str, stderr: str) -> str {
+    let sanitized = sanitize_stderr(stderr)
+    if sanitized.is_empty() {
+        return message.clone()
+    }
+    "${message}\nremote stderr:\n${sanitized}"
+}
+
+/// Create a paired in-memory `(client_endpoint, daemon_endpoint)` for deterministic protocol tests.
+pub fn create_loopback_pair() -> (LoopbackEndpoint, LoopbackEndpoint) {
+    let c2d = std.sync.Channel.unbounded<TransportEvent>()
+    let d2c = std.sync.Channel.unbounded<TransportEvent>()
+    let client_tx = c2d.sink()
+    let daemon_tx = d2c.sink()
+    let client = LoopbackEndpoint { tx: move client_tx, rx: move d2c }
+    let daemon = LoopbackEndpoint { tx: move daemon_tx, rx: move c2d }
+    (move client, move daemon)
+}
+
+/// Send raw bytes across `ep`.
+pub fn LoopbackEndpoint.send_bytes(ep: LoopbackEndpoint, bytes: [u8]) -> Result<(), RemoteError> {
+    let owned = bytes.to_vec()
+    match ep.tx.send(.Data { bytes: move owned }) {
+        .Ok(()) => .Ok(()),
+        .Err(_) => .Err(RemoteError.lost("loopback transport closed")),
+    }
+}
+
+/// Send diagnostic stderr text across `ep` (typically from a mock daemon to client).
+pub fn LoopbackEndpoint.send_log(ep: LoopbackEndpoint, text: str) -> Result<(), RemoteError> {
+    match ep.tx.send(.Log { text: text.clone() }) {
+        .Ok(()) => .Ok(()),
+        .Err(_) => .Err(RemoteError.lost("loopback transport closed")),
+    }
+}
+
+/// Signal stream termination with `reason` across `ep`.
+pub fn LoopbackEndpoint.send_end(ep: LoopbackEndpoint, reason: str) {
+    let _ = ep.tx.send(.End { reason: reason.clone() })
+    ep.tx.close()
+}
+
+/// Close the outbound side of `ep` (signals EOF to peer without consuming `ep`).
+pub fn LoopbackEndpoint.close_outbound(ep: LoopbackEndpoint) {
+    ep.tx.close()
+}
+
+/// Receive the next `TransportEvent` from `ep`, waiting up to `timeout_ms` (`0` = non-blocking poll).
+pub fn LoopbackEndpoint.recv_event(ep: LoopbackEndpoint, timeout_ms: u64) -> Option<TransportEvent> {
+    if timeout_ms == 0u64 {
+        return match ep.rx.try_recv() {
+            .Ok(ev) => .Some(ev.clone()),
+            .Err(.Empty) => .None,
+            .Err(.Closed) => .Some(.End { reason: "pi-env connection lost" }),
+        }
+    }
+    let ns = if timeout_ms > std.u64.MAX / 1_000_000u64 {
+        std.u64.MAX
+    } else {
+        timeout_ms * 1_000_000u64
+    }
+    match ep.rx.recv_timeout(ns) {
+        .Ok(ev) => .Some(ev.clone()),
+        .Err(.Timeout) => .None,
+        .Err(.Closed) => .Some(.End { reason: "pi-env connection lost" }),
+    }
+}
+
+/// Close both ends and release channel ownership for `ep`.
+pub fn LoopbackEndpoint.release(move ep: LoopbackEndpoint) {
+    let LoopbackEndpoint { tx, rx } = move ep
+    tx.close()
+    rx.close()
+    tx.release()
+    rx.release()
+}
+
+/// Spawn `program` with `[...args, "serve", "--token", token]` connected over stdin/stdout/stderr pipes.
+pub fn StdioPipeTransport.spawn(
+    program: str,
+    args: Vec<str>,
+    token: str,
+) -> StdioPipeTransport needs { std.sys.Process } fails { RemoteError } {
+    let full_args = Vec.with_capacity<str>(args.len() + 3u64)
+    for i in 0u64..args.len() {
+        full_args.push(args[i].clone())
+    }
+    full_args.push("serve")
+    full_args.push("--token")
+    full_args.push(token.clone())
+    StdioPipeTransport.spawn_raw(program, full_args)?
+}
+
+/// Spawn `program` with exact `args` connected over stdin/stdout/stderr pipes.
+pub fn StdioPipeTransport.spawn_raw(
+    program: str,
+    args: Vec<str>,
+) -> StdioPipeTransport needs { std.sys.Process } fails { RemoteError } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, spawn_opts)?
+    } catch {
+        err => fail RemoteError {
+            code: "spawn_error",
+            message: pi_env.errors.EnvError.from_io(err).describe(),
+            lost: true,
+        }
+    }
+    StdioPipeTransport { child: move child }
+}
+
+/// Write raw frame bytes to the child's stdin.
+pub fn StdioPipeTransport.write_bytes(mut s: StdioPipeTransport, data: [u8]) -> Result<(), RemoteError> {
+    try {
+        s.child.write_all(data)?
+        .Ok(())
+    } catch {
+        err => .Err(RemoteError.lost("daemon stdin write failed: ${pi_env.errors.EnvError.from_io(err).describe()}"))
+    }
+}
+
+/// Poll one stdout/stderr/exit event from `s` waiting up to `timeout_ms`.
+pub fn StdioPipeTransport.read_event(mut s: StdioPipeTransport, timeout_ms: u64) -> Option<TransportEvent> {
+    let err_buf = std.bytes.Bytes.new()
+    let err_n = try {
+        s.child.read_stderr_within(mut err_buf, 0u64)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if err_n > 0u64 {
+        return .Some(.Log { text: err_buf.into_str_lossy() })
+    }
+
+    if !s.stdout_eof {
+        let out_buf = std.bytes.Bytes.new()
+        let wait_ns = timeout_ms * 1_000_000u64
+        let read_res = try {
+            Option<u64>.Some(s.child.read_stdout_within(mut out_buf, wait_ns)?)
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None
+            std.sys.IoError { .. } => .Some(0u64)
+        }
+        if read_res is .Some(n) {
+            if n > 0u64 {
+                return .Some(.Data { bytes: std.bytes.Bytes.into_vec(move out_buf) })
+            }
+            s.stdout_eof = true
+        }
+    }
+
+    let exited = try {
+        s.child.try_wait()?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if s.stdout_eof || exited.is_some() {
+        // Drain any final stderr before signaling transport end so startup errors keep full diagnostics.
+        let tail_err = std.bytes.Bytes.new()
+        let tail_n = try {
+            s.child.read_stderr_within(mut tail_err, 5_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if tail_n > 0u64 {
+            return .Some(.Log { text: tail_err.into_str_lossy() })
+        }
+        let reason = match exited {
+            .Some(.Code { code }) => "pi-env exited with code ${code}",
+            .Some(.Signal { number }) => "pi-env killed by signal ${number}",
+            _ => "pi-env connection lost",
+        }
+        return .Some(.End { reason: move reason })
+    }
+    .None
+}
+
+/// Close stdin and terminate the spawned daemon process.
+pub fn StdioPipeTransport.close(move s: StdioPipeTransport) needs { std.sys.Process } {
+    let StdioPipeTransport { child, stdout_eof: _ } = move s
+    child.close_stdin()
+    child.abort()
+}
+
+/// Create a `Connection` over an in-memory `LoopbackEndpoint` with sync `token`.
+pub fn Connection.from_loopback(
+    move ep: LoopbackEndpoint,
+    token: str,
+    session: u64 = 1u64,
+    now_ms: i64 = 0i64,
+) -> Connection fails { RemoteError } {
+    let decoder = try {
+        pi_env.frame.FrameDecoder.new(token)?
+    } catch {
+        err => {
+            ep.release()
+            fail RemoteError.with_code("EINVAL", err.describe())
+        }
+    }
+    Connection.from_transport(.Loopback(move ep), token, move decoder, session, now_ms)
+}
+
+/// Spawn a child daemon process (`[...args, "serve", "--token", token]`) and return a `Connection`.
+pub fn Connection.from_stdio(
+    program: str,
+    args: Vec<str>,
+    token: str,
+    session: u64 = 1u64,
+    now_ms: i64 = 0i64,
+) -> Connection needs { std.sys.Process } fails { RemoteError } {
+    let decoder = try {
+        pi_env.frame.FrameDecoder.new(token)?
+    } catch {
+        err => fail RemoteError.with_code("EINVAL", err.describe())
+    }
+    let stdio = StdioPipeTransport.spawn(program, args, token)?
+    Connection.from_transport(.Stdio(move stdio), token, move decoder, session, now_ms)
+}
+
+/// Spawn `program` with exact `args` over stdio pipes and return a `Connection` awaiting `PI-ENV <token>\n`.
+pub fn Connection.from_stdio_raw(
+    program: str,
+    args: Vec<str>,
+    token: str,
+    session: u64 = 1u64,
+    now_ms: i64 = 0i64,
+) -> Connection needs { std.sys.Process } fails { RemoteError } {
+    let decoder = try {
+        pi_env.frame.FrameDecoder.new(token)?
+    } catch {
+        err => fail RemoteError.with_code("EINVAL", err.describe())
+    }
+    let stdio = StdioPipeTransport.spawn_raw(program, args)?
+    Connection.from_transport(.Stdio(move stdio), token, move decoder, session, now_ms)
+}
+
+/// Create a `Connection` wrapping `transport` with an initialized `FrameDecoder`.
+pub fn Connection.from_transport(
+    move transport: ConnectionTransport,
+    token: str,
+    move decoder: pi_env.frame.FrameDecoder,
+    session: u64 = 1u64,
+    now_ms: i64 = 0i64,
+) -> Connection {
+    let loopback = Vec.new_linear<LoopbackEndpoint>()
+    let stdio = Vec.new_linear<StdioPipeTransport>()
+    match move transport {
+        .Loopback(ep) => loopback.push_linear(move ep),
+        .Stdio(s) => stdio.push_linear(move s),
+    }
+    Connection {
+        loopback: move loopback,
+        stdio: move stdio,
+        token: token.clone(),
+        decoder: move decoder,
+        session: session,
+        next_id: 1u32,
+        live: true,
+        closed: false,
+        ready: false,
+        info: .None,
+        last_seen_ms: now_ms,
+        last_ping_ms: now_ms,
+        stderr_tail: "",
+        logs: [],
+        pending: Set.new<u32>(),
+        completed: Map.new<u32, Result<Reply, RemoteError>>(),
+        events: Map.new<u32, Vec<EventFrame>>(),
+    }
+}
+
+/// Return the current session identifier for session-bound handle checks.
+pub fn Connection.session_id(c: Connection) -> u64 {
+    c.session
+}
+
+/// Return whether the connection's active session is still live.
+pub fn Connection.is_live(c: Connection) -> bool {
+    c.live && !c.closed
+}
+
+/// Return whether the `hello` handshake has completed.
+pub fn Connection.is_ready(c: Connection) -> bool {
+    c.ready
+}
+
+/// Return the ANSI-sanitized trailing stderr captured before/during startup.
+pub fn Connection.stderr_tail(c: Connection) -> str {
+    sanitize_stderr(c.stderr_tail)
+}
+
+/// Return and clear collected diagnostic log lines (pre-sync stdout noise + stderr).
+pub fn Connection.take_logs(mut c: Connection) -> Vec<str> {
+    std.mem.replace(mut c.logs, [])
+}
+
+/// Perform the `hello { protocol: 1 }` handshake (idempotent once connected) and return `RemoteInfo`.
+pub fn Connection.connect(
+    mut c: Connection,
+    timeout_ms: u64 = START_TIMEOUT_MS,
+) -> RemoteInfo fails { RemoteError } {
+    if c.info is .Some(cached) {
+        if c.live && !c.closed {
+            return cached.clone()
+        }
+    }
+    if c.closed {
+        fail RemoteError.closed()
+    }
+    if !c.live {
+        fail RemoteError.lost("pi-env connection lost")
+    }
+    let body = json_object_one("protocol", std.json.Value.from_u64(1u64))
+    let reply = try {
+        c.request_inner("hello", body, RequestOptions { timeout_ms: .Some(timeout_ms) }, true)?
+    } catch {
+        err => {
+            let enriched = RemoteError {
+                code: err.code.clone(),
+                message: with_stderr(err.message, c.stderr_tail),
+                path: err.path.clone(),
+                lost: err.lost,
+                fields: err.fields.clone(),
+            }
+            teardown(mut c, enriched)
+            fail enriched
+        }
+    }
+    let parsed = try {
+        RemoteInfo.from_json(reply.json)?
+    } catch {
+        err => {
+            let enriched = RemoteError {
+                code: err.code.clone(),
+                message: with_stderr(err.message, c.stderr_tail),
+                path: err.path.clone(),
+                lost: err.lost,
+                fields: err.fields.clone(),
+            }
+            teardown(mut c, enriched)
+            fail enriched
+        }
+    }
+    c.ready = true
+    c.stderr_tail = ""
+    c.info = .Some(parsed.clone())
+    parsed
+}
+
+/// Ensure the connection has completed `hello` and return its cached `RemoteInfo`.
+pub fn Connection.info(mut c: Connection) -> RemoteInfo fails { RemoteError } {
+    c.connect()?
+}
+
+/// Send a wire `Ping` frame (`id: 0`, `{}`) for connection liveness.
+pub fn Connection.send_ping(mut c: Connection) fails { RemoteError } {
+    if !c.live || c.closed {
+        fail RemoteError.lost("pi-env connection lost")
+    }
+    let bytes = try {
+        pi_env.frame.encode_frame(.Ping, 0u32, "{}", [])?
+    } catch {
+        err => fail RemoteError.with_code("EINVAL", err.describe())
+    }
+    write_transport(mut c, bytes.view_of())?
+}
+
+/// Advance heartbeat state at timestamp `now_ms`: sends a `Ping` every 5 s and tears down the
+/// session as lost if silence exceeds 30 s after `hello`. Returns `true` if a ping was sent.
+pub fn Connection.check_heartbeat(mut c: Connection, now_ms: i64) -> bool fails { RemoteError } {
+    if !c.live || c.closed {
+        fail RemoteError.lost("pi-env connection lost")
+    }
+    let sent_ping = false
+    if now_ms - c.last_ping_ms >= PING_INTERVAL_MS {
+        c.send_ping()?
+        c.last_ping_ms = now_ms
+        sent_ping = true
+    }
+    if c.ready && now_ms - c.last_seen_ms > SILENCE_LIMIT_MS {
+        let err = RemoteError.lost("pi-env connection timed out")
+        teardown(mut c, err)
+        fail err
+    }
+    sent_ping
+}
+
+/// Record inbound activity at timestamp `now_ms` (for deterministic silence-limit testing).
+pub fn Connection.touch_activity(mut c: Connection, now_ms: i64) {
+    c.last_seen_ms = now_ms
+}
+
+/// Send a `Request` frame for `op` without blocking for its reply; supports pipelining & multiplexing.
+pub fn Connection.start_request(
+    mut c: Connection,
+    op: str,
+    json: std.json.Value,
+    opts: RequestOptions = RequestOptions {},
+) -> RequestHandle fails { RemoteError } {
+    if c.closed {
+        fail RemoteError.closed()
+    }
+    if opts.session is .Some(required) {
+        if !c.live || c.session != required {
+            fail RemoteError.lost("pi-env connection lost")
+        }
+    } else if !c.ready {
+        let _ = c.connect()?
+    }
+    if !c.live {
+        fail RemoteError.lost("pi-env connection lost")
+    }
+    start_request_raw(mut c, op, json, opts.payload.view_of())?
+}
+
+/// Send a `Cancel` frame (`{}`) requesting abort of `id` on `session`.
+pub fn Connection.cancel(mut c: Connection, id: u32, session: u64) {
+    if !c.live || c.closed || c.session != session {
+        return
+    }
+    if (try pi_env.frame.encode_frame(.Cancel, id, "{}", [])) is .Ok(raw) {
+        if (try write_transport(mut c, raw.view_of())) is .Err(err) {
+            c.logs.push("cancel(${id}) failed: ${err.describe()}")
+        }
+    }
+}
+
+/// Cancel `id` on `session` and immediately drop local tracking so late frames are ignored cleanly.
+pub fn Connection.abandon(mut c: Connection, id: u32, session: u64) {
+    c.cancel(id, session)
+    c.pending.remove(id)
+    let _ = c.events.remove(id)
+    let _ = c.completed.remove(id)
+}
+
+/// Send a `Cancel` frame with `{"mode":"kill"}` to kill an `exec` without aborting it.
+pub fn Connection.kill(mut c: Connection, id: u32, session: u64) {
+    if !c.live || c.closed || c.session != session {
+        return
+    }
+    if (try pi_env.frame.encode_frame(.Cancel, id, "{\"mode\":\"kill\"}", [])) is .Ok(raw) {
+        if (try write_transport(mut c, raw.view_of())) is .Err(err) {
+            c.logs.push("kill(${id}) failed: ${err.describe()}")
+        }
+    }
+}
+
+/// Pop one already-buffered streaming event for request `id`, if available.
+pub fn Connection.try_pop_event(mut c: Connection, id: u32) -> Option<EventFrame> {
+    let queue_opt = c.events.remove(id)
+    let .Some(queue) = move queue_opt else {
+        return .None
+    }
+    if queue.is_empty() {
+        return .None
+    }
+    let first = queue[0u64].clone()
+    if queue.len() > 1u64 {
+        let rest = Vec.with_capacity<EventFrame>(queue.len() - 1u64)
+        for i in 1u64..queue.len() {
+            rest.push(queue[i].clone())
+        }
+        c.events.insert(id, move rest)
+    }
+    .Some(move first)
+}
+
+/// Poll the underlying transport once (waiting up to `timeout_ms`) and dispatch all decoded frames.
+/// Returns `true` if a transport event was processed.
+pub fn Connection.pump_once(
+    mut c: Connection,
+    timeout_ms: u64,
+    now_ms: Option<i64> = .None,
+) -> bool fails { RemoteError } {
+    if !c.live || c.closed {
+        return false
+    }
+    let ev_opt = read_transport(mut c, timeout_ms)
+    let .Some(ev) = move ev_opt else {
+        return false
+    }
+    if now_ms is .Some(ts) {
+        c.last_seen_ms = ts
+    }
+    match move ev {
+        .Data { bytes } => {
+            c.decoder.push(bytes.view_of())
+            let noise = c.decoder.take_sync_noise()
+            if !noise.is_empty() {
+                c.logs.push(move noise)
+            }
+            loop {
+                let frame_opt = try {
+                    c.decoder.next_frame()?
+                } catch {
+                    ferr => {
+                        let err = RemoteError.lost("Corrupt frame from pi-env: ${ferr.describe()}")
+                        teardown(mut c, err)
+                        fail err
+                    }
+                }
+                let post_noise = c.decoder.take_sync_noise()
+                if !post_noise.is_empty() {
+                    c.logs.push(move post_noise)
+                }
+                let .Some(frame) = move frame_opt else {
+                    break
+                }
+                dispatch_frame(mut c, move frame)
+            }
+            true
+        }
+        .Log { text } => {
+            if !c.ready {
+                append_stderr_tail(mut c.stderr_tail, text)
+            }
+            c.logs.push(move text)
+            true
+        }
+        .End { reason } => {
+            let err = RemoteError.lost(reason)
+            teardown(mut c, err)
+            fail err
+        }
+    }
+}
+
+/// Wait for the next `Event` or final `Reply` belonging to request `id` within `timeout_ms`.
+pub fn Connection.wait_next_event(
+    mut c: Connection,
+    id: u32,
+    timeout_ms: u64,
+) -> NextEvent fails { RemoteError } {
+    if c.try_pop_event(id) is .Some(ev) {
+        return .Event(move ev)
+    }
+    if c.completed.remove(id) is .Some(done) {
+        return match move done {
+            .Ok(reply) => .Done(move reply),
+            .Err(err) => fail err,
+        }
+    }
+    if !c.live {
+        fail RemoteError.lost("pi-env connection lost")
+    }
+    let _ = c.pump_once(timeout_ms)?
+    if c.try_pop_event(id) is .Some(ev) {
+        return .Event(move ev)
+    }
+    if c.completed.remove(id) is .Some(done) {
+        return match move done {
+            .Ok(reply) => .Done(move reply),
+            .Err(err) => fail err,
+        }
+    }
+    .Timeout
+}
+
+/// Block until pending request `id` finishes, honoring optional timeout.
+pub fn Connection.wait_reply(
+    mut c: Connection,
+    id: u32,
+    timeout_ms: Option<u64> = .None,
+    abort_grace_ms: u64 = ABORT_GRACE_MS,
+) -> Reply fails { RemoteError } {
+    c.wait_reply_until(id, timeout_ms, || false, abort_grace_ms)?
+}
+
+/// Block until pending request `id` finishes, honoring optional timeout and cooperative `CancelToken`.
+pub fn Connection.wait_reply_cancellable(
+    mut c: Connection,
+    id: u32,
+    timeout_ms: Option<u64> = .None,
+    cancel: Option<std.tasks.CancelToken> = .None,
+    abort_grace_ms: u64 = ABORT_GRACE_MS,
+) -> Reply needs { std.tasks.Tasks } fails { RemoteError } {
+    c.wait_reply_until(
+        id,
+        timeout_ms,
+        || match cancel {
+            .Some(tok) => tok.is_cancelled() || std.tasks.scope_cancelled(),
+            .None => false,
+        },
+        abort_grace_ms,
+    )?
+}
+
+/// Block until pending request `id` finishes, checking `is_cancelled()` between poll slices.
+pub fn Connection.wait_reply_until(
+    mut c: Connection,
+    id: u32,
+    timeout_ms: Option<u64>,
+    is_cancelled: || -> bool,
+    abort_grace_ms: u64 = ABORT_GRACE_MS,
+) -> Reply fails { RemoteError } {
+    let waited_ms: u64 = 0u64
+    let cancel_sent = false
+    let grace_waited_ms: u64 = 0u64
+    let slice_ms: u64 = 10u64
+
+    loop {
+        if c.completed.remove(id) is .Some(res) {
+            return match move res {
+                .Ok(reply) => move reply,
+                .Err(err) => fail err,
+            }
+        }
+        if !c.live {
+            fail RemoteError.lost("pi-env connection lost")
+        }
+        if !cancel_sent && is_cancelled() {
+            c.cancel(id, c.session)
+            cancel_sent = true
+        }
+        if !cancel_sent {
+            if timeout_ms is .Some(limit) {
+                if waited_ms >= limit {
+                    c.cancel(id, c.session)
+                    cancel_sent = true
+                }
+            }
+        }
+        if cancel_sent && grace_waited_ms >= abort_grace_ms {
+            c.pending.remove(id)
+            let _ = c.events.remove(id)
+            fail RemoteError.aborted()
+        }
+
+        let step = if cancel_sent {
+            let rem = abort_grace_ms - grace_waited_ms
+            if rem < slice_ms { rem } else { slice_ms }
+        } else if timeout_ms is .Some(limit) {
+            let rem = if limit > waited_ms { limit - waited_ms } else { 1u64 }
+            if rem < slice_ms { rem } else { slice_ms }
+        } else {
+            slice_ms
+        }
+        let got = c.pump_once(step)?
+        if !got {
+            if cancel_sent {
+                grace_waited_ms += step
+            } else {
+                waited_ms += step
+            }
+        }
+    }
+}
+
+/// Send `op` with `json` and wait synchronously for its `Reply`.
+pub fn Connection.request(
+    mut c: Connection,
+    op: str,
+    json: std.json.Value,
+    opts: RequestOptions = RequestOptions {},
+) -> Reply fails { RemoteError } {
+    c.request_inner(op, json, opts, false)?
+}
+
+/// Send `op`, invoke `on_event` for every `Event` frame in order, and return its final `Reply`.
+/// If `on_event` returns `.Err(msg)`, cancels the request and fails with `RemoteError.with_code("callback_error", msg)`.
+pub fn Connection.request_streaming(
+    mut c: Connection,
+    op: str,
+    json: std.json.Value,
+    opts: RequestOptions,
+    is_cancelled: || -> bool,
+    on_event: (EventFrame) -> Result<(), str>,
+) -> Reply fails { RemoteError } {
+    let handle = c.start_request(op, json, RequestOptions {
+        payload: opts.payload.clone(),
+        session: opts.session,
+        timeout_ms: opts.timeout_ms,
+        abort_grace_ms: opts.abort_grace_ms,
+    })?
+    let id = handle.id
+    let waited_ms: u64 = 0u64
+    let cancel_sent = false
+    let grace_waited_ms: u64 = 0u64
+    let callback_err: Option<str> = .None
+    let slice_ms: u64 = 10u64
+
+    loop {
+        while c.try_pop_event(id) is .Some(ev) {
+            if callback_err.is_none() {
+                if on_event(ev) is .Err(msg) {
+                    callback_err = .Some(move msg)
+                    if !cancel_sent {
+                        c.cancel(id, handle.session)
+                        cancel_sent = true
+                    }
+                }
+            }
+        }
+        if c.completed.remove(id) is .Some(res) {
+            if callback_err is .Some(msg) {
+                fail RemoteError.with_code("callback_error", msg)
+            }
+            return match move res {
+                .Ok(reply) => move reply,
+                .Err(err) => fail err,
+            }
+        }
+        if !c.live {
+            if callback_err is .Some(msg) {
+                fail RemoteError.with_code("callback_error", msg)
+            }
+            fail RemoteError.lost("pi-env connection lost")
+        }
+        if !cancel_sent && is_cancelled() {
+            c.cancel(id, handle.session)
+            cancel_sent = true
+        }
+        if !cancel_sent {
+            if opts.timeout_ms is .Some(limit) {
+                if waited_ms >= limit {
+                    c.cancel(id, handle.session)
+                    cancel_sent = true
+                }
+            }
+        }
+        if cancel_sent && grace_waited_ms >= opts.abort_grace_ms {
+            c.pending.remove(id)
+            let _ = c.events.remove(id)
+            if callback_err is .Some(msg) {
+                fail RemoteError.with_code("callback_error", msg)
+            }
+            fail RemoteError.aborted()
+        }
+
+        let step = if cancel_sent {
+            let rem = opts.abort_grace_ms - grace_waited_ms
+            if rem < slice_ms { rem } else { slice_ms }
+        } else if opts.timeout_ms is .Some(limit) {
+            let rem = if limit > waited_ms { limit - waited_ms } else { 1u64 }
+            if rem < slice_ms { rem } else { slice_ms }
+        } else {
+            slice_ms
+        }
+        let got = c.pump_once(step)?
+        if !got {
+            if cancel_sent {
+                grace_waited_ms += step
+            } else {
+                waited_ms += step
+            }
+        }
+    }
+}
+
+/// Close `c` and terminate its underlying transport (works for both loopback and stdio processes).
+pub fn Connection.close(move c: Connection) needs { std.sys.Process } {
+    let Connection {
+        loopback,
+        stdio,
+        token: _,
+        decoder: _,
+        session: _,
+        next_id: _,
+        live: _,
+        closed: _,
+        ready: _,
+        info: _,
+        last_seen_ms: _,
+        last_ping_ms: _,
+        stderr_tail: _,
+        logs: _,
+        pending: _,
+        completed: _,
+        events: _,
+    } = move c
+    loopback.drain_with(|move ep| ep.release())
+    stdio.drain_with(|move s| s.close())
+}
+
+/// Helper: build a JSON object inserting `op` alongside all fields in `base`.
+pub fn with_op_field(base: std.json.Value, op: str) -> std.json.Value {
+    let out = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    if base is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] != "op" {
+                out.push(keys[i].clone(), values[i].clone())
+            }
+        }
+    }
+    out.push("op", std.json.Value.Str { value: op.clone() })
+    out.finish()
+}
+
+/// Helper: extract an optional string field from a JSON object.
+pub fn json_opt_str(json: std.json.Value, key: str) -> Option<str> {
+    match json.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+/// Helper: extract an optional `u64` field from a JSON object.
+pub fn json_opt_u64(json: std.json.Value, key: str) -> Option<u64> {
+    match json.get_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+/// Helper: extract an optional `i64` field from a JSON object.
+pub fn json_opt_i64(json: std.json.Value, key: str) -> Option<i64> {
+    match json.get_view(key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+/// Helper: extract an optional `bool` field from a JSON object.
+pub fn json_opt_bool(json: std.json.Value, key: str) -> Option<bool> {
+    match json.get_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+fn Connection.request_inner(
+    mut c: Connection,
+    op: str,
+    json: std.json.Value,
+    opts: RequestOptions,
+    is_hello: bool,
+) -> Reply fails { RemoteError } {
+    let handle = if is_hello {
+        start_request_raw(mut c, op, json, opts.payload.view_of())?
+    } else {
+        c.start_request(op, json, RequestOptions {
+            payload: opts.payload.clone(),
+            session: opts.session,
+            timeout_ms: opts.timeout_ms,
+            abort_grace_ms: opts.abort_grace_ms,
+        })?
+    }
+    c.wait_reply(handle.id, opts.timeout_ms, opts.abort_grace_ms)?
+}
+
+fn start_request_raw(
+    mut c: Connection,
+    op: str,
+    json: std.json.Value,
+    payload: [u8],
+) -> RequestHandle fails { RemoteError } {
+    let id = c.next_id
+    c.next_id += 1u32
+    let body = with_op_field(json, op)
+    let encoded = try {
+        pi_env.frame.encode_frame_value(.Request, id, body, payload)?
+    } catch {
+        err => fail RemoteError.with_code("EINVAL", err.describe())
+    }
+    c.pending.insert(id)
+    write_transport(mut c, encoded.view_of())?
+    RequestHandle { id: id, session: c.session }
+}
+
+fn write_transport(mut c: Connection, data: [u8]) -> () fails { RemoteError } {
+    let res: Result<(), RemoteError> = if !c.loopback.is_empty_linear() {
+        let ep = c.loopback.pop_linear() catch { NotFound { .. } => fail RemoteError.lost("transport closed") }
+        let r = ep.send_bytes(data)
+        c.loopback.push_linear(move ep)
+        r
+    } else if !c.stdio.is_empty_linear() {
+        let s = c.stdio.pop_linear() catch { NotFound { .. } => fail RemoteError.lost("transport closed") }
+        let r = s.write_bytes(data)
+        c.stdio.push_linear(move s)
+        r
+    } else {
+        Result<(), RemoteError>.Err(RemoteError.lost("transport closed"))
+    }
+    if res is .Err(err) {
+        teardown(mut c, err)
+        fail err
+    }
+}
+
+fn read_transport(mut c: Connection, timeout_ms: u64) -> Option<TransportEvent> {
+    if !c.loopback.is_empty_linear() {
+        let ep = c.loopback.pop_linear() catch { NotFound { .. } => return .Some(.End { reason: "pi-env connection lost" }) }
+        let ev = ep.recv_event(timeout_ms)
+        c.loopback.push_linear(move ep)
+        return ev
+    }
+    if !c.stdio.is_empty_linear() {
+        let s = c.stdio.pop_linear() catch { NotFound { .. } => return .Some(.End { reason: "pi-env connection lost" }) }
+        let ev = s.read_event(timeout_ms)
+        c.stdio.push_linear(move s)
+        return ev
+    }
+    .Some(.End { reason: "pi-env connection lost" })
+}
+
+fn dispatch_frame(mut c: Connection, move frame: pi_env.frame.Frame) {
+    let .Ok(parsed) = (try frame.parse_json()) else {
+        return
+    }
+    match frame.kind {
+        .Event => {
+            if !c.pending.contains(frame.id) {
+                return
+            }
+            let queue = c.events.remove(frame.id) ?? []
+            queue.push(EventFrame {
+                id: frame.id,
+                json: move parsed,
+                payload: move frame.payload,
+            })
+            c.events.insert(frame.id, move queue)
+        }
+        .Result => {
+            if !c.pending.remove(frame.id) {
+                return
+            }
+            c.completed.insert(
+                frame.id,
+                .Ok(Reply {
+                    json: move parsed,
+                    payload: move frame.payload,
+                    session: c.session,
+                }),
+            )
+        }
+        .Error => {
+            if !c.pending.remove(frame.id) {
+                return
+            }
+            c.completed.insert(frame.id, .Err(RemoteError.from_json(parsed)))
+        }
+        .Ping | .Request | .Cancel => {}
+    }
+}
+
+fn teardown(mut c: Connection, err: RemoteError) {
+    if !c.live {
+        return
+    }
+    c.live = false
+    let ids = c.pending.items_view()
+    let fail_ids: Vec<u32> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        fail_ids.push(ids[i])
+    }
+    for i in 0u64..fail_ids.len() {
+        let id = fail_ids[i]
+        c.pending.remove(id)
+        if !c.completed.contains(id) {
+            c.completed.insert(id, .Err(err.clone()))
+        }
+    }
+    let eps = c.loopback.view_linear()
+    for i in 0u64..eps.len() {
+        eps[i].close_outbound()
+    }
+}
+
+fn append_stderr_tail(mut tail: str, chunk: str) {
+    tail.push(chunk)
+    if tail.len() > STDERR_TAIL_CHARS {
+        let cut = tail.len() - STDERR_TAIL_CHARS
+        let start = cut
+        while start < tail.len() && !tail.is_char_boundary(start) {
+            start += 1u64
+        }
+        tail = tail[start..tail.len()].clone()
+    }
+}
+
+fn trim_end_ws(line: str) -> str {
+    let end = line.len()
+    while end > 0u64 {
+        let b = line.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    line[0u64..end].clone()
+}
+
+fn json_object_one(key: str, value: std.json.Value) -> std.json.Value {
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push(key, value)
+    obj.finish()
+}

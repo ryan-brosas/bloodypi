@@ -1,0 +1,1318 @@
+// End-to-end tests for RemoteExecutionEnv, DaemonCommands, HttpProxyClient, RemoteProcess,
+// RemoteTerminal, RemoteWatcher, SSH host-key/probe/deploy, and durable env readers/fsync/spill.
+namespace pi_env.remote_env_tests
+
+@derive(std.Eq, std.Show)
+struct TestFail {
+    msg: str,
+}
+
+fn encode_result_frame(id: u32, json: str, payload: [u8]) -> Vec<u8> fails { pi_env.frame.FrameError } {
+    pi_env.frame.encode_frame(.Result, id, json, payload)?
+}
+
+fn encode_event_frame(id: u32, json: str, payload: [u8]) -> Vec<u8> fails { pi_env.frame.FrameError } {
+    pi_env.frame.encode_frame(.Event, id, json, payload)?
+}
+
+fn encode_error_frame(id: u32, json: str) -> Vec<u8> fails { pi_env.frame.FrameError } {
+    pi_env.frame.encode_frame(.Error, id, json, [])?
+}
+
+fn read_daemon_frame(
+    ep: pi_env.connection.LoopbackEndpoint,
+    mut dec: pi_env.frame.FrameDecoder,
+) -> Option<pi_env.frame.Frame> fails { pi_env.frame.FrameError } {
+    loop {
+        if dec.next_frame()? is .Some(f) {
+            return .Some(move f)
+        }
+        match ep.recv_event(2000u64) {
+            .Some(.Data { bytes }) => dec.push(bytes.view_of()),
+            .Some(.End { .. }) | .None => return .None,
+            .Some(.Log { .. }) => {}
+        }
+    }
+}
+
+fn full_features_hello_json(exe: Option<str> = .Some("/opt/pi-env/pi-env")) -> str {
+    let exe_part = match exe {
+        .Some(p) => ",\"exe\":\"${p}\"",
+        .None => "",
+    }
+    "{\"protocol\":1,\"version\":\"0.2.0\",\"os\":\"linux\",\"arch\":\"x86_64\",\"home\":\"/home/dev\",\"tmpdir\":\"/tmp\",\"separator\":\"/\",\"cwd\":\"/home/dev/work\",\"driveCwds\":{},\"pid\":100${exe_part},\"features\":[\"listFiles\",\"process\",\"fsyncdir\",\"search\",\"pty\",\"keptPty\",\"stagedWrite\"]}"
+}
+
+test "RemoteExecutionEnv executes staged 512 KiB writes, pipelined 256 KiB reads, and full FS protocol" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = "aa11bb22cc33dd44"
+        let (client_ep, daemon_ep) = pi_env.connection.create_loopback_pair()
+        defer daemon_ep.release()
+
+        // Payload > 1.2 MiB triggers 3 chunks (512 KiB + 512 KiB + 200 KiB) via write(stage) + stageChunk + commit.
+        let total_size: u64 = 1_253_376u64
+        let original = Vec.with_capacity<u8>(total_size)
+        for i in 0u64..total_size {
+            original.push(((i * 31u64 + 7u64) % 251u64).to_u8())
+        }
+
+        let staged_writes_seen: u64 = 0u64
+        let pread_calls_seen: u64 = 0u64
+        let committed_ok = false
+
+        scope {
+            let server = fork {
+                let dec = pi_env.frame.FrameDecoder.new_synced()
+                let _ = daemon_ep.send_bytes((pi_env.frame.encode_sync_line(token)?).view_of())
+
+                let stored: Vec<u8> = []
+                let staging: Vec<u8> = []
+                let stage_chunks: u64 = 0u64
+                let preads: u64 = 0u64
+                let did_commit = false
+
+                loop {
+                    let f_opt = read_daemon_frame(daemon_ep, mut dec)?
+                    let .Some(f) = move f_opt else { break }
+                    if f.kind != .Request {
+                        continue
+                    }
+                    let json = f.parse_json()?
+                    let op = pi_env.connection.json_opt_str(json, "op") ?? ""
+                    match op {
+                        "hello" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, full_features_hello_json(), [])?).view_of())
+                        }
+                        "write" => {
+                            let is_stage = pi_env.connection.json_opt_bool(json, "stage") ?? false
+                            if is_stage {
+                                let size = pi_env.connection.json_opt_u64(json, "size") ?? 0u64
+                                staging = Vec.filled(size, 0u8)
+                                for i in 0u64..f.payload.len() {
+                                    staging[i] = f.payload[i]
+                                }
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"handle\":11}", [])?).view_of())
+                            } else {
+                                stored = f.payload.clone()
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                            }
+                        }
+                        "stageChunk" => {
+                            let off = pi_env.connection.json_opt_u64(json, "offset") ?? 0u64
+                            for i in 0u64..f.payload.len() {
+                                staging[off + i] = f.payload[i]
+                            }
+                            stage_chunks += 1u64
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                        }
+                        "commit" => {
+                            stored = staging.clone()
+                            staging.clear()
+                            did_commit = true
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                        }
+                        "open" => {
+                            let mode = pi_env.connection.json_opt_str(json, "mode") ?? ""
+                            if mode == "read" {
+                                let sz = stored.len()
+                                let reply = "{\"handle\":21,\"stat\":{\"name\":\"big.bin\",\"kind\":\"file\",\"size\":${sz},\"mtimeSec\":1700000000,\"mtimeNsec\":0}}"
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, reply, [])?).view_of())
+                            } else {
+                                let sz = stored.len()
+                                let reply = "{\"handle\":22,\"info\":{\"name\":\"big.bin\",\"kind\":\"file\",\"size\":${sz},\"mtimeSec\":1700000000,\"mtimeNsec\":0}}"
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, reply, [])?).view_of())
+                            }
+                        }
+                        "pread" => {
+                            let off = pi_env.connection.json_opt_u64(json, "offset") ?? 0u64
+                            let req_len = pi_env.connection.json_opt_u64(json, "length") ?? 0u64
+                            preads += 1u64
+                            // Simulate a short read on the very first pread (return 100 KiB instead of 256 KiB)
+                            // to prove pipelined short-read recovery works accurately.
+                            let cap_len = if preads == 1u64 && req_len > 102_400u64 { 102_400u64 } else { req_len }
+                            let avail = if off >= stored.len() { 0u64 } else { stored.len() - off }
+                            let take = if cap_len < avail { cap_len } else { avail }
+                            let slice = Vec.with_capacity<u8>(take)
+                            for i in 0u64..take {
+                                slice.push(stored[off + i])
+                            }
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", slice.view_of())?).view_of())
+                        }
+                        "fstat" => {
+                            let sz = stored.len()
+                            let reply = "{\"name\":\"big.bin\",\"kind\":\"file\",\"size\":${sz},\"mtimeSec\":1700000000,\"mtimeNsec\":500000000}"
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, reply, [])?).view_of())
+                        }
+                        "scanLines" => {
+                            let reply = "{\"newlines\":3,\"start\":0,\"end\":12,\"firstLineEnd\":5,\"lastLineStart\":6,\"selectedBytes\":12,\"firstLineBytes\":5}"
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, reply, [])?).view_of())
+                        }
+                        "lstat" => {
+                            let p = pi_env.connection.json_opt_str(json, "path") ?? ""
+                            if p.ends_with("missing") {
+                                let _ = daemon_ep.send_bytes((encode_error_frame(f.id, "{\"code\":\"ENOENT\",\"message\":\"missing\",\"path\":\"${p}\"}")?).view_of())
+                            } else {
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"name\":\"a\",\"kind\":\"file\",\"size\":10,\"mtimeSec\":100,\"mtimeNsec\":0}", [])?).view_of())
+                            }
+                        }
+                        "realpath" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"path\":\"/real/home/dev/work/a\"}", [])?).view_of())
+                        }
+                        "mkdir" | "rm" | "rename" | "truncate" | "fsync" | "fsyncdir" | "close" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                        }
+                        "mkdtemp" => {
+                            let p = pi_env.connection.json_opt_str(json, "path") ?? ""
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"path\":\"${p}abc123\"}", [])?).view_of())
+                        }
+                        "opendir" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"handle\":31}", [])?).view_of())
+                        }
+                        "readdir" => {
+                            let reply = "{\"entries\":[{\"name\":\"z.txt\",\"info\":{\"name\":\"z.txt\",\"kind\":\"file\",\"size\":1,\"mtimeSec\":1,\"mtimeNsec\":0}},{\"name\":\"gone.txt\",\"error\":{\"code\":\"ENOENT\",\"message\":\"gone\"}},{\"name\":\"a.txt\",\"info\":{\"name\":\"a.txt\",\"kind\":\"file\",\"size\":2,\"mtimeSec\":2,\"mtimeNsec\":0}}],\"done\":true}"
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, reply, [])?).view_of())
+                        }
+                        "listFiles" => {
+                            let payload = std.bytes.Bytes.new()
+                            payload.push_byte(100u8)
+                            payload.push_str("src")
+                            payload.push_byte(0u8)
+                            payload.push_byte(102u8)
+                            payload.push_str("src/main.blood")
+                            payload.push_byte(0u8)
+                            payload.push_byte(108u8)
+                            payload.push_str("link")
+                            payload.push_byte(0u8)
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"count\":3,\"truncated\":false}", payload.view_of())?).view_of())
+                        }
+                        "searchOpen" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"handle\":41}", [])?).view_of())
+                        }
+                        "searchQuery" => {
+                            let reply = "{\"matches\":[{\"path\":\"src/main.blood\",\"dir\":false,\"marks\":[4,5,6,7]}],\"scanned\":12,\"complete\":true,\"truncated\":false}"
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, reply, [])?).view_of())
+                        }
+                        _ => {
+                            let _ = daemon_ep.send_bytes((encode_error_frame(f.id, "{\"code\":\"EINVAL\",\"message\":\"unknown op\"}")?).view_of())
+                        }
+                    }
+                }
+                (stage_chunks, preads, did_commit)
+            }
+
+            let client_res: Result<(), TestFail> = try {
+                let conn = pi_env.connection.Connection.from_loopback(move client_ep, token) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                let env = pi_env.remote_env.RemoteExecutionEnv.new(
+                    move conn,
+                    pi_env.remote_env.RemoteExecutionEnvOptions {
+                        id: "pi-env:test",
+                        cwd: "/home/dev/work",
+                    },
+                )
+                defer env.close()
+
+                // Path resolution (`~`, relative, file://).
+                assert (env.absolute_path("~/docs") catch { e => fail TestFail { msg: e.describe() } }) == "/home/dev/docs"
+                assert (env.absolute_path("sub/file.txt") catch { e => fail TestFail { msg: e.describe() } }) == "/home/dev/work/sub/file.txt"
+                assert (env.absolute_path("file:///var/log/app.log") catch { e => fail TestFail { msg: e.describe() } }) == "/var/log/app.log"
+
+                // Staged 512 KiB chunked write + pipelined 256 KiB read with short-read recovery.
+                env.write_bytes("big.bin", original.view_of(), false) catch { e => fail TestFail { msg: e.describe() } }
+                let roundtrip = env.read_bytes("big.bin") catch { e => fail TestFail { msg: e.describe() } }
+                assert roundtrip.len() == original.len()
+                assert roundtrip == original
+
+                // open_reader + fstat + pread + scan_lines + close_reader.
+                let rh = env.open_reader("big.bin", true) catch { e => fail TestFail { msg: e.describe() } }
+                let fst = env.fstat(rh) catch { e => fail TestFail { msg: e.describe() } }
+                assert fst.size == total_size
+                assert fst.mtime_ms == 1_700_000_000_500i64
+                let slice = env.pread(rh, 100u64, 32u64) catch { e => fail TestFail { msg: e.describe() } }
+                assert slice.len() == 32u64
+                assert slice[0u64] == original[100u64]
+                let scan = env.scan_lines(rh, 0u64, .Some(2u64)) catch { e => fail TestFail { msg: e.describe() } }
+                assert scan.newlines == 3u64
+                assert scan.end == 12u64
+                env.close_reader(rh)
+
+                // Full FS operations: lstat, exists, realpath, mkdir, rm, rename, truncate, fsync, fsyncdir, mkdtemp.
+                assert env.exists("a") catch { e => fail TestFail { msg: e.describe() } }
+                assert !(env.exists("missing") catch { e => fail TestFail { msg: e.describe() } })
+                assert (env.realpath("a") catch { e => fail TestFail { msg: e.describe() } }) == "/real/home/dev/work/a"
+                env.mkdir("nested/dir", true) catch { e => fail TestFail { msg: e.describe() } }
+                env.rename("a", "b") catch { e => fail TestFail { msg: e.describe() } }
+                env.truncate("b", 4u64) catch { e => fail TestFail { msg: e.describe() } }
+                env.fsync("b") catch { e => fail TestFail { msg: e.describe() } }
+                env.fsyncdir("nested/dir") catch { e => fail TestFail { msg: e.describe() } }
+                env.rm("nested/dir", pi_env.remote_env.RmOptions { recursive: true, force: true }) catch { e => fail TestFail { msg: e.describe() } }
+                assert (env.mkdtemp("pi-") catch { e => fail TestFail { msg: e.describe() } }) == "/tmp/pi-abc123"
+
+                // read_dir skips ENOENT and sorts POSIX entries.
+                let entries = env.read_dir(".") catch { e => fail TestFail { msg: e.describe() } }
+                assert entries.len() == 2u64
+                assert entries[0u64].name == "a.txt"
+                assert entries[1u64].name == "z.txt"
+
+                // list_files decodes binary kind+path+NUL payload.
+                let listed = env.list_files(".", pi_env.list_files.ListFilesOptions {}) catch { e => fail TestFail { msg: e.describe() } }
+                assert !listed.truncated
+                assert listed.entries.len() == 3u64
+                assert listed.entries[0u64] == pi_env.list_files.FileEntry { path: "src", kind: .Directory }
+                assert listed.entries[1u64] == pi_env.list_files.FileEntry { path: "src/main.blood", kind: .File }
+                assert listed.entries[2u64] == pi_env.list_files.FileEntry { path: "link", kind: .Symlink }
+
+                // search_open + search_query + search_close.
+                let sh = env.search_open(".", pi_env.file_search.RemoteFileSearchOptions {}) catch { e => fail TestFail { msg: e.describe() } }
+                let sr = env.search_query(sh, "main", .Some(10u64)) catch { e => fail TestFail { msg: e.describe() } }
+                assert sr.complete
+                assert sr.scanned == 12u64
+                assert sr.matches.len() == 1u64
+                assert sr.matches[0u64].path == "src/main.blood"
+                assert sr.matches[0u64].marks == [4u64, 5u64, 6u64, 7u64]
+                env.search_close(sh)
+                Result<(), TestFail>.Ok(())
+            } catch {
+                e => Result<(), TestFail>.Err(e)
+            }
+            let stats = server.join()?
+            assert client_res == .Ok(())
+            staged_writes_seen = stats.0
+            pread_calls_seen = stats.1
+            committed_ok = stats.2
+        }
+
+        assert staged_writes_seen == 2u64
+        assert pread_calls_seen >= 5u64
+        assert committed_ok
+    }
+}
+
+test "DaemonCommands handles streaming output with skipped window, spillPath, timeout/abort precedence, and cleanup kill" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = "cc44dd55ee66ff77"
+        let (client_ep, daemon_ep) = pi_env.connection.create_loopback_pair()
+        defer daemon_ep.release()
+        let saw_kill_mode = false
+
+        scope {
+            let server = fork {
+                let dec = pi_env.frame.FrameDecoder.new_synced()
+                let _ = daemon_ep.send_bytes((pi_env.frame.encode_sync_line(token)?).view_of())
+                let got_kill = false
+
+                loop {
+                    let f_opt = read_daemon_frame(daemon_ep, mut dec)?
+                    let .Some(f) = move f_opt else { break }
+                    let json = f.parse_json()?
+                    if f.kind == .Cancel {
+                        if pi_env.connection.json_opt_str(json, "mode") == .Some("kill") {
+                            got_kill = true
+                        }
+                        continue
+                    }
+                    let op = pi_env.connection.json_opt_str(json, "op") ?? ""
+                    match op {
+                        "hello" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, full_features_hello_json(), [])?).view_of())
+                        }
+                        "exec" => {
+                            let cmd = pi_env.connection.json_opt_str(json, "command") ?? ""
+                            if cmd == "echo_win" {
+                                let ev1 = encode_event_frame(
+                                    f.id,
+                                    "{\"kind\":\"output\",\"stream\":\"stdout\",\"skipped\":{\"bytes\":120,\"newlines\":4,\"endsWithNewline\":true}}",
+                                    std.bytes.of_str("tail line\n").view_of(),
+                                )?
+                                let ev2 = encode_event_frame(
+                                    f.id,
+                                    "{\"kind\":\"output\",\"stream\":\"stderr\"}",
+                                    std.bytes.of_str("warn\n").view_of(),
+                                )?
+                                let _ = daemon_ep.send_bytes(ev1.view_of())
+                                let _ = daemon_ep.send_bytes(ev2.view_of())
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"exitCode\":0,\"spillPath\":\"/tmp/spill-1.log\"}", [])?).view_of())
+                            } else if cmd == "hang_timeout" {
+                                let _ = daemon_ep.send_bytes((encode_error_frame(f.id, "{\"code\":\"timeout\",\"message\":\"timed out\",\"spillPath\":\"/tmp/spill-2.log\",\"exitCode\":0,\"exitedAfterMs\":50}")?).view_of())
+                            } else if cmd == "bg_job" {
+                                // Stay open until cleanup sends Cancel { mode: "kill" }.
+                                let _ = daemon_ep.send_bytes((encode_event_frame(f.id, "{\"kind\":\"output\",\"stream\":\"stdout\"}", std.bytes.of_str("started").view_of())?).view_of())
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                got_kill
+            }
+
+            let client_res: Result<(), TestFail> = try {
+                let conn = pi_env.connection.Connection.from_loopback(move client_ep, token) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                defer conn.close()
+                let dc = pi_env.daemon_commands.DaemonCommands.new(pi_env.daemon_commands.DaemonCommandsOptions {
+                    shell_path: .Some("/bin/bash"),
+                    shell_env: [("BASE_VAR", "1")],
+                })
+
+                // 1. Streaming output with ShellOutputSkip + spillPath.
+                let chunks: Vec<str> = []
+                let saw_skip = false
+                let saw_stderr = false
+                let res = dc.exec(
+                    mut conn,
+                    .Shell { command: "echo_win" },
+                    "/home/dev/work",
+                    pi_env.daemon_commands.ShellExecOptions {
+                        spill: .Some(pi_env.shell_spill.ShellSpillOptions { after_bytes: 64u64, after_lines: 2u64 }),
+                        window: .Some(pi_env.shell_spill.ShellOutputWindow {
+                            max_bytes: 1024u64,
+                            max_lines: 20u64,
+                            min_interval_ms: 50u64,
+                            bytes_per_second: 4096u64,
+                        }),
+                    },
+                    || false,
+                    |text, info| {
+                        chunks.push(text.clone())
+                        if info.skipped is .Some(sk) {
+                            if sk.bytes == 120u64 && sk.newlines == 4u64 && sk.ends_with_newline {
+                                saw_skip = true
+                            }
+                        }
+                        if info.stream == .Stderr {
+                            saw_stderr = true
+                        }
+                        Result<(), str>.Ok(())
+                    },
+                ) catch { err => fail TestFail { msg: err.message } }
+                assert res.exit_code == 0
+                assert res.spill_path == .Some("/tmp/spill-1.log")
+                assert chunks == ["tail line\n", "warn\n"]
+                assert saw_skip
+                assert saw_stderr
+
+                // 2. Timeout error preserves spillPath and exited { exitCode, afterMs }.
+                let to_res = try dc.exec(
+                    mut conn,
+                    .Shell { command: "hang_timeout" },
+                    "/home/dev/work",
+                    pi_env.daemon_commands.ShellExecOptions { timeout_ms: .Some(200u64) },
+                    || false,
+                    |_t, _i| Result<(), str>.Ok(()),
+                )
+                assert to_res is .Err(_)
+                if to_res is .Err(err) {
+                    assert err.code == .Timeout
+                    assert err.spill_path == .Some("/tmp/spill-2.log")
+                    assert err.exited == .Some(pi_env.shell_spill.ShellExitedBeforeTimeout { exit_code: 0, after_ms: 50u64 })
+                }
+
+                // 3. Invalid timeout (0 or > MAX_TIMEOUT_MS) rejected immediately.
+                let bad_to = try dc.exec(
+                    mut conn,
+                    .Shell { command: "x" },
+                    "/home/dev/work",
+                    pi_env.daemon_commands.ShellExecOptions { timeout_ms: .Some(0u64) },
+                    || false,
+                    |_t, _i| Result<(), str>.Ok(()),
+                )
+                assert bad_to is .Err(_)
+
+                // 4. cleanup() sends Cancel { mode: "kill" } for tracked running commands.
+                let _bg = dc.start_exec(mut conn, .Shell { command: "bg_job" }, "/home/dev/work") catch {
+                    err => fail TestFail { msg: err.message }
+                }
+                assert dc.running_count() == 1u64
+                dc.cleanup(mut conn)
+                assert dc.running_count() == 0u64
+                let _ = conn.pump_once(50u64) catch { err => fail TestFail { msg: err.describe() } }
+                Result<(), TestFail>.Ok(())
+            } catch {
+                e => Result<(), TestFail>.Err(e)
+            }
+            saw_kill_mode = server.join()?
+            assert client_res == .Ok(())
+        }
+
+        assert saw_kill_mode
+    }
+}
+
+test "HttpProxyClient enforces 1 MiB credit flow, redirect rules, cross-origin auth stripping, and Redacted headers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = "12345678abcdef00"
+        let (client_ep, daemon_ep) = pi_env.connection.create_loopback_pair()
+        defer daemon_ep.release()
+
+        let credits_received: u64 = 0u64
+        let second_req_had_auth = false
+        let second_req_had_cookie = false
+        let second_req_had_custom = false
+        let second_req_method = ""
+
+        scope {
+            let server = fork {
+                let dec = pi_env.frame.FrameDecoder.new_synced()
+                let _ = daemon_ep.send_bytes((pi_env.frame.encode_sync_line(token)?).view_of())
+
+                let credits_total: u64 = 0u64
+                let saw_auth2 = false
+                let saw_cookie2 = false
+                let saw_custom2 = false
+                let method2 = ""
+
+                loop {
+                    let f_opt = read_daemon_frame(daemon_ep, mut dec)?
+                    let .Some(f) = move f_opt else { break }
+                    if f.kind != .Request {
+                        continue
+                    }
+                    let json = f.parse_json()?
+                    let op = pi_env.connection.json_opt_str(json, "op") ?? ""
+                    match op {
+                        "hello" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"protocol\":1,\"version\":\"0.2.0\",\"os\":\"linux\",\"arch\":\"x86_64\",\"home\":\"/h\",\"tmpdir\":\"/tmp\",\"separator\":\"/\",\"cwd\":\"/\",\"driveCwds\":{},\"pid\":9,\"features\":[\"http\"]}", [])?).view_of())
+                        }
+                        "httpCredit" => {
+                            let b = pi_env.connection.json_opt_u64(json, "bytes") ?? 0u64
+                            credits_total += b
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                        }
+                        "http" => {
+                            let url = pi_env.connection.json_opt_str(json, "url") ?? ""
+                            let method = pi_env.connection.json_opt_str(json, "method") ?? ""
+                            if url == "https://origin-a.test/start" {
+                                // 302 redirect from POST on origin-a to origin-b.
+                                let head = "{\"kind\":\"head\",\"status\":302,\"headers\":[[\"Location\",\"https://origin-b.test/final\"]]}"
+                                let _ = daemon_ep.send_bytes((encode_event_frame(f.id, head, [])?).view_of())
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                            } else if url == "https://origin-b.test/final" {
+                                method2 = method.clone()
+                                if json.get_view("headers") is .Some(hv) {
+                                    if hv.to_owned() is .List { items } {
+                                        for i in 0u64..items.len() {
+                                            if items[i] is .List { items: pair } {
+                                                let k = std.text.ascii_lower_str(pair[0u64].as_str() ?? "")
+                                                if k == "authorization" {
+                                                    saw_auth2 = true
+                                                }
+                                                if k == "cookie" {
+                                                    saw_cookie2 = true
+                                                }
+                                                if k == "x-trace" {
+                                                    saw_custom2 = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let head = "{\"kind\":\"head\",\"status\":200,\"headers\":[[\"Content-Type\",\"text/plain\"],[\"Set-Cookie\",\"a=1\"],[\"Set-Cookie\",\"b=2\"]]}"
+                                let _ = daemon_ep.send_bytes((encode_event_frame(f.id, head, [])?).view_of())
+                                // Stream 768 KiB in three 256 KiB chunks to trigger httpCredit grants.
+                                let chunk = Vec.filled(262_144u64, 65u8)
+                                for _k in 0u64..3u64 {
+                                    let _ = daemon_ep.send_bytes((encode_event_frame(f.id, "{\"kind\":\"body\"}", chunk.view_of())?).view_of())
+                                }
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (credits_total, saw_auth2, saw_cookie2, saw_custom2, method2)
+            }
+
+            let client_res: Result<(), TestFail> = try {
+                let conn = pi_env.connection.Connection.from_loopback(move client_ep, token) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                let client = pi_env.http.HttpProxyClient.from_connection(move conn) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                defer client.close()
+
+                // 1. Credentials in URL are rejected without repeating the secret URL in the error.
+                let bad_url = try client.fetch(pi_env.http.HttpRequest {
+                    url: "https://alice:supersecret@origin-a.test/api",
+                })
+                assert bad_url is .Err(_)
+                if bad_url is .Err(err) {
+                    assert err.code == "EINVAL"
+                    assert !err.message.contains("supersecret")
+                }
+
+                // 2. Cross-origin 302 after POST switches to GET, drops body, strips Authorization/Cookie,
+                //    keeps safe headers, and grants httpCredit for 3 x 256 KiB chunks.
+                let hdrs: Vec<pi_env.http.HttpHeader> = [
+                    pi_env.http.HttpHeader.new("Authorization", "Bearer top-secret-token"),
+                    pi_env.http.HttpHeader.new("Cookie", "sid=xyz"),
+                    pi_env.http.HttpHeader.new("Content-Type", "application/json"),
+                    pi_env.http.HttpHeader.new("X-Trace", "trace-99"),
+                ]
+                // Verify std.Redacted hides the bearer token in Show formatting.
+                let shown_secret = std.text.show(hdrs[0u64].value)
+                assert !shown_secret.contains("top-secret-token")
+
+                let resp = client.fetch(pi_env.http.HttpRequest {
+                    method: "POST",
+                    url: "https://origin-a.test/start",
+                    headers: move hdrs,
+                    body: std.bytes.of_str("{\"x\":1}"),
+                    redirect: .Follow,
+                }) catch { err => fail TestFail { msg: err.describe() } }
+                assert resp.status == 200u16
+                assert resp.redirected
+                assert resp.url == "https://origin-b.test/final"
+                assert resp.body.len() == 786_432u64
+                assert resp.headers_for("set-cookie") == ["a=1", "b=2"]
+                assert client.total_credits_granted() == 786_432u64
+
+                // 3. Manual redirect returns 302 untouched; Error redirect fails with EPROTO.
+                let manual_resp = client.fetch(pi_env.http.HttpRequest {
+                    method: "GET",
+                    url: "https://origin-a.test/start",
+                    redirect: .Manual,
+                }) catch { err => fail TestFail { msg: err.describe() } }
+                assert manual_resp.status == 302u16
+                assert manual_resp.header("location") == .Some("https://origin-b.test/final")
+
+                let err_redir = try client.fetch(pi_env.http.HttpRequest {
+                    method: "GET",
+                    url: "https://origin-a.test/start",
+                    redirect: .Error,
+                })
+                assert err_redir is .Err(_)
+                if err_redir is .Err(err) {
+                    assert err.code == "EPROTO"
+                }
+                Result<(), TestFail>.Ok(())
+            } catch {
+                e => Result<(), TestFail>.Err(e)
+            }
+            let r = server.join()?
+            assert client_res == .Ok(())
+            credits_received = r.0
+            second_req_had_auth = r.1
+            second_req_had_cookie = r.2
+            second_req_had_custom = r.3
+            second_req_method = r.4
+        }
+
+        assert credits_received == 786_432u64
+        assert !second_req_had_auth
+        assert !second_req_had_cookie
+        assert second_req_had_custom
+        assert second_req_method == "GET"
+    }
+}
+
+test "RemoteProcess, RemoteTerminal (kept + foreground), and RemoteWatcher (overflow + reconnect)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = "9988776655443322"
+        let (client_ep, daemon_ep) = pi_env.connection.create_loopback_pair()
+        defer daemon_ep.release()
+
+        scope {
+            let server = fork {
+                let dec = pi_env.frame.FrameDecoder.new_synced()
+                let _ = daemon_ep.send_bytes((pi_env.frame.encode_sync_line(token)?).view_of())
+
+                let proc_id: u32 = 0u32
+                let pty_id: u32 = 0u32
+                let watch_id: u32 = 0u32
+
+                loop {
+                    let f_opt = read_daemon_frame(daemon_ep, mut dec)?
+                    let .Some(f) = move f_opt else { break }
+                    if f.kind == .Cancel {
+                        if f.id == watch_id {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                        }
+                        continue
+                    }
+                    if f.kind != .Request {
+                        continue
+                    }
+                    let json = f.parse_json()?
+                    let op = pi_env.connection.json_opt_str(json, "op") ?? ""
+                    match op {
+                        "hello" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, full_features_hello_json(), [])?).view_of())
+                        }
+                        "process" => {
+                            proc_id = f.id
+                            let _ = daemon_ep.send_bytes((encode_event_frame(f.id, "{\"kind\":\"started\",\"pid\":501}", [])?).view_of())
+                        }
+                        "processWrite" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                            let _ = daemon_ep.send_bytes((encode_event_frame(proc_id, "{\"kind\":\"output\",\"stream\":\"stdout\"}", f.payload.view_of())?).view_of())
+                            let _ = daemon_ep.send_bytes((encode_event_frame(proc_id, "{\"kind\":\"output\",\"stream\":\"stderr\"}", std.bytes.of_str("diag").view_of())?).view_of())
+                        }
+                        "processCloseStdin" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                            let _ = daemon_ep.send_bytes((encode_result_frame(proc_id, "{\"exitCode\":0}", [])?).view_of())
+                        }
+                        "pty" => {
+                            pty_id = f.id
+                            let _ = daemon_ep.send_bytes((encode_event_frame(f.id, "{\"kind\":\"started\",\"pid\":601,\"kept\":\"abcdefgh2345\"}", [])?).view_of())
+                        }
+                        "ptyWrite" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                            let _ = daemon_ep.send_bytes((encode_event_frame(pty_id, "{\"kind\":\"output\",\"offset\":0}", f.payload.view_of())?).view_of())
+                        }
+                        "ptyResize" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                        }
+                        "ptyForeground" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"kind\":\"job\",\"pid\":777,\"name\":\"vim\"}", [])?).view_of())
+                        }
+                        "ptyList" => {
+                            let reply = "{\"terminals\":[{\"id\":\"abcdefgh2345\",\"pid\":601,\"tag\":\"dev\",\"cols\":120,\"rows\":40,\"startedAt\":1700000000000,\"end\":4,\"exitCode\":null}]}"
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, reply, [])?).view_of())
+                        }
+                        "ptyAttach" => {
+                            let _ = daemon_ep.send_bytes((encode_event_frame(f.id, "{\"kind\":\"attached\",\"pid\":601,\"cols\":120,\"rows\":40,\"from\":2,\"skipped\":2,\"end\":4}", [])?).view_of())
+                            let _ = daemon_ep.send_bytes((encode_event_frame(f.id, "{\"kind\":\"output\",\"offset\":2}", std.bytes.of_str("hi").view_of())?).view_of())
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"exitCode\":0}", [])?).view_of())
+                        }
+                        "ptyClose" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                        }
+                        "watch" => {
+                            watch_id = f.id
+                            let _ = daemon_ep.send_bytes((encode_event_frame(f.id, "{\"kind\":\"ready\",\"mode\":\"native\"}", [])?).view_of())
+                            let _ = daemon_ep.send_bytes((encode_event_frame(f.id, "{\"kind\":\"change\",\"paths\":[\"/home/dev/work/a.blood\"]}", [])?).view_of())
+                            let _ = daemon_ep.send_bytes((encode_event_frame(f.id, "{\"kind\":\"change\",\"overflow\":true,\"mode\":\"polling\"}", [])?).view_of())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let client_res: Result<(), TestFail> = try {
+                let conn = pi_env.connection.Connection.from_loopback(move client_ep, token) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                defer conn.close()
+
+                // 1. RemoteProcess round-trip.
+                let proc = pi_env.process.open_process(
+                    mut conn,
+                    pi_env.process.RemoteProcessOptions {
+                        cwd: "/home/dev/work",
+                        argv: ["cat"],
+                    },
+                ) catch { err => fail TestFail { msg: err.describe() } }
+                assert proc.pid == 501u32
+                proc.write_str(mut conn, "ping-proc")
+                proc.close_stdin(mut conn)
+                let stdout_text = ""
+                let stderr_text = ""
+                let exit_code = proc.wait_exit(
+                    mut conn,
+                    |b| stdout_text.push(std.text.from_utf8_lossy(b)),
+                    |b| stderr_text.push(std.text.from_utf8_lossy(b)),
+                ) catch { err => fail TestFail { msg: err.describe() } }
+                assert exit_code == 0
+                assert stdout_text == "ping-proc"
+                assert stderr_text == "diag"
+
+                // 2. RemoteTerminal: kept open, write, resize, foreground, list, attach, detach, close.
+                let term = pi_env.terminal.open_terminal(
+                    mut conn,
+                    pi_env.terminal.TerminalOptions {
+                        cwd: "/home/dev/work",
+                        cols: 120u16,
+                        rows: 40u16,
+                        keep: .Some(pi_env.terminal.TerminalKeep {
+                            scope: "proj-1",
+                            tag: .Some(std.json.Value.Str { value: "dev" }),
+                        }),
+                    },
+                ) catch { err => fail TestFail { msg: err.describe() } }
+                assert term.pid == 601u32
+                assert term.kept == .Some("abcdefgh2345")
+                term.write_str(mut conn, "ls\r\n")
+                term.resize(mut conn, 100u16, 30u16)
+                assert (term.foreground(mut conn) catch { err => fail TestFail { msg: err.describe() } }) == .Job { pid: 777u32, name: .Some("vim") }
+
+                let ev = term.next_event(mut conn, 500u64) catch { err => fail TestFail { msg: err.describe() } }
+                assert ev == .Some(.Data { bytes: std.bytes.of_str("ls\r\n"), offset: 0u64 })
+
+                let listed = pi_env.terminal.list_terminals(mut conn, "proj-1") catch { err => fail TestFail { msg: err.describe() } }
+                assert listed.len() == 1u64
+                assert listed[0u64].id == "abcdefgh2345"
+                assert listed[0u64].exit_code.is_none()
+
+                let attached = pi_env.terminal.attach_terminal(
+                    mut conn,
+                    pi_env.terminal.AttachTerminalOptions {
+                        scope: "proj-1",
+                        id: "abcdefgh2345",
+                        from: 0u64,
+                    },
+                ) catch { err => fail TestFail { msg: err.describe() } }
+                assert attached.attached == .Some(pi_env.terminal.TerminalAttached {
+                    from: 2u64,
+                    skipped: 2u64,
+                    end: 4u64,
+                    cols: 120u16,
+                    rows: 40u16,
+                })
+                let replayed = attached.next_event(mut conn, 500u64) catch { err => fail TestFail { msg: err.describe() } }
+                assert replayed == .Some(.Data { bytes: std.bytes.of_str("hi"), offset: 2u64 })
+                assert (attached.next_event(mut conn, 500u64) catch { err => fail TestFail { msg: err.describe() } }) == .Some(.Exited { exit_code: 0 })
+
+                term.detach(mut conn)
+                pi_env.terminal.close_terminal(mut conn, "proj-1", "abcdefgh2345") catch { err => fail TestFail { msg: err.describe() } }
+
+                // 3. RemoteWatcher: ready(native) -> Paths -> Overflow + mode fallback to Polling -> stop.
+                let watcher = pi_env.watch.RemoteWatcher.open(
+                    mut conn,
+                    [pi_env.watch.WatchTarget { path: "/home/dev/work", recursive: true }],
+                ) catch { err => fail TestFail { msg: err.describe() } }
+                assert watcher.mode == .Native
+                let c1 = watcher.poll_change(mut conn, 500u64)
+                assert c1 == .Some(.Paths { paths: ["/home/dev/work/a.blood"] })
+                let c2 = watcher.poll_change(mut conn, 500u64)
+                assert c2 == .Some(.Overflow)
+                assert watcher.mode == .Polling
+                assert watcher.next_reconnect_delay_ms() == 1_000u64
+                assert watcher.next_reconnect_delay_ms() == 2_000u64
+                watcher.stop(mut conn)
+                assert watcher.stopped
+                Result<(), TestFail>.Ok(())
+            } catch {
+                e => Result<(), TestFail>.Err(e)
+            }
+            server.join()?
+            assert client_res == .Ok(())
+        }
+    }
+}
+
+test "open_http and connection_fetch validate daemon support and handle nested http process" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Daemon without `exe` fails open_http with not_supported.
+        let tok1 = "10101010"
+        let (c1, d1) = pi_env.connection.create_loopback_pair()
+        defer d1.release()
+        {
+            let conn1 = pi_env.connection.Connection.from_loopback(move c1, tok1)?
+            defer conn1.close()
+            let _ = d1.send_bytes((pi_env.frame.encode_sync_line(tok1)?).view_of())
+            let _ = d1.send_bytes((encode_result_frame(1u32, full_features_hello_json(.None), [])?).view_of())
+            let unsupported = try pi_env.http.open_http(mut conn1)
+            assert unsupported is .Err(_)
+            if unsupported is .Err(err) {
+                assert err.code == "not_supported"
+            }
+        }
+
+        // 2. Nested connection_fetch over parent process wire op.
+        let tok2 = "20202020"
+        let inner_tok = "7069656e766874747030303030303031"
+        let (c2, d2) = pi_env.connection.create_loopback_pair()
+        defer d2.release()
+        scope {
+            let server = fork {
+                let dec = pi_env.frame.FrameDecoder.new_synced()
+                let inner_dec = pi_env.frame.FrameDecoder.new_synced()
+                let _ = d2.send_bytes((pi_env.frame.encode_sync_line(tok2)?).view_of())
+                let proc_req_id: u32 = 0u32
+
+                loop {
+                    let f_opt = read_daemon_frame(d2, mut dec)?
+                    let .Some(f) = move f_opt else { break }
+                    if f.kind != .Request {
+                        continue
+                    }
+                    let json = f.parse_json()?
+                    let op = pi_env.connection.json_opt_str(json, "op") ?? ""
+                    match op {
+                        "hello" => {
+                            let _ = d2.send_bytes((encode_result_frame(f.id, full_features_hello_json(), [])?).view_of())
+                        }
+                        "process" => {
+                            proc_req_id = f.id
+                            let _ = d2.send_bytes((encode_event_frame(f.id, "{\"kind\":\"started\",\"pid\":888}", [])?).view_of())
+                            let sync = pi_env.frame.encode_sync_line(inner_tok)?
+                            let _ = d2.send_bytes((encode_event_frame(proc_req_id, "{\"kind\":\"output\",\"stream\":\"stdout\"}", sync.view_of())?).view_of())
+                        }
+                        "processWrite" => {
+                            let _ = d2.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                            inner_dec.push(f.payload.view_of())
+                            while inner_dec.next_frame()? is .Some(inf) {
+                                let ijson = inf.parse_json()?
+                                let iop = pi_env.connection.json_opt_str(ijson, "op") ?? ""
+                                if iop == "hello" {
+                                    let reply = encode_result_frame(inf.id, "{\"protocol\":1,\"features\":[\"http\"]}", [])?
+                                    let _ = d2.send_bytes((encode_event_frame(proc_req_id, "{\"kind\":\"output\",\"stream\":\"stdout\"}", reply.view_of())?).view_of())
+                                } else if iop == "http" {
+                                    let head = encode_event_frame(inf.id, "{\"kind\":\"head\",\"status\":200,\"headers\":[[\"X-Proxy\",\"nested\"]]}", [])?
+                                    let body = encode_event_frame(inf.id, "{\"kind\":\"body\"}", std.bytes.of_str("nested-ok").view_of())?
+                                    let done = encode_result_frame(inf.id, "{}", [])?
+                                    let _ = d2.send_bytes((encode_event_frame(proc_req_id, "{\"kind\":\"output\",\"stream\":\"stdout\"}", head.view_of())?).view_of())
+                                    let _ = d2.send_bytes((encode_event_frame(proc_req_id, "{\"kind\":\"output\",\"stream\":\"stdout\"}", body.view_of())?).view_of())
+                                    let _ = d2.send_bytes((encode_event_frame(proc_req_id, "{\"kind\":\"output\",\"stream\":\"stdout\"}", done.view_of())?).view_of())
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let client_res: Result<(), TestFail> = try {
+                let conn2 = pi_env.connection.Connection.from_loopback(move c2, tok2) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                defer conn2.close()
+                let cf = pi_env.http.connection_fetch()
+                let resp = cf.fetch(mut conn2, pi_env.http.HttpRequest { url: "http://127.0.0.1:8080/health" }, inner_tok) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                assert resp.status == 200u16
+                assert resp.header("x-proxy") == .Some("nested")
+                assert resp.body_text() == "nested-ok"
+                cf.close(mut conn2)
+                Result<(), TestFail>.Ok(())
+            } catch {
+                e => Result<(), TestFail>.Err(e)
+            }
+            server.join()?
+            assert client_res == .Ok(())
+        }
+    }
+}
+
+test "StreamDecoder, LineScanner, ShellOutputWindow, and ShellSpillTracker match durable/env semantics" {
+    // 1. StreamDecoder strips leading BOM even split across chunks, keeps later U+FEFF, handles split 4-byte emoji.
+    let bom_split_1: Vec<u8> = [0xEFu8, 0xBBu8]
+    let bom_split_2: Vec<u8> = [0xBFu8, 0xF0u8, 0x9Fu8]
+    let bom_split_3: Vec<u8> = [0x98u8, 0x80u8, 0xEFu8, 0xBBu8, 0xBFu8, 0x41u8]
+    assert pi_env.decode.starts_with_bom([0xEFu8, 0xBBu8, 0xBFu8, 65u8])
+    assert !pi_env.decode.starts_with_bom([0xEFu8, 0xBBu8])
+
+    let sd = pi_env.decode.StreamDecoder.new()
+    let out = ""
+    out.push(sd.decode(bom_split_1.view_of()))
+    out.push(sd.decode(bom_split_2.view_of()))
+    out.push(sd.decode(bom_split_3.view_of()))
+    out.push(sd.finish())
+    assert out == "\u{1F600}\u{FEFF}A"
+
+    // 2. LineScanner with UTF-8 BOM split across chunks and multi-byte line text.
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+    raw.push_str("alpha\nbeta\ngamma")
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+
+    let scanner = pi_env.line_scan.LineScanner.new(0u64, .Some(2u64))?
+    // Push 2 bytes at a time so BOM and newlines cross chunk boundaries.
+    let i: u64 = 0u64
+    while i < raw_vec.len() {
+        let end = if i + 2u64 < raw_vec.len() { i + 2u64 } else { raw_vec.len() }
+        let piece = Vec.with_capacity<u8>(end - i)
+        for j in i..end {
+            piece.push(raw_vec[j])
+        }
+        scanner.push(piece.view_of())
+        i = end
+    }
+    let scan = scanner.finish()
+    assert scan.newlines == 2u64
+    assert scan.start == 0u64
+    assert scan.first_line_end == 8u64
+    assert scan.end == 13u64
+    assert scan.last_line_start == 9u64
+    // Decoded lengths exclude leading 3-byte BOM: "alpha" = 5, "alpha\nbeta" = 10.
+    assert scan.first_line_bytes == 5u64
+    assert scan.selected_bytes == 10u64
+
+    // Invalid line range rejected.
+    assert (try pi_env.line_scan.LineScanner.new(3u64, .Some(3u64))) is .Err(.Invalid { .. })
+
+    // 3. ShellSpillTracker trips once either byte or line threshold is exceeded.
+    let spill = pi_env.shell_spill.ShellSpillTracker.new(pi_env.shell_spill.ShellSpillOptions {
+        after_bytes: 10u64,
+        after_lines: 2u64,
+    })
+    assert spill.push(std.bytes.of_str("line1\n").view_of()).is_none()
+    assert !spill.spilled
+    let tripped = spill.push(std.bytes.of_str("line2\nline3\n").view_of())
+    assert spill.spilled
+    assert tripped is .Some(_)
+    if tripped is .Some(prefix) {
+        assert std.text.from_utf8(prefix)? == "line1\nline2\nline3\n"
+    }
+
+    // 4. OutputWindowBuffer omits leading overflow and reports accurate ShellOutputSkip.
+    let wb = pi_env.shell_spill.OutputWindowBuffer.new(pi_env.shell_spill.ShellOutputWindow {
+        max_bytes: 8u64,
+        max_lines: 2u64,
+        min_interval_ms: 50u64,
+        bytes_per_second: 1000u64,
+    })
+    wb.push("aaaa\nbbbb\ncccc\ndddd\n", .Stdout)
+    let drained = wb.take()
+    assert drained is .Some(_)
+    if drained is .Some((text, info)) {
+        assert info.stream == .Stdout
+        assert info.skipped is .Some(_)
+        if info.skipped is .Some(sk) {
+            assert sk.bytes > 0u64
+            assert sk.newlines >= 1u64
+            assert text.ends_with("dddd\n")
+        }
+    }
+}
+
+test "Local BinaryReader, TextLineReader, DirReader, fsync, and expanded LocalExecutionEnv work on real files" {
+    provide { std.sys.Host, pi_env.remote_env.LocalExecutionEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_env_durable_")?
+        defer { try { tmp.close()? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") } }
+        let root = tmp.path()
+
+        let sub = std.path.join(root, "sub")
+        pi_env.remote_env.ExecutionEnv.mkdir(sub, true)?
+        let file = std.path.join(sub, "lines.txt")
+        let content = std.bytes.Bytes.new()
+        content.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+        content.push_str("first\nsecond\nthird")
+        pi_env.remote_env.ExecutionEnv.write_bytes(file, std.bytes.Bytes.into_vec(move content))?
+
+        // fsync file & dir + error checks for wrong kind.
+        pi_env.fsync.flush_file(file)?
+        pi_env.fsync.flush_dir(sub)?
+        assert (try pi_env.fsync.flush_dir(file)) is .Err(.NotDirectory { .. })
+
+        // BinaryReader reads at offsets, scans lines, and stays pinned even after rename.
+        {
+            let br = pi_env.binary_reader.BinaryReader.open(file, true)?
+            defer br.close()
+            let binfo = br.info()?
+            assert binfo.kind == .File
+            assert binfo.size == 21u64
+            let mid = br.read(3u64, 5u64)?
+            assert std.text.from_utf8(mid)? == "first"
+            let bscan = br.scan_lines(1u64, .Some(3u64))?
+            assert bscan.selected_bytes == 12u64
+            // Rename the file on disk while BinaryReader holds the open fd; reads still see the same inode.
+            let renamed_pin = std.path.join(sub, "lines_renamed.txt")
+            pi_env.remote_env.ExecutionEnv.rename(file, renamed_pin)?
+            let after_rename = br.read(9u64, 6u64)?
+            assert std.text.from_utf8(after_rename)? == "second"
+            pi_env.remote_env.ExecutionEnv.rename(renamed_pin, file)?
+        }
+
+        // BinaryReader rejects directory with IsDirectory.
+        let dir_open = try pi_env.binary_reader.BinaryReader.open(sub, false)
+        match move dir_open {
+            .Ok(r) => {
+                r.close()
+                assert false
+            }
+            .Err(err) => assert err is .IsDirectory { .. },
+        }
+
+        // TextLineReader strips leading BOM and reports terminated vs unterminated lines.
+        {
+            let tlr = pi_env.binary_reader.TextLineReader.open(file)?
+            defer tlr.close()
+            assert tlr.read_line()? == .Some(pi_env.binary_reader.TextLine { text: "first", terminated: true })
+            assert tlr.read_line()? == .Some(pi_env.binary_reader.TextLine { text: "second", terminated: true })
+            assert tlr.read_line()? == .Some(pi_env.binary_reader.TextLine { text: "third", terminated: false })
+            assert (tlr.read_line()?).is_none()
+        }
+
+        // DirReader paginates directory entries.
+        let file2 = std.path.join(sub, "other.txt")
+        pi_env.remote_env.ExecutionEnv.write_bytes(file2, std.bytes.of_str("hello"))?
+        let dr = pi_env.binary_reader.DirReader.open(sub)?
+        let page1 = dr.next(1u64)?
+        assert page1.entries.len() == 1u64
+        assert !page1.done
+        let page2 = dr.next(10u64)?
+        assert page2.entries.len() == 1u64
+        assert page2.done
+        dr.close()
+
+        // Expanded ExecutionEnv operations on LocalExecutionEnv.
+        let lst = pi_env.remote_env.ExecutionEnv.lstat(file2)?
+        assert lst.size == 5u64
+        let rp = pi_env.remote_env.ExecutionEnv.realpath(file2)?
+        assert rp.ends_with("other.txt")
+        pi_env.remote_env.ExecutionEnv.truncate(file2, 2u64)?
+        assert std.text.from_utf8(pi_env.remote_env.ExecutionEnv.read_bytes(file2)?)? == "he"
+        let moved = std.path.join(sub, "moved.txt")
+        pi_env.remote_env.ExecutionEnv.rename(file2, moved)?
+        assert !pi_env.remote_env.ExecutionEnv.exists(file2)?
+        assert pi_env.remote_env.ExecutionEnv.exists(moved)?
+        let rh = pi_env.remote_env.ExecutionEnv.open_reader(moved, true)?
+        assert std.text.from_utf8(pi_env.remote_env.ExecutionEnv.pread(rh, 0u64, 2u64)?)? == "he"
+        pi_env.remote_env.ExecutionEnv.close_reader(rh)?
+        let sh = pi_env.remote_env.ExecutionEnv.search_open(sub, pi_env.file_search.RemoteFileSearchOptions {})?
+        let sq = pi_env.remote_env.ExecutionEnv.search_query(sh, "moved", 5u64)?
+        assert sq.matches.len() >= 1u64
+        assert sq.matches[0u64].path == "moved.txt"
+        pi_env.remote_env.ExecutionEnv.rm(moved, pi_env.remote_env.RmOptions {})?
+        assert !pi_env.remote_env.ExecutionEnv.exists(moved)?
+    }
+}
+
+test "SSH HostKeyError, accept/check/forget_host_key, platform probe parsing, and deploy command builders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_env_ssh_")?
+        defer { try { tmp.close()? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") } }
+        let kh_file = std.path.join(tmp.path(), "known_hosts")
+
+        // 1. Host key line parsing & strict rejection of markers/hashed/invalid keys.
+        let line1 = "pi-env-dev ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOne1234567890=="
+        let line1_changed = "pi-env-dev ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDifferentKey9999999=="
+        let parsed = pi_env.ssh.parse_host_key_line("pi-env-dev", line1)?
+        assert parsed.key_type == "ssh-ed25519"
+        assert (try pi_env.ssh.parse_host_key_line("pi-env-dev", "@cert-authority pi-env-dev ssh-ed25519 AAAA")) is .Err(.InvalidLine { .. })
+        assert (try pi_env.ssh.parse_host_key_line("pi-env-dev", "other-alias ssh-ed25519 AAAA")) is .Err(.InvalidLine { .. })
+
+        // 2. check_host_key: Unknown -> accept_host_key -> ok -> Changed refused -> forget_host_key -> Unknown.
+        assert (try pi_env.ssh.check_host_key(kh_file, "dev.box", "pi-env-dev", [line1.clone()])) is .Err(.Unknown { .. })
+        pi_env.ssh.accept_host_key(kh_file, "dev.box", "pi-env-dev", [line1.clone()])?
+        pi_env.ssh.check_host_key(kh_file, "dev.box", "pi-env-dev", [line1.clone()])?
+        assert (try pi_env.ssh.check_host_key(kh_file, "dev.box", "pi-env-dev", [line1_changed.clone()])) is .Err(.Changed { .. })
+        assert (try pi_env.ssh.accept_host_key(kh_file, "dev.box", "pi-env-dev", [line1_changed.clone()])) is .Err(.Changed { .. })
+        pi_env.ssh.forget_host_key(kh_file, "pi-env-dev")?
+        assert (try pi_env.ssh.check_host_key(kh_file, "dev.box", "pi-env-dev", [line1.clone()])) is .Err(.Unknown { .. })
+
+        // 3. stderr classification.
+        assert pi_env.ssh.classify_ssh_stderr("dev.box", 255, "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!") is .Changed { .. }
+        assert pi_env.ssh.classify_ssh_stderr("dev.box", 255, "Host key verification failed.") is .Unknown { .. }
+
+        // 4. Platform probe parsing (Linux, Android/Termux warnings, Windows + CMD_SPECIAL filtering).
+        let linux_p = pi_env.ssh.parse_platform_probe("box", "banner line\nPI-ENV-PROBE\nLinux\nx86_64\nGNU/Linux\n/home/ada\n/tmp\n-\n")?
+        assert linux_p.platform == .Linux
+        assert linux_p.arch == .X64
+        assert linux_p.home == "/home/ada"
+        assert linux_p.warnings.is_empty()
+
+        let android_p = pi_env.ssh.parse_platform_probe("phone", "PI-ENV-PROBE\nLinux\naarch64\nAndroid\n/data/data/com.termux/files/home\n-\n-\n")?
+        assert android_p.platform == .Android
+        assert android_p.arch == .Arm64
+        assert android_p.warnings.len() == 3u64
+
+        let win_p = pi_env.ssh.parse_platform_probe(
+            "winbox",
+            "PI-ENV-PROBE\r\nWindows\r\nArm64\r\n-\r\nC:\\Users\\Ada\r\n-\r\n-\r\nC:\\Users\\Ada\\AppData\\Local\r\n",
+            .Some(.PowerShell),
+        )?
+        assert win_p.platform == .Windows
+        assert win_p.arch == .Arm64
+        assert win_p.data_home == .Some("C:\\Users\\Ada\\AppData\\Local")
+
+        // 5. SshConnectionSpec hardened args & deploy_daemon_commands plan.
+        let spec = pi_env.ssh.SshConnectionSpec {
+            host: "prod.example.com",
+            user: .Some("ops"),
+            port: .Some(2222u16),
+            identity_file: .Some("/home/ada/.ssh/id_ed25519"),
+            identity_agent: .Some("/run/user/1000/agent.sock"),
+            known_hosts_file: kh_file,
+            host_key_alias: "pi-env-prod",
+            login_shell: true,
+        }
+        let plan = pi_env.ssh.deploy_daemon_commands(spec, linux_p, std.bytes.of_str("fake-daemon-binary").view_of())?
+        assert plan.sha256.len() == 64u64
+        assert plan.remote_path.starts_with("/home/ada/.local/share/pi/tools/pi-env-")
+        assert plan.launch_command.contains("exec \"$$SHELL\" -lc")
+        assert plan.check_argv.contains("HostKeyAlias=pi-env-prod")
+        assert plan.check_argv.contains("PreferredAuthentications=publickey")
+        assert plan.check_argv.contains("GlobalKnownHostsFile=none")
+
+        let daemon_argv = pi_env.ssh.build_ssh_daemon_argv(spec, linux_p, plan.remote_path, "deadbeef")?
+        let n = daemon_argv.len()
+        assert daemon_argv[n - 3u64] == "serve"
+        assert daemon_argv[n - 2u64] == "--token"
+        assert daemon_argv[n - 1u64] == "deadbeef"
+    }
+}
+
+test "RemoteWatcher reconnect emits Overflow after connection loss, and HttpProxyClient enforces 20-redirect limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. RemoteWatcher reconnect after connection loss emits Overflow and resumes events on new connection.
+        let tok_a = "aaaa1111"
+        let (ca, da) = pi_env.connection.create_loopback_pair()
+        defer da.release()
+
+        {
+            let conn_a = pi_env.connection.Connection.from_loopback(move ca, tok_a, 1u64, 0i64)?
+            defer conn_a.close()
+            let _ = da.send_bytes((pi_env.frame.encode_sync_line(tok_a)?).view_of())
+            let _ = da.send_bytes((encode_result_frame(1u32, full_features_hello_json(), [])?).view_of())
+            let _ = da.send_bytes((encode_event_frame(2u32, "{\"kind\":\"ready\",\"mode\":\"native\"}", [])?).view_of())
+
+            let watcher = pi_env.watch.RemoteWatcher.open(
+                mut conn_a,
+                [pi_env.watch.WatchTarget { path: "/home/dev/work", recursive: true }],
+            )?
+            assert watcher.mode == .Native
+
+            // Simulate connection loss; poll_change marks watcher disconnected.
+            da.send_end("ssh dropped")
+            assert (watcher.poll_change(mut conn_a, 200u64)).is_none()
+            assert watcher.disconnected
+
+            // Reconnect over a fresh session; emits Overflow immediately and resumes Paths delivery.
+            let tok_b = "bbbb2222"
+            let (cb, db) = pi_env.connection.create_loopback_pair()
+            defer db.release()
+            let conn_b = pi_env.connection.Connection.from_loopback(move cb, tok_b, 2u64, 0i64)?
+            defer conn_b.close()
+            let _ = db.send_bytes((pi_env.frame.encode_sync_line(tok_b)?).view_of())
+            let _ = db.send_bytes((encode_result_frame(1u32, full_features_hello_json(), [])?).view_of())
+            let _ = db.send_bytes((encode_event_frame(2u32, "{\"kind\":\"ready\",\"mode\":\"native\"}", [])?).view_of())
+            let _ = db.send_bytes((encode_event_frame(2u32, "{\"kind\":\"change\",\"paths\":[\"/home/dev/work/after.blood\"]}", [])?).view_of())
+
+            let reconnected = watcher.reconnect(mut conn_b)?
+            assert reconnected == .Overflow
+            assert !watcher.disconnected
+            assert watcher.poll_change(mut conn_b, 200u64) == .Some(.Overflow)
+            assert watcher.poll_change(mut conn_b, 200u64) == .Some(.Paths { paths: ["/home/dev/work/after.blood"] })
+            watcher.stop(mut conn_b)
+        }
+
+        // 2. HttpProxyClient stops after MAX_REDIRECTS (20) redirects with EPROTO.
+        let tok_r = "cccc3333"
+        let (cr, dr) = pi_env.connection.create_loopback_pair()
+        defer dr.release()
+        scope {
+            let server = fork {
+                let dec = pi_env.frame.FrameDecoder.new_synced()
+                let _ = dr.send_bytes((pi_env.frame.encode_sync_line(tok_r)?).view_of())
+                loop {
+                    let f_opt = read_daemon_frame(dr, mut dec)?
+                    let .Some(f) = move f_opt else { break }
+                    if f.kind != .Request {
+                        continue
+                    }
+                    let json = f.parse_json()?
+                    let op = pi_env.connection.json_opt_str(json, "op") ?? ""
+                    if op == "hello" {
+                        let _ = dr.send_bytes((encode_result_frame(f.id, "{\"protocol\":1,\"version\":\"0.2.0\",\"os\":\"linux\",\"arch\":\"x86_64\",\"home\":\"/h\",\"tmpdir\":\"/tmp\",\"separator\":\"/\",\"cwd\":\"/\",\"driveCwds\":{},\"pid\":9,\"features\":[\"http\"]}", [])?).view_of())
+                    } else if op == "http" {
+                        let head = "{\"kind\":\"head\",\"status\":302,\"headers\":[[\"Location\",\"https://loop.test/hop\"]]}"
+                        let _ = dr.send_bytes((encode_event_frame(f.id, head, [])?).view_of())
+                        let _ = dr.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                    }
+                }
+            }
+            let res: Result<(), TestFail> = try {
+                let conn_r = pi_env.connection.Connection.from_loopback(move cr, tok_r) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                let client = pi_env.http.HttpProxyClient.from_connection(move conn_r) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                defer client.close()
+                let r = try client.fetch(pi_env.http.HttpRequest {
+                    url: "https://loop.test/hop",
+                    redirect: .Follow,
+                })
+                assert r is .Err(_)
+                if r is .Err(err) {
+                    assert err.code == "EPROTO"
+                    assert err.message.contains("20")
+                }
+                Result<(), TestFail>.Ok(())
+            } catch {
+                e => Result<(), TestFail>.Err(e)
+            }
+            server.join()?
+            assert res == .Ok(())
+        }
+    }
+}
+
+test "RemoteExecutionEnv falls back to unstaged writeChunk and enforces feature gates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = "dddd4444"
+        let (client_ep, daemon_ep) = pi_env.connection.create_loopback_pair()
+        defer daemon_ep.release()
+
+        // 600 KiB payload > 512 KiB WRITE_CHUNK_BYTES against a daemon WITHOUT "stagedWrite" / "fsyncdir" / "listFiles" / "search".
+        let payload = Vec.filled(614_400u64, 42u8)
+        let write_chunks_seen: u64 = 0u64
+        let kept_len: u64 = 0u64
+
+        scope {
+            let server = fork {
+                let dec = pi_env.frame.FrameDecoder.new_synced()
+                let _ = daemon_ep.send_bytes((pi_env.frame.encode_sync_line(token)?).view_of())
+                let acc: Vec<u8> = []
+                let chunks: u64 = 0u64
+                loop {
+                    let f_opt = read_daemon_frame(daemon_ep, mut dec)?
+                    let .Some(f) = move f_opt else { break }
+                    if f.kind != .Request {
+                        continue
+                    }
+                    let json = f.parse_json()?
+                    let op = pi_env.connection.json_opt_str(json, "op") ?? ""
+                    match op {
+                        "hello" => {
+                            let old_hello = "{\"protocol\":1,\"version\":\"0.1.0\",\"os\":\"linux\",\"arch\":\"x86_64\",\"home\":\"/h\",\"tmpdir\":\"/tmp\",\"separator\":\"/\",\"cwd\":\"/h\",\"driveCwds\":{},\"pid\":7,\"features\":[]}"
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, old_hello, [])?).view_of())
+                        }
+                        "write" => {
+                            assert (pi_env.connection.json_opt_bool(json, "keep") ?? false)
+                            for i in 0u64..f.payload.len() {
+                                acc.push(f.payload[i])
+                            }
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"handle\":55}", [])?).view_of())
+                        }
+                        "writeChunk" => {
+                            chunks += 1u64
+                            for i in 0u64..f.payload.len() {
+                                acc.push(f.payload[i])
+                            }
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                        }
+                        "close" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                        }
+                        _ => {}
+                    }
+                }
+                (chunks, acc.len())
+            }
+
+            let res: Result<(), TestFail> = try {
+                let conn = pi_env.connection.Connection.from_loopback(move client_ep, token) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                let env = pi_env.remote_env.RemoteExecutionEnv.new(
+                    move conn,
+                    pi_env.remote_env.RemoteExecutionEnvOptions { id: "old", cwd: "/h" },
+                )
+                defer env.close()
+
+                env.write_bytes("unstaged.bin", payload.view_of(), false) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                assert (try env.fsyncdir(".")) is .Err(.NotSupported { .. })
+                assert (try env.list_files(".")) is .Err(.NotSupported { .. })
+                assert (try env.search_open(".")) is .Err(.NotSupported { .. })
+                Result<(), TestFail>.Ok(())
+            } catch {
+                e => Result<(), TestFail>.Err(e)
+            }
+            let stats = server.join()?
+            assert res == .Ok(())
+            write_chunks_seen = stats.0
+            kept_len = stats.1
+        }
+        assert write_chunks_seen == 1u64
+        assert kept_len == 614_400u64
+    }
+}

@@ -1,0 +1,363 @@
+// Multiplexed Connection tests: mock daemon handshake, concurrency, streaming events, cancel/kill, loss, stderr ANSI.
+namespace pi_env.connection_tests
+
+fn mock_hello_json(
+    os_name: str,
+    arch_name: str,
+    features: Vec<str>,
+    exe: Option<str> = .Some("/usr/local/bin/pi-env"),
+) -> str {
+    let f_items = std.buf.new<std.json.Value>()
+    for i in 0u64..features.len() {
+        f_items.push(std.json.Value.Str { value: features[i].clone() })
+    }
+    let dc = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    dc.push("D:", std.json.Value.Str { value: "D:\\work" })
+
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("protocol", std.json.Value.from_u64(1u64))
+    obj.push("version", std.json.Value.Str { value: "0.2.0" })
+    obj.push("os", std.json.Value.Str { value: os_name.clone() })
+    obj.push("arch", std.json.Value.Str { value: arch_name.clone() })
+    obj.push("home", std.json.Value.Str { value: "/home/tester" })
+    obj.push("tmpdir", std.json.Value.Str { value: "/tmp" })
+    obj.push("separator", std.json.Value.Str { value: if os_name == "windows" { "\\" } else { "/" } })
+    obj.push("cwd", std.json.Value.Str { value: "/home/tester/project" })
+    obj.push("driveCwds", dc.finish())
+    obj.push("pid", std.json.Value.from_u64(4242u64))
+    if exe is .Some(p) {
+        obj.push("exe", std.json.Value.Str { value: p.clone() })
+    }
+    obj.push("features", std.json.Value.List { items: move f_items })
+    obj.finish().encode()
+}
+
+fn daemon_read_frame(
+    daemon: pi_env.connection.LoopbackEndpoint,
+    mut dec: pi_env.frame.FrameDecoder,
+) -> pi_env.frame.Frame fails { pi_env.frame.FrameError } {
+    loop {
+        if dec.next_frame()? is .Some(f) {
+            return f
+        }
+        if daemon.recv_event(2000u64) is .Some(.Data { bytes }) {
+            dec.push(bytes.view_of())
+        }
+    }
+}
+
+test "Connection handshake parses RemoteInfo, skips startup noise, and maps node_platform" {
+    provide { std.sys.Host } {
+        let token = "11223344aabbccdd"
+        let (client_ep, daemon_ep) = pi_env.connection.create_loopback_pair()
+        defer daemon_ep.release()
+        let conn = pi_env.connection.Connection.from_loopback(move client_ep, token, 7u64, 1000i64)?
+        defer conn.close()
+
+        // Pre-load startup noise + sync line + hello reply (id=1).
+        let _ = daemon_ep.send_bytes(std.bytes.of_str("bashrc banner\n").view_of())
+        let sync = pi_env.frame.encode_sync_line(token)?
+        let _ = daemon_ep.send_bytes(sync.view_of())
+        let hello_reply = pi_env.frame.encode_frame(
+            .Result,
+            1u32,
+            mock_hello_json("macos", "aarch64", ["listFiles", "process", "stagedWrite"]),
+            [],
+        )?
+        let _ = daemon_ep.send_bytes(hello_reply.view_of())
+
+        let info = conn.connect()?
+        assert info.protocol == 1u64
+        assert info.version == "0.2.0"
+        assert info.os == "macos"
+        assert info.arch == "aarch64"
+        assert info.home == "/home/tester"
+        assert info.cwd == "/home/tester/project"
+        assert info.pid == 4242u32
+        assert info.exe == .Some("/usr/local/bin/pi-env")
+        assert info.has_feature("listFiles")
+        assert info.has_feature("stagedWrite")
+        assert !info.has_feature("forwards")
+
+        let np = pi_env.connection.node_platform(info)
+        assert np.platform == "darwin"
+        assert np.arch == "arm64"
+
+        let logs = conn.take_logs()
+        assert logs.len() == 1u64
+        assert logs[0u64] == "bashrc banner"
+
+        // Verify daemon actually received the hello request frame.
+        let dec = pi_env.frame.FrameDecoder.new_synced()
+        let req = daemon_read_frame(daemon_ep, mut dec)?
+        assert req.kind == .Request
+        assert req.id == 1u32
+        let parsed = req.parse_json()?
+        assert pi_env.connection.json_opt_str(parsed, "op") == .Some("hello")
+        assert pi_env.connection.json_opt_u64(parsed, "protocol") == .Some(1u64)
+    }
+}
+
+test "Connection multiplexes concurrent out-of-order requests and streaming events" {
+    provide { std.sys.Host } {
+        let token = "deadbeef01020304"
+        let (client_ep, daemon_ep) = pi_env.connection.create_loopback_pair()
+        defer daemon_ep.release()
+        let conn = pi_env.connection.Connection.from_loopback(move client_ep, token)?
+        defer conn.close()
+
+        let sync = pi_env.frame.encode_sync_line(token)?
+        let _ = daemon_ep.send_bytes(sync.view_of())
+        let hello = pi_env.frame.encode_frame(.Result, 1u32, mock_hello_json("linux", "x86_64", ["process"]), [])?
+        let _ = daemon_ep.send_bytes(hello.view_of())
+        let _ = conn.connect()?
+
+        let dec = pi_env.frame.FrameDecoder.new_synced()
+        let _hello_req = daemon_read_frame(daemon_ep, mut dec)?
+
+        // Pipeline three concurrent requests (ids 2, 3, 4).
+        let empty = std.json.Value.parse("{}")?
+        let h2 = conn.start_request("opA", empty)?
+        let h3 = conn.start_request("opB", empty)?
+        let h4 = conn.start_request("opC", empty)?
+        assert h2.id == 2u32
+        assert h3.id == 3u32
+        assert h4.id == 4u32
+
+        let _r2 = daemon_read_frame(daemon_ep, mut dec)?
+        let _r3 = daemon_read_frame(daemon_ep, mut dec)?
+        let _r4 = daemon_read_frame(daemon_ep, mut dec)?
+
+        // Reply out of order: 4 first (Result), then Event+Result for 2, then Error for 3.
+        let _ = daemon_ep.send_bytes(
+            (pi_env.frame.encode_frame(.Result, 4u32, "{\"tag\":\"four\"}", std.bytes.of_str("P4").view_of())?).view_of(),
+        )
+        let _ = daemon_ep.send_bytes(
+            (pi_env.frame.encode_frame(.Event, 2u32, "{\"seq\":1}", std.bytes.of_str("e1").view_of())?).view_of(),
+        )
+        let _ = daemon_ep.send_bytes(
+            (pi_env.frame.encode_frame(.Event, 2u32, "{\"seq\":2}", std.bytes.of_str("e2").view_of())?).view_of(),
+        )
+        let _ = daemon_ep.send_bytes(
+            (pi_env.frame.encode_frame(.Result, 2u32, "{\"tag\":\"two\"}", [])?).view_of(),
+        )
+        let _ = daemon_ep.send_bytes(
+            (pi_env.frame.encode_frame(.Error, 3u32, "{\"code\":\"ENOENT\",\"message\":\"missing\",\"path\":\"/nope\"}", [])?).view_of(),
+        )
+
+        // Wait for id=2 first (while id=4 and id=3 arrive first and get buffered).
+        let got2 = conn.wait_reply(h2.id)?
+        assert pi_env.connection.json_opt_str(got2.json, "tag") == .Some("two")
+        let ev1 = conn.try_pop_event(h2.id)
+        let ev2 = conn.try_pop_event(h2.id)
+        assert ev1 is .Some(_)
+        assert ev2 is .Some(_)
+        if ev1 is .Some(e) {
+            assert std.text.from_utf8(e.payload)? == "e1"
+        }
+        if ev2 is .Some(e) {
+            assert std.text.from_utf8(e.payload)? == "e2"
+        }
+
+        // id=4 is already buffered and returns immediately.
+        let got4 = conn.wait_reply(h4.id)?
+        assert pi_env.connection.json_opt_str(got4.json, "tag") == .Some("four")
+        assert std.text.from_utf8(got4.payload)? == "P4"
+
+        // id=3 delivers the daemon RemoteError with ENOENT and path.
+        let res3 = try conn.wait_reply(h3.id)
+        assert res3 is .Err(_)
+        if res3 is .Err(err) {
+            assert err.code == "ENOENT"
+            assert err.path == .Some("/nope")
+            assert !pi_env.connection.is_connection_lost(err)
+        }
+
+        // Streaming callback routing via request_streaming.
+        let stream_events: Vec<str> = []
+        let _ = daemon_ep.send_bytes(
+            (pi_env.frame.encode_frame(.Event, 5u32, "{\"kind\":\"output\"}", std.bytes.of_str("chunkA").view_of())?).view_of(),
+        )
+        let _ = daemon_ep.send_bytes(
+            (pi_env.frame.encode_frame(.Event, 5u32, "{\"kind\":\"output\"}", std.bytes.of_str("chunkB").view_of())?).view_of(),
+        )
+        let _ = daemon_ep.send_bytes(
+            (pi_env.frame.encode_frame(.Result, 5u32, "{\"ok\":true}", [])?).view_of(),
+        )
+        let sreply = conn.request_streaming(
+            "streamOp",
+            empty,
+            pi_env.connection.RequestOptions {},
+            || false,
+            |ev| {
+                stream_events.push(std.text.from_utf8_lossy(ev.payload.view_of()))
+                Result<(), str>.Ok(())
+            },
+        )?
+        assert pi_env.connection.json_opt_bool(sreply.json, "ok") == .Some(true)
+        assert stream_events == ["chunkA", "chunkB"]
+    }
+}
+
+test "Connection cancel/kill wire frames, heartbeat silence timeout, session guards, and ANSI stderr sanitization" {
+    provide { std.sys.Host } {
+        // 1. ANSI stderr sanitization strips CSI/OSC/control bytes and keeps last 20 lines.
+        let dirty = "\x1b[31mERROR\x1b[0m: \x1b]0;title\x07bad\u{0001}thing  \r\nsecond\x1b[1;32m line\x1b[0m\r\n\r\n"
+        let clean = pi_env.connection.sanitize_stderr(dirty)
+        assert clean == "ERROR: badthing\nsecond line"
+        let msg = pi_env.connection.with_stderr("daemon exited", dirty)
+        assert msg.contains("daemon exited\nremote stderr:\nERROR: badthing\nsecond line")
+
+        // 2. Startup failure includes ANSI-sanitized stderr tail.
+        let tok_fail = "ff001122"
+        let (c_fail, d_fail) = pi_env.connection.create_loopback_pair()
+        defer d_fail.release()
+        let conn_fail = pi_env.connection.Connection.from_loopback(move c_fail, tok_fail)?
+        defer conn_fail.close()
+        let _ = d_fail.send_log("\x1b[31mfatal:\x1b[0m missing libfoo.so\r\n")
+        d_fail.send_end("pi-env exited with code 127")
+        let fail_res = try conn_fail.connect()
+        assert fail_res is .Err(_)
+        if fail_res is .Err(err) {
+            assert pi_env.connection.is_connection_lost(err)
+            assert err.message.contains("fatal: missing libfoo.so")
+            assert !err.message.contains("\x1b[")
+        }
+
+        // 3. Cancel/kill frames, session guard, and heartbeat/silence detection.
+        let token = "55667788"
+        let (client_ep, daemon_ep) = pi_env.connection.create_loopback_pair()
+        defer daemon_ep.release()
+        let conn = pi_env.connection.Connection.from_loopback(move client_ep, token, 9u64, 10_000i64)?
+        defer conn.close()
+        let _ = daemon_ep.send_bytes((pi_env.frame.encode_sync_line(token)?).view_of())
+        let _ = daemon_ep.send_bytes(
+            (pi_env.frame.encode_frame(.Result, 1u32, mock_hello_json("linux", "x86_64", []), [])?).view_of(),
+        )
+        let _ = conn.connect()?
+        let dec = pi_env.frame.FrameDecoder.new_synced()
+        let _ = daemon_read_frame(daemon_ep, mut dec)?
+
+        // Session-bound guard rejects stale session ids.
+        let empty = std.json.Value.parse("{}")?
+        let stale = try conn.start_request("lstat", empty, pi_env.connection.RequestOptions { session: .Some(999u64) })
+        assert stale is .Err(_)
+        if stale is .Err(err) {
+            assert pi_env.connection.is_connection_lost(err)
+        }
+
+        // Send cancel and kill frames; verify wire JSON on daemon end.
+        let h = conn.start_request("exec", empty, pi_env.connection.RequestOptions { session: .Some(9u64) })?
+        let _exec_req = daemon_read_frame(daemon_ep, mut dec)?
+        conn.cancel(h.id, 9u64)
+        let cancel_f = daemon_read_frame(daemon_ep, mut dec)?
+        assert cancel_f.kind == .Cancel
+        assert cancel_f.id == h.id
+        assert cancel_f.json_text == "{}"
+
+        conn.kill(h.id, 9u64)
+        let kill_f = daemon_read_frame(daemon_ep, mut dec)?
+        assert kill_f.kind == .Cancel
+        assert kill_f.id == h.id
+        assert pi_env.connection.json_opt_str(kill_f.parse_json()?, "mode") == .Some("kill")
+
+        // Heartbeat sends Ping at >= 5s and tears down at > 30s silence.
+        assert !conn.check_heartbeat(14_000i64)?
+        assert conn.check_heartbeat(15_000i64)?
+        let ping_f = daemon_read_frame(daemon_ep, mut dec)?
+        assert ping_f.kind == .Ping
+        assert ping_f.id == 0u32
+
+        conn.touch_activity(20_000i64)
+        assert conn.check_heartbeat(45_000i64)?
+        let _ping2 = daemon_read_frame(daemon_ep, mut dec)?
+
+        // Past 30 s silence (51_000 - 20_000 > 30_000) tears down as lost.
+        let timed_out = try conn.check_heartbeat(51_000i64)
+        assert timed_out is .Err(_)
+        if timed_out is .Err(err) {
+            assert pi_env.connection.is_connection_lost(err)
+        }
+        assert !conn.is_live()
+    }
+}
+
+test "StdioPipeTransport talks to a real child process over stdin/stdout pipes" {
+    provide { std.sys.Host } {
+        let token = "a1b2c3d4"
+        // Real child shell script emits startup noise, sync line, and one valid framed hello result.
+        let reply_json = mock_hello_json("linux", "x86_64", ["listFiles"])
+        let reply_frame = pi_env.frame.encode_frame(.Result, 1u32, reply_json, [])?
+        let b64_frame = std.enc.base64_str(reply_frame.view_of(), .Standard)
+        let script = "printf 'shell-noise\\nPI-ENV %s\\n' '${token}'; printf '%s' '${b64_frame}' | base64 -d; sleep 2"
+
+        let conn = pi_env.connection.Connection.from_stdio_raw("/bin/sh", ["-c", script], token, 1u64, 0i64)?
+        defer conn.close()
+
+        let info = conn.connect(5_000u64)?
+        assert info.protocol == 1u64
+        assert info.os == "linux"
+        assert info.has_feature("listFiles")
+        let logs = conn.take_logs()
+        assert logs.contains("shell-noise")
+    }
+}
+
+test "Connection handles abort grace timeout, callback cancellation, corrupt frames, and unsupported protocol" {
+    provide { std.sys.Host } {
+        // 1. Unsupported protocol version fails handshake with connection lost.
+        let tok_proto = "13572468"
+        let (c_p, d_p) = pi_env.connection.create_loopback_pair()
+        defer d_p.release()
+        {
+            let conn_p = pi_env.connection.Connection.from_loopback(move c_p, tok_proto)?
+            defer conn_p.close()
+            let _ = d_p.send_bytes((pi_env.frame.encode_sync_line(tok_proto)?).view_of())
+            let _ = d_p.send_bytes((pi_env.frame.encode_frame(.Result, 1u32, "{\"protocol\":99}", [])?).view_of())
+            let res = try conn_p.connect()
+            assert res is .Err(_)
+            if res is .Err(err) {
+                assert pi_env.connection.is_connection_lost(err)
+                assert err.message.contains("Unsupported protocol 99")
+            }
+        }
+
+        // 2. Abort grace settles unanswered cancelled request with code "aborted".
+        let tok_ab = "24681357"
+        let (c_a, d_a) = pi_env.connection.create_loopback_pair()
+        defer d_a.release()
+        {
+            let conn_a = pi_env.connection.Connection.from_loopback(move c_a, tok_ab)?
+            defer conn_a.close()
+            let _ = d_a.send_bytes((pi_env.frame.encode_sync_line(tok_ab)?).view_of())
+            let _ = d_a.send_bytes((pi_env.frame.encode_frame(.Result, 1u32, mock_hello_json("linux", "x86_64", []), [])?).view_of())
+            let _ = conn_a.connect()?
+
+            let empty = std.json.Value.parse("{}")?
+            let h = conn_a.start_request("slow", empty)?
+            let ab_res = try conn_a.wait_reply_until(h.id, .None, || true, 20u64)
+            assert ab_res is .Err(_)
+            if ab_res is .Err(err) {
+                assert err.code == "aborted"
+            }
+
+            // Corrupt frame from daemon tears down the connection as lost.
+            let bad = std.bytes.Bytes.new()
+            bad.push_u32_be(3u32)
+            bad.push_bytes([1u8, 2u8, 3u8])
+            let _ = d_a.send_bytes(bad.view_of())
+            let corrupt_res = try conn_a.pump_once(50u64)
+            assert corrupt_res is .Err(_)
+            if corrupt_res is .Err(err) {
+                assert pi_env.connection.is_connection_lost(err)
+            }
+            assert !conn_a.is_live()
+        }
+    }
+}

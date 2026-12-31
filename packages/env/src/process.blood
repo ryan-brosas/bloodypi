@@ -1,5 +1,8 @@
-// Direct subprocess execution with timeouts, environment overrides, and cooperative cancellation.
+// Local subprocess execution (timeouts, cancellation) and remote daemon pipe `RemoteProcess`.
 namespace pi_env.process
+
+/// Maximum stdin payload sent in a single `processWrite` frame (1 MiB), matching `process.ts`.
+pub const REMOTE_PROCESS_WRITE_CHUNK: u64 = 1_048_576u64
 
 /// Legacy single-struct options for `run_command`.
 @derive(std.Eq, std.Show)
@@ -27,6 +30,32 @@ pub struct ProcessOutput {
     pub stderr: str,
     pub timed_out: bool,
     pub elapsed_ms: u64,
+}
+
+/// Launch options for starting a pipe-backed remote process via `open_process`.
+@derive(std.Eq, std.Show)
+pub struct RemoteProcessOptions {
+    pub cwd: str,
+    pub argv: Vec<str>,
+    pub env: Vec<(str, str)> = [],
+    pub inherit_env: Option<bool> = .None,
+}
+
+/// Streaming output or termination event yielded by a running `RemoteProcess`.
+@derive(std.Eq, std.Show)
+pub enum RemoteProcessEvent {
+    Stdout { bytes: Vec<u8> },
+    Stderr { bytes: Vec<u8> },
+    Exited { exit_code: i32 },
+}
+
+/// Handle to a program running with plain pipes in a pi-env daemon (`process` wire op).
+@derive(Copy, std.Eq, std.Show)
+pub struct RemoteProcess {
+    pub pid: u32,
+    pub request_id: u32,
+    pub session: u64,
+    pub exited_code: Option<i32> = .None,
 }
 
 /// Run `opts.program` directly without a shell and return its captured output and exit code.
@@ -74,6 +103,211 @@ pub fn run_command_exec(
     opts: ProcessOptions,
 ) -> ProcessOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi_env.errors.EnvError } {
     run_command_loop(cmd, args, opts, || false)?
+}
+
+/// Start a plain-pipe program in the daemon behind `conn` (`process` wire op).
+/// Fails with `not_supported` when the daemon lacks the `"process"` feature.
+pub fn open_process(
+    mut conn: pi_env.connection.Connection,
+    opts: RemoteProcessOptions,
+    timeout_ms: u64 = 10_000u64,
+) -> RemoteProcess fails { pi_env.connection.RemoteError } {
+    let info = conn.info()?
+    if !info.has_feature("process") {
+        fail pi_env.connection.RemoteError.not_supported(
+            "The pi-env daemon cannot run processes; update it",
+        )
+    }
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("cwd", std.json.Value.Str { value: opts.cwd.clone() })
+    let argv_items = std.buf.new<std.json.Value>()
+    for i in 0u64..opts.argv.len() {
+        argv_items.push(std.json.Value.Str { value: opts.argv[i].clone() })
+    }
+    obj.push("argv", std.json.Value.List { items: move argv_items })
+    if !opts.env.is_empty() {
+        let env_obj = std.json.ObjectBuilder {
+            keys: std.buf.new<str>(),
+            values: std.buf.new<std.json.Value>(),
+        }
+        for i in 0u64..opts.env.len() {
+            let (k, v) = opts.env[i]
+            env_obj.push(k, std.json.Value.Str { value: v.clone() })
+        }
+        obj.push("env", env_obj.finish())
+    }
+    if opts.inherit_env is .Some(ie) {
+        obj.push("inheritEnv", std.json.Value.Bool { value: ie })
+    }
+
+    let handle = conn.start_request("process", obj.finish())?
+    let waited: u64 = 0u64
+    let slice: u64 = 10u64
+    loop {
+        let ev = conn.wait_next_event(handle.id, slice)?
+        match move ev {
+            .Event(frame) => {
+                let kind = pi_env.connection.json_opt_str(frame.json, "kind") ?? ""
+                if kind == "started" {
+                    let pid = (pi_env.connection.json_opt_u64(frame.json, "pid") ?? 0u64).to_u32()
+                    return RemoteProcess {
+                        pid: pid,
+                        request_id: handle.id,
+                        session: handle.session,
+                    }
+                }
+            }
+            .Done(reply) => {
+                let code = (pi_env.connection.json_opt_i64(reply.json, "exitCode") ?? 0i64).to_i32()
+                return RemoteProcess {
+                    pid: 0u32,
+                    request_id: handle.id,
+                    session: handle.session,
+                    exited_code: .Some(code),
+                }
+            }
+            .Timeout => {
+                waited += slice
+                if waited >= timeout_ms {
+                    conn.cancel(handle.id, handle.session)
+                    fail pi_env.connection.RemoteError.with_code("timeout", "process did not start in time")
+                }
+            }
+        }
+    }
+}
+
+/// Write raw bytes to `proc`'s stdin in 1 MiB chunks (`processWrite`), ignoring closed-pipe errors.
+pub fn RemoteProcess.write(
+    proc: RemoteProcess,
+    mut conn: pi_env.connection.Connection,
+    data: [u8],
+) {
+    let offset: u64 = 0u64
+    while offset < data.len() {
+        let end = if offset + REMOTE_PROCESS_WRITE_CHUNK < data.len() {
+            offset + REMOTE_PROCESS_WRITE_CHUNK
+        } else {
+            data.len()
+        }
+        let chunk = Vec.with_capacity<u8>(end - offset)
+        for i in offset..end {
+            chunk.push(data[i])
+        }
+        let _ = send_process_control(proc, mut conn, "processWrite", chunk)
+        offset = end
+    }
+}
+
+/// Write UTF-8 text to `proc`'s stdin.
+pub fn RemoteProcess.write_str(
+    proc: RemoteProcess,
+    mut conn: pi_env.connection.Connection,
+    text: str,
+) {
+    let raw = std.bytes.of_str(text)
+    proc.write(mut conn, raw.view_of())
+}
+
+/// Close `proc`'s stdin after queued writes (`processCloseStdin`).
+pub fn RemoteProcess.close_stdin(
+    proc: RemoteProcess,
+    mut conn: pi_env.connection.Connection,
+) {
+    let _ = send_process_control(proc, mut conn, "processCloseStdin", [])
+}
+
+/// Kill `proc` and its remote process group by cancelling its `process` request.
+pub fn RemoteProcess.close(
+    proc: RemoteProcess,
+    mut conn: pi_env.connection.Connection,
+) {
+    conn.cancel(proc.request_id, proc.session)
+}
+
+/// Poll the next stdout, stderr, or exit event from `proc`, waiting up to `timeout_ms`.
+pub fn RemoteProcess.next_event(
+    mut proc: RemoteProcess,
+    mut conn: pi_env.connection.Connection,
+    timeout_ms: u64,
+) -> Option<RemoteProcessEvent> fails { pi_env.connection.RemoteError } {
+    if proc.exited_code is .Some(code) {
+        return .Some(.Exited { exit_code: code })
+    }
+    let next = conn.wait_next_event(proc.request_id, timeout_ms)?
+    match move next {
+        .Event(frame) => {
+            let kind = pi_env.connection.json_opt_str(frame.json, "kind") ?? ""
+            if kind == "output" {
+                let stream = pi_env.connection.json_opt_str(frame.json, "stream") ?? "stdout"
+                if stream == "stderr" {
+                    return .Some(.Stderr { bytes: move frame.payload })
+                }
+                return .Some(.Stdout { bytes: move frame.payload })
+            }
+            .None
+        }
+        .Done(reply) => {
+            let code = (pi_env.connection.json_opt_i64(reply.json, "exitCode") ?? 0i64).to_i32()
+            proc.exited_code = .Some(code)
+            .Some(.Exited { exit_code: code })
+        }
+        .Timeout => .None,
+    }
+}
+
+/// Drain all output events from `proc` through `on_stdout`/`on_stderr` and return its exit code.
+pub fn RemoteProcess.wait_exit(
+    mut proc: RemoteProcess,
+    mut conn: pi_env.connection.Connection,
+    on_stdout: ([u8]) -> (),
+    on_stderr: ([u8]) -> (),
+    timeout_ms: u64 = 30_000u64,
+) -> i32 fails { pi_env.connection.RemoteError } {
+    if proc.exited_code is .Some(code) {
+        return code
+    }
+    let waited: u64 = 0u64
+    let slice: u64 = 10u64
+    loop {
+        match proc.next_event(mut conn, slice)? {
+            .Some(.Stdout { bytes }) => on_stdout(bytes.view_of()),
+            .Some(.Stderr { bytes }) => on_stderr(bytes.view_of()),
+            .Some(.Exited { exit_code }) => return exit_code,
+            .None => {
+                waited += slice
+                if waited >= timeout_ms {
+                    fail pi_env.connection.RemoteError.with_code("timeout", "timed out waiting for process exit")
+                }
+            }
+        }
+    }
+}
+
+fn send_process_control(
+    proc: RemoteProcess,
+    mut conn: pi_env.connection.Connection,
+    op: str,
+    payload: Vec<u8>,
+) -> Result<(), pi_env.connection.RemoteError> {
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("target", std.json.Value.from_u64(proc.request_id.to_u64()))
+    try {
+        let _ = conn.request(op, obj.finish(), pi_env.connection.RequestOptions {
+            payload: payload.clone(),
+            session: .Some(proc.session),
+            timeout_ms: .Some(5_000u64),
+        })?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
 }
 
 const POLL_SLICE_NS: u64 = 10_000_000u64

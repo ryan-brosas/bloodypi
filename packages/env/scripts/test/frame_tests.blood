@@ -1,0 +1,214 @@
+// Wire protocol framing tests: sync-line noise skipping, big-endian codec, 16 MiB cap, malformed frame rejection.
+namespace pi_env.frame_tests
+
+test "sync line formatting and token validation" {
+    let line = pi_env.frame.format_sync_line("0123456789abcdef")?
+    assert line == "PI-ENV 0123456789abcdef\n"
+
+    let raw = pi_env.frame.encode_sync_line("deadbeef")?
+    assert std.text.from_utf8(raw)? == "PI-ENV deadbeef\n"
+
+    // Empty, whitespace, and control-character tokens are rejected.
+    assert (try pi_env.frame.format_sync_line("")) is .Err(.InvalidToken { .. })
+    assert (try pi_env.frame.format_sync_line("bad token")) is .Err(.InvalidToken { .. })
+    assert (try pi_env.frame.format_sync_line("bad\ntoken")) is .Err(.InvalidToken { .. })
+    assert (try pi_env.frame.format_sync_line("bad\rtoken")) is .Err(.InvalidToken { .. })
+}
+
+test "big-endian frame header layout and all FrameType round-trips" {
+    let payload: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let json = "{\"op\":\"lstat\",\"path\":\"/tmp/a\"}"
+    let encoded = pi_env.frame.encode_frame(.Request, 0x01020304u32, json, payload.view_of())?
+
+    // Header layout: u32 length | u8 type | u32 id | u32 json_length | json | payload.
+    let expected_body_len = 9u64 + json.len() + payload.len()
+    assert encoded.len() == 4u64 + expected_body_len
+    assert std.bytes.load_u32_be(encoded.view_of(), 0u64).to_u64() == expected_body_len
+    assert encoded[4u64] == 1u8
+    assert std.bytes.load_u32_be(encoded.view_of(), 5u64) == 0x01020304u32
+    assert std.bytes.load_u32_be(encoded.view_of(), 9u64).to_u64() == json.len()
+
+    let decoded = pi_env.frame.decode_frame_once(encoded.view_of())?
+    let .Some((frame, consumed)) = move decoded else {
+        assert false
+        return
+    }
+    assert consumed == encoded.len()
+    assert frame.kind == .Request
+    assert frame.id == 0x01020304u32
+    assert frame.json_text == json
+    assert frame.payload == payload
+
+    // Verify all 6 protocol frame type codes round-trip accurately.
+    let types: Vec<(pi_env.frame.FrameType, u8)> = [
+        (.Request, 1u8),
+        (.Result, 2u8),
+        (.Error, 3u8),
+        (.Event, 4u8),
+        (.Cancel, 5u8),
+        (.Ping, 6u8),
+    ]
+    for i in 0u64..types.len() {
+        let (kind, wire_byte) = types[i]
+        assert kind.to_byte() == wire_byte
+        assert pi_env.frame.FrameType.from_byte(wire_byte)? == kind
+        let wire = pi_env.frame.encode_frame(kind, i.to_u32(), "{}", [])?
+        assert wire[4u64] == wire_byte
+        let res = pi_env.frame.decode_frame_once(wire.view_of())?
+        assert res is .Some(_)
+        if res is .Some((f, _)) {
+            assert f.kind == kind
+            assert f.id == i.to_u32()
+            assert f.json_text == "{}"
+            assert f.payload.is_empty()
+        }
+    }
+}
+
+test "FrameDecoder skips arbitrary shell startup noise and split sync markers" {
+    let token = "aabbccdd11223344"
+    let dec = pi_env.frame.FrameDecoder.new(token)?
+    assert !dec.is_synced()
+
+    // Shell rc noise + partial false marker + split real marker across chunks.
+    let noise1 = std.bytes.of_str("Welcome to Ubuntu\nPI-ENV wrongtoken\nLoading .bashrc...\nPI-ENV aabb")
+    dec.push(noise1.view_of())
+    assert (dec.next_frame()?).is_none()
+    assert !dec.is_synced()
+
+    let f1 = pi_env.frame.encode_frame(.Result, 1u32, "{\"protocol\":1}", [])?
+    let f2 = pi_env.frame.encode_frame(.Event, 2u32, "{\"kind\":\"output\"}", std.bytes.of_str("hello").view_of())?
+
+    let rest = std.bytes.Bytes.new()
+    rest.push_str("ccdd11223344\n")
+    rest.push_bytes(f1.view_of())
+    rest.push_bytes(f2.view_of())
+    let raw = std.bytes.Bytes.into_vec(move rest)
+
+    // Feed byte-by-byte to stress incremental sync and truncated frame handling.
+    let frames: Vec<pi_env.frame.Frame> = []
+    for i in 0u64..raw.len() {
+        let single: Vec<u8> = [raw[i]]
+        dec.push(single.view_of())
+        while dec.next_frame()? is .Some(f) {
+            frames.push(move f)
+        }
+    }
+
+    assert dec.is_synced()
+    let captured_noise = dec.take_sync_noise()
+    assert captured_noise.contains("Welcome to Ubuntu")
+    assert captured_noise.contains("PI-ENV wrongtoken")
+    assert frames.len() == 2u64
+    assert frames[0u64].kind == .Result
+    assert frames[0u64].id == 1u32
+    assert frames[1u64].kind == .Event
+    assert frames[1u64].id == 2u32
+    assert std.text.from_utf8(frames[1u64].payload)? == "hello"
+}
+
+test "FrameDecoder caps unsynced noise buffer at 1 MiB and still syncs" {
+    let token = "cafe1234"
+    let dec = pi_env.frame.FrameDecoder.new(token)?
+    let big_noise = Vec.filled(600_000u64, 65u8)
+    dec.push(big_noise.view_of())
+    let _ = dec.try_sync()
+    dec.push(big_noise.view_of())
+    let _ = dec.try_sync()
+    assert !dec.is_synced()
+    assert dec.buffered_len() <= pi_env.frame.MAX_SYNC_NOISE_BYTES
+
+    let sync = pi_env.frame.encode_sync_line(token)?
+    let ping = pi_env.frame.encode_frame(.Ping, 0u32, "{}", [])?
+    dec.push(sync.view_of())
+    dec.push(ping.view_of())
+    let got = dec.next_frame()?
+    assert dec.is_synced()
+    assert got is .Some(_)
+    if got is .Some(f) {
+        assert f.kind == .Ping
+    }
+}
+
+test "frame codec enforces 16 MiB cap and rejects truncated or malformed frames" {
+    // 1. Truncated headers/bodies return None (need more bytes).
+    assert (pi_env.frame.decode_frame_once([])?).is_none()
+    let short_hdr: Vec<u8> = [0u8, 0u8, 0u8]
+    assert (pi_env.frame.decode_frame_once(short_hdr.view_of())?).is_none()
+    let partial = pi_env.frame.encode_frame(.Request, 7u32, "{\"op\":\"ping\"}", std.bytes.of_str("abcdef").view_of())?
+    let truncated = Vec.with_capacity<u8>(partial.len() - 1u64)
+    for i in 0u64..(partial.len() - 1u64) {
+        truncated.push(partial[i])
+    }
+    assert (pi_env.frame.decode_frame_once(truncated.view_of())?).is_none()
+
+    // 2. Length < 9 rejected with InvalidLength.
+    let too_small = std.bytes.Bytes.new()
+    too_small.push_u32_be(8u32)
+    too_small.push_bytes([1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8])
+    assert (try pi_env.frame.decode_frame_once(too_small.view_of())) is .Err(.InvalidLength { length: 8u64 })
+
+    // 3. Length > 16 MiB rejected with TooLarge before waiting for full body.
+    let too_big = std.bytes.Bytes.new()
+    too_big.push_u32_be((pi_env.frame.MAX_FRAME_BYTES + 1u64).to_u32())
+    assert (try pi_env.frame.decode_frame_once(too_big.view_of())) is .Err(.TooLarge { .. })
+
+    // 4. Unknown frame type bytes (0 and 7) rejected.
+    let bad_type0 = std.bytes.Bytes.new()
+    bad_type0.push_u32_be(11u32)
+    bad_type0.push_byte(0u8)
+    bad_type0.push_u32_be(1u32)
+    bad_type0.push_u32_be(2u32)
+    bad_type0.push_str("{}")
+    assert (try pi_env.frame.decode_frame_once(bad_type0.view_of())) is .Err(.UnknownType { raw: 0u8 })
+
+    let bad_type7 = std.bytes.Bytes.new()
+    bad_type7.push_u32_be(11u32)
+    bad_type7.push_byte(7u8)
+    bad_type7.push_u32_be(1u32)
+    bad_type7.push_u32_be(2u32)
+    bad_type7.push_str("{}")
+    assert (try pi_env.frame.decode_frame_once(bad_type7.view_of())) is .Err(.UnknownType { raw: 7u8 })
+
+    // 5. json_length > body_length - 9 rejected.
+    let bad_jlen = std.bytes.Bytes.new()
+    bad_jlen.push_u32_be(11u32)
+    bad_jlen.push_byte(1u8)
+    bad_jlen.push_u32_be(1u32)
+    bad_jlen.push_u32_be(5u32)
+    bad_jlen.push_str("{}")
+    assert (try pi_env.frame.decode_frame_once(bad_jlen.view_of())) is .Err(.JsonLengthOutOfRange { .. })
+
+    // 6. Malformed UTF-8, invalid JSON syntax, and non-object JSON rejected.
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_u32_be(11u32)
+    bad_utf8.push_byte(1u8)
+    bad_utf8.push_u32_be(1u32)
+    bad_utf8.push_u32_be(2u32)
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_byte(0xFEu8)
+    assert (try pi_env.frame.decode_frame_once(bad_utf8.view_of())) is .Err(.MalformedJson { .. })
+
+    let bad_json = std.bytes.Bytes.new()
+    bad_json.push_u32_be(12u32)
+    bad_json.push_byte(1u8)
+    bad_json.push_u32_be(1u32)
+    bad_json.push_u32_be(3u32)
+    bad_json.push_str("{x:")
+    assert (try pi_env.frame.decode_frame_once(bad_json.view_of())) is .Err(.MalformedJson { .. })
+
+    let json_array = std.bytes.Bytes.new()
+    json_array.push_u32_be(11u32)
+    json_array.push_byte(1u8)
+    json_array.push_u32_be(1u32)
+    json_array.push_u32_be(2u32)
+    json_array.push_str("[]")
+    assert (try pi_env.frame.decode_frame_once(json_array.view_of())) is .Err(.JsonNotObject)
+
+    assert (try pi_env.frame.encode_frame(.Request, 1u32, "[1,2,3]", [])) is .Err(.JsonNotObject)
+    assert (try pi_env.frame.encode_frame(.Request, 1u32, "{bad", [])) is .Err(.MalformedJson { .. })
+
+    // 7. Oversized encode payload rejected with TooLarge without crashing.
+    let huge = Vec.filled(pi_env.frame.MAX_FRAME_BYTES, 0u8)
+    assert (try pi_env.frame.encode_frame(.Request, 1u32, "{}", huge.view_of())) is .Err(.TooLarge { .. })
+}
