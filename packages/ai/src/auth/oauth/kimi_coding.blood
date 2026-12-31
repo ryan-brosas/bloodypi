@@ -1,0 +1,224 @@
+// Kimi Code RFC 8628 device-code OAuth flow with KIMI_CODE_OAUTH_HOST/KIMI_OAUTH_HOST override, 30s timeout, and 3-retry refresh.
+namespace pi_ai.oauth.kimi_coding
+
+pub const CLIENT_ID: str = "17e5f671-d194-4dfb-9706-5516cb48c098"
+pub const DEFAULT_OAUTH_HOST: str = "https://auth.kimi.com"
+pub const DEVICE_CODE_TIMEOUT_SECS: u64 = 900u64
+pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 5u64
+pub const REQUEST_TIMEOUT_MS: u64 = 30_000u64
+pub const REFRESH_MAX_RETRIES: u64 = 3u64
+
+/// Resolves the Kimi OAuth host from `KIMI_CODE_OAUTH_HOST`, then `KIMI_OAUTH_HOST`, stripping trailing slashes.
+pub fn resolve_oauth_host(
+    env: Option<pi_ai.utils.provider_env.ProviderEnv> = .None,
+) -> str needs { std.sys.Env } {
+    let raw = pi_ai.utils.provider_env.get_provider_env_value("KIMI_CODE_OAUTH_HOST", env)
+        ?? (pi_ai.utils.provider_env.get_provider_env_value("KIMI_OAUTH_HOST", env)
+        ?? DEFAULT_OAUTH_HOST)
+    strip_trailing_slashes(raw.trim())
+}
+
+/// Starts the Kimi Code RFC 8628 device authorization flow, validating verification URIs with `trusted_http_url`.
+pub fn start_device_authorization(
+    oauth_host: str,
+) -> pi_ai.oauth.DeviceCodeResponse needs { http.Client } fails { pi_ai.oauth.OAuthError } {
+    let host = strip_trailing_slashes(oauth_host.trim())
+    let url = "${host}/api/oauth/device_authorization"
+    let form = pi_ai.oauth.form_encode([("client_id", CLIENT_ID)])
+    let resp = pi_ai.oauth.http_post_form(url, form, [], .Some(REQUEST_TIMEOUT_MS))?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail pi_ai.oauth.OAuthError.HttpFailed(
+            "Kimi Code device authorization failed with status ${resp.status}: ${resp.body}",
+        )
+    }
+    let doc = pi_ai.parse_json_obj(resp.body)
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid Kimi Code device authorization response")
+    let device_code = pi_ai.json_str(doc, "device_code") ?? ""
+    let user_code = pi_ai.json_str(doc, "user_code") ?? ""
+    let raw_uri = pi_ai.json_str(doc, "verification_uri") ?? ""
+    let raw_complete = pi_ai.json_str(doc, "verification_uri_complete") ?? ""
+    let verification_uri = pi_ai.oauth.trusted_url.trusted_http_url(raw_uri)
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Untrusted verification_uri in Kimi Code response")
+    let verification_uri_complete = pi_ai.oauth.trusted_url.trusted_http_url(raw_complete)
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse(
+            "Untrusted verification_uri_complete in Kimi Code response",
+        )
+    if device_code.is_empty() || user_code.is_empty() {
+        fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid Kimi Code device authorization response")
+    }
+    let interval = positive_u64(doc, "interval") ?? DEFAULT_POLL_INTERVAL_SECS
+    let expires_in = positive_u64(doc, "expires_in") ?? DEVICE_CODE_TIMEOUT_SECS
+    pi_ai.oauth.DeviceCodeResponse {
+        device_code: move device_code,
+        user_code: move user_code,
+        verification_uri: move verification_uri,
+        interval: interval,
+        expires_in: expires_in,
+        verification_uri_complete: .Some(move verification_uri_complete),
+    }
+}
+
+/// Polls Kimi Code's `/api/oauth/token` device token endpoint until completion, denial, or expiry.
+pub fn poll_token(
+    oauth_host: str,
+    device_code: str,
+    poll_cfg: pi_ai.oauth.device_code.DevicePollConfig,
+) -> pi_ai.oauth.OAuthToken needs { http.Client, std.sys.Clock } fails { pi_ai.oauth.OAuthError } {
+    let host = strip_trailing_slashes(oauth_host.trim())
+    let url = "${host}/api/oauth/token"
+    pi_ai.oauth.device_code.poll_device_code_flow(poll_cfg) {
+        let form = pi_ai.oauth.form_encode([
+            ("client_id", CLIENT_ID),
+            ("device_code", device_code.clone()),
+            ("grant_type", pi_ai.oauth.device_code.DEVICE_CODE_GRANT_TYPE),
+        ])
+        let resp = pi_ai.oauth.http_post_form(url, form, [], .Some(REQUEST_TIMEOUT_MS))?
+        if resp.status >= 500u16 {
+            return pi_ai.oauth.device_code.DevicePollStep<pi_ai.oauth.OAuthToken>.Failed(
+                .HttpFailed("Kimi Code device token request failed with status ${resp.status}: ${resp.body}"),
+            )
+        }
+        let doc_opt = pi_ai.parse_json_obj(resp.body)
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            if doc_opt is .Some(doc) {
+                if pi_ai.json_str(doc, "access_token") is .Some(_) {
+                    let tok = parse_token_doc(doc, "poll")?
+                    return .Complete(move tok)
+                }
+            }
+        }
+        let err = match doc_opt { .Some(d) => pi_ai.json_str(d, "error") ?? "", .None => "" }
+        let desc = match doc_opt {
+            .Some(d) => match pi_ai.json_str(d, "error_description") {
+                .Some(s) if !s.is_empty() => ": ${s}",
+                _ => "",
+            },
+            .None => "",
+        }
+        if err == "authorization_pending" {
+            return .Pending
+        }
+        if err == "slow_down" {
+            let next_iv: Option<u64> = match doc_opt {
+                .Some(d) => positive_u64(d, "interval"),
+                .None => .None,
+            }
+            return .SlowDown { interval_secs: next_iv }
+        }
+        if err == "expired_token" {
+            return .Failed(.Denied("Kimi Code device authorization expired. Please restart login."))
+        }
+        if err == "access_denied" {
+            return .Failed(.Denied("Kimi Code login was denied."))
+        }
+        .Failed(.HttpFailed(
+            "Kimi Code device token request failed (status ${resp.status}): ${err}${desc}",
+        ))
+    }?
+}
+
+/// Refreshes a Kimi Code token with 30s per-request timeout and up to 3 retries on 429/5xx/transport errors.
+pub fn refresh(
+    oauth_host: str,
+    refresh_token: std.Redacted<str>,
+    retry_base_ms: u64 = 1000u64,
+) -> pi_ai.oauth.OAuthToken needs { http.Client, std.sys.Clock } fails { pi_ai.oauth.OAuthError } {
+    let host = strip_trailing_slashes(oauth_host.trim())
+    let url = "${host}/api/oauth/token"
+    let last_err: Option<pi_ai.oauth.OAuthError> = .None
+
+    for attempt in 0u64..(REFRESH_MAX_RETRIES + 1u64) {
+        if attempt > 0u64 {
+            let shift = if attempt > 6u64 { 6u64 } else { attempt - 1u64 }
+            let delay_ms = retry_base_ms * (1u64 << shift)
+            if delay_ms > 0u64 {
+                std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() })
+            }
+        }
+        let form = pi_ai.oauth.form_encode([
+            ("client_id", CLIENT_ID),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.expose().to_owned()),
+        ])
+        let call: Result<pi_ai.oauth.HttpCallResponse, pi_ai.oauth.OAuthError> = try {
+            pi_ai.oauth.http_post_form(url, form, [], .Some(REQUEST_TIMEOUT_MS))?
+        }
+        match move call {
+            .Err(err) => {
+                last_err = .Some(move err)
+                continue
+            },
+            .Ok(resp) => {
+                let doc_opt = pi_ai.parse_json_obj(resp.body)
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    let doc = doc_opt
+                        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Kimi Code token refresh invalid JSON")
+                    return parse_token_doc(doc, "refresh")?
+                }
+                let err_code = match doc_opt {
+                    .Some(d) => pi_ai.json_str(d, "error") ?? "",
+                    .None => "",
+                }
+                if resp.status == 401u16 || resp.status == 403u16 || err_code == "invalid_grant" {
+                    let desc = match doc_opt {
+                        .Some(d) => match pi_ai.json_str(d, "error_description") {
+                            .Some(s) if !s.is_empty() => ": ${s}",
+                            _ => "",
+                        },
+                        .None => "",
+                    }
+                    fail pi_ai.oauth.OAuthError.Denied(
+                        "Kimi Code token refresh unauthorized (status ${resp.status})${desc}",
+                    )
+                }
+                if (resp.status == 429u16 || resp.status >= 500u16) && attempt < REFRESH_MAX_RETRIES {
+                    last_err = .Some(.HttpFailed(
+                        "Kimi Code token refresh failed with status ${resp.status}",
+                    ))
+                    continue
+                }
+                fail pi_ai.oauth.OAuthError.HttpFailed(
+                    "Kimi Code token refresh failed with status ${resp.status}: ${resp.body}",
+                )
+            },
+        }
+    }
+
+    match move last_err {
+        .Some(err) => fail err,
+        .None => fail pi_ai.oauth.OAuthError.HttpFailed("Kimi Code token refresh failed"),
+    }
+}
+
+priv fn parse_token_doc(
+    doc: std.json.Value,
+    operation: str,
+) -> pi_ai.oauth.OAuthToken needs { std.sys.Clock } fails { pi_ai.oauth.OAuthError } {
+    let access = pi_ai.json_str(doc, "access_token") ?? ""
+    let refresh_tok = pi_ai.json_str(doc, "refresh_token") ?? ""
+    let expires_in = positive_u64(doc, "expires_in")
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Kimi Code token ${operation} response missing expires_in")
+    if access.is_empty() || refresh_tok.is_empty() {
+        fail pi_ai.oauth.OAuthError.InvalidResponse("Kimi Code token ${operation} response missing fields")
+    }
+    pi_ai.oauth.OAuthToken {
+        access: std.Redacted.new(move access),
+        refresh: std.Redacted.new(move refresh_tok),
+        expires: pi_ai.oauth.now_epoch_ms() + (expires_in.to_i64() * 1000i64),
+    }
+}
+
+priv fn positive_u64(doc: std.json.Value, key: str) -> Option<u64> {
+    match pi_ai.json_u64(doc, key) {
+        .Some(n) if n > 0u64 => .Some(n),
+        _ => .None,
+    }
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}

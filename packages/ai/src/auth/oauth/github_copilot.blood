@@ -1,0 +1,428 @@
+// GitHub Copilot OAuth device flow, enterprise domain normalization, 2-step token exchange, proxy-ep baseUrl rewriting, and /models catalog discovery.
+namespace pi_ai.oauth.github_copilot
+
+pub const CLIENT_ID: str = "Iv1.b507a08c87ecfe98"
+pub const COPILOT_API_VERSION: str = "2026-06-01"
+pub const DEFAULT_COPILOT_BASE_URL: str = "https://api.individual.githubcopilot.com"
+const EXPIRY_SKEW_MS: i64 = 300_000i64
+const MODELS_TIMEOUT_MS: u64 = 5_000u64
+
+/// Resolved GitHub OAuth and Copilot token-exchange endpoints for a domain.
+pub struct CopilotUrls {
+    pub device_code_url: str,
+    pub access_token_url: str,
+    pub copilot_token_url: str,
+}
+
+/// Account-scoped chat, classifier, and unconfigured-policy model IDs discovered from `/models`.
+pub struct CopilotCatalogModels {
+    pub available_model_ids: Vec<str> = [],
+    pub classifier_model_ids: Vec<str> = [],
+    pub policy_model_ids: Vec<str> = [],
+}
+
+/// Options for refreshing a GitHub Copilot OAuth credential and discovering account models.
+pub struct CopilotRefreshOptions {
+    pub enterprise_domain: Option<str> = .None,
+    pub copilot_token_url_override: Option<str> = .None,
+    pub models_base_url_override: Option<str> = .None,
+    pub known_model_ids: Vec<str> = [],
+    pub max_retries: u64 = 0u64,
+    pub retry_base_ms: u64 = 500u64,
+}
+
+/// Normalizes a GitHub Enterprise domain or full URL to its lowercase hostname.
+pub fn normalize_domain(input: str) -> Option<str> {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed
+    } else {
+        "https://${trimmed}"
+    }
+    let parsed = match (try std.url.parse(candidate)) {
+        .Ok(u) => move u,
+        .Err(_) => return .None,
+    }
+    if parsed.host.is_empty() {
+        return .None
+    }
+    .Some(parsed.host.clone())
+}
+
+/// Builds the GitHub device-code, access-token, and `/copilot_internal/v2/token` URLs for `domain`.
+pub fn urls_for_domain(domain: str) -> CopilotUrls {
+    let clean = normalize_domain(domain) ?? "github.com"
+    CopilotUrls {
+        device_code_url: "https://${clean}/login/device/code",
+        access_token_url: "https://${clean}/login/oauth/access_token",
+        copilot_token_url: "https://api.${clean}/copilot_internal/v2/token",
+    }
+}
+
+/// Parses `proxy-ep=...` from a Copilot token and rewrites leading `proxy.` to `api.`.
+pub fn base_url_from_token(token: str) -> Option<str> {
+    let marker = "proxy-ep="
+    let start = token.find(marker) catch { std.NotFound { .. } => return .None }
+    let rest = token[(start + marker.len())..token.len()].clone()
+    let end = rest.find(";") catch { std.NotFound { .. } => rest.len() }
+    let proxy_host = rest[0u64..end].trim()
+    if proxy_host.is_empty() {
+        return .None
+    }
+    let api_host = if proxy_host.starts_with("proxy.") {
+        let suffix = proxy_host[6u64..proxy_host.len()].clone()
+        "api.${suffix}"
+    } else {
+        move proxy_host
+    }
+    .Some("https://${api_host}")
+}
+
+/// Derives the Copilot API base URL from a Copilot token's `proxy-ep`, enterprise domain, or individual default.
+pub fn copilot_base_url(
+    token: Option<str>,
+    enterprise_domain: Option<str>,
+) -> str {
+    if token is .Some(raw) {
+        if base_url_from_token(raw) is .Some(url) {
+            return move url
+        }
+    }
+    if enterprise_domain is .Some(raw_domain) {
+        if normalize_domain(raw_domain) is .Some(domain) {
+            return "https://copilot-api.${domain}"
+        }
+    }
+    DEFAULT_COPILOT_BASE_URL
+}
+
+/// Parses Copilot `/models` JSON into chat (`available_model_ids`), decision (`classifier_model_ids`),
+/// and unconfigured-policy (`policy_model_ids`) model IDs.
+pub fn parse_copilot_model_catalog(
+    raw_json: str,
+    allow_policy_fallback: bool,
+    known_model_ids: [str] = [],
+) -> CopilotCatalogModels fails { pi_ai.oauth.OAuthError } {
+    let doc = pi_ai.parse_json_obj(raw_json)
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid Copilot models response")
+    let data = match doc.get_view("data") {
+        .Some(v) if v.is_array() => v,
+        _ => fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid Copilot models response"),
+    }
+
+    let classifier_ids: Vec<str> = []
+    let picker_ids: Vec<str> = []
+    let enabled_policy_ids: Vec<str> = []
+    let unconfigured_picker_ids: Vec<str> = []
+    let unconfigured_all_ids: Vec<str> = []
+
+    let n = data.len()
+    let i = 0u64
+    while i < n {
+        if data.at_view(i) is .Some(item) {
+            if pi_ai.json_str(item, "id") is .Some(id) {
+                if !id.is_empty() {
+                    let tool_calls_disabled = match item.get_view("capabilities") {
+                        .Some(cap) => match cap.get_view("supports") {
+                            .Some(sup) => pi_ai.json_bool(sup, "tool_calls") == .Some(false),
+                            .None => false,
+                        },
+                        .None => false,
+                    }
+                    if !tool_calls_disabled {
+                        let cap_type = match item.get_view("capabilities") {
+                            .Some(cap) => pi_ai.json_str(cap, "type") ?? "",
+                            .None => "",
+                        }
+                        let picker_enabled = pi_ai.json_bool(item, "model_picker_enabled") == .Some(true)
+                        let policy_state = match item.get_view("policy") {
+                            .Some(pol) => pi_ai.json_str(pol, "state") ?? "",
+                            .None => "",
+                        }
+
+                        if cap_type == "decisions" && policy_state != "disabled" {
+                            classifier_ids.push(id.clone())
+                        }
+                        if picker_enabled && policy_state != "disabled" {
+                            picker_ids.push(id.clone())
+                        }
+                        if policy_state == "enabled" {
+                            enabled_policy_ids.push(id.clone())
+                        }
+                        let known_ok = known_model_ids.is_empty() || contains_str(known_model_ids, id)
+                        if policy_state == "unconfigured" && known_ok {
+                            unconfigured_all_ids.push(id.clone())
+                            if picker_enabled {
+                                unconfigured_picker_ids.push(id.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    let use_policy_fallback = allow_policy_fallback && picker_ids.is_empty()
+    let available = if !picker_ids.is_empty() || !allow_policy_fallback {
+        move picker_ids
+    } else {
+        move enabled_policy_ids
+    }
+    let policy_ids = if use_policy_fallback {
+        move unconfigured_all_ids
+    } else {
+        move unconfigured_picker_ids
+    }
+
+    CopilotCatalogModels {
+        available_model_ids: move available,
+        classifier_model_ids: move classifier_ids,
+        policy_model_ids: move policy_ids,
+    }
+}
+
+/// Starts the GitHub OAuth device flow using form-encoded POST and validates `verification_uri`.
+pub fn start_device_flow(
+    urls: CopilotUrls,
+) -> pi_ai.oauth.DeviceCodeResponse needs { http.Client } fails { pi_ai.oauth.OAuthError } {
+    let form = pi_ai.oauth.form_encode([
+        ("client_id", CLIENT_ID),
+        ("scope", "read:user"),
+    ])
+    let resp = pi_ai.oauth.http_post_form(
+        urls.device_code_url,
+        form,
+        [("User-Agent", "GitHubCopilotChat/0.35.0")],
+    )?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail pi_ai.oauth.OAuthError.HttpFailed("GitHub device flow failed (${resp.status}): ${resp.body}")
+    }
+    let doc = pi_ai.parse_json_obj(resp.body)
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid device code response")
+    let device_code = pi_ai.json_str(doc, "device_code")
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid device code response fields")
+    let user_code = pi_ai.json_str(doc, "user_code")
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid device code response fields")
+    let raw_uri = pi_ai.json_str(doc, "verification_uri")
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid device code response fields")
+    let expires_in = pi_ai.json_u64(doc, "expires_in")
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid device code response fields")
+    let verification_uri = pi_ai.oauth.trusted_url.require_http_url(
+        raw_uri,
+        "Untrusted verification_uri in device code response",
+    )?
+    let interval = pi_ai.json_u64(doc, "interval") ?? pi_ai.oauth.device_code.DEFAULT_POLL_INTERVAL_SECS
+    pi_ai.oauth.DeviceCodeResponse {
+        device_code: move device_code,
+        user_code: move user_code,
+        verification_uri: move verification_uri,
+        interval: interval,
+        expires_in: expires_in,
+    }
+}
+
+/// Polls GitHub's device access-token endpoint and returns the redacted GitHub OAuth token.
+pub fn poll_github_access_token(
+    urls: CopilotUrls,
+    device_code: str,
+    poll_cfg: pi_ai.oauth.device_code.DevicePollConfig,
+) -> std.Redacted<str> needs { http.Client, std.sys.Clock } fails { pi_ai.oauth.OAuthError } {
+    pi_ai.oauth.device_code.poll_device_code_flow(poll_cfg) {
+        let form = pi_ai.oauth.form_encode([
+            ("client_id", CLIENT_ID),
+            ("device_code", device_code.clone()),
+            ("grant_type", pi_ai.oauth.device_code.DEVICE_CODE_GRANT_TYPE),
+        ])
+        let resp = pi_ai.oauth.http_post_form(
+            urls.access_token_url,
+            form,
+            [("User-Agent", "GitHubCopilotChat/0.35.0")],
+        )?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            return pi_ai.oauth.device_code.DevicePollStep<std.Redacted<str>>.Failed(
+                .HttpFailed("GitHub device token poll failed (${resp.status}): ${resp.body}"),
+            )
+        }
+        let doc = pi_ai.parse_json_obj(resp.body)
+            ?? return pi_ai.oauth.device_code.DevicePollStep<std.Redacted<str>>.Failed(
+                .InvalidResponse("Invalid device token response"),
+            )
+        if pi_ai.json_str(doc, "access_token") is .Some(tok) {
+            if !tok.is_empty() {
+                return pi_ai.oauth.device_code.DevicePollStep<std.Redacted<str>>.Complete(
+                    std.Redacted.new(move tok),
+                )
+            }
+        }
+        match pi_ai.json_str(doc, "error") {
+            .Some(err) => {
+                if err == "authorization_pending" {
+                    .Pending
+                } else if err == "slow_down" {
+                    .SlowDown { interval_secs: pi_ai.json_u64(doc, "interval") }
+                } else {
+                    let desc = pi_ai.json_str(doc, "error_description") ?? err
+                    .Failed(.Denied("Device flow failed: ${desc}"))
+                }
+            },
+            .None => .Failed(.InvalidResponse("Invalid device token response")),
+        }
+    }?
+}
+
+/// Step 2 of GitHub Copilot auth: exchanges a GitHub OAuth token at `/copilot_internal/v2/token`
+/// for a short-lived Copilot bearer token, storing the GitHub token as `refresh`.
+pub fn exchange_github_for_copilot_token(
+    github_token: std.Redacted<str>,
+    enterprise_domain: Option<str>,
+    copilot_token_url: str,
+) -> pi_ai.oauth.OAuthToken needs { http.Client } fails { pi_ai.oauth.OAuthError } {
+    let headers = copilot_auth_headers(github_token)
+    let resp = pi_ai.oauth.http_get(copilot_token_url, headers.view_of())?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail pi_ai.oauth.OAuthError.HttpFailed("Copilot token exchange failed (${resp.status}): ${resp.body}")
+    }
+    let doc = pi_ai.parse_json_obj(resp.body)
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid Copilot token response")
+    let token = pi_ai.json_str(doc, "token")
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid Copilot token response fields")
+    if token.is_empty() {
+        fail pi_ai.oauth.OAuthError.InvalidResponse("Empty Copilot token in response")
+    }
+    let expires_at = pi_ai.json_u64(doc, "expires_at")
+        ?? fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid Copilot token response fields")
+    let normalized_ent: Option<str> = match enterprise_domain {
+        .Some(d) => normalize_domain(d),
+        .None => .None,
+    }
+    pi_ai.oauth.OAuthToken {
+        access: std.Redacted.new(move token),
+        refresh: github_token.clone(),
+        expires: (expires_at.to_i64() * 1000i64) - EXPIRY_SKEW_MS,
+        enterprise_url: move normalized_ent,
+    }
+}
+
+/// Fetches the account's `/models` catalog from Copilot with 429 rate-limit retry.
+pub fn fetch_copilot_models(
+    copilot_token: std.Redacted<str>,
+    models_base_url: str,
+    allow_policy_fallback: bool,
+    known_model_ids: [str] = [],
+    max_retries: u64 = 0u64,
+    retry_base_ms: u64 = 500u64,
+) -> CopilotCatalogModels needs { http.Client, std.sys.Clock } fails { pi_ai.oauth.OAuthError } {
+    let url = pi_ai.join_url(models_base_url, "/models")
+    let headers = copilot_auth_headers(copilot_token)
+    headers.push(("X-GitHub-Api-Version", COPILOT_API_VERSION))
+
+    let attempt = 0u64
+    let resp = loop {
+        let r = pi_ai.oauth.http_get(url, headers.view_of(), .Some(MODELS_TIMEOUT_MS))?
+        if r.status != 429u16 || attempt >= max_retries {
+            break move r
+        }
+        let delay_ms = retry_after_delay_ms(r, retry_base_ms, attempt)
+        std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() })
+        attempt = attempt + 1u64
+    }
+
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail pi_ai.oauth.OAuthError.HttpFailed("Copilot models fetch failed (${resp.status}): ${resp.body}")
+    }
+    parse_copilot_model_catalog(resp.body, allow_policy_fallback, known_model_ids)?
+}
+
+/// Enables an unconfigured Copilot model policy (`POST /models/<id>/policy`).
+pub fn enable_copilot_model(
+    copilot_token: std.Redacted<str>,
+    models_base_url: str,
+    model_id: str,
+) -> bool needs { http.Client } {
+    let url = pi_ai.join_url(models_base_url, "/models/${model_id}/policy")
+    let headers = copilot_auth_headers(copilot_token)
+    headers.push(("openai-intent", "chat-policy"))
+    headers.push(("x-interaction-type", "chat-policy"))
+    match (try pi_ai.oauth.http_post_json(url, "{\"state\":\"enabled\"}", headers.view_of(), .Some(MODELS_TIMEOUT_MS))) {
+        .Ok(resp) => resp.status >= 200u16 && resp.status < 300u16,
+        .Err(_) => false,
+    }
+}
+
+/// Refreshes a Copilot credential (Step 2 token exchange + `/models` account catalog fetch).
+pub fn refresh(
+    github_token: std.Redacted<str>,
+    opts: CopilotRefreshOptions = CopilotRefreshOptions {},
+) -> pi_ai.oauth.OAuthToken needs { http.Client, std.sys.Clock } fails { pi_ai.oauth.OAuthError } {
+    let normalized_ent: Option<str> = match opts.enterprise_domain {
+        .Some(d) => normalize_domain(d),
+        .None => .None,
+    }
+    let domain = normalized_ent.clone() ?? "github.com"
+    let urls = urls_for_domain(domain)
+    let token_url = opts.copilot_token_url_override ?? urls.copilot_token_url
+    let token = exchange_github_for_copilot_token(github_token, normalized_ent, token_url)?
+
+    let derived_base = copilot_base_url(.Some(token.access.expose().to_owned()), normalized_ent)
+    let models_base = opts.models_base_url_override ?? derived_base.clone()
+    let allow_fallback = derived_base == DEFAULT_COPILOT_BASE_URL
+    let catalog = fetch_copilot_models(
+        token.access,
+        models_base,
+        allow_fallback,
+        opts.known_model_ids.view_of(),
+        opts.max_retries,
+        opts.retry_base_ms,
+    )?
+
+    pi_ai.oauth.OAuthToken {
+        access: move token.access,
+        refresh: move token.refresh,
+        expires: token.expires,
+        token_type: move token.token_type,
+        scope: move token.scope,
+        account_id: move token.account_id,
+        enterprise_url: move token.enterprise_url,
+        available_model_ids: move catalog.available_model_ids,
+        available_classifier_model_ids: move catalog.classifier_model_ids,
+    }
+}
+
+priv fn copilot_auth_headers(token: std.Redacted<str>) -> Vec<(str, str)> {
+    let bearer = "Bearer ${token.expose()}"
+    [
+        ("Authorization", move bearer),
+        ("User-Agent", "GitHubCopilotChat/0.35.0"),
+        ("Editor-Version", "vscode/1.107.0"),
+        ("Editor-Plugin-Version", "copilot-chat/0.35.0"),
+        ("Copilot-Integration-Id", "vscode-chat"),
+    ]
+}
+
+priv fn retry_after_delay_ms(
+    resp: pi_ai.oauth.HttpCallResponse,
+    base_ms: u64,
+    attempt: u64,
+) -> u64 {
+    if resp.header("retry-after") is .Some(raw) {
+        let secs_opt: Option<u64> = try std.num.parse_u64(raw.trim())
+        if secs_opt is .Some(secs) {
+            return secs * 1000u64
+        }
+    }
+    let shift = if attempt > 6u64 { 6u64 } else { attempt }
+    base_ms * (1u64 << shift)
+}
+
+priv fn contains_str(list: [str], target: str) -> bool {
+    for item in list {
+        if item == target {
+            return true
+        }
+    }
+    false
+}

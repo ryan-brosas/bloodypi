@@ -1,0 +1,490 @@
+// Loopback OAuth callback server with ephemeral port fallback, PI_OAUTH_CALLBACK_HOST, and manual paste race.
+namespace pi_ai.oauth.callback_server
+
+pub const DEFAULT_CALLBACK_HOST: str = "127.0.0.1"
+pub const CALLBACK_HOST_ENV: str = "PI_OAUTH_CALLBACK_HOST"
+
+/// Configuration for starting and awaiting a loopback OAuth callback server.
+pub struct CallbackServerConfig {
+    pub provider_name: str,
+    pub host: str = DEFAULT_CALLBACK_HOST,
+    pub port: u16 = 0u16,
+    pub path: str = "/callback",
+    pub redirect_host: Option<str> = .None,
+    pub expected_state: Option<str> = .None,
+    pub timeout_ms: u64 = 300_000u64,
+    pub fallback_ephemeral_port: bool = false,
+}
+
+/// Active loopback listener bound to a port and its computed `redirect_uri`.
+pub struct BoundCallbackServer {
+    pub listener: std.os.Fd,
+    pub port: u16,
+    pub redirect_uri: str,
+    pub config: CallbackServerConfig,
+}
+
+/// Captured callback query payload from a loopback browser redirect.
+pub struct CallbackCapture {
+    pub code: str,
+    pub state: str,
+    pub client_id: Option<str> = .None,
+    pub query_params: Map<str, str> = Map.new(),
+}
+
+/// Outcome of racing a loopback callback server against a manual user paste channel.
+pub enum CallbackOrManual {
+    Callback(CallbackCapture),
+    Manual(str),
+}
+
+/// Resolves the callback bind host from `PI_OAUTH_CALLBACK_HOST` or defaults to `127.0.0.1`.
+pub fn resolve_callback_host(
+    env: Option<pi_ai.utils.provider_env.ProviderEnv> = .None,
+) -> str needs { std.sys.Env } {
+    match pi_ai.utils.provider_env.get_provider_env_value(CALLBACK_HOST_ENV, env) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.is_empty() { DEFAULT_CALLBACK_HOST } else { move trimmed }
+        },
+        .None => DEFAULT_CALLBACK_HOST,
+    }
+}
+
+/// Formats `http://<host>:<port><path>`, bracketing IPv6 literal hosts.
+pub fn format_redirect_uri(host: str, port: u16, path: str) -> str {
+    let clean_host = host.trim()
+    let formatted_host = if clean_host.contains(":") && !clean_host.starts_with("[") {
+        "[${clean_host}]"
+    } else {
+        clean_host
+    }
+    let clean_path = if path.starts_with("/") { path.clone() } else { "/${path}" }
+    "http://${formatted_host}:${port}${clean_path}"
+}
+
+/// Binds a loopback listener on `127.0.0.1:port` (or ephemeral port when `port == 0`).
+pub fn bind_callback_listener(
+    port: u16,
+) -> (std.os.Fd, u16) needs { std.sys.Net } fails { pi_ai.oauth.OAuthError } {
+    bind_callback_listener_on_host(DEFAULT_CALLBACK_HOST, port)?
+}
+
+/// Binds a listener on `host:port`, accepting `localhost`, IPv4, or IPv6 literal hosts.
+pub fn bind_callback_listener_on_host(
+    host: str,
+    port: u16,
+) -> (std.os.Fd, u16) needs { std.sys.Net } fails { pi_ai.oauth.OAuthError } {
+    let addr = resolve_bind_addr(host, port)?
+    let listener = try {
+        std.sys.Net.listen(
+            addr,
+            std.sys.ListenOptions { backlog: 8, reuse_addr: true },
+        )?
+    } catch {
+        e => fail pi_ai.oauth.OAuthError.Io(e),
+    }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail pi_ai.oauth.OAuthError.Io(e)
+        },
+    }
+    (move listener, bound_port)
+}
+
+/// Starts a loopback OAuth callback server, optionally falling back to an ephemeral port when the preferred port is busy.
+pub fn start_callback_server(
+    cfg: CallbackServerConfig,
+) -> BoundCallbackServer needs { std.sys.Net } fails { pi_ai.oauth.OAuthError } {
+    let (listener, bound_port) = try {
+        bind_callback_listener_on_host(cfg.host, cfg.port)?
+    } catch {
+        err => {
+            if cfg.fallback_ephemeral_port && cfg.port != 0u16 {
+                bind_callback_listener_on_host(cfg.host, 0u16)?
+            } else {
+                fail err
+            }
+        },
+    }
+    let redirect_host = match cfg.redirect_host {
+        .Some(rh) if !rh.trim().is_empty() => rh.trim(),
+        _ => cfg.host.clone(),
+    }
+    let redirect_uri = format_redirect_uri(redirect_host, bound_port, cfg.path)
+    BoundCallbackServer {
+        listener: move listener,
+        port: bound_port,
+        redirect_uri: move redirect_uri,
+        config: cfg.clone(),
+    }
+}
+
+/// Closes the underlying listener socket of a `BoundCallbackServer`.
+pub fn BoundCallbackServer.close(move server: BoundCallbackServer) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move server.listener)
+}
+
+/// Waits for a valid OAuth callback on `listener`, serving HTML-escaped landing pages to the browser.
+pub fn await_callback_on(
+    listener: std.os.Fd,
+    cfg: CallbackServerConfig,
+) -> CallbackCapture needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pi_ai.oauth.OAuthError } {
+    let poller = try { std.sys.Poll.open()? } catch {
+        e => fail pi_ai.oauth.OAuthError.Io(e),
+    }
+    defer {
+        let _ = try {
+            std.sys.Poll.close(mut poller)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            listener.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable),
+        )?
+    } catch {
+        e => fail pi_ai.oauth.OAuthError.Io(e),
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + (cfg.timeout_ms * 1_000_000u64)
+    let events: Vec<std.sys.PollEvent> = []
+
+    while true {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            fail pi_ai.oauth.OAuthError.TimedOut
+        }
+        let rem_ns = deadline_ns - now_ns
+        let n = try { std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))? } catch {
+            e => fail pi_ai.oauth.OAuthError.Io(e),
+        }
+        if n == 0u64 {
+            continue
+        }
+        if accept_and_handle_callback(listener, cfg)? is .Some(capture) {
+            return move capture
+        }
+    }
+    fail pi_ai.oauth.OAuthError.TimedOut
+}
+
+/// Cancellable variant of `await_callback_on` waking promptly when `cancel` is triggered.
+pub fn await_callback_on_cancellable(
+    listener: std.os.Fd,
+    cfg: CallbackServerConfig,
+    cancel: std.tasks.CancelToken,
+) -> CallbackCapture needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { pi_ai.oauth.OAuthError } {
+    if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+        fail pi_ai.oauth.OAuthError.Cancelled
+    }
+    let poller = try { std.sys.Poll.open()? } catch {
+        e => fail pi_ai.oauth.OAuthError.Io(e),
+    }
+    defer {
+        let _ = try {
+            std.sys.Poll.close(mut poller)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            listener.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable),
+        )?
+    } catch {
+        e => fail pi_ai.oauth.OAuthError.Io(e),
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + (cfg.timeout_ms * 1_000_000u64)
+    let events: Vec<std.sys.PollEvent> = []
+
+    while true {
+        if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+            fail pi_ai.oauth.OAuthError.Cancelled
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            fail pi_ai.oauth.OAuthError.TimedOut
+        }
+        let rem_ns = deadline_ns - now_ns
+        let wait_ns = if rem_ns > 50_000_000u64 { 50_000_000u64 } else { rem_ns }
+        let n = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))? } catch {
+            e => fail pi_ai.oauth.OAuthError.Io(e),
+        }
+        if n == 0u64 {
+            continue
+        }
+        if accept_and_handle_callback(listener, cfg)? is .Some(capture) {
+            return move capture
+        }
+    }
+    fail pi_ai.oauth.OAuthError.TimedOut
+}
+
+priv fn accept_and_handle_callback(
+    listener: std.os.Fd,
+    cfg: CallbackServerConfig,
+) -> Option<CallbackCapture> needs { std.sys.Net } fails { pi_ai.oauth.OAuthError } {
+    let conn = try { std.sys.Net.accept(listener)? } catch {
+        e => fail pi_ai.oauth.OAuthError.Io(e),
+    }
+    defer std.sys.Net.close_quiet(move conn)
+
+    let req_buf = std.bytes.Bytes.new()
+    let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let req_text = pi_ai.bytes_to_str_lossy(move req_buf)
+    let (method, target) = parse_http_request_line(req_text)
+    let pathname = target_pathname(target)
+
+    if !cfg.path.is_empty() && (method != "GET" || pathname != cfg.path) {
+        send_html_response(
+            conn,
+            404u16,
+            pi_ai.utils.oauth_page.oauth_error_html("Callback route not found."),
+        )
+        return .None
+    }
+
+    let params = parse_query_params(target)
+    if params.lookup("error") is .Some(err) {
+        let desc = params.lookup("error_description") ?? err
+        send_html_response(
+            conn,
+            400u16,
+            pi_ai.utils.oauth_page.oauth_error_html(
+                "${cfg.provider_name} authorization failed.",
+                .Some(desc.clone()),
+            ),
+        )
+        fail pi_ai.oauth.OAuthError.Denied(desc)
+    }
+
+    let got_state = params.lookup("state") ?? ""
+    if cfg.expected_state is .Some(expected) {
+        if !expected.is_empty() && got_state != expected {
+            send_html_response(
+                conn,
+                400u16,
+                pi_ai.utils.oauth_page.oauth_error_html("State mismatch."),
+            )
+            fail pi_ai.oauth.OAuthError.StateMismatch
+        }
+    }
+
+    match params.lookup("code") {
+        .Some(code) if !code.is_empty() => {
+            let client_id: Option<str> = match params.lookup("client_id") {
+                .Some(cid) => {
+                    let trimmed = cid.trim()
+                    if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+                },
+                .None => .None,
+            }
+            send_html_response(
+                conn,
+                200u16,
+                pi_ai.utils.oauth_page.oauth_success_html(
+                    "Signed in to ${cfg.provider_name}. You may now close this page.",
+                ),
+            )
+            .Some(CallbackCapture {
+                code: move code,
+                state: move got_state,
+                client_id: move client_id,
+                query_params: move params,
+            })
+        },
+        _ => {
+            send_html_response(
+                conn,
+                400u16,
+                pi_ai.utils.oauth_page.oauth_error_html("Missing authorization code."),
+            )
+            .None
+        },
+    }
+}
+
+/// Races loopback browser callback acceptance against a manual paste delivered on `manual_rx`.
+pub fn await_callback_or_manual(
+    listener: std.os.Fd,
+    cfg: CallbackServerConfig,
+    manual_rx: std.sync.Channel<str>,
+    cancel: std.tasks.CancelToken,
+) -> CallbackOrManual needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { pi_ai.oauth.OAuthError } {
+    if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+        fail pi_ai.oauth.OAuthError.Cancelled
+    }
+    let inner_src = std.tasks.CancelSource.new()
+    defer inner_src.close()
+    let outcome: Result<CallbackOrManual, pi_ai.oauth.OAuthError> = race {
+        {
+            let tok = inner_src.token()
+            let res: Result<CallbackOrManual, pi_ai.oauth.OAuthError> = try {
+                let cap = await_callback_on_cancellable(listener, cfg, tok)?
+                Result<CallbackOrManual, pi_ai.oauth.OAuthError>.Ok(.Callback(move cap))
+            } catch {
+                e => Result<CallbackOrManual, pi_ai.oauth.OAuthError>.Err(e),
+            }
+            inner_src.cancel()
+            res
+        },
+        {
+            let tok = inner_src.token()
+            loop {
+                if cancel.is_cancelled() || inner_src.is_cancelled() || std.tasks.scope_cancelled() {
+                    inner_src.cancel()
+                    break Result<CallbackOrManual, pi_ai.oauth.OAuthError>.Err(.Cancelled)
+                }
+                match manual_rx.recv_timeout(20_000_000u64) {
+                    .Ok(input) => {
+                        inner_src.cancel()
+                        break Result<CallbackOrManual, pi_ai.oauth.OAuthError>.Ok(.Manual(input.clone()))
+                    },
+                    .Err(.Timeout) => (),
+                    .Err(.Closed) => {
+                        let _ = tok.wait_timeout(20_000_000u64)
+                    },
+                }
+            }
+        },
+    }
+    outcome?
+}
+
+/// Extracts and validates the `code` query parameter from a pasted or app-caught redirect URL.
+pub fn authorization_code_from_redirect(
+    address: str,
+    provider_name: str,
+    expected_state: Option<str>,
+) -> str fails { pi_ai.oauth.OAuthError } {
+    let parsed = match (try std.url.parse(address.trim())) {
+        .Ok(u) => move u,
+        .Err(_) => fail pi_ai.oauth.OAuthError.InvalidResponse(
+            "Expected the full address from the browser's address bar",
+        ),
+    }
+    let query_target = match parsed.query {
+        .Some(q) => "?${q}",
+        .None => "",
+    }
+    let params = parse_query_params(query_target)
+    if expected_state is .Some(expected) {
+        let got = params.lookup("state") ?? ""
+        if got != expected {
+            fail pi_ai.oauth.OAuthError.StateMismatch
+        }
+    }
+    if params.lookup("error") is .Some(err) {
+        let desc = params.lookup("error_description") ?? err
+        fail pi_ai.oauth.OAuthError.Denied("${provider_name} authorization failed: ${desc}")
+    }
+    match params.lookup("code") {
+        .Some(code) if !code.is_empty() => move code,
+        _ => fail pi_ai.oauth.OAuthError.InvalidResponse("Missing authorization code"),
+    }
+}
+
+pub fn parse_http_request_line(req_text: str) -> (str, str) {
+    let lines = req_text.lines()
+    if lines.is_empty() {
+        return ("GET", "/")
+    }
+    let parts = lines[0u64].split(" ")
+    if parts.len() < 2u64 {
+        return ("GET", "/")
+    }
+    (parts[0u64].clone(), parts[1u64].clone())
+}
+
+pub fn parse_query_params(target: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let q_pos = target.find("?") catch { std.NotFound { .. } => return out }
+    let query = target[(q_pos + 1u64)..target.len()].clone()
+    let pairs = query.split("&")
+    for pair in pairs {
+        if pair.is_empty() {
+            continue
+        }
+        let eq_opt = try { Option<u64>.Some(pair.find("=")?) } catch {
+            std.NotFound { .. } => Option<u64>.None,
+        }
+        match eq_opt {
+            .Some(eq_pos) => {
+                let k = pi_ai.oauth.url_decode(pair[0u64..eq_pos].clone())
+                let v = pi_ai.oauth.url_decode(pair[(eq_pos + 1u64)..pair.len()].clone())
+                out.insert(move k, move v)
+            },
+            .None => {
+                let k = pi_ai.oauth.url_decode(pair)
+                out.insert(move k, "")
+            },
+        }
+    }
+    out
+}
+
+priv fn target_pathname(target: str) -> str {
+    let q_opt = try { Option<u64>.Some(target.find("?")?) } catch {
+        std.NotFound { .. } => Option<u64>.None,
+    }
+    match q_opt {
+        .Some(pos) => target[0u64..pos].clone(),
+        .None => target.clone(),
+    }
+}
+
+priv fn resolve_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { pi_ai.oauth.OAuthError } {
+    let trimmed = host.trim()
+    if trimmed.is_empty() || trimmed == "localhost" || trimmed == "127.0.0.1" {
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    }
+    if (try std.sys.Ipv4Addr.parse(trimmed)) is .Ok(v4) {
+        return std.sys.SocketAddr.v4(v4, port)
+    }
+    let unbracketed = if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2u64 {
+        trimmed[1u64..(trimmed.len() - 1u64)].clone()
+    } else {
+        trimmed
+    }
+    if (try std.sys.Ipv6Addr.parse(unbracketed)) is .Ok(v6) {
+        return std.sys.SocketAddr.v6(v6, port)
+    }
+    fail pi_ai.oauth.OAuthError.InvalidResponse("Invalid OAuth callback bind host: ${host}")
+}
+
+priv fn send_html_response(conn: std.os.Fd, status: u16, body: str) needs { std.sys.Net } {
+    let status_text = if status == 200u16 {
+        "OK"
+    } else if status == 404u16 {
+        "Not Found"
+    } else if status == 409u16 {
+        "Conflict"
+    } else if status == 502u16 {
+        "Bad Gateway"
+    } else {
+        "Bad Request"
+    }
+    let resp = "HTTP/1.1 ${status} ${status_text}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${body}"
+    let _ = try {
+        std.sys.Net.send(conn, resp)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
