@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Verify that the four Pi suites partition Blood's workspace discovery.
+# Verify that Pi's four suites and the three CI release shards partition Blood's workspace discovery.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
-for suite in all coding-agent durable chord other; do
+for suite in all coding-agent durable chord other ci-core ci-coding-agent ci-rest; do
     if ! scripts/test-suite.sh "$suite" --list > "$tmp/$suite.out" 2>&1; then
         cat "$tmp/$suite.out" >&2
         exit 1
@@ -29,6 +29,8 @@ for package in ai agent mcp tui; do
     diff -u "$tmp/$package-workspace" "$tmp/$package"
 done
 
-# Keep duplicates in the combined list so the diff also catches overlapping suites.
+# Keep duplicates in the combined lists so the diffs also catch overlapping suites or shards.
 sort "$tmp"/{coding-agent,durable,chord,other} > "$tmp/groups"
 diff -u "$tmp/all" "$tmp/groups"
+sort "$tmp"/{ci-core,ci-coding-agent,ci-rest} > "$tmp/ci-shards"
+diff -u "$tmp/all" "$tmp/ci-shards"
