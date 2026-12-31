@@ -27,8 +27,8 @@ ROOT_ENTRIES = {
 PKG = "pi_coding_agent"
 TODO_RE = re.compile(r"\b(TODO|FIXME)\b")
 API_KEY_RE = re.compile(r"api_key\s*:\s*Option<\s*str\s*>")
-SRC_CITE_RE = re.compile(r"packages/coding-agent/(?:src|scripts/test)/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
-REL_CITE_RE = re.compile(r"\b(?:src/(?:cli|core|extensions|modes|utils|tests)|scripts/test)/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
+SRC_CITE_RE = re.compile(r"packages/(?:agent|ai|coding-agent|mcp|tui)/(?:src|scripts/test)/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
+REL_CITE_RE = re.compile(r"(?<!/)\b(?:src/(?:cli|core|extensions|modes|utils|tests)|scripts/test)/[A-Za-z0-9_./{},*-]*[A-Za-z0-9_/}]")
 # A link into Pi's upstream source tree is not a local filesystem reference.
 WEB_URL_RE = re.compile(r"https?://[^\s)>`]+", re.I)
 MD_LINK_RE = re.compile(r"\]\(([^)#?]+)(?:[?#][^)]*)?\)")

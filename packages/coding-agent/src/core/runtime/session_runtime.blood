@@ -49,6 +49,7 @@ pub struct SessionTransition {
 pub struct SessionRuntimeConfig {
     pub init: pi_coding_agent.core.runtime.services.RuntimeInitRequest,
     pub model_pattern: Option<str> = .None,
+    pub cli_models: Vec<str> = [],
     pub provider_hint: Option<str> = .None,
     pub thinking_override: Option<pi_ai.types.ThinkingLevel> = .None,
     pub custom_system_prompt: Option<str> = .None,
@@ -70,6 +71,7 @@ pub struct SessionRuntime {
     pub virtual_model_name: Option<str> = .None,
     pub virtual_model_state: Option<pi_coding_agent.core.virtual_models.VirtualModelState> = .None,
     pub tools: pi_coding_agent.core.tools.registry.ToolRegistry,
+    priv tool_filter: pi_coding_agent.core.tools.registry.ToolFilter,
     pub catalog_state: pi_coding_agent.core.tools.catalog.ToolCatalogState,
     pub worker_pool: pi_bloodmode.workers.WorkerPool,
     pub map_runtime: pi_coding_agent.core.tools.map.MapRuntime,
@@ -86,6 +88,9 @@ pub struct SessionRuntime {
     pub append_system_prompt: Option<str> = .None,
     pub reported_diagnostic_keys: Set<str> = Set.new<str>(),
     pub model_fallback_message: Option<str> = .None,
+    pub model_selection_error: Option<str> = .None,
+    pub scoped_models: Vec<pi_ai.models.ResolvedModel> = [],
+    priv cli_models: Vec<str> = [],
     pub session_dir: str,
     pub event_bus: pi_coding_agent.core.event_bus.EventBus<str>,
     pub startup_timings: pi_coding_agent.core.timings.Timings,
@@ -292,12 +297,11 @@ pub fn SessionRuntime.prompt_with_images_live(
     }
 
     let pre_ctx = rt.session.build_session_context()
-    let pre_tokens = pi_coding_agent.core.compaction.engine.estimate_context_tokens(pre_ctx.messages.view_of())
-    if pi_coding_agent.core.compaction.engine.should_compact(
-        pre_tokens,
+    if pi_coding_agent.core.compaction.engine.pre_prompt_reason(
+        pre_ctx.messages.view_of(),
         rt.model.context_window,
         rt.services.settings.effective.compaction,
-    ) {
+    ) is .Some(reason) {
         let _ = pi_coding_agent.core.compaction.engine.compact_session(
             mut rt.session,
             pi_coding_agent.core.compaction.engine.CompactRequest {
@@ -305,7 +309,8 @@ pub fn SessionRuntime.prompt_with_images_live(
                 api_key: resolve_active_chat_api_key(mut rt),
                 auth_path: rt.services.credential_auth_path(),
                 settings: rt.services.settings.effective.compaction,
-                reason: .Threshold,
+                retry: rt.services.settings.effective.retry.stream_policy(),
+                reason: reason,
             },
             cancel,
             |ev| { dispatch_event(bus_ref, ev, on_event) },
@@ -315,8 +320,12 @@ pub fn SessionRuntime.prompt_with_images_live(
     let wall_ns = std.time.wall_ns()
     let now_ms = wall_ns / 1_000_000i64
     let ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: wall_ns })
-    let user_msg = pi_coding_agent.core.runtime.turn_execution.build_user_message(text, images, now_ms)
+    let expanded: Option<str> = if rt.services.settings.effective.enable_skill_commands {
+        pi_coding_agent.core.skills.expand_skill_command(text, rt.services.resources.skills.view_of())
+    } else { .None }
+    let user_msg = pi_coding_agent.core.runtime.turn_execution.build_user_message(expanded ?? text.clone(), images, now_ms)
 
+    let before_prompt = rt.session.checkpoint()
     // Record live thinking level onto the active branch before user_msg when tree navigation left it stale (#11451).
     pi_coding_agent.core.runtime.turn_execution.record_thinking_level_for_branch(
         mut rt.session,
@@ -329,6 +338,12 @@ pub fn SessionRuntime.prompt_with_images_live(
     // so mid-turn codemode-store entries become children of user_msg (and are excluded if this turn is forked away).
     let ctx = rt.session.build_session_context()
     let _ = rt.session.append_message(user_msg.clone(), ts_str, now_ms.to_u64())
+    // Save the question before any model call so an interrupted first turn can be resumed.
+    if !rt.session.persist_appends(move before_prompt) {
+        return pi_coding_agent.core.runtime.turn_execution.session_write_failure(
+            rt.session, now_ms, |ev| { dispatch_event(bus_ref, ev, on_event) },
+        )
+    }
     let prompts: Vec<pi_ai.types.Message> = [user_msg.clone()]
     for s in std.mem.take(mut rt.steering_queue) {
         live.push_steering_input(s)
@@ -419,7 +434,18 @@ pub fn SessionRuntime.prompt_with_images_live(
         res = move fallback_res
     }
 
-    if res.overflow_detected && rt.services.settings.effective.compaction.enabled && !cancel.is_cancelled() {
+    if rt.services.settings.effective.compaction.enabled && !cancel.is_cancelled()
+        && pi_coding_agent.core.compaction.engine.recovery_error(res, rt.model) is .Some(_) {
+        if !res.overflow_detected {
+            if !pi_coding_agent.core.runtime.turn_execution.record_truncated_attempt(mut rt.session, res.new_messages.view_of(), ts_str) {
+                return pi_coding_agent.core.runtime.turn_execution.session_write_failure(
+                    rt.session, now_ms, |ev| { dispatch_event(bus_ref, ev, on_event) },
+                )
+            }
+            pi_coding_agent.core.runtime.turn_execution.observe_turn_mutations(
+                mut rt.map_runtime, rt.services.cwd, res.new_messages.view_of(), now_ms,
+            )
+        }
         let comp_res = pi_coding_agent.core.compaction.engine.compact_session(
             mut rt.session,
             pi_coding_agent.core.compaction.engine.CompactRequest {
@@ -427,6 +453,7 @@ pub fn SessionRuntime.prompt_with_images_live(
                 api_key: resolve_active_chat_api_key(mut rt),
                 auth_path: rt.services.credential_auth_path(),
                 settings: rt.services.settings.effective.compaction,
+                retry: rt.services.settings.effective.retry.stream_policy(),
                 reason: .Overflow,
             },
             cancel,
@@ -452,6 +479,11 @@ pub fn SessionRuntime.prompt_with_images_live(
                 cancel,
                 |ev| { dispatch_event(bus_ref, ev, on_event) },
             )
+            if pi_coding_agent.core.compaction.engine.recovery_error(retry_res, rt.model) is .Some(message) {
+                dispatch_event(bus_ref, .AutoCompactionEnd {
+                    summary: .None, aborted: false, will_retry: false, error_message: .Some(move message),
+                }, on_event)
+            }
             return pi_coding_agent.core.runtime.turn_execution.finalize_turn_messages(
                 mut rt.session,
                 mut rt.map_runtime,
@@ -463,13 +495,11 @@ pub fn SessionRuntime.prompt_with_images_live(
                 |ev| { dispatch_event(bus_ref, ev, on_event) },
             )
         }
-        pi_coding_agent.core.runtime.turn_execution.observe_turn_mutations(
-            mut rt.map_runtime,
-            rt.services.cwd,
-            res.new_messages.view_of(),
-            now_ms,
-        )
-        let _ = pi_coding_agent.core.runtime.turn_execution.try_save_session(rt.session)
+        if res.overflow_detected {
+            pi_coding_agent.core.runtime.turn_execution.observe_turn_mutations(
+                mut rt.map_runtime, rt.services.cwd, res.new_messages.view_of(), now_ms,
+            )
+        }
         dispatch_event(bus_ref, .AgentSettled { aborted: cancel.is_cancelled() || res.aborted }, on_event)
         return res.new_messages
     }
@@ -572,10 +602,15 @@ pub fn SessionRuntime.compact(
     std.tasks.Tasks,
 } {
     let api_key = resolve_active_chat_api_key_no_process(rt)
-    rt.compact_with(custom_instructions, cancel, on_event, { sreq, ctok =>
-        let req = with_summarizer_api_key(sreq, api_key)
-        pi_coding_agent.core.compaction.engine.summarize_with_pi_ai(req, ctok)
-    })
+    if rt.services.settings.effective.retry.stream_policy().max_retries == 0 {
+        return rt.compact_with(custom_instructions, cancel, on_event, { sreq, ctok =>
+            let req = with_summarizer_api_key(sreq, api_key)
+            pi_coding_agent.core.compaction.engine.summarize_with_pi_ai(req, ctok)
+        })
+    }
+    let req = manual_compaction_request(rt, custom_instructions)
+    if api_key is .Some(key) { req.api_key = .Some(key.clone()) }
+    pi_coding_agent.core.compaction.engine.compact_session(mut rt.session, req, cancel, on_event)
 }
 
 pub fn SessionRuntime.compact_with(
@@ -588,20 +623,23 @@ pub fn SessionRuntime.compact_with(
     std.sys.Clock,
     std.sys.Fs,
 } {
-    pi_coding_agent.core.compaction.engine.compact_session_with(
-        mut rt.session,
-        pi_coding_agent.core.compaction.engine.CompactRequest {
-            model: rt.model.clone(),
-            api_key: resolve_active_chat_api_key_no_env(rt),
-            auth_path: rt.services.credential_auth_path(),
-            settings: rt.services.settings.effective.compaction,
-            custom_instructions: custom_instructions.clone(),
-            reason: .Manual,
-        },
-        cancel,
-        on_event,
-        summarize,
-    )
+    let req = manual_compaction_request(rt, custom_instructions)
+    pi_coding_agent.core.compaction.engine.compact_session_with(mut rt.session, req, cancel, on_event, summarize)
+}
+
+priv fn manual_compaction_request(
+    rt: SessionRuntime,
+    custom_instructions: Option<str>,
+) -> pi_coding_agent.core.compaction.engine.CompactRequest {
+    pi_coding_agent.core.compaction.engine.CompactRequest {
+        model: rt.model.clone(),
+        api_key: resolve_active_chat_api_key_no_env(rt),
+        auth_path: rt.services.credential_auth_path(),
+        settings: rt.services.settings.effective.compaction,
+        retry: rt.services.settings.effective.retry.stream_policy(),
+        custom_instructions: custom_instructions.clone(),
+        reason: .Manual,
+    }
 }
 
 pub fn SessionRuntime.branch_to(
@@ -868,7 +906,17 @@ pub fn SessionRuntime.set_model(
     rt.tools.runtime.model_supports_images = model.supports_images
     clear_stale_cached_model_key(mut rt, model.api_key_override)
     rt.model = move model
-    let _ = pi_coding_agent.core.runtime.turn_execution.try_save_session(rt.session)
+    finish_model_change(mut rt, .None)
+}
+
+priv fn finish_model_change(
+    mut rt: SessionRuntime, thinking: Option<pi_ai.types.ThinkingLevel>,
+) needs { std.sys.Clock, std.sys.Fs } {
+    if thinking is .Some(_) || (!rt.model.reasoning && rt.thinking != .Off) {
+        rt.set_thinking_level(thinking ?? rt.thinking)
+    } else {
+        let _ = pi_coding_agent.core.runtime.turn_execution.try_save_session(rt.session)
+    }
     rebuild_base_system_prompt(mut rt)
 }
 
@@ -930,16 +978,11 @@ pub fn SessionRuntime.set_model_by_pattern(
             rt.virtual_model_state = .None
         },
     }
-    if res.thinking is .Some(lvl) {
-        rt.set_thinking_level(lvl)
-    } else {
-        let _ = pi_coding_agent.core.runtime.turn_execution.try_save_session(rt.session)
-    }
     rt.tools.runtime.model_supports_images = res.model.supports_images
     clear_stale_cached_model_key(mut rt, res.model.api_key_override)
     let selected = res.model.clone()
     rt.model = move res.model
-    rebuild_base_system_prompt(mut rt)
+    finish_model_change(mut rt, res.thinking)
     .Ok(move selected)
 }
 
@@ -952,25 +995,24 @@ pub fn SessionRuntime.cycle_model(
     } else {
         rt.services.full_chat_models.view_of()
     }
-    if pool.len() == 0u64 {
-        return .None
-    }
-    let cur_idx_opt: Option<u64> = for i in 0u64..pool.len() {
-        if pool[i].provider == rt.model.provider && pool[i].id == rt.model.id {
+    let scoped = !rt.scoped_models.is_empty()
+    let count = if scoped { rt.scoped_models.len() } else { pool.len() }
+    if count == 0u64 { return .None }
+    let current: Option<u64> = for i in 0u64..count {
+        let candidate = if scoped { rt.scoped_models[i].model } else { pool[i] }
+        if candidate.provider == rt.model.provider && candidate.id == rt.model.id {
             break .Some(i)
         }
-    } else {
-        .None
+    } else { .None }
+    if count == 1u64 && current is .Some(_) { return .None }
+    let next = match direction {
+        .Next => match current { .Some(i) => (i + 1u64) % count, .None => 0u64 },
+        .Previous => match current { .Some(i) if i > 0u64 => i - 1u64, _ => count - 1u64 },
     }
-    let next_idx = match cur_idx_opt {
-        .None => 0u64,
-        .Some(cur_idx) => match direction {
-            .Next => (cur_idx + 1u64) % pool.len(),
-            .Previous => if cur_idx == 0u64 { pool.len() - 1u64 } else { cur_idx - 1u64 },
-        },
-    }
-    let chosen = pool[next_idx].clone()
+    let chosen = if scoped { rt.scoped_models[next].model.clone() } else { pool[next].clone() }
+    let thinking: Option<pi_ai.types.ThinkingLevel> = if scoped { rt.scoped_models[next].thinking } else { .None }
     rt.set_model(chosen.clone())
+    if thinking is .Some(level) { rt.set_thinking_level(level) }
     .Some(move chosen)
 }
 
@@ -979,9 +1021,9 @@ pub fn SessionRuntime.set_thinking_level(
     level: pi_ai.types.ThinkingLevel,
 ) needs { std.sys.Clock, std.sys.Fs } {
     let ts = pi_coding_agent.core.session.current_rfc3339_timestamp()
-    let lvl_str = pi_ai.types.thinking_level_to_str(level)
+    rt.thinking = if rt.model.reasoning { level } else { .Off }
+    let lvl_str = pi_ai.types.thinking_level_to_str(rt.thinking)
     let _ = rt.session.append_thinking_level_change(lvl_str, ts, std.sys.Clock.now())
-    rt.thinking = level
     let _ = pi_coding_agent.core.runtime.turn_execution.try_save_session(rt.session)
 }
 
@@ -1033,15 +1075,14 @@ pub fn SessionRuntime.reload_services(
     let next_services = pi_coding_agent.core.runtime.services.AgentServices.load(req)
     let old_services = std.mem.replace(mut rt.services, move next_services)
     old_services.shutdown()
+    rt.scoped_models = load_model_scope(mut rt.services, rt.cli_models.view_of())
     match startup {
         .ConnectBlocking | .ConnectConcurrent => rt.services.mcp.connect_all(),
         .Lazy | .Disabled => (),
     }
-    rt.session_dir = pi_coding_agent.core.session.session_dir_for_cwd(
-        rt.services.paths.sessions_dir,
-        rt.services.cwd,
-    )
+    rt.session_dir = rt.services.session_directory(rt.init_request.session_dir)
     rt.tools.default_cwd = rt.services.cwd.clone()
+    rt.tools.reload_defaults(mut rt.tool_filter, rt.services.settings.effective)
     rt.tools.runtime = pi_coding_agent.core.runtime.prompt_assembly.build_tool_runtime_config(
         rt.services,
         rt.model,
@@ -1069,24 +1110,43 @@ pub fn SessionRuntime.shutdown(
 
 // --- Construction & turn execution helpers ---
 
+priv fn load_model_scope(
+    mut services: pi_coding_agent.core.runtime.services.AgentServices, cli_models: [str],
+) -> Vec<pi_ai.models.ResolvedModel> {
+    let patterns = if cli_models.is_empty() { services.settings.effective.enabled_models.view_of() } else { cli_models }
+    let scope = pi_coding_agent.core.model_resolver.resolve_scope(patterns, services.available_chat_models.view_of())
+    for warning in move scope.warnings {
+        services.diagnostics.push(pi_coding_agent.core.runtime.services.RuntimeDiagnostic {
+            severity: .Warning, source: .ModelCatalog, message: move warning,
+        })
+    }
+    move scope.models
+}
+
 priv fn build_runtime_from_services(
     move services: pi_coding_agent.core.runtime.services.AgentServices,
     move init_copy: pi_coding_agent.core.runtime.services.RuntimeInitRequest,
     move explicit_key: Option<std.Redacted<str>>,
     move cfg: SessionRuntimeConfig,
 ) -> SessionRuntime needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let scoped_models = load_model_scope(mut services, cfg.cli_models.view_of())
+    let model_error = if cfg.provider_hint is .None && cfg.explicit_model is .None && cfg.model_pattern is .Some(pattern) {
+        pi_coding_agent.core.model_resolver.ambiguity_error(
+            services.full_chat_models.view_of(), services.available_chat_models.view_of(), pattern, explicit_key is .Some(_),
+        )
+    } else { Option<str>.None }
+    let continuing = !scoped_models.is_empty() && cfg.initial_session is .Some(sm) && !sm.build_session_context().messages.is_empty()
     let (model, thinking, virtual_name, virtual_state, fallback_msg) = resolve_initial_model(
         services,
+        scoped_models.view_of(),
+        continuing,
         cfg.explicit_model,
         cfg.model_pattern,
         cfg.provider_hint,
         cfg.thinking_override,
     )
 
-    let session_dir = pi_coding_agent.core.session.session_dir_for_cwd(
-        services.paths.sessions_dir,
-        services.cwd,
-    )
+    let session_dir = services.session_directory(init_copy.session_dir)
     let session = match move cfg.initial_session {
         .Some(sm) => move sm,
         .None => if cfg.persist_session {
@@ -1161,22 +1221,21 @@ priv fn build_runtime_from_services(
         }
     }
 
+    if !model.reasoning { thinking = .Off }
     let tool_rt_cfg = pi_coding_agent.core.runtime.prompt_assembly.build_tool_runtime_config(
         services,
         model,
         session.header.id,
     )
-    let tools = pi_coding_agent.core.tools.registry.ToolRegistry.from_filter(
-        pi_coding_agent.core.tools.registry.ToolFilter {
-            cwd: services.cwd.clone(),
-            default_tools: pi_coding_agent.core.runtime.prompt_assembly.clone_str_vec(
-                services.settings.effective.default_tools.view_of(),
-            ),
-            tools_csv: cfg.tools_csv.clone(),
-            exclude_tools_csv: cfg.exclude_tools_csv.clone(),
-            mode: cfg.builtin_mode,
-        },
-    ).with_runtime(move tool_rt_cfg)
+    let tool_filter = pi_coding_agent.core.tools.registry.ToolFilter {
+        cwd: services.cwd.clone(),
+        default_tools: services.settings.effective.default_tools.clone(),
+        default_tools_configured: services.settings.effective.default_tools_configured,
+        tools_csv: cfg.tools_csv.clone(),
+        exclude_tools_csv: cfg.exclude_tools_csv.clone(),
+        mode: cfg.builtin_mode,
+    }
+    let tools = pi_coding_agent.core.tools.registry.ToolRegistry.from_filter(tool_filter).with_runtime(move tool_rt_cfg)
 
     let catalog_state = pi_coding_agent.core.tools.catalog.ToolCatalogState.with_codemode_mode(
         services.effective_codemode_mode(),
@@ -1226,6 +1285,7 @@ priv fn build_runtime_from_services(
         virtual_model_name: move virtual_name,
         virtual_model_state: move restored_virtual_state,
         tools: move tools,
+        tool_filter: move tool_filter,
         catalog_state: move catalog_state,
         worker_pool: pi_bloodmode.workers.WorkerPool.new(),
         map_runtime: move map_runtime,
@@ -1239,6 +1299,9 @@ priv fn build_runtime_from_services(
         custom_system_prompt: move custom_prompt,
         append_system_prompt: move append_prompt,
         model_fallback_message: move fallback_msg,
+        model_selection_error: move model_error,
+        scoped_models: move scoped_models,
+        cli_models: move cfg.cli_models,
         session_dir: move session_dir,
         event_bus: pi_coding_agent.core.event_bus.EventBus.new<str>(),
         startup_timings: pi_coding_agent.core.timings.Timings.new("runtime", false),
@@ -1247,6 +1310,8 @@ priv fn build_runtime_from_services(
 
 priv fn resolve_initial_model(
     services: pi_coding_agent.core.runtime.services.AgentServices,
+    scoped: [pi_ai.models.ResolvedModel],
+    continuing: bool,
     explicit_model: Option<pi_ai.models.ModelSpec>,
     model_pattern: Option<str>,
     provider_hint: Option<str>,
@@ -1267,6 +1332,31 @@ priv fn resolve_initial_model(
         if resolve_catalog_pattern(services, pat, provider_hint, thinking_override) is .Some(found) {
             return found
         }
+        if pi_coding_agent.core.model_resolver.custom_model(
+            services.full_chat_models.view_of(), pat, provider_hint, thinking_override,
+        ) is .Some(custom) {
+            let lvl = thinking_override ?? custom.thinking ?? services.settings.effective.default_thinking_level
+            let msg = "Model \"${custom.model.id}\" not found for provider \"${custom.model.provider}\". Using custom model id."
+            return (move custom.model, lvl, .None, .None, .Some(move msg))
+        }
+    }
+
+    if model_pattern is .None && !continuing && !scoped.is_empty() {
+        let settings = services.settings.effective
+        let index = for i in 0u64..scoped.len() {
+            if settings.default_provider is .Some(provider) && settings.default_model is .Some(id)
+                && scoped[i].model.provider == provider && scoped[i].model.id == id {
+                break i
+            }
+        } else { 0u64 }
+        let lvl = thinking_override ?? scoped[index].thinking ?? settings.default_thinking_level
+        let selected = scoped[index].model
+        if pi_coding_agent.core.virtual_models.is_virtual_model(selected) {
+            if resolve_catalog_pattern(services, selected.id, .Some(selected.provider.clone()), .Some(lvl)) is .Some(found) {
+                return found
+            }
+        }
+        return (selected.clone(), lvl, .None, .None, .None)
     }
 
     if model_pattern is .None {

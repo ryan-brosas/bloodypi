@@ -1,0 +1,149 @@
+// Drive discovery through a persistent child and inspect each JSON-RPC request on the wire.
+namespace pi_mcp.tests.stdio_pagination
+
+// Exhausting the scripted replies closes stdout so a cursor loop cannot hang a test.
+priv fn connect(dir: str, replies: [str]) -> Result<pi_mcp.stdio_client.PersistentStdioClient, str>
+    needs { std.sys.Env, std.sys.Process } {
+    let script = """
+        id=1
+        while IFS= read -r request; do
+          case "$$request" in
+            *'"method":"notifications/initialized"'*) continue ;;
+          esac
+          printf '%s\\n' "$$request" >> requests.jsonl
+          [ "$$#" -gt 0 ] || exit 1
+          printf '{"jsonrpc":"2.0","id":%s,%s}\\n' "$$id" "$$1"
+          shift
+          id=$$((id + 1))
+        done
+        """
+    let args: Vec<str> = [
+        "-c", move script, "mcp-test",
+        r#""result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{}}}"#,
+    ]
+    for reply in replies { args.push(reply.clone()) }
+    pi_mcp.stdio_client.PersistentStdioClient.connect(pi_mcp.stdio_client.StdioConnectSpec {
+        server_name: "pages", command: "/bin/sh", args: move args, cwd: .Some(dir.clone()), timeout_ms: 5000,
+    })
+}
+
+test "stdio paginates tools, resources and templates in order on one connection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-pages-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let client = match connect(tmp.path(), [
+            r#""result":{"tools":[{"name":"search","description":"Search","inputSchema":{"type":"object"}}],"nextCursor":" p\"a\\ge 2 "}"#,
+            r#""result":{"tools":[{"name":"read","inputSchema":{"type":"object"},"outputSchema":{"type":"object"}}],"nextCursor":""}"#,
+            r#""result":{"resources":[{"uri":"file:///a","name":"a","mimeType":"text/plain"}],"nextCursor":"2"}"#,
+            r#""result":{"resources":[{"uri":"file:///b"}]}"#,
+            r#""result":{"resourceTemplates":[],"nextCursor":"2"}"#,
+            r#""result":{"resourceTemplates":[{"uriTemplate":"repo://{owner}/{repo}"}],"nextCursor":null}"#,
+            r#""result":{"contents":[{"uri":"file:///b","text":"hello"}]}"#,
+        ]) {
+            .Ok(c) => move c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.shutdown()
+        let pid = client.child_pid()
+        let .Ok(tools) = client.list_tools() else { assert false; return }
+        assert tools.len() == 2
+        assert tools[0].tool_name == "search" && tools[0].description == "Search"
+        assert tools[1].qualified_name == "mcp__pages__read"
+        assert tools[1].input_schema_json == r#"{"type":"object"}"#
+        assert tools[1].output_schema_json == .Some(r#"{"type":"object"}"#)
+
+        let .Ok(resources) = client.list_resources() else { assert false; return }
+        assert resources.len() == 2
+        assert resources[0].uri == "file:///a" && resources[0].mime_type == .Some("text/plain")
+        assert resources[1].uri == "file:///b" && resources[1].name == "file:///b"
+        let .Ok(templates) = client.list_resource_templates() else { assert false; return }
+        assert templates.len() == 1
+        assert templates[0].uri_template == "repo://{owner}/{repo}"
+        assert templates[0].name == templates[0].uri_template
+        let read = client.read_resource(resources[1].uri)
+        assert !read.is_error && read.contents.len() == 1 && read.contents[0].text == .Some("hello")
+        assert client.spawn_count() == 1 && pid.is_some() && client.child_pid() == pid
+
+        let lines = std.sys.Fs.read_text(std.path.join(tmp.path(), "requests.jsonl"))?.lines()
+        let expected: Vec<(str, Option<str>)> = [
+            ("initialize", .None),
+            ("tools/list", .None),
+            ("tools/list", .Some(" p\"a\\ge 2 ")),
+            ("resources/list", .None),
+            ("resources/list", .Some("2")),
+            ("resources/templates/list", .None),
+            ("resources/templates/list", .Some("2")),
+            ("resources/read", .None),
+        ]
+        assert lines.len() == expected.len()
+        for i in 0..lines.len() {
+            let request = std.json.Value.parse(lines[i])?
+            assert pi_ai.json_u64(request, "id") == .Some(i + 1)
+            let (method, cursor) = expected[i]
+            assert pi_ai.json_str(request, "method") == .Some(method.clone())
+            if cursor is .Some(value) {
+                let params = request.get("params")?
+                assert pi_ai.json_str(params, "cursor") == .Some(value.clone())
+            } else if method.ends_with("/list") {
+                assert request.get_view("params").is_none()
+            }
+        }
+    }
+}
+
+test "stdio does not return a partial resource list after a later JSON-RPC error" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-page-error-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let client = match connect(tmp.path(), [
+            r#""result":{"resources":[{"uri":"file:///a"}],"nextCursor":"2"}"#,
+            r#""error":{"code":-32000,"message":"page unavailable"}"#,
+        ]) {
+            .Ok(c) => move c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.shutdown()
+        let .Err(message) = client.list_resources() else { assert false; return }
+        assert message == "page unavailable"
+    }
+}
+
+test "stdio rejects a cyclic cursor before requesting an already visited tool page" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-page-cycle-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let client = match connect(tmp.path(), [
+            r#""result":{"tools":[],"nextCursor":"A"}"#,
+            r#""result":{"tools":[],"nextCursor":"B"}"#,
+            r#""result":{"tools":[],"nextCursor":"A"}"#,
+        ]) {
+            .Ok(c) => move c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.shutdown()
+        let .Err(message) = client.list_tools() else { assert false; return }
+        assert message.lower().contains("cursor")
+        let lines = std.sys.Fs.read_text(std.path.join(tmp.path(), "requests.jsonl"))?.lines()
+        assert lines.len() == 4
+    }
+}
+
+test "stdio treats method not found as unsupported only on the first template page" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-template-error-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let client = match connect(tmp.path(), [
+            r#""error":{"code":-32601,"message":"templates unsupported"}"#,
+            r#""result":{"resourceTemplates":[{"uriTemplate":"file:///{path}"}],"nextCursor":"2"}"#,
+            r#""error":{"code":-32601,"message":"template page missing"}"#,
+        ]) {
+            .Ok(c) => move c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.shutdown()
+        let .Ok(empty) = client.list_resource_templates() else { assert false; return }
+        assert empty.is_empty()
+        let .Err(message) = client.list_resource_templates() else { assert false; return }
+        assert message == "template page missing"
+    }
+}

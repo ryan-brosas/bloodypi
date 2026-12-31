@@ -1,0 +1,155 @@
+// Check transport framing, custom headers, and cancellation over loopback.
+namespace pi_ai.ai_tests
+
+test "sse parser handles LF, CRLF, comments, multi-line data, and 1-byte UTF-8 chunks" {
+    let parser = pi_ai.sse.Parser.new()
+    let events: Vec<pi_ai.sse.Event> = []
+    let stream_text = ": keepalive comment\r\nevent: message_start\r\nid: 42\r\ndata: line1 🚀\r\ndata: line2\r\n\r\n: second comment\ndata: {\"ok\":true}\n\n"
+    let raw: [u8] = stream_text
+    let i = 0u64
+    while i < raw.len {
+        let ok = parser.feed_bytes(raw[i..(i + 1u64)], |ev| {
+            events.push(pi_ai.sse.Event {
+                event: ev.event.clone(),
+                data: ev.data.clone(),
+                id: ev.id.clone(),
+                retry: ev.retry,
+            })
+            true
+        })?
+        assert ok
+        i = i + 1u64
+    }
+    assert events.len() == 2u64
+    assert events[0u64].event == "message_start"
+    assert events[0u64].id == "42"
+    assert events[0u64].data == "line1 🚀\nline2"
+    assert events[1u64].event == "message"
+    assert events[1u64].data == "{\"ok\":true}"
+}
+
+test "model.headers and model.api_key_override are forwarded over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+
+    scope {
+        let server_task = fork {
+            let captured = ""
+            let accepted = try {
+                let c = std.sys.Net.accept(listener)?
+                Option<std.os.Fd>.Some(move c)
+            } catch {
+                std.sys.IoError { .. } => Option<std.os.Fd>.None,
+            }
+            match move accepted {
+                .Some(conn) => {
+                    defer std.sys.Net.close_quiet(move conn)
+                    let req_buf = std.bytes.Bytes.new()
+                    let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    captured = pi_ai.bytes_to_str_lossy(move req_buf)
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    let _ = std.sys.Net.send(conn, head)?
+                    let _ = std.sys.Net.send(conn, body)?
+                },
+                .None => (),
+            }
+            captured
+        }
+
+        let model = pi_ai.models.ModelSpec {
+            id: "gpt-4o",
+            name: "Test",
+            api: .OpenAICompletions,
+            api_raw: "openai-completions",
+            provider: "custom-provider",
+            base_url: "http://127.0.0.1:${port}/v1",
+            headers: [("x-custom-model", "from-model")],
+            api_key_override: .Some("sk-model-override"),
+        }
+        let ctx = pi_ai.types.ModelContext {
+            messages: [pi_ai.types.text_message(.User, "Ping", 1i64)],
+        }
+        let options = pi_ai.StreamOptions { max_retries: 0u64 }
+        let msg = provide { http.Client.Reactor(reactor_cfg) } {
+            pi_ai.client.stream(model, ctx, options, |_d, _u| true)
+        }
+        let req_text = server_task.join()?
+        assert msg.stop_reason == .Some(.Stop)
+        assert req_text.lower().contains("x-custom-model: from-model")
+        assert req_text.lower().contains("authorization: bearer sk-model-override")
+    }
+}
+}
+
+test "post_json_cancellable aborts promptly on CancelSource against a slow loopback TCP server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let req_cs = std.tasks.CancelSource.new()
+        defer req_cs.close()
+        let srv_stop = std.tasks.CancelSource.new()
+        defer srv_stop.close()
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        let start_ns = std.sys.Clock.now()
+        let result: Result<(u16, str), str> = .Ok((0u16, ""))
+
+        scope {
+            let server_task = fork {
+                let accepted = try {
+                    Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match move accepted {
+                    .Some(conn) => {
+                        defer std.sys.Net.close_quiet(move conn)
+                        let req_buf = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+                            std.sys.IoError { .. } => 0u64,
+                        }
+                        // Trigger cancellation once the request is in-flight while keeping the socket open.
+                        req_cs.cancel()
+                        let _ = srv_stop.token().wait_timeout(5_000_000_000u64)
+                    },
+                    .None => {},
+                }
+            }
+
+            provide { http.Client.Reactor(reactor_cfg) } {
+                let spec = pi_ai.HttpRequestSpec {
+                    url: "http://127.0.0.1:${port}/slow",
+                    body_json: "{\"ok\":true}",
+                }
+                result = pi_ai.post_json_cancellable(spec, req_cs.token(), .Some(10_000u64))
+            }
+
+            srv_stop.cancel()
+            server_task.join_ok()
+        }
+
+        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+        assert result == .Err("Request cancelled")
+        assert elapsed_ms < 2_000u64
+    }
+}

@@ -8,6 +8,14 @@ Use Codex Cloud's `$poteto-mode` (Poteto Mode) when explicitly requested or work
 
 For Pi comparisons, start with `packages/coding-agent/scripts/parity-ledger.json`. Match Pi’s seven source entry files and supported subdirectories using the [source map](packages/coding-agent/README.md#source-root). Put all coding-agent tests, helpers and fixtures in `packages/coding-agent/scripts/test/`. Keep `packages/coding-agent/src/` runtime-only, including when a test needs access to private functions. Use [coding-agent-layout](.agents/skills/coding-agent-layout/SKILL.md) for placement and [verify-bloodypi](.agents/skills/verify-bloodypi/SKILL.md) for verification.
 
+For AI work, follow the [package map](packages/ai/README.md#source-files-and-exports). Keep `packages/ai/src/` runtime-only. Put tests and shared fixtures under `packages/ai/scripts/test/` and exercise them with `./test.sh blood test packages/ai/scripts/test`. Test live tool dispatch through the coding-agent harness to preserve the dependency direction.
+
+For agent work, follow the [agent source map](packages/agent/README.md#source-map). Keep `packages/agent/src/` runtime-only. Put agent tests and fixtures in `packages/agent/scripts/test/`. Test RPC and session replay from `packages/coding-agent/scripts/test/` to preserve dependency order.
+
+For MCP work, follow the [MCP source map](packages/mcp/README.md#source-map). Keep `packages/mcp/src/` runtime-only. Put tests and shared fixtures in `packages/mcp/scripts/test/`. Exercise discovery over both HTTP and persistent stdio.
+
+For TUI work, follow the [TUI source map](packages/tui/README.md#source-map). Keep `packages/tui/src/` runtime-only and put widgets under `src/components/`. Place tests and fixtures under `packages/tui/scripts/test/`. Exercise the coding-agent adapter in its own tests and verify keyboard and rendering changes in a real PTY.
+
 ## Conversational Style
 
 - Keep answers short and concise.

@@ -27,7 +27,7 @@ Options support both `--flag value` and `--flag=value` syntax. Use `--` to stop 
 | Flag | Description |
 | --- | --- |
 | `--provider <name>` | Provider to search for `--model`. |
-| `--model <pattern>` | Model ID, `provider/id`, virtual model alias, or `pattern:<thinking>`. |
+| `--model <pattern>` | Model ID, `provider/id`, virtual model alias, or `pattern:<thinking>`. For ambiguous IDs, specify a provider. A known provider can also serve a custom ID. |
 | `--api-key <key>` | Explicit API key (sealed in `std.Redacted<str>`) overriding environment variables and `auth.json`. |
 | `--system-prompt <text\|path>` | Override the default coding assistant system prompt. |
 | `--append-system-prompt <text\|path>` | Append text or file contents to the system prompt (repeatable). |
@@ -41,20 +41,20 @@ Options support both `--flag value` and `--flag=value` syntax. Use `--` to stop 
 | `--session-dir <dir>` | Override the session storage directory. |
 | `--agent-dir <dir>` | Select a profile before or after the subcommand. The last profile option before `--` wins. A value supplied to another option stays literal. Relative paths resolve from the startup directory. The default is `~/.bloodypi/agent`. |
 | `--no-session` | Run without saving a session file. |
-| `-n`, `--name <name>` | Set the session display name. |
-| `--models <patterns>` | Comma-separated model patterns for `Ctrl+P` cycling. |
+| `-n`, `--name <name>` | Set the session display name. Leading and trailing spaces are trimmed. Blank names are rejected. |
+| `--models <patterns>` | Ordered model patterns for `Ctrl+P` and RPC `cycle_model`. Overrides `enabledModels`. Use commas to separate patterns and an optional `:level` to set thinking per model. |
 | `-nt`, `--no-tools` | Disable all tools by default. |
 | `-nbt`, `--no-builtin-tools` | Disable built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `tool_search`, `bloodmode`, `jobs`, `map`, `review`). |
-| `-t`, `--tools <tools>` | Comma-separated tool allowlist or `+name`/`-name` modifiers. |
+| `-t`, `--tools <tools>` | Use a comma-separated allowlist or a list of exact `+name`/`-name` modifiers. Mixing the forms or using wildcards in modifiers is an error. |
 | `-xt`, `--exclude-tools <tools>` | Comma-separated tool denylist. |
 | `--thinking <level>` | Initial thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `-e`, `--extension <path>` | Load `builtin:<name>` extensions (external `.ts`/`.js` extensions are ignored with a warning). |
 | `-ne`, `--no-extensions` | Disable extension discovery. |
 | `--no-mcp` | Disable MCP server discovery and tools. |
 | `--skill <path>` | Load a skill file or directory (repeatable). |
-| `-ns`, `--no-skills` | Disable skill discovery. |
+| `-ns`, `--no-skills` | Skip automatic skill discovery. Explicit `--skill` paths still load. |
 | `--prompt-template <path>` | Load a prompt template file or directory (repeatable). |
-| `-np`, `--no-prompt-templates` | Disable prompt template discovery. |
+| `-np`, `--no-prompt-templates` | Skip automatic prompt discovery. Explicit `--prompt-template` paths still load. |
 | `--theme <path>` | Load a theme file or directory (repeatable). |
 | `--use-theme <name>` | Set the initial interactive theme. |
 | `--no-themes` | Disable theme discovery. |
@@ -108,7 +108,7 @@ The interactive TUI renders in alternate-screen mode (`fullscreen` by default) w
 
 1. **History viewport:** Scrollable list of user messages, assistant markdown responses, collapsible thinking blocks, syntax-highlighted code blocks, tool calls, diffs, and bash output. When empty and `quietStartup` is false, it shows the startup banner.
 2. **Search bar (optional):** Appears between the history viewport and the editor when `Ctrl+F` is active, showing match count and index.
-3. **Editor:** Bordered multi-line input box with `Message bloodypi (/ for commands, @ for files, ! for bash)...` placeholder.
+3. **Editor** grows as you type. It shows up to seven lines in a 24-row terminal. The limit is 30% of terminal height rounded down, or five lines if that is more and space allows. Longer drafts scroll to keep the caret visible.
 4. **Footer:** Displays current `provider/model`, thinking level, session name, token counts, cost, git branch, and status notices.
 
 ## Slash commands
@@ -151,34 +151,35 @@ Type `/` at the start of the editor to trigger autocomplete, or submit a command
 | `/radius` | Display the animated BloodyPi-to-Radius morph overlay. |
 | `/quit`, `/exit` | Exit `bloodypi`. |
 
+In a Kitty-compatible terminal, the fullscreen TUI shows PNG, JPEG, GIF and WebP images from live and restored messages. It converts JPEG, GIF and WebP to PNG before sending them. Use `/show-images` to toggle display or set `PI_IMAGE_PROTOCOL=none` to disable the protocol. Set `PI_IMAGE_PROTOCOL=kitty` to enable it if detection misses a compatible terminal. With images disabled, the scrollback shows a text description.
+
 ## Editor shortcuts and input modes
 
 ### Line editing, kill ring, and undo
 
-- `Enter`: Submit prompt, slash command, or bash command.
-- `Shift+Enter`, `Alt+Enter`, `Ctrl+J`, or trailing `\` + `Enter`: Insert a newline without submitting.
-- `Ctrl+K`: Kill text from the cursor to the end of the line and push it to the kill ring.
-- `Ctrl+U`: Kill text from the cursor to the start of the line and push it to the kill ring.
-- `Ctrl+W` or `Alt+Backspace`: Delete the previous word and push it to the kill ring.
-- `Ctrl+Y` or `Alt+Y`: Yank from the kill ring and rotate it.
-- `Ctrl+Z` or `Ctrl+_` (also `Ctrl+/` or `Ctrl+-` on some terminals): Undo the last edit.
-- `Ctrl+Shift+Z`: Redo an undone edit.
-- `Up` / `Down`: Navigate input history when the editor has a single line.
-- Large pastes (10 or more lines, or 1000 or more bytes) collapse into `[Pasted ~N lines #id]` markers that expand on submit.
+- `Enter` submits a prompt, slash command or bash command. During a turn a new prompt steers the agent.
+- `Alt+Enter` submits when idle and queues a follow-up during a turn. `Alt+Up` returns pending steering and follow-ups to the editor before the current draft. Any unconsumed prompts return when the turn finishes.
+- `Shift+Enter` or `Ctrl+J` inserts a newline. Pressing `Enter` immediately after a `\` replaces it with a newline and keeps the text after the caret.
+- `Ctrl+Left` and `Ctrl+Right` move by word. `Ctrl+W` or `Alt+Backspace` removes the previous word. `Alt+D` or `Alt+Delete` removes the next word. These shortcuts use dictionaries for Chinese, Japanese, Thai, Lao, Khmer and Burmese. For example, pressing `Ctrl+W` at the end of `你好世界` leaves `你好`.
+- `Ctrl+K` and `Ctrl+U` cut to the end or start of the line. `Ctrl+Y` pastes the last cut. `Alt+Y` rotates through previous cuts immediately after a yank.
+- `Ctrl+Z` or `Ctrl+_` (also `Ctrl+/` or `Ctrl+-` on some terminals) undoes an edit. `Ctrl+Shift+Z` redoes it.
+- `Up` on the first line goes to the start of a draft. Another `Up` recalls the previous prompt. `Down` on the last line of a recalled prompt moves toward the saved draft. History keeps the 100 most recent distinct nonempty prompts. [Explicit history shortcuts](themes-and-keybindings.md#keybindings-keybindingsjson) work from inside a draft and preserve the caret.
+- Pasting converts CRLF and CR to line breaks and tabs to four spaces. More than 10 lines or 1,000 UTF-16 code units collapse into a marker such as `[paste #1 +11 lines]` or `[paste #1 1001 chars]`. Each marker moves and deletes as one unit. Submitting expands the full text.
 
 ### Model, thinking, and session actions
 
-Default bindings (customizable in `keybindings.json`):
+These defaults can be changed in `keybindings.json`.
 
-- `Shift+Tab` or `Ctrl+P`: Cycle thinking level (`off` through `max`).
+- `Shift+Tab` cycles the thinking level. Models without reasoning support use `off`.
+- `Ctrl+P` cycles forward through the selected scope and `Ctrl+Shift+P` cycles backward. The picker retains the full available catalog.
 - `Ctrl+L`: Open the model picker overlay (`model_picker`).
 - `Ctrl+T`: Toggle thinking block visibility (`toggle_thinking`).
 - `Ctrl+O`: Toggle tool output expansion (`toggle_tools`).
-- `Ctrl+G`: Open the current draft in `$VISUAL`, `$EDITOR`, or `vi` (`external_editor`).
+- `Ctrl+G` opens the full draft, including expanded pastes, in `$VISUAL`, `$EDITOR`, or `vi`. Undo restores the original draft and its markers.
 - `Ctrl+X`: Copy the last assistant message (`copy_last`).
 - `Escape`: Close the active overlay (restoring previewed theme) or abort an active stream (`abort`).
-- `Ctrl+C`: Clear non-empty editor input, abort an active stream, or press twice when idle to exit.
-- `Ctrl+D`: Exit when the editor is empty (`quit`).
+- `Ctrl+C` clears a nonempty draft. Undo restores it. With an empty draft, it aborts an active stream or exits when pressed twice while idle.
+- `Ctrl+D` deletes forward in a nonempty draft and exits when the editor is empty.
 
 ### Bash mode (`!` and `!!`)
 
@@ -187,14 +188,15 @@ Default bindings (customizable in `keybindings.json`):
 
 ### Autocomplete and scrollback search
 
-- **Slash autocomplete:** Typing `/` at the start of the editor opens command suggestions. Use `Up`, `Down`, or `Tab` to navigate, `Enter` to select, and `Escape` to dismiss.
-- **File autocomplete:** Typing `@` opens file path suggestions from the workspace. Use `Up`, `Down`, `Tab`, and `Enter` to insert the selected path.
+- **Slash autocomplete:** Typing `/` after optional leading whitespace opens suggestions. Use `Up` and `Down` to navigate. `Tab` completes a command for further editing. `Enter` runs it and `Escape` dismisses suggestions. `autocompleteMaxVisible` controls the page size.
+- After `/model`, `/thinking`, `/login` or `/mcp`, type a space to see arguments. For example, `/model codex gpt` searches across provider and model names within the active scope. `/mcp reconnect ` lists configured servers. Use `Tab` to accept a suggestion and keep editing.
+- **File autocomplete:** Typing `@` at a token boundary opens workspace suggestions. `Tab` or `Enter` completes the current path, preserving text after the caret and quoting paths that contain spaces.
 - **Scrollback search (`Ctrl+F`):** Opens the search bar. Type to filter matching history blocks; press `Enter`, `Down`, or `Ctrl+N` for the next match, `Up` or `Ctrl+P` for the previous match, and `Escape` to close.
 
 ## Scrolling and overlays
 
-- **Keyboard scrolling:** `PageUp` and `PageDown` scroll by one viewport height. `Shift+Up`/`Down`, `Ctrl+Up`/`Down`, or `Alt+Up`/`Down` scroll by 3 lines. `Home` and `End` jump to the top or bottom (and re-enable tail-following) when the editor is empty or `Ctrl` is held.
-- **Mouse scrolling and scrollbar drag:** Mouse wheel scrolls 3 lines in history or 1 to 3 items inside overlays. Clicking and dragging on the rightmost 2 columns of the history viewport drags the scrollbar thumb to jump proportionally through scrollback.
+- **Keyboard scrolling:** `PageUp` and `PageDown` scroll by one viewport height. `Shift+Up`/`Down` and `Ctrl+Up`/`Down` scroll by 3 lines. `Home` and `End` jump to the top or bottom (and re-enable tail-following) when the editor is empty or `Ctrl` is held.
+- **Mouse scrolling and scrollbar drag:** Wheel scrolling starts at one line and accelerates up to six during repeated gestures. Local macOS terminals supply their own acceleration. Overlays scroll by one to three items. Clicking and dragging on the rightmost 2 columns of the history viewport drags the scrollbar thumb to jump proportionally through scrollback.
 - **Overlays:** Built-in overlays include `ModelPicker`, `SessionPicker`, `TreeNav`, `SlashAutocomplete`, `FileAutocomplete`, `Help`, `LoginPicker`, `LogoutPicker`, `SettingsMenu`, `ThemePicker`, `ThinkingPicker`, `ForkPicker`, `ScopedModelsPicker`, `TrustPicker`, `Hotkeys`, and `EasterEgg`. Clicking the backdrop or pressing `Escape` closes the active overlay.
 
 ## Easter eggs

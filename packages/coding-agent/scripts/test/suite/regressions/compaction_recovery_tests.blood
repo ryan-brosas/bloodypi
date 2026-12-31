@@ -1,0 +1,287 @@
+// Exercise Pi's compaction failure and overflow regressions through the native session runtime.
+namespace pi_coding_agent.tests.compaction_recovery_tests
+
+priv fn seed_history(mut h: pi_coding_agent.tests.harness.Harness) needs { std.sys.Clock } {
+    h.runtime.services.settings.effective.compaction.keep_recent_tokens = 1
+    let ts = pi_coding_agent.core.session.current_rfc3339_timestamp()
+    let _ = h.runtime.session.append_message(pi_ai.types.text_message(.User, "old requirement", 1), ts, 1)
+    let _ = h.runtime.session.append_message(pi_ai.types.text_message(.Assistant, "old answer", 2), ts, 2)
+}
+
+test "regression #7048 a length-limited summary cannot replace the active history" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        let h = pi_coding_agent.tests.harness.Harness.create(
+            pi_coding_agent.tests.harness.HarnessOptions { prefix: "truncated_summary" },
+        )?
+        seed_history(mut h)
+        let before = h.runtime.session.leaf_id.clone()
+        h.set_responses([.Reply { response: pi_ai.faux.FauxResponse { text: "partial summar", stop_reason: .Length } }])
+        let cs = std.tasks.CancelSource.new()
+        defer cs.close()
+        let ends: Vec<str> = []
+        let result = h.runtime.compact(.None, cs.token(), |ev| {
+            if ev is .AutoCompactionEnd { .. } { ends.push(pi_agent.events.event_to_json(ev)) }
+        })
+        let after = h.runtime.session.leaf_id.clone()
+        let entries = h.runtime.session.entries.len()
+        let calls = h.recorded_requests().len()
+        pi_coding_agent.tests.harness.Harness.cleanup(move h)
+        assert calls == 1
+        assert result is .Err(.ModelError { message }) && message.contains("token cap")
+        assert before == after
+        assert entries == 2
+        assert ends.len() == 1
+        assert !ends[0].contains("partial summar")
+    }
+}
+
+test "regressions #4642 and #12625 provider request size errors compact and retry the same prompt once" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let cases = [
+                (413u16, "{\"message\":\"failed to parse request\",\"code\":\"\"}"),
+                (400u16, "{\"type\":\"invalid_request_error\",\"message\":\"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes\"}"),
+            ]
+            for c in cases {
+                let h = pi_coding_agent.tests.harness.Harness.create(
+                    pi_coding_agent.tests.harness.HarnessOptions { prefix: "size_overflow" },
+                )?
+                seed_history(mut h)
+                h.set_responses([
+                    .HttpError { status: c.0, body: c.1.clone(), retry_after_secs: .None },
+                    pi_coding_agent.tests.harness.reply_step("summary after overflow"),
+                    pi_coding_agent.tests.harness.reply_step("continued"),
+                ])
+                let _ = h.prompt("keep these recent notes")
+                let reqs = h.recorded_requests()
+                let starts = h.events_of_type("auto_compaction_start")
+                let ends = h.events_of_type("auto_compaction_end")
+                let settled = h.count_events("agent_settled")
+                let retries = h.count_events("auto_retry_start")
+                let replies = pi_coding_agent.tests.harness.get_assistant_texts(h)
+                pi_coding_agent.tests.harness.Harness.cleanup(move h)
+                assert reqs.len() == 3
+                assert reqs[0].body.contains("old requirement")
+                assert !reqs[2].body.contains("old requirement")
+                assert reqs[2].body.contains("summary after overflow")
+                assert reqs[2].body.contains("keep these recent notes")
+                assert starts.len() == 1 && starts[0].contains("\"reason\":\"overflow\"")
+                assert ends.len() == 1 && ends[0].contains("\"willRetry\":true")
+                assert settled == 1 && retries == 0
+                assert replies[replies.len() - 1] == "continued"
+            }
+        }
+    }
+}
+
+test "a malformed request alone does not trigger overflow recovery" {
+    assert !pi_agent.loop.is_context_overflow_error("HTTP 400: failed to parse request")
+    assert !pi_agent.loop.is_context_overflow_error("HTTP 400: Upstream request failed: invalid_request_error")
+    assert !pi_agent.loop.is_context_overflow_error("HTTP 4130: unrelated")
+}
+
+test "pre-prompt length overflow compacts before submitting the new prompt exactly once" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(
+                pi_coding_agent.tests.harness.HarnessOptions { prefix: "pre_prompt", context_window: 100, max_tokens: 100 },
+            )?
+            seed_history(mut h)
+            h.runtime.services.settings.effective.compaction.reserve_tokens = 0
+            let last = pi_ai.types.text_message(.Assistant, "length-stop assistant response", 3)
+            last.stop_reason = .Some(.Length)
+            last.usage = .Some(pi_ai.types.Usage { input: 100, total_tokens: 100 })
+            let _ = h.runtime.session.append_message(move last, pi_coding_agent.core.session.current_rfc3339_timestamp(), 3)
+            h.set_responses([
+                pi_coding_agent.tests.harness.reply_step("pre-prompt summary"),
+                pi_coding_agent.tests.harness.reply_step("answered next prompt"),
+            ])
+            let _ = h.prompt("next prompt")
+            let requests = h.recorded_requests()
+            let starts = h.events_of_type("auto_compaction_start")
+            let ends = h.events_of_type("auto_compaction_end")
+            let replies = pi_coding_agent.tests.harness.get_assistant_texts(h)
+            let users = pi_coding_agent.tests.harness.get_user_texts(h)
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            assert requests.len() == 2
+            assert !requests[0].body.contains("next prompt")
+            assert requests[1].body.contains("next prompt")
+            assert requests[1].body.contains("pre-prompt summary")
+            assert starts.len() == 1 && starts[0].contains("\"reason\":\"overflow\"")
+            assert ends.len() == 1 && ends[0].contains("\"aborted\":false,\"willRetry\":true")
+            assert replies[replies.len() - 1] == "answered next prompt"
+            // Native model context encodes the summary itself as a user message.
+            assert users.len() == 2
+            assert users[0].starts_with("[Compaction Summary]\npre-prompt summary")
+            assert users[1] == "next prompt"
+        }
+    }
+}
+
+test "regression #6647 compaction retries dropped streams without committing failed summaries" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        let h = pi_coding_agent.tests.harness.Harness.create(
+            pi_coding_agent.tests.harness.HarnessOptions { prefix: "compact_retry" },
+        )?
+        seed_history(mut h)
+        h.runtime.services.settings.effective.retry.base_delay_ms = 1
+        h.set_responses([
+            .Reply { response: pi_ai.faux.FauxResponse { text: "terminated", stop_reason: .Error } },
+            .Reply { response: pi_ai.faux.FauxResponse { text: "terminated", stop_reason: .Error } },
+            pi_coding_agent.tests.harness.reply_step("recovered summary"),
+        ])
+        let cs = std.tasks.CancelSource.new()
+        defer cs.close()
+        let events: Vec<str> = []
+        let result = h.runtime.compact(.None, cs.token(), |ev| { events.push(pi_agent.events.event_to_json(ev)) })
+        let requests = h.recorded_requests()
+        let entries = h.runtime.session.entries.len()
+        pi_coding_agent.tests.harness.Harness.cleanup(move h)
+        assert result is .Ok(outcome) && outcome.data.summary.contains("recovered summary")
+        assert entries == 3
+        assert requests.len() == 3
+        assert requests[0].body == requests[1].body && requests[1].body == requests[2].body
+        let starts = events.filter { line => line.contains("summarization_retry_scheduled") }
+        assert starts.len() == 2
+        assert starts[0].contains("\"attempt\":1") && starts[0].contains("\"maxAttempts\":3")
+        assert starts[0].contains("\"errorMessage\":\"terminated\"") && starts[1].contains("\"attempt\":2")
+        assert events.filter { line => line.contains("summarization_retry_finished") }.len() == 1
+    }
+}
+
+test "regression #6647 permanent, disabled and exhausted compaction failures leave history intact" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        for c in [(true, "insufficient_quota", 1u64), (false, "terminated", 1u64), (true, "terminated", 3u64)] {
+            let h = pi_coding_agent.tests.harness.Harness.create(
+                pi_coding_agent.tests.harness.HarnessOptions { prefix: "compact_failed" },
+            )?
+            seed_history(mut h)
+            h.runtime.services.settings.effective.retry.enabled = c.0
+            h.runtime.services.settings.effective.retry.base_delay_ms = 1
+            h.runtime.services.settings.effective.retry.max_retries = 2
+            let steps: Vec<pi_ai.faux.FauxStep> = []
+            for _i in 0..3 { steps.push(.Reply { response: pi_ai.faux.FauxResponse { text: c.1.clone(), stop_reason: .Error } }) }
+            h.set_responses(move steps)
+            let cs = std.tasks.CancelSource.new()
+            defer cs.close()
+            let events: Vec<str> = []
+            let result = h.runtime.compact(.None, cs.token(), |ev| { events.push(pi_agent.events.event_to_json(ev)) })
+            let calls = h.recorded_requests().len()
+            let entries = h.runtime.session.entries.len()
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            assert result is .Err(.ModelError { message }) && message == c.1
+            assert entries == 2 && calls == c.2
+            assert events.filter { line => line.contains("summarization_retry_scheduled") }.len() == c.2 - 1
+            let finished = events.filter { line => line.contains("summarization_retry_finished") }
+            assert finished.len() == (if c.2 == 1 { 0u64 } else { 1u64 })
+        }
+    }
+}
+
+test "regressions #6647 and #9340 cancellation at compaction start or retry never persists a summary" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        for trigger in ["auto_compaction_start", "summarization_retry_scheduled"] {
+            let h = pi_coding_agent.tests.harness.Harness.create(
+                pi_coding_agent.tests.harness.HarnessOptions { prefix: "compact_cancel" },
+            )?
+            seed_history(mut h)
+            h.runtime.services.settings.effective.retry.base_delay_ms = 50
+            h.set_responses([
+                .Reply { response: pi_ai.faux.FauxResponse { text: "terminated", stop_reason: .Error } },
+                pi_coding_agent.tests.harness.reply_step("not used"),
+            ])
+            let cs = std.tasks.CancelSource.new()
+            defer cs.close()
+            let ends: Vec<bool> = []
+            let result = h.runtime.compact(.None, cs.token(), |ev| {
+                if pi_agent.events.event_to_json(ev).contains(trigger) { cs.cancel() }
+                if ev is .AutoCompactionEnd { aborted, .. } { ends.push(aborted) }
+            })
+            let calls = h.recorded_requests().len()
+            let entries = h.runtime.session.entries.len()
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            assert result is .Err(.Aborted)
+            assert ends == [true] && entries == 2
+            assert calls == (if trigger == "auto_compaction_start" { 0u64 } else { 1u64 })
+        }
+    }
+}
+
+priv fn length_reply(text: str, output: u64) -> pi_ai.faux.FauxStep {
+    .Reply { response: pi_ai.faux.FauxResponse { text: text.clone(), output_tokens: output, stop_reason: .Length } }
+}
+
+test "a short length stop compacts and finishes the first prompt in the same turn" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(
+                pi_coding_agent.tests.harness.HarnessOptions { prefix: "short_length", context_window: 1000, max_tokens: 100 },
+            )?
+            h.runtime.services.settings.effective.compaction.keep_recent_tokens = 10
+            h.runtime.services.settings.effective.compaction.reserve_tokens = 0
+            h.set_responses([
+                length_reply("partial response", 5),
+                pi_coding_agent.tests.harness.reply_step("compacted request"),
+                pi_coding_agent.tests.harness.reply_step("completed response"),
+            ])
+            let _ = h.prompt(std.text.repeat("x", 5000))
+            let requests = h.recorded_requests()
+            let ends = h.events_of_type("auto_compaction_end")
+            let settled = h.count_events("agent_settled")
+            let replies = pi_coding_agent.tests.harness.get_assistant_texts(h)
+            let stored = h.runtime.session.serialize_jsonl()
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            assert requests.len() == 3
+            assert requests[1].body.contains(std.text.repeat("x", 5000))
+            assert requests[2].body.contains("compacted request")
+            assert !requests[1].body.contains("partial response") && !requests[2].body.contains("partial response")
+            assert stored.contains("partial response") && stored.contains("context_edit")
+            assert ends.len() == 1 && ends[0].contains("\"willRetry\":true")
+            assert settled == 1 && replies.len() == 1 && replies[0] == "completed response"
+        }
+    }
+}
+
+test "a normal output limit is not a reason to compact and retry" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(
+                pi_coding_agent.tests.harness.HarnessOptions { prefix: "normal_length", max_tokens: 100 },
+            )?
+            h.set_responses([length_reply("normal output", 100)])
+            let _ = h.prompt("hello")
+            let requests = h.recorded_requests()
+            let count = h.count_events("auto_compaction_start")
+            let replies = pi_coding_agent.tests.harness.get_assistant_texts(h)
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            assert requests.len() == 1 && count == 0
+            assert replies.len() == 1 && replies[0] == "normal output"
+        }
+    }
+}
+
+test "a second short length stop reports failure and cannot retry again" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(
+                pi_coding_agent.tests.harness.HarnessOptions { prefix: "twice_short", max_tokens: 100 },
+            )?
+            h.runtime.services.settings.effective.compaction.keep_recent_tokens = 1
+            h.runtime.services.settings.effective.compaction.reserve_tokens = 0
+            h.set_responses([
+                length_reply("", 0),
+                pi_coding_agent.tests.harness.reply_step("compacted request"),
+                length_reply("partial two", 5),
+            ])
+            let _ = h.prompt(std.text.repeat("x", 5000))
+            let calls = h.recorded_requests().len()
+            let starts = h.count_events("auto_compaction_start")
+            let ends = h.events_of_type("auto_compaction_end")
+            let settled = h.count_events("agent_settled")
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            assert calls == 3 && starts == 1 && settled == 1
+            assert ends.len() == 2 && ends[1].contains("\"willRetry\":false")
+            assert ends[1].contains("\"errorMessage\":\"Truncated response recovery failed after one compact-and-retry attempt.\"")
+        }
+    }
+}

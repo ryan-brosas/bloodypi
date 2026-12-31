@@ -25,7 +25,7 @@
 | `azure`, `azure-openai-responses` | `AZURE_OPENAI_API_KEY` |
 | `github-copilot` | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` |
 
-Anthropic tokens starting with `sk-ant-oat` are treated as OAuth tokens automatically. `packages/ai/src/auth.blood` stays free of `std.sys.Process` and rejects `!cmd` strings instead of returning them as literal keys. `packages/coding-agent/src/core/model_catalog.blood` resolves `!cmd` entries in `auth.json` through `packages/coding-agent/src/core/config_value.blood`.
+Anthropic tokens starting with `sk-ant-oat` are treated as OAuth tokens automatically. `packages/ai/src/auth/auth.blood` stays free of `std.sys.Process` and rejects `!cmd` strings instead of returning them as literal keys. `packages/coding-agent/src/core/model_catalog.blood` resolves `!cmd` entries in `auth.json` through `packages/coding-agent/src/core/config_value.blood`.
 
 ## Auth CLI subcommands and `auth_guidance`
 
@@ -73,7 +73,7 @@ Expired OAuth tokens are refreshed automatically using the stored `refresh` toke
 
 ### Outbound identity headers (`Config.headers`)
 
-`SessionRuntime` populates `pi_agent.loop.Config.headers` (`packages/agent/src/loop.blood`) from `packages/coding-agent/src/core/client_identity.blood` (`default_request_headers`, `ClientIdentity`, `UserAgentMode`, `ClientAttribution`). Requests carry a formatted `User-Agent` (appending the client token only for first-party `pi.dev` hosts) and provider attribution headers for OpenRouter, NVIDIA NIM, and OpenCode.
+`SessionRuntime` populates `pi_agent.loop.Config.headers` (`packages/agent/src/types.blood`) from `packages/coding-agent/src/core/client_identity.blood` (`default_request_headers`, `ClientIdentity`, `UserAgentMode`, `ClientAttribution`). Requests carry a formatted `User-Agent` (appending the client token only for first-party `pi.dev` hosts) and provider attribution headers for OpenRouter, NVIDIA NIM, and OpenCode.
 
 ### Remote catalog refresh (`models-store.json`)
 
@@ -89,7 +89,7 @@ When online (without `--offline`), `bloodypi` caches provider model catalogs in 
 
 ## Custom providers (`models.json`)
 
-See the generated [Models Configuration](models-configuration.md) reference for the complete field table built from `packages/ai/src/model_schema.blood` (`pi_ai.model_schema`, exporting `model_cost_schema`, `model_input_limits_schema`, `model_prompt_cache_schema`, `provider_compat_schema`, `thinking_level_schema`, and `api_id_schema`) and `packages/coding-agent/src/core/schemas/{models,settings,references}.blood`. Validate a file with `bloodypi schemas validate models <path>`, and regenerate or drift-check the reference with `packages/coding-agent/scripts/generate-references.sh [--check]` (or `bloodypi schemas references [--out <path>] [--check]`).
+See the generated [Models Configuration](models-configuration.md) reference for the complete field table built from `packages/ai/src/providers/model_schema.blood` (`pi_ai.model_schema`, exporting `model_cost_schema`, `model_input_limits_schema`, `model_prompt_cache_schema`, `provider_compat_schema`, `thinking_level_schema`, and `api_id_schema`) and `packages/coding-agent/src/core/schemas/{models,settings,references}.blood`. Validate a file with `bloodypi schemas validate models <path>`, and regenerate or drift-check the reference with `packages/coding-agent/scripts/generate-references.sh [--check]` (or `bloodypi schemas references [--out <path>] [--check]`).
 
 Define custom providers and models in `~/.bloodypi/agent/models.json` under a top-level `"providers"` object:
 
@@ -127,6 +127,16 @@ Supported `api` values:
 - `google-interactions`
 - `mistral-conversations`
 - `bedrock-converse-stream`
+
+### Request limits and compatibility
+
+Chat adapters reserve room for the input before sending an output limit. They use the last successful usage report that still describes the transcript and estimate newer text at 3.5 characters per token. A newly inserted summary invalidates older usage. The safety margin is at least 4,096 tokens. For larger windows it grows to 15% of the estimated input when that still leaves room for 32,768 output tokens.
+
+Set `compat` on a provider, a model, or a specific `modelOverrides` entry. The most specific setting wins for each field. OpenAI Completions honors `maxTokensField` and `supportsUsageInStreaming`. Set `supportsFinishReason` to `false` only for compatible servers that omit `finish_reason`. OpenAI and Codex Responses raise smaller limits to their minimum of 16 tokens. Set `supportsMaxOutputTokens` to `false` for models that reject the field. Direct OpenAI requests with a ChatGPT sign-in token omit both the output limit and temperature. Anthropic uses `forceAdaptiveThinking` and `supportsTemperature` to override model defaults. For example, Opus 4.8 uses summarized adaptive thinking with an effort level when enabled and sends an explicit disabled setting when off.
+
+### Stream termination
+
+Assistant messages preserve `rawStopReason` and `responseId` when provided by the adapter. OpenAI Responses requires a terminal event and a completed item for every executable tool call. An interrupted stream produces an error. Only `max_output_tokens` maps an incomplete response to `length`. Gemini and Vertex also report `length` for `CONTINUATION`. The agent can retry transient errors within its retry budget. Content filters and unknown incomplete reasons end the turn.
 
 ## Virtual models and fallback routing
 

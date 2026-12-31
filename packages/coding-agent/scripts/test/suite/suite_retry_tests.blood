@@ -1,0 +1,205 @@
+// Pi session retry and settlement regressions run against real SSE requests on loopback.
+namespace pi_coding_agent.tests.suite_retry_tests
+
+priv fn failure(message: str) -> pi_ai.faux.FauxStep {
+    .Reply { response: pi_ai.faux.FauxResponse { stop_reason: .Error, text: message.clone() } }
+}
+
+priv fn retry_options() -> pi_coding_agent.tests.harness.HarnessOptions {
+    pi_coding_agent.tests.harness.HarnessOptions {
+        prefix: "agent_retry",
+        settings_json: .Some("{\"retry\":{\"enabled\":true,\"maxRetries\":2,\"baseDelayMs\":50,\"maxDelayMs\":100}}"),
+    }
+}
+
+test "regressions #3317 #6019 #6904 transient provider errors retry the original request and settle once" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            for message in [
+                "Network connection lost.",
+                "An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists.",
+                "{\"message\":\"The system encountered an unexpected error during processing. Try your request again.\"}",
+                "The pending stream has been canceled (caused by: getaddrinfo ENOTFOUND bedrock-runtime.us-east-1.amazonaws.com)",
+                "Provider finish_reason: network_error",
+            ] {
+                let h = pi_coding_agent.tests.harness.Harness.create(retry_options())?
+                h.set_responses([failure(message), pi_coding_agent.tests.harness.reply_step("recovered")])
+                let _ = h.prompt("original input")
+                let requests = h.recorded_requests()
+                let starts = h.events_of_type("auto_retry_start")
+                let ends = h.events_of_type("auto_retry_end")
+                let answers = pi_coding_agent.tests.harness.get_assistant_texts(h)
+                let prompts = pi_coding_agent.tests.harness.get_user_texts(h)
+                pi_coding_agent.tests.harness.Harness.cleanup(move h)
+                assert requests.len() == 2
+                assert requests[0].body == requests[1].body
+                assert prompts == ["original input"]
+                assert answers == ["recovered"]
+                assert starts.len() == 1 && ends.len() == 1
+                assert pi_ai.json_str(std.json.Value.parse(starts[0])?, "errorMessage") == .Some(message.clone())
+                assert ends[0].contains("\"success\":true")
+            }
+        }
+    }
+}
+
+test "regressions #6363 and #8826 cap retry delays and settle only after recovery" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(retry_options())?
+            h.runtime.services.settings.effective.retry.max_retries = 4
+            h.runtime.services.settings.effective.retry.base_delay_ms = 1
+            h.runtime.services.settings.effective.retry.max_delay_ms = 5
+            h.set_responses([
+                failure("overloaded_error"), failure("overloaded_error"),
+                failure("overloaded_error"), failure("overloaded_error"),
+                pi_coding_agent.tests.harness.reply_step("success"),
+            ])
+            let _ = h.prompt("test")
+            let calls = h.recorded_requests().len()
+            let lines = h.event_lines.clone()
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            let delays: Vec<u64> = []
+            let retries: Vec<bool> = []
+            let endings: Vec<str> = []
+            for line in lines {
+                let ev = std.json.Value.parse(line)?
+                let kind = pi_ai.json_str(ev, "type") ?? ""
+                if kind == "auto_retry_start" {
+                    delays.push(ev.get("delayMs")?.as_u64() ?? 0)
+                    assert ev.get("attempt")?.as_u64() == .Some(delays.len())
+                    assert ev.get("maxAttempts")?.as_u64() == .Some(4)
+                }
+                if kind == "agent_end" { retries.push(ev.get("willRetry")?.as_bool() ?? false) }
+                if kind == "auto_retry_end" || kind == "agent_settled" { endings.push(line.clone()) }
+            }
+            assert calls == 5
+            assert delays == [1, 2, 4, 5]
+            assert retries == [true, true, true, true, false]
+            assert endings.len() == 2
+            assert endings[0].contains("\"success\":true") && endings[0].contains("\"attempt\":4")
+            assert endings[1] == "{\"type\":\"agent_settled\",\"aborted\":false}"
+        }
+    }
+}
+
+test "retry exhaustion preserves the final error and emits one failure before settlement" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(retry_options())?
+            h.set_responses([failure("overloaded_error"), failure("overloaded_error"), failure("Network connection lost.")])
+            let _ = h.prompt("original")
+            let calls = h.recorded_requests().len()
+            let msgs = h.messages()
+            let ends = h.events_of_type("auto_retry_end")
+            let settled = h.count_events("agent_settled")
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            assert calls == 3
+            assert msgs.len() == 2 && msgs[1].error_message == .Some("Network connection lost.")
+            assert ends.len() == 1 && ends[0].contains("\"success\":false") && ends[0].contains("\"attempt\":2")
+            assert settled == 1
+        }
+    }
+}
+
+test "disabled retries and permanent failures leave the next response untouched" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            for c in [(false, "overloaded_error"), (true, "invalid_api_key"), (true, "insufficient_quota")] {
+                let h = pi_coding_agent.tests.harness.Harness.create(retry_options())?
+                h.runtime.services.settings.effective.retry.enabled = c.0
+                h.set_responses([failure(c.1), pi_coding_agent.tests.harness.reply_step("unexpected")])
+                let _ = h.prompt("test")
+                let pending = h.pending_count()
+                let starts = h.count_events("auto_retry_start")
+                let messages = h.messages()
+                pi_coding_agent.tests.harness.Harness.cleanup(move h)
+                assert pending == 1 && starts == 0
+                assert messages[1].error_message == .Some(c.1.clone())
+            }
+        }
+    }
+}
+
+test "regression #12124 a dropped stream never replays completed tools or partial thinking" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(retry_options())?
+            h.set_responses([
+                pi_coding_agent.tests.harness.tool_call_step("", [
+                    pi_ai.faux.FauxToolCall { id: "completed_call", name: "write", arguments_json: "{\"path\":\"note.txt\",\"content\":\"once\"}" },
+                ]),
+                .CustomSse { chunks: [
+                    "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\"}}\n\n",
+                    "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"unfinished thinking\"}\n\n",
+                    "data: {\"type\":\"error\",\"message\":\"Codex error: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.\"}\n\n",
+                ] },
+                pi_coding_agent.tests.harness.reply_step("recovered"),
+            ])
+            let _ = h.prompt("record it")
+            let requests = h.recorded_requests()
+            let tools = h.count_events("tool_execution_end")
+            let thinking = h.count_events("thinking_delta")
+            let messages = h.messages()
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            assert requests.len() == 3
+            assert tools == 1 && thinking == 1
+            assert requests[1].body == requests[2].body
+            assert requests[2].body.contains("completed_call")
+            assert !requests[2].body.contains("unfinished thinking")
+            assert messages.len() == 4 && !messages[2].is_error
+            assert pi_ai.types.message_plain_text(messages[3]) == "recovered"
+        }
+    }
+}
+
+test "retry recovery runs the requested tool and waits for its final reply" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(retry_options())?
+            h.set_responses([
+                failure("overloaded_error"),
+                pi_coding_agent.tests.harness.tool_call_step("", [
+                    pi_ai.faux.FauxToolCall { id: "retry_tool", name: "ls", arguments_json: "{\"path\":\".\"}" },
+                ]),
+                pi_coding_agent.tests.harness.reply_step("final answer"),
+                pi_coding_agent.tests.harness.reply_step("follow up"),
+            ])
+            let _ = h.prompt("list files")
+            let count = h.recorded_requests().len()
+            let tools = h.count_events("tool_execution_end")
+            let answered = pi_coding_agent.tests.harness.get_assistant_texts(h)
+            let _ = h.prompt("another message")
+            let settled = h.count_events("agent_settled")
+            let remaining = h.pending_count()
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            assert count == 3 && tools == 1
+            assert answered[answered.len() - 1] == "final answer"
+            assert settled == 2 && remaining == 0
+        }
+    }
+}
+
+test "cancelling during retry backoff prevents any new request and settles aborted" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_coding_agent.tests.harness.faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            let h = pi_coding_agent.tests.harness.Harness.create(retry_options())?
+            h.set_responses([failure("overloaded_error"), pi_coding_agent.tests.harness.reply_step("unexpected")])
+            let cs = std.tasks.CancelSource.new()
+            defer cs.close()
+            let ends: Vec<bool> = []
+            let settled: Vec<bool> = []
+            let _ = h.runtime.prompt_with_images("cancel on retry", [], cs.token(), |event| {
+                if event is .AutoRetryStart { .. } { cs.cancel() }
+                if event is .AutoRetryEnd { success, .. } { ends.push(success) }
+                if event is .AgentSettled { aborted } { settled.push(aborted) }
+            })
+            let calls = h.recorded_requests().len()
+            let messages = h.messages()
+            pi_coding_agent.tests.harness.Harness.cleanup(move h)
+            assert calls == 1
+            assert ends == [false] && settled == [true]
+            assert messages[1].stop_reason == .Some(.Aborted)
+        }
+    }
+}

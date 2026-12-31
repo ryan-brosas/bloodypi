@@ -1,0 +1,384 @@
+// Unit tests for pi_agent.loop: per-turn ToolHost.specs() refresh, ToolResult.usage rollup, cancellable tools, and Redacted api_key.
+namespace pi_agent.loop_tests
+
+layer DynamicToolHost(move activated: std.sync.Shared<std.sync.Atomic<u64>>): pi_agent.loop.ToolHost {
+    fn specs() -> Vec<pi_ai.types.ToolSpec> {
+        let out: Vec<pi_ai.types.ToolSpec> = [
+            pi_ai.types.ToolSpec {
+                name: "activate_tool",
+                description: "Activates dynamic_tool for the next turn.",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            },
+        ]
+        let is_on = activated.with { a => a.load(.SeqCst) }
+        if is_on > 0u64 {
+            out.push(pi_ai.types.ToolSpec {
+                name: "dynamic_tool",
+                description: "Dynamically activated tool.",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            })
+        }
+        out
+    }
+
+    fn execute(name: str, _args_json: str) -> pi_ai.types.ToolResult {
+        if name == "activate_tool" {
+            activated.with { a => a.store(1u64, .SeqCst) }
+            return pi_ai.types.ToolResult {
+                content: [.Text { text: "activated dynamic_tool" }],
+                details_json: "{\"activated\":[\"dynamic_tool\"]}",
+                is_error: false,
+                usage: .Some(pi_ai.types.Usage {
+                    input: 12u64,
+                    output: 8u64,
+                    cache_read: 2u64,
+                    cache_write: 1u64,
+                    reasoning: .Some(3u64),
+                    total_tokens: 23u64,
+                    cost: pi_ai.types.UsageCost {
+                        input: 0.01,
+                        output: 0.02,
+                        cache_read: 0.001,
+                        cache_write: 0.002,
+                        total: 0.033,
+                    },
+                }),
+            }
+        }
+        pi_ai.types.ToolResult {
+            content: [.Text { text: "ran ${name}" }],
+            details_json: "{}",
+            is_error: false,
+        }
+    }
+}
+
+layer CancellableToolHost(
+    move cancellable_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): pi_agent.loop.ToolHost needs { std.tasks.Tasks } {
+    fn specs() -> Vec<pi_ai.types.ToolSpec> {
+        [
+            pi_ai.types.ToolSpec {
+                name: "cancel_aware",
+                description: "Checks cancel token during execution.",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            },
+        ]
+    }
+
+    fn execute(name: str, _args_json: str) -> pi_ai.types.ToolResult {
+        pi_ai.types.ToolResult {
+            content: [.Text { text: "sync ${name}" }],
+            is_error: false,
+        }
+    }
+
+    fn execute_cancellable(name: str, _args_json: str, cancel: std.tasks.CancelToken) -> pi_ai.types.ToolResult {
+        let _ = cancellable_calls.with { a => a.fetch_add(1u64, .SeqCst) }
+        if cancel.is_cancelled() {
+            return pi_ai.types.ToolResult {
+                content: [.Text { text: "cancelled ${name}" }],
+                is_error: true,
+            }
+        }
+        pi_ai.types.ToolResult {
+            content: [.Text { text: "cancellable_ok ${name}" }],
+            is_error: false,
+        }
+    }
+}
+
+test "run_agent_loop refreshes ToolHost.specs per turn, rolls ToolResult.usage, and seals Redacted api_key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let turn1_sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_act\",\"function\":{\"name\":\"activate_tool\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}}\n\ndata: [DONE]\n\n"
+        let turn2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Dynamic tool is now visible.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"total_tokens\":60}}\n\ndata: [DONE]\n\n"
+
+        let reactor_cfg = pi_agent.tests.loopback.reactor()
+
+        let secret_key = std.Redacted.new("sk-loop-secret-99999")
+        let shown = std.text.show(secret_key)
+        assert shown == "<REDACTED>"
+        assert !shown.contains("sk-loop-secret-99999")
+
+        let activated = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move activated)
+
+        scope {
+            let server_task = fork {
+                let resps = [turn1_sse.clone(), turn2_sse.clone()]
+                pi_agent.tests.loopback.serve_and_capture_requests(listener, resps)
+            }
+
+            let cfg = pi_agent.loop.Config {
+                model: pi_agent.tests.loopback.make_mock_model("http://127.0.0.1:${port}/v1"),
+                api_key: .Some(move secret_key),
+                system_prompt: "test",
+            }
+            let prompts: Vec<pi_ai.types.Message> = [
+                pi_ai.types.text_message(.User, "Activate then finish", 1i64),
+            ]
+            let mcp = pi_mcp.client.McpManager.disabled()
+            let queues = pi_agent.loop.Queues {}
+            let cancel = std.tasks.scope_token()
+
+            let turn_end_usages: Vec<Option<pi_ai.types.Usage>> = []
+            let tool_msg_usage: Option<pi_ai.types.Usage> = .None
+            let turn_end_json = ""
+
+            let host_flag = activated.share()
+            let res = provide { http.Client.Reactor(reactor_cfg), DynamicToolHost(move host_flag) } {
+                pi_agent.loop.run_agent_loop(
+                    cfg,
+                    [],
+                    prompts,
+                    mut mcp,
+                    mut queues,
+                    cancel,
+                    |ev| {
+                        match ev {
+                            .TurnEnd { usage, .. } => {
+                                turn_end_usages.push(usage)
+                                if turn_end_json.is_empty() {
+                                    turn_end_json = pi_agent.events.event_to_json(ev)
+                                }
+                            },
+                            .MessageEnd { message } => {
+                                if message.role == .ToolResult {
+                                    tool_msg_usage = message.usage
+                                }
+                            },
+                            _ => (),
+                        }
+                    },
+                )
+            }
+
+            let captured = server_task.join()?
+            assert captured.len() == 2u64
+
+            // Turn 1 request has activate_tool, NOT dynamic_tool, and carries the Bearer secret.
+            assert captured[0u64].contains("Bearer sk-loop-secret-99999")
+            assert captured[0u64].contains("\"activate_tool\"")
+            assert !captured[0u64].contains("\"dynamic_tool\"")
+
+            // Turn 2 request immediately reflects refreshed ToolHost.specs() with dynamic_tool.
+            assert captured[1u64].contains("\"activate_tool\"")
+            assert captured[1u64].contains("\"dynamic_tool\"")
+
+            // ToolResult.usage rolled into ToolResult Message, TurnEnd event, and LoopResult.usage.
+            assert tool_msg_usage is .Some(_)
+            if tool_msg_usage is .Some(tu) {
+                assert tu.input == 12u64
+                assert tu.output == 8u64
+                assert tu.total_tokens == 23u64
+                assert tu.reasoning == .Some(3u64)
+            }
+
+            assert turn_end_usages.len() == 2u64
+            if turn_end_usages[0u64] is .Some(t1u) {
+                assert t1u.input == 112u64
+                assert t1u.output == 28u64
+                assert t1u.total_tokens == 143u64
+                assert t1u.reasoning == .Some(3u64)
+            } else {
+                assert false
+            }
+            assert turn_end_json.contains("\"usage\":")
+            assert turn_end_json.contains("\"totalTokens\":143")
+
+            // Total loop usage = turn 1 (100+20=120) + tool (12+8+2+1=23) + turn 2 (50+10=60)
+            assert res.usage.input == 162u64
+            assert res.usage.output == 38u64
+            assert res.usage.cache_read == 2u64
+            assert res.usage.cache_write == 1u64
+            assert res.usage.total_tokens == 203u64
+            assert res.usage.reasoning == .Some(3u64)
+            assert !res.aborted
+        }
+    }
+}
+
+test "ToolHost.execute_cancellable override receives CancelToken in run_agent_loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let turn1_sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_c1\",\"function\":{\"name\":\"cancel_aware\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+        let turn2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+        let reactor_cfg = pi_agent.tests.loopback.reactor()
+
+        let calls = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move calls)
+
+        scope {
+            let server_task = fork {
+                let resps = [turn1_sse.clone(), turn2_sse.clone()]
+                pi_agent.tests.loopback.serve_and_capture_requests(listener, resps)
+            }
+
+            let cfg = pi_agent.loop.Config {
+                model: pi_agent.tests.loopback.make_mock_model("http://127.0.0.1:${port}/v1"),
+                api_key: .Some(std.Redacted.new("sk-cancel-test")),
+            }
+            let prompts: Vec<pi_ai.types.Message> = [
+                pi_ai.types.text_message(.User, "Run cancel_aware", 1i64),
+            ]
+            let mcp = pi_mcp.client.McpManager.disabled()
+            let queues = pi_agent.loop.Queues {}
+            let cancel = std.tasks.scope_token()
+
+            let calls_ref = calls.share()
+            let res = provide { http.Client.Reactor(reactor_cfg), CancellableToolHost(move calls_ref) } {
+                pi_agent.loop.run_agent_loop(
+                    cfg,
+                    [],
+                    prompts,
+                    mut mcp,
+                    mut queues,
+                    cancel,
+                    |_ev| (),
+                )
+            }
+            let _captured = server_task.join()?
+
+            let call_count = calls.with { a => a.load(.SeqCst) }
+            assert call_count == 1u64
+            assert !res.aborted
+            assert res.new_messages.len() == 4u64
+            assert pi_ai.types.message_plain_text(res.new_messages[2u64]) == "cancellable_ok cancel_aware"
+        }
+    }
+}
+
+layer MultiToolHost(
+    move executed_names: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): pi_agent.loop.ToolHost {
+    fn specs() -> Vec<pi_ai.types.ToolSpec> {
+        [
+            pi_ai.types.ToolSpec { name: "step_one", description: "Step 1", parameters_schema_json: "{}" },
+            pi_ai.types.ToolSpec { name: "step_two", description: "Step 2", parameters_schema_json: "{}" },
+            pi_ai.types.ToolSpec { name: "step_three", description: "Step 3", parameters_schema_json: "{}" },
+        ]
+    }
+
+    fn execute(name: str, _args_json: str) -> pi_ai.types.ToolResult {
+        let _ = std.sync.Shared.with_mutex(executed_names) { mut v =>
+            v.push(name.clone())
+            true
+        }
+        pi_ai.types.ToolResult {
+            content: [.Text { text: "executed ${name}" }],
+            is_error: false,
+        }
+    }
+}
+
+test "steering mid-multi-tool turn emits synthetic skipped ToolResults for all remaining calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let turn1_sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"step_one\",\"arguments\":\"{}\"}},{\"index\":1,\"id\":\"call_2\",\"function\":{\"name\":\"step_two\",\"arguments\":\"{}\"}},{\"index\":2,\"id\":\"call_3\",\"function\":{\"name\":\"step_three\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+        let turn2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Acknowledged steering.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+        let reactor_cfg = pi_agent.tests.loopback.reactor()
+
+        let executed = std.sync.Shared.new_mutex(Vec<str>.new())
+        defer std.sync.Shared.release_mutex(move executed)
+
+        scope {
+            let server_task = fork {
+                let resps = [turn1_sse.clone(), turn2_sse.clone()]
+                pi_agent.tests.loopback.serve_and_capture_requests(listener, resps)
+            }
+
+            let cfg = pi_agent.loop.Config {
+                model: pi_agent.tests.loopback.make_mock_model("http://127.0.0.1:${port}/v1"),
+                api_key: .Some(std.Redacted.new("sk-steer-test")),
+            }
+            let prompts: Vec<pi_ai.types.Message> = [
+                pi_ai.types.text_message(.User, "Run all three steps", 1i64),
+            ]
+            let mcp = pi_mcp.client.McpManager.disabled()
+            let queues = pi_agent.loop.Queues {
+                steering: ["Stop remaining steps and summarize."],
+            }
+            let cancel = std.tasks.scope_token()
+
+            let exec_ref = executed.share()
+            let res = provide { http.Client.Reactor(reactor_cfg), MultiToolHost(move exec_ref) } {
+                pi_agent.loop.run_agent_loop(
+                    cfg,
+                    [],
+                    prompts,
+                    mut mcp,
+                    mut queues,
+                    cancel,
+                    |_ev| (),
+                )
+            }
+            let captured = server_task.join()?
+            assert captured.len() == 2u64
+
+            // Only step_one actually ran; step_two and step_three were skipped.
+            let ran = std.sync.Shared.with_mutex(executed) { v => v.clone() }
+            assert ran.len() == 1u64
+            assert ran[0u64] == "step_one"
+
+            // Expected messages:
+            // [0] User prompt
+            // [1] Assistant (3 tool calls)
+            // [2] ToolResult call_1 (ok)
+            // [3] ToolResult call_2 (skipped, is_error=true)
+            // [4] ToolResult call_3 (skipped, is_error=true)
+            // [5] User steering message
+            // [6] Assistant turn 2 reply
+            assert res.new_messages.len() == 7u64
+            assert res.new_messages[2u64].role == .ToolResult
+            assert res.new_messages[2u64].tool_call_id == .Some("call_1")
+            assert res.new_messages[2u64].duration_ms.is_some()
+            assert !res.new_messages[2u64].is_error
+            assert pi_ai.types.message_plain_text(res.new_messages[2u64]) == "executed step_one"
+
+            assert res.new_messages[3u64].role == .ToolResult
+            assert res.new_messages[3u64].tool_call_id == .Some("call_2")
+            assert res.new_messages[3u64].duration_ms.is_none()
+            assert res.new_messages[3u64].tool_name == .Some("step_two")
+            assert res.new_messages[3u64].is_error
+            assert pi_ai.types.message_plain_text(res.new_messages[3u64]) == "Skipped due to queued user message."
+
+            assert res.new_messages[4u64].role == .ToolResult
+            assert res.new_messages[4u64].tool_call_id == .Some("call_3")
+            assert res.new_messages[4u64].duration_ms.is_none()
+            assert res.new_messages[4u64].tool_name == .Some("step_three")
+            assert res.new_messages[4u64].is_error
+            assert pi_ai.types.message_plain_text(res.new_messages[4u64]) == "Skipped due to queued user message."
+
+            assert res.new_messages[5u64].role == .User
+            assert pi_ai.types.message_plain_text(res.new_messages[5u64]) == "Stop remaining steps and summarize."
+
+            // Turn 2 HTTP body carries tool results for all 3 tool_call_ids before the steering message.
+            assert captured[1u64].contains("\"call_1\"")
+            assert captured[1u64].contains("\"call_2\"")
+            assert captured[1u64].contains("\"call_3\"")
+            assert captured[1u64].contains("Skipped due to queued user message.")
+            assert !res.aborted
+        }
+    }
+}
