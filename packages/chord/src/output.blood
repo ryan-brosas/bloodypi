@@ -1,8 +1,10 @@
-// Bounded head/tail OutputBuffer with exact drop accounting and ProgressState tracking.
+// Bounded head/tail OutputBuffer with UTF-8 streaming, ANSI sanitization via ansi, OutputSkip, and adaptive Progress.
 namespace pi_chord.output
 
+pub const PROGRESS_BYTES_PER_SECOND: u64 = 102400u64
+
 @derive(Copy, Eq, Show)
-pub enum RetainMode {
+pub enum OutputMode {
     Head,
     Tail,
 }
@@ -11,7 +13,22 @@ pub enum RetainMode {
 pub struct OutputLimits {
     pub max_bytes: u64,
     pub max_lines: u64,
-    pub retain: RetainMode,
+    pub retain: OutputMode,
+}
+
+@derive(Copy, Eq, Show)
+pub struct OutputSkip {
+    pub bytes: u64,
+    pub newlines: u64,
+    pub ends_with_newline: bool,
+}
+
+@derive(Eq, Show)
+pub struct OutputSlice {
+    pub text: str,
+    pub bytes: u64,
+    pub dropped_bytes: u64,
+    pub dropped_lines: u64,
 }
 
 @derive(Eq, Show)
@@ -30,6 +47,8 @@ struct StoredChunk {
 pub struct OutputBuffer {
     pub limits: OutputLimits,
     priv chunks: Vec<StoredChunk>,
+    priv pending_utf8: Vec<u8>,
+    priv started: bool,
     priv stored_bytes_count: u64,
     priv stored_newlines: u64,
     priv full: bool,
@@ -38,10 +57,39 @@ pub struct OutputBuffer {
     priv ends_with_newline: bool,
 }
 
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    priv min_interval_ms: u64,
+    priv next_at_ms: u64,
+    priv started_at_ms: u64,
+    priv dirty: bool,
+    priv in_flight: bool,
+    priv stopped: bool,
+    priv waiters: u64,
+    priv in_flight_waiters: u64,
+}
+
+@derive(Eq, Show)
+pub struct ProgressState {
+    pub completed: u64,
+    pub total: u64,
+    pub label: str,
+}
+
+pub fn OutputSkip.measure(text: str) -> OutputSkip {
+    OutputSkip {
+        bytes: text.len(),
+        newlines: count_newlines(text),
+        ends_with_newline: text.ends_with("\n"),
+    }
+}
+
 pub fn OutputBuffer.with_limits(limits: OutputLimits) -> OutputBuffer {
     OutputBuffer {
         limits: limits,
         chunks: [],
+        pending_utf8: [],
+        started: false,
         stored_bytes_count: 0u64,
         stored_newlines: 0u64,
         full: false,
@@ -51,7 +99,7 @@ pub fn OutputBuffer.with_limits(limits: OutputLimits) -> OutputBuffer {
     }
 }
 
-pub fn OutputBuffer.new(max_bytes: u64, max_lines: u64, retain: RetainMode) -> OutputBuffer {
+pub fn OutputBuffer.new(max_bytes: u64, max_lines: u64, retain: OutputMode) -> OutputBuffer {
     OutputBuffer.with_limits(OutputLimits {
         max_bytes: max_bytes,
         max_lines: max_lines,
@@ -77,6 +125,8 @@ pub fn OutputBuffer.total_bytes(b: OutputBuffer) -> u64 {
 
 pub fn OutputBuffer.clear(mut b: OutputBuffer) {
     b.chunks.clear()
+    b.pending_utf8.clear()
+    b.started = false
     b.stored_bytes_count = 0u64
     b.stored_newlines = 0u64
     b.full = false
@@ -86,102 +136,172 @@ pub fn OutputBuffer.clear(mut b: OutputBuffer) {
 }
 
 pub fn OutputBuffer.push(mut b: OutputBuffer, chunk: str) -> bool {
-    if chunk.is_empty() {
-        return false
+    let pending = flush_incomplete_utf8(mut b.pending_utf8)
+    if !pending.is_empty() || !chunk.is_empty() {
+        b.started = true
     }
-    let bytes = chunk.len()
-    let newlines = count_newlines(chunk)
-    b.total_bytes_count += bytes
-    b.total_newlines += newlines
-    b.ends_with_newline = chunk.ends_with("\n")
-
-    if b.full {
-        return true
+    if pending.is_empty() {
+        return accept_text(mut b, chunk)
     }
+    let combined = pending
+    combined.push(chunk)
+    accept_text(mut b, combined)
+}
 
-    b.chunks.push(StoredChunk {
-        text: chunk.clone(),
-        bytes: bytes,
-        newlines: newlines,
-    })
-    b.stored_bytes_count += bytes
-    b.stored_newlines += newlines
-
-    match b.limits.retain {
-        .Head => {
-            if b.stored_bytes_count > b.limits.max_bytes || b.stored_newlines >= b.limits.max_lines {
-                b.full = true
-            }
-        }
-        .Tail => {
-            // Drop oldest stored chunks while the remainder still holds more than a full window
-            // plus one byte/newline so line-start boundaries remain exact.
-            let drop_count: u64 = 0u64
-            let rem_bytes = b.stored_bytes_count
-            let rem_newlines = b.stored_newlines
-            while drop_count + 1u64 < b.chunks.len() {
-                let next_bytes = rem_bytes - b.chunks[drop_count].bytes
-                let next_newlines = rem_newlines - b.chunks[drop_count].newlines
-                if next_bytes <= b.limits.max_bytes + 1u64 && next_newlines <= b.limits.max_lines + 1u64 {
-                    break
-                }
-                rem_bytes = next_bytes
-                rem_newlines = next_newlines
-                drop_count += 1u64
-            }
-            if drop_count > 0u64 {
-                let kept: Vec<StoredChunk> = []
-                for i in drop_count..b.chunks.len() {
-                    kept.push(StoredChunk {
-                        text: b.chunks[i].text.clone(),
-                        bytes: b.chunks[i].bytes,
-                        newlines: b.chunks[i].newlines,
-                    })
-                }
-                b.chunks = kept
-                b.stored_bytes_count = rem_bytes
-                b.stored_newlines = rem_newlines
-            }
-        }
+pub fn OutputBuffer.push_with_skip(
+    mut b: OutputBuffer,
+    chunk: str,
+    skipped: OutputSkip,
+) -> bool fails { pi_chord.data.errors.ChordError } {
+    if b.limits.retain != .Tail {
+        fail pi_chord.data.errors.invalid("args", "Skipped output requires tail retention")
     }
+    let pending = flush_incomplete_utf8(mut b.pending_utf8)
+    b.started = true
+    let _ = accept_text(mut b, pending)
+    apply_skip(mut b, skipped)
+    let _ = accept_text(mut b, chunk)
     true
 }
 
-pub fn OutputBuffer.snapshot(b: OutputBuffer) -> BoundedOutput {
-    let stored = join_chunks(b.chunks)
-    let kept = bound_output(stored, b.limits)
+pub fn OutputBuffer.push_bytes(mut b: OutputBuffer, chunk: [u8]) -> bool {
+    let is_first = !b.started
+    let decoded = decode_streaming_utf8(mut b.pending_utf8, chunk, is_first)
+    if !decoded.is_empty() {
+        b.started = true
+    }
+    accept_text(mut b, decoded)
+}
+
+pub fn OutputBuffer.push_bytes_with_skip(
+    mut b: OutputBuffer,
+    chunk: [u8],
+    skipped: OutputSkip,
+) -> bool fails { pi_chord.data.errors.ChordError } {
+    if b.limits.retain != .Tail {
+        fail pi_chord.data.errors.invalid("args", "Skipped output requires tail retention")
+    }
+    let pending = flush_incomplete_utf8(mut b.pending_utf8)
+    b.started = true
+    let _ = accept_text(mut b, pending)
+    apply_skip(mut b, skipped)
+    let decoded = decode_streaming_utf8(mut b.pending_utf8, chunk, false)
+    let _ = accept_text(mut b, decoded)
+    true
+}
+
+pub fn OutputBuffer.end(mut b: OutputBuffer) {
+    let pending = flush_incomplete_utf8(mut b.pending_utf8)
+    if !pending.is_empty() {
+        b.started = true
+        let _ = accept_text(mut b, pending)
+    }
+}
+
+pub fn OutputBuffer.snapshot(mut b: OutputBuffer) -> BoundedOutput {
+    let stored = join_chunks(b.chunks.view_of())
+    let kept = bound_output_slice(stored, b.limits)
+    let stored_lines = line_count_from(b.stored_newlines, stored.is_empty() || stored.ends_with("\n"))
+    let kept_lines = if stored_lines >= kept.dropped_lines { stored_lines - kept.dropped_lines } else { 0u64 }
+    if b.limits.retain == .Tail || b.chunks.len() > 1u64 {
+        let next_text = if b.limits.retain == .Tail {
+            tail_margin(stored, b.limits)
+        } else {
+            stored.clone()
+        }
+        b.chunks.clear()
+        if next_text.is_empty() {
+            b.stored_bytes_count = 0u64
+            b.stored_newlines = 0u64
+        } else {
+            let nb = next_text.len()
+            let nn = count_newlines(next_text)
+            b.chunks.push(StoredChunk {
+                text: move next_text,
+                bytes: nb,
+                newlines: nn,
+            })
+            b.stored_bytes_count = nb
+            b.stored_newlines = nn
+        }
+    }
     let total_lines = line_count_from(b.total_newlines, b.ends_with_newline)
-    let kept_lines = count_lines(kept)
     BoundedOutput {
-        text: sanitize_output(kept),
-        dropped_bytes: b.total_bytes_count - kept.len(),
+        text: sanitize_output(kept.text),
+        dropped_bytes: if b.total_bytes_count >= kept.bytes { b.total_bytes_count - kept.bytes } else { 0u64 },
+        dropped_lines: if total_lines >= kept_lines { total_lines - kept_lines } else { 0u64 },
+    }
+}
+
+pub fn bound_output_slice(text: str, limits: OutputLimits) -> OutputSlice {
+    if text.is_empty() {
+        return OutputSlice {
+            text: "",
+            bytes: 0u64,
+            dropped_bytes: 0u64,
+            dropped_lines: 0u64,
+        }
+    }
+    let total_bytes = text.len()
+    let total_lines = count_lines(text)
+    if limits.max_bytes == 0u64 || limits.max_lines == 0u64 {
+        return OutputSlice {
+            text: "",
+            bytes: 0u64,
+            dropped_bytes: total_bytes,
+            dropped_lines: total_lines,
+        }
+    }
+    let (from, to) = match limits.retain {
+        .Head => head_range(text, limits),
+        .Tail => tail_range(text, limits),
+    }
+    let kept = if from == 0u64 && to == total_bytes {
+        text.clone()
+    } else {
+        text[from..to].clone()
+    }
+    let kept_bytes = kept.len()
+    let kept_lines = count_lines(kept)
+    OutputSlice {
+        text: move kept,
+        bytes: kept_bytes,
+        dropped_bytes: total_bytes - kept_bytes,
         dropped_lines: if total_lines >= kept_lines { total_lines - kept_lines } else { 0u64 },
     }
 }
 
 pub fn bound_output(text: str, limits: OutputLimits) -> str {
-    if text.is_empty() || limits.max_bytes == 0u64 || limits.max_lines == 0u64 {
-        return ""
-    }
-    match limits.retain {
-        .Head => head_slice(text, limits),
-        .Tail => tail_slice(text, limits),
-    }
+    bound_output_slice(text, limits).text
 }
 
+/// Remove ANSI/VT escape sequences (via `ansi.strip_into`) and control characters; tabs and newlines stay.
 pub fn sanitize_output(text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len())
+    if text.is_empty() {
+        return ""
+    }
+    let raw = std.bytes.of_str(text)
+    let stripped = std.bytes.Bytes.with_capacity(raw.len())
+    let pending: ansi.Pending = .None
+    ansi.strip_into(raw.view_of(), mut pending, .All, mut stripped)
+    let view = stripped.view_of()
+    let n = view.len()
+    let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
-    let n = text.len()
     while i < n {
-        let ch = text.byte(i)
-        if ch == 27u8 {
-            i = skip_escape_sequence(text, i)
-            continue
-        }
-        if ch < 32u8 && ch != 9u8 && ch != 10u8 {
+        let ch = view[i]
+        // Drop C0 controls except TAB (0x09) and LF (0x0A).
+        if ch < 0x20u8 && ch != 0x09u8 && ch != 0x0Au8 {
             i += 1u64
             continue
+        }
+        // Drop Unicode interlinear annotation controls U+FFF9..U+FFFB (UTF-8: EF BF B9..BB).
+        if ch == 0xEFu8 && i + 2u64 < n && view[i + 1u64] == 0xBFu8 {
+            let b2 = view[i + 2u64]
+            if b2 >= 0xB9u8 && b2 <= 0xBBu8 {
+                i += 3u64
+                continue
+            }
         }
         out.push_byte(ch)
         i += 1u64
@@ -189,11 +309,112 @@ pub fn sanitize_output(text: str) -> str {
     out.into_str_lossy()
 }
 
-@derive(Eq, Show)
-pub struct ProgressState {
-    pub completed: u64,
-    pub total: u64,
-    pub label: str,
+pub fn Progress.new(min_interval_ms: u64) -> Progress {
+    Progress {
+        min_interval_ms: min_interval_ms,
+        next_at_ms: 0u64,
+        started_at_ms: 0u64,
+        dirty: false,
+        in_flight: false,
+        stopped: false,
+        waiters: 0u64,
+        in_flight_waiters: 0u64,
+    }
+}
+
+pub fn Progress.mark(mut p: Progress) {
+    if p.stopped {
+        return
+    }
+    p.dirty = true
+}
+
+pub fn Progress.mark_and_wait(mut p: Progress) {
+    if p.stopped {
+        return
+    }
+    p.waiters += 1u64
+    p.dirty = true
+}
+
+pub fn Progress.is_dirty(p: Progress) -> bool {
+    p.dirty
+}
+
+pub fn Progress.is_in_flight(p: Progress) -> bool {
+    p.in_flight
+}
+
+pub fn Progress.is_stopped(p: Progress) -> bool {
+    p.stopped
+}
+
+pub fn Progress.pending_waiters(p: Progress) -> u64 {
+    p.waiters
+}
+
+pub fn Progress.next_at_ms(p: Progress) -> u64 {
+    p.next_at_ms
+}
+
+pub fn Progress.next_commit_delay_ms(p: Progress, now_ms: u64) -> Option<u64> {
+    if p.stopped || !p.dirty || p.in_flight {
+        return .None
+    }
+    if now_ms >= p.next_at_ms {
+        return .Some(0u64)
+    }
+    .Some(p.next_at_ms - now_ms)
+}
+
+pub fn Progress.should_commit(p: Progress, now_ms: u64) -> bool {
+    p.next_commit_delay_ms(now_ms) == .Some(0u64)
+}
+
+pub fn Progress.begin_commit(mut p: Progress, now_ms: u64) -> bool {
+    if !p.should_commit(now_ms) {
+        return false
+    }
+    p.dirty = false
+    p.in_flight = true
+    p.started_at_ms = now_ms
+    p.in_flight_waiters = p.waiters
+    p.waiters = 0u64
+    true
+}
+
+/// Finishes an in-flight commit, pacing the next commit by max(min_interval_ms, written_bytes * 1000 / 100 KiB/s).
+/// Returns the number of waiters settled by this commit.
+pub fn Progress.finish_commit(mut p: Progress, written_bytes: u64) -> u64 {
+    if !p.in_flight {
+        return 0u64
+    }
+    let size_delay = (written_bytes * 1000u64) / PROGRESS_BYTES_PER_SECOND
+    let delay = if size_delay > p.min_interval_ms { size_delay } else { p.min_interval_ms }
+    p.next_at_ms = p.started_at_ms + delay
+    p.in_flight = false
+    let settled = p.in_flight_waiters
+    p.in_flight_waiters = 0u64
+    settled
+}
+
+pub fn Progress.fail_commit(mut p: Progress) -> u64 {
+    if !p.in_flight {
+        return 0u64
+    }
+    p.next_at_ms = p.started_at_ms + p.min_interval_ms
+    p.in_flight = false
+    let failed = p.in_flight_waiters
+    p.in_flight_waiters = 0u64
+    failed
+}
+
+/// Stops scheduling future commits and returns the count of queued waiters not covered by an in-flight commit.
+pub fn Progress.stop(mut p: Progress) -> u64 {
+    p.stopped = true
+    let uncovered = p.waiters
+    p.waiters = 0u64
+    uncovered
 }
 
 pub fn ProgressState.new(total: u64, label: str) -> ProgressState {
@@ -239,11 +460,81 @@ pub fn ProgressState.percent(p: ProgressState) -> u64 {
     (p.completed * 100u64) / p.total
 }
 
-fn head_slice(text: str, limits: OutputLimits) -> str {
+priv fn apply_skip(mut b: OutputBuffer, skipped: OutputSkip) {
+    if skipped.bytes == 0u64 {
+        return
+    }
+    b.total_bytes_count += skipped.bytes
+    b.total_newlines += skipped.newlines
+    b.ends_with_newline = skipped.ends_with_newline
+    b.chunks.clear()
+    b.stored_bytes_count = 0u64
+    b.stored_newlines = 0u64
+}
+
+priv fn accept_text(mut b: OutputBuffer, text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let bytes = text.len()
+    let newlines = count_newlines(text)
+    b.total_bytes_count += bytes
+    b.total_newlines += newlines
+    b.ends_with_newline = text.ends_with("\n")
+    if b.full {
+        return true
+    }
+    b.chunks.push(StoredChunk {
+        text: text.clone(),
+        bytes: bytes,
+        newlines: newlines,
+    })
+    b.stored_bytes_count += bytes
+    b.stored_newlines += newlines
+
+    match b.limits.retain {
+        .Head => {
+            if b.stored_bytes_count > b.limits.max_bytes || b.stored_newlines >= b.limits.max_lines {
+                b.full = true
+            }
+        }
+        .Tail => {
+            let drop_count: u64 = 0u64
+            let rem_bytes = b.stored_bytes_count
+            let rem_newlines = b.stored_newlines
+            while drop_count + 1u64 < b.chunks.len() {
+                let next_bytes = rem_bytes - b.chunks[drop_count].bytes
+                let next_newlines = rem_newlines - b.chunks[drop_count].newlines
+                if next_bytes <= b.limits.max_bytes + 1u64 && next_newlines <= b.limits.max_lines + 1u64 {
+                    break
+                }
+                rem_bytes = next_bytes
+                rem_newlines = next_newlines
+                drop_count += 1u64
+            }
+            if drop_count > 0u64 {
+                let kept: Vec<StoredChunk> = Vec.with_capacity(b.chunks.len() - drop_count)
+                for i in drop_count..b.chunks.len() {
+                    kept.push(StoredChunk {
+                        text: b.chunks[i].text.clone(),
+                        bytes: b.chunks[i].bytes,
+                        newlines: b.chunks[i].newlines,
+                    })
+                }
+                b.chunks = move kept
+                b.stored_bytes_count = rem_bytes
+                b.stored_newlines = rem_newlines
+            }
+        }
+    }
+    true
+}
+
+priv fn head_range(text: str, limits: OutputLimits) -> (u64, u64) {
     let end = text.len()
     let lines: u64 = 0u64
-    for i in 0..text.len() {
-        if text.byte(i) == 10u8 {
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0x0Au8 {
             lines += 1u64
             if lines == limits.max_lines {
                 end = i + 1u64
@@ -252,20 +543,19 @@ fn head_slice(text: str, limits: OutputLimits) -> str {
         }
     }
     if end > limits.max_bytes {
-        let last_nl = last_newline_before(text, limits.max_bytes)
-        end = match last_nl {
+        end = match last_newline_before(text, limits.max_bytes) {
             .Some(pos) => pos + 1u64,
             .None => text.floor_char_boundary(limits.max_bytes),
         }
     }
-    text[0..end].clone()
+    (0u64, end)
 }
 
-fn tail_slice(text: str, limits: OutputLimits) -> str {
+priv fn tail_range(text: str, limits: OutputLimits) -> (u64, u64) {
     let n = text.len()
-    let last_idx = if text.byte(n - 1u64) == 10u8 {
+    let last_idx = if text.byte(n - 1u64) == 0x0Au8 {
         if n < 2u64 {
-            return text.clone()
+            return (0u64, n)
         }
         n - 2u64
     } else {
@@ -274,8 +564,7 @@ fn tail_slice(text: str, limits: OutputLimits) -> str {
 
     let start: u64 = 0u64
     let lines: u64 = 1u64
-    let scan_limit = last_idx + 1u64
-    let found_nl = last_newline_before(text, scan_limit)
+    let found_nl = last_newline_before(text, last_idx + 1u64)
     while found_nl is .Some(pos) {
         if lines == limits.max_lines {
             start = pos + 1u64
@@ -301,10 +590,171 @@ fn tail_slice(text: str, limits: OutputLimits) -> str {
             }
         }
     }
-    text[start..n].clone()
+    (start, n)
 }
 
-fn ceil_char_boundary(text: str, idx: u64) -> u64 {
+/// Shortest suffix of `text` with more than `max_bytes` bytes or more than `max_lines` newlines, or all of it.
+priv fn tail_margin(text: str, limits: OutputLimits) -> str {
+    let n = text.len()
+    let byte_start = if n > limits.max_bytes {
+        text.floor_char_boundary(n - limits.max_bytes - 1u64)
+    } else {
+        0u64
+    }
+    let line_start: u64 = 0u64
+    let newlines: u64 = 0u64
+    let search = last_newline_before(text, n)
+    while search is .Some(pos) {
+        newlines += 1u64
+        if newlines > limits.max_lines {
+            line_start = pos
+            break
+        }
+        if pos == 0u64 {
+            break
+        }
+        search = last_newline_before(text, pos)
+    }
+    let start = if byte_start > line_start { byte_start } else { line_start }
+    if start == 0u64 {
+        text.clone()
+    } else {
+        text[start..n].clone()
+    }
+}
+
+priv fn flush_incomplete_utf8(mut pending: Vec<u8>) -> str {
+    if pending.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    // Emit U+FFFD for buffered incomplete trailing bytes.
+    push_fffd(mut out)
+    pending.clear()
+    out.into_str_lossy()
+}
+
+priv fn decode_streaming_utf8(mut pending: Vec<u8>, chunk: [u8], strip_leading_bom: bool) -> str {
+    if pending.is_empty() && chunk.len() == 0u64 {
+        return ""
+    }
+    let combined = std.bytes.Bytes.with_capacity(pending.len() + chunk.len())
+    if !pending.is_empty() {
+        combined.push_bytes(pending.view_of())
+        pending.clear()
+    }
+    combined.push_bytes(chunk)
+    let bytes = combined.view_of()
+    let n = bytes.len()
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let saw_char = false
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+            saw_char = true
+            continue
+        }
+        let expected_len = utf8_seq_len(b0)
+        if expected_len == 0u64 {
+            push_fffd(mut out)
+            i += 1u64
+            saw_char = true
+            continue
+        }
+        if i + expected_len > n {
+            // Validate available continuation bytes before holding back as incomplete suffix.
+            let partial_ok = for j in (i + 1u64)..n {
+                if (bytes[j] & 0xC0u8) != 0x80u8 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if partial_ok && utf8_prefix_valid(bytes, i, n) {
+                for j in i..n {
+                    pending.push(bytes[j])
+                }
+                break
+            }
+            push_fffd(mut out)
+            i += 1u64
+            saw_char = true
+            continue
+        }
+        if is_valid_utf8_scalar(bytes, i, expected_len) {
+            if strip_leading_bom && !saw_char && expected_len == 3u64
+                && bytes[i] == 0xEFu8 && bytes[i + 1u64] == 0xBBu8 && bytes[i + 2u64] == 0xBFu8
+            {
+                i += 3u64
+                saw_char = true
+                continue
+            }
+            out.push_bytes(bytes[i..i + expected_len])
+            i += expected_len
+            saw_char = true
+        } else {
+            push_fffd(mut out)
+            i += 1u64
+            saw_char = true
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn utf8_seq_len(b0: u8) -> u64 {
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        return 2u64
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        return 3u64
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        return 4u64
+    }
+    0u64
+}
+
+priv fn utf8_prefix_valid(bytes: [u8], i: u64, n: u64) -> bool {
+    let b0 = bytes[i]
+    if i + 1u64 >= n {
+        return true
+    }
+    let b1 = bytes[i + 1u64]
+    if b0 == 0xE0u8 && b1 < 0xA0u8 {
+        return false
+    }
+    if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+        return false
+    }
+    if b0 == 0xF0u8 && b1 < 0x90u8 {
+        return false
+    }
+    if b0 == 0xF4u8 && b1 >= 0x90u8 {
+        return false
+    }
+    true
+}
+
+priv fn is_valid_utf8_scalar(bytes: [u8], i: u64, len: u64) -> bool {
+    for j in 1u64..len {
+        if (bytes[i + j] & 0xC0u8) != 0x80u8 {
+            return false
+        }
+    }
+    utf8_prefix_valid(bytes, i, i + len)
+}
+
+priv fn push_fffd(mut out: std.bytes.Bytes) {
+    out.push_byte(0xEFu8)
+    out.push_byte(0xBFu8)
+    out.push_byte(0xBDu8)
+}
+
+priv fn ceil_char_boundary(text: str, idx: u64) -> u64 {
     let pos = idx
     while pos < text.len() && !text.is_char_boundary(pos) {
         pos += 1u64
@@ -312,95 +762,57 @@ fn ceil_char_boundary(text: str, idx: u64) -> u64 {
     pos
 }
 
-fn last_newline_before(text: str, limit: u64) -> Option<u64> {
+priv fn last_newline_before(text: str, limit: u64) -> Option<u64> {
     let i = limit
     while i > 0u64 {
         i -= 1u64
-        if text.byte(i) == 10u8 {
+        if text.byte(i) == 0x0Au8 {
             return .Some(i)
         }
     }
     .None
 }
 
-fn first_newline_from(text: str, start: u64) -> Option<u64> {
+priv fn first_newline_from(text: str, start: u64) -> Option<u64> {
     for i in start..text.len() {
-        if text.byte(i) == 10u8 {
+        if text.byte(i) == 0x0Au8 {
             return .Some(i)
         }
     }
     .None
 }
 
-fn count_newlines(text: str) -> u64 {
+priv fn count_newlines(text: str) -> u64 {
     let count: u64 = 0u64
-    for i in 0..text.len() {
-        if text.byte(i) == 10u8 {
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0x0Au8 {
             count += 1u64
         }
     }
     count
 }
 
-fn line_count_from(newlines: u64, ends_with_newline: bool) -> u64 {
+priv fn line_count_from(newlines: u64, ends_with_newline: bool) -> u64 {
     if ends_with_newline { newlines } else { newlines + 1u64 }
 }
 
-fn count_lines(text: str) -> u64 {
+priv fn count_lines(text: str) -> u64 {
     if text.is_empty() {
         return 0u64
     }
     line_count_from(count_newlines(text), text.ends_with("\n"))
 }
 
-fn join_chunks(chunks: Vec<StoredChunk>) -> str {
-    if chunks.is_empty() {
+priv fn join_chunks(chunks: [StoredChunk]) -> str {
+    if chunks.len() == 0u64 {
         return ""
     }
     if chunks.len() == 1u64 {
-        return chunks[0].text.clone()
+        return chunks[0u64].text.clone()
     }
     let out = ""
-    for i in 0..chunks.len() {
+    for i in 0u64..chunks.len() {
         out.push(chunks[i].text)
     }
     out
-}
-
-fn skip_escape_sequence(text: str, esc_pos: u64) -> u64 {
-    let n = text.len()
-    let i = esc_pos + 1u64
-    if i >= n {
-        return n
-    }
-    let kind = text.byte(i)
-    // CSI sequence: ESC [ params intermediates final (0x40..0x7E)
-    if kind == 91u8 {
-        i += 1u64
-        while i < n {
-            let b = text.byte(i)
-            i += 1u64
-            if b >= 64u8 && b <= 126u8 {
-                return i
-            }
-        }
-        return n
-    }
-    // OSC / DCS / APC / PM / SOS string: terminated by BEL (0x07) or ST (ESC \)
-    if kind == 93u8 || kind == 80u8 || kind == 88u8 || kind == 94u8 || kind == 95u8 {
-        i += 1u64
-        while i < n {
-            let b = text.byte(i)
-            if b == 7u8 {
-                return i + 1u64
-            }
-            if b == 27u8 && i + 1u64 < n && text.byte(i + 1u64) == 92u8 {
-                return i + 2u64
-            }
-            i += 1u64
-        }
-        return n
-    }
-    // Short 2-byte ESC sequence.
-    i + 1u64
 }
