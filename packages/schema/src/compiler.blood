@@ -1,0 +1,459 @@
+// Owns schema compilation (`compile`, `CompileOptions`, `CompiledSchema`) with pre-indexed resolution, cached regexes, fast boolean checks, lazy diagnostics, and optional 3-pass coercion.
+namespace pi_schema.compiler
+
+/// Maximum schema graph walk depth during compile-time reachability validation.
+const MAX_COMPILE_DEPTH: u64 = 128u64
+
+/// Options controlling `compile()` behavior.
+pub struct CompileOptions {
+    /// Draft dialect override. When `.None`, uses `schema.draft` (defaulting to Draft 2020-12).
+    pub draft: Option<pi_schema.types.SchemaDraft> = .None,
+    /// When `true` and `formats` is `.None`, asserts all 21 built-in JSON Schema string formats.
+    /// When `false` and `formats` is `.None`, `format` is treated as annotation-only per Draft 2020-12.
+    pub assert_formats: bool = false,
+    /// Optional explicit format registry (supports custom formats and/or disabling built-ins).
+    pub formats: Option<pi_schema.formats.FormatRegistry> = .None,
+    /// External remote or meta-schema documents keyed by URI for cross-document `$ref` resolution.
+    pub schemas: Map<str, pi_schema.types.Schema> = Map.new<str, pi_schema.types.Schema>(),
+    /// Policy for unresolved `$ref` / `$dynamicRef` targets: `.Fail` returns compile error; `.Reject` fails values at that node.
+    pub unresolved_refs: pi_schema.types.UnresolvedRefPolicy = .Fail,
+    /// Enables 3-pass coercion on `CompiledSchema.parse()`.
+    pub coerce: bool = false,
+}
+
+/// A compiled JSON Schema with pre-indexed reference resolution, pre-compiled regex cache, fast `check()`, lazy `errors()`, and optional `parse()` coercion.
+pub struct CompiledSchema {
+    pub root: pi_schema.types.Schema,
+    pub ctx: pi_schema.validator.ValidationContext,
+    pub coerce_enabled: bool,
+}
+
+/// Compiles `schema` with `opts`, eagerly pre-indexing resources/anchors, validating reachable references, and pre-compiling regex patterns.
+pub fn compile(
+    schema: pi_schema.types.Schema,
+    opts: CompileOptions,
+) -> Result<CompiledSchema, str> {
+    let effective_draft = opts.draft ?? schema.draft
+    let effective_root = match opts.draft {
+        .Some(forced) if forced != schema.draft => match schema.raw_json {
+            .Some(raw_val) => pi_schema.resolver.parse_raw_schema_value_with_draft(raw_val, forced)?,
+            .None => schema.clone(),
+        },
+        _ => schema.clone(),
+    }
+
+    let format_reg = match opts.formats {
+        .Some(reg) => reg.clone(),
+        .None => if opts.assert_formats {
+            pi_schema.formats.FormatRegistry.builtin()
+        } else {
+            pi_schema.formats.FormatRegistry.empty()
+        },
+    }
+
+    let resolver = pi_schema.resolver.Resolver.from_schema_with_options(
+        effective_root,
+        effective_draft,
+        opts.schemas,
+        opts.unresolved_refs,
+    )
+    let patterns = pi_schema.shared.PatternCache.new()
+    let visited_refs = Set.new<str>()
+    prepare_node(
+        effective_root,
+        resolver.root_base,
+        false,
+        effective_draft,
+        mut resolver,
+        mut patterns,
+        mut visited_refs,
+        0u64,
+    )?
+
+    let ctx = pi_schema.validator.ValidationContext {
+        resolver: move resolver,
+        patterns: move patterns,
+        formats: move format_reg,
+        draft: effective_draft,
+        smart_unions: true,
+    }
+    .Ok(CompiledSchema {
+        root: move effective_root,
+        ctx: move ctx,
+        coerce_enabled: opts.coerce,
+    })
+}
+
+/// Parses a raw JSON Schema string and compiles it with `opts`.
+pub fn compile_raw(
+    schema_json: str,
+    opts: CompileOptions,
+) -> Result<CompiledSchema, str> {
+    let parsed = match opts.draft {
+        .Some(d) => pi_schema.resolver.parse_raw_schema_with_draft(schema_json, d)?,
+        .None => pi_schema.resolver.parse_raw_schema(schema_json)?,
+    }
+    compile(parsed, opts)
+}
+
+/// Parses a raw JSON Schema value and compiles it with `opts`.
+pub fn compile_raw_value(
+    val: std.json.Value,
+    opts: CompileOptions,
+) -> Result<CompiledSchema, str> {
+    let parsed = match opts.draft {
+        .Some(d) => pi_schema.resolver.parse_raw_schema_value_with_draft(val, d)?,
+        .None => pi_schema.resolver.parse_raw_schema_value(val)?,
+    }
+    compile(parsed, opts)
+}
+
+/// Fast boolean validation: returns `true` iff `value` satisfies the compiled schema.
+pub fn CompiledSchema.check(c: CompiledSchema, value: std.json.Value) -> bool {
+    pi_schema.validator.check_with_context(c.root, value, c.ctx)
+}
+
+/// Parses `json_text` and runs fast boolean validation.
+pub fn CompiledSchema.check_json(c: CompiledSchema, json_text: str) -> bool {
+    let parsed = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => { return false },
+    }
+    c.check(parsed)
+}
+
+/// Lazy diagnostic validation: returns `[]` immediately when `check(value)` passes, otherwise explains every failing keyword.
+pub fn CompiledSchema.errors(
+    c: CompiledSchema,
+    value: std.json.Value,
+) -> Vec<pi_schema.types.ValidationError> {
+    if c.check(value) {
+        return []
+    }
+    let res = pi_schema.validator.validate_with_context(c.root, value, c.ctx)
+    if res.errors.is_empty() {
+        return [
+            pi_schema.types.ValidationError {
+                path: "$",
+                keyword: "schema",
+                message: "value failed schema validation",
+                json_pointer_path: "",
+            },
+        ]
+    }
+    move res.errors
+}
+
+/// Parses `json_text` and returns validation diagnostics (`[]` on success).
+pub fn CompiledSchema.errors_json(
+    c: CompiledSchema,
+    json_text: str,
+) -> Vec<pi_schema.types.ValidationError> {
+    let parsed = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => {
+            return [
+                pi_schema.types.ValidationError {
+                    path: "$",
+                    keyword: "json",
+                    message: "invalid JSON input",
+                    json_pointer_path: "",
+                },
+            ]
+        },
+    }
+    c.errors(parsed)
+}
+
+/// Validates `value` without coercion, returning `.Ok { value }` or `.Err { errors }`.
+pub fn CompiledSchema.validate(
+    c: CompiledSchema,
+    value: std.json.Value,
+) -> pi_schema.types.ParseResult {
+    if c.check(value) {
+        .Ok { value: value.clone() }
+    } else {
+        .Err { errors: c.errors(value) }
+    }
+}
+
+/// Parses `json_text` and validates it without coercion.
+pub fn CompiledSchema.validate_json(
+    c: CompiledSchema,
+    json_text: str,
+) -> pi_schema.types.ParseResult {
+    let parsed = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => {
+            return .Err {
+                errors: [
+                    pi_schema.types.ValidationError {
+                        path: "$",
+                        keyword: "json",
+                        message: "invalid JSON input",
+                        json_pointer_path: "",
+                    },
+                ],
+            }
+        },
+    }
+    c.validate(parsed)
+}
+
+/// Coerces `value` towards the compiled schema using all 3 coercion passes.
+pub fn CompiledSchema.coerce(c: CompiledSchema, value: std.json.Value) -> std.json.Value {
+    pi_schema.coerce.coerce_with_context(c.root, value, c.ctx)
+}
+
+/// Coerces `value` when `coerce: true` was set in `CompileOptions`, then validates it.
+pub fn CompiledSchema.parse(
+    c: CompiledSchema,
+    value: std.json.Value,
+) -> pi_schema.types.ParseResult {
+    let candidate = if c.coerce_enabled { c.coerce(value) } else { value.clone() }
+    c.validate(candidate)
+}
+
+/// Parses `json_text`, coerces it when `coerce: true` was set, and validates it.
+pub fn CompiledSchema.parse_json(
+    c: CompiledSchema,
+    json_text: str,
+) -> pi_schema.types.ParseResult {
+    let parsed = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => {
+            return .Err {
+                errors: [
+                    pi_schema.types.ValidationError {
+                        path: "$",
+                        keyword: "json",
+                        message: "invalid JSON input",
+                        json_pointer_path: "",
+                    },
+                ],
+            }
+        },
+    }
+    c.parse(parsed)
+}
+
+/// Returns the number of regex patterns pre-compiled into `c`'s bounded pattern cache.
+pub fn CompiledSchema.pattern_cache_len(c: CompiledSchema) -> u64 {
+    c.ctx.patterns.len()
+}
+
+// -----------------------------------------------------------------------------
+// Compile-time reachability walk: pre-compile regexes & resolve reachable refs
+// -----------------------------------------------------------------------------
+
+priv fn prepare_node(
+    schema: pi_schema.types.Schema,
+    current_base: str,
+    base_already_resolved: bool,
+    draft: pi_schema.types.SchemaDraft,
+    mut resolver: pi_schema.resolver.Resolver,
+    mut patterns: pi_schema.shared.PatternCache,
+    mut visited_refs: Set<str>,
+    depth: u64,
+) -> Result<(), str> {
+    if depth > MAX_COMPILE_DEPTH {
+        return .Ok(())
+    }
+    let b = if base_already_resolved {
+        current_base.clone()
+    } else {
+        resolver.base_for(schema, current_base)
+    }
+
+    if draft == .Draft7 {
+        if schema.kind is .Ref { target } {
+            return prepare_ref(target, b, draft, mut resolver, mut patterns, mut visited_refs, depth)
+        }
+    }
+
+    match schema.kind {
+        .String { pattern, .. } => {
+            if pattern is .Some(pat) {
+                let _ = patterns.precompile(pat)
+            }
+        },
+        .Array { items, prefix_items, contains, unevaluated_items, .. } => {
+            if items is .Some(it) {
+                prepare_node(it.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            }
+            for i in 0u64..prefix_items.len() {
+                prepare_node(prefix_items[i], b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            }
+            if contains is .Some(c) {
+                prepare_node(c.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            }
+            if draft != .Draft7 {
+                if unevaluated_items is .Some(ui) {
+                    prepare_node(ui.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+                }
+            }
+        },
+        .Object {
+            properties,
+            pattern_properties,
+            additional_properties,
+            property_names,
+            dependent_schemas,
+            unevaluated_properties,
+            ..
+        } => {
+            for i in 0u64..properties.len() {
+                prepare_node(properties[i].schema, b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            }
+            for i in 0u64..pattern_properties.len() {
+                let _ = patterns.precompile(pattern_properties[i].name)
+                prepare_node(
+                    pattern_properties[i].schema,
+                    b,
+                    false,
+                    draft,
+                    mut resolver,
+                    mut patterns,
+                    mut visited_refs,
+                    depth + 1u64,
+                )?
+            }
+            if additional_properties is .Schema { schema: extra } {
+                prepare_node(extra.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            }
+            if property_names is .Some(pn) {
+                prepare_node(pn.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            }
+            for i in 0u64..dependent_schemas.len() {
+                prepare_node(
+                    dependent_schemas[i].1,
+                    b,
+                    false,
+                    draft,
+                    mut resolver,
+                    mut patterns,
+                    mut visited_refs,
+                    depth + 1u64,
+                )?
+            }
+            if draft != .Draft7 {
+                if unevaluated_properties is .Some(up) {
+                    prepare_node(up.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+                }
+            }
+        },
+        .Ref { target } => {
+            prepare_ref(target, b, draft, mut resolver, mut patterns, mut visited_refs, depth)?
+        },
+        .DynamicRef { target } => {
+            if draft != .Draft7 {
+                prepare_dynamic_ref(target, b, draft, mut resolver, mut patterns, mut visited_refs, depth)?
+            }
+        },
+        .OneOf { schemas } => {
+            for i in 0u64..schemas.len() {
+                prepare_node(schemas[i], b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            }
+        },
+        .AnyOf { schemas } => {
+            for i in 0u64..schemas.len() {
+                prepare_node(schemas[i], b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            }
+        },
+        .AllOf { schemas, .. } => {
+            for i in 0u64..schemas.len() {
+                prepare_node(schemas[i], b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            }
+        },
+        .Not { schema: inner } => {
+            prepare_node(inner.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+        },
+        .Conditional { cond, then_schema, else_schema } => {
+            prepare_node(cond.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            if then_schema is .Some(ts) {
+                prepare_node(ts.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            }
+            if else_schema is .Some(es) {
+                prepare_node(es.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+            }
+        },
+        _ => {},
+    }
+
+    if draft != .Draft7 {
+        if schema.unevaluated_properties is .Some(up) {
+            prepare_node(up.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+        }
+        if schema.unevaluated_items is .Some(ui) {
+            prepare_node(ui.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn prepare_ref(
+    target: str,
+    b: str,
+    draft: pi_schema.types.SchemaDraft,
+    mut resolver: pi_schema.resolver.Resolver,
+    mut patterns: pi_schema.shared.PatternCache,
+    mut visited_refs: Set<str>,
+    depth: u64,
+) -> Result<(), str> {
+    let uri = pi_schema.resolver.resolve_uri(target, b)
+    if visited_refs.contains(uri) {
+        return .Ok(())
+    }
+    let _ = visited_refs.insert(move uri)
+    let (resolved, target_base) = resolver.resolve_mut(target, b)?
+    if resolver.is_unresolved(target, b) {
+        return .Ok(())
+    }
+    prepare_node(resolved, target_base, true, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)
+}
+
+priv fn prepare_dynamic_ref(
+    target: str,
+    b: str,
+    draft: pi_schema.types.SchemaDraft,
+    mut resolver: pi_schema.resolver.Resolver,
+    mut patterns: pi_schema.shared.PatternCache,
+    mut visited_refs: Set<str>,
+    depth: u64,
+) -> Result<(), str> {
+    let uri = pi_schema.resolver.resolve_uri(target, b)
+    let key = "dyn:${uri}"
+    if visited_refs.contains(key) {
+        return .Ok(())
+    }
+    let _ = visited_refs.insert(move key)
+    let (initial, initial_base, bookended) = resolver.resolve_dynamic_initial_mut(target, b)?
+    if resolver.is_unresolved(target, b) {
+        return .Ok(())
+    }
+    prepare_node(initial, initial_base, true, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+    // When bookended, also prepare any matching `$dynamicAnchor` already registered across loaded resources.
+    if bookended is .Some(anchor_name) {
+        let suffix = "#${anchor_name}"
+        let targets: Vec<(pi_schema.types.Schema, str)> = []
+        for i in 0u64..resolver.dynamic_anchors.len() {
+            if resolver.dynamic_anchors[i].0.ends_with(suffix) {
+                let ab = if i < resolver.dynamic_anchor_bases.len() {
+                    resolver.dynamic_anchor_bases[i].1.clone()
+                } else {
+                    b.clone()
+                }
+                targets.push((resolver.dynamic_anchors[i].1.clone(), move ab))
+            }
+        }
+        for i in 0u64..targets.len() {
+            prepare_node(
+                targets[i].0,
+                targets[i].1,
+                true,
+                draft,
+                mut resolver,
+                mut patterns,
+                mut visited_refs,
+                depth + 1u64,
+            )?
+        }
+    }
+    .Ok(())
+}

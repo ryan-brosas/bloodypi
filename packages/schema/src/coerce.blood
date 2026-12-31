@@ -1,226 +1,1016 @@
-// Owns trust-boundary coercion of loosely typed JSON values towards a Schema.
+// Owns trust-boundary 3-pass coercion (optional-null stripping, TypeBox conversion with cycle guard & memoization, and Ajv-style type coercion).
 namespace pi_schema.coerce
 
-/// Coerces `value` towards `schema` (e.g. string to number/int/bool, nested objects/arrays/tuples/type-sets).
+/// Maximum recursion depth for coercion traversal.
+const MAX_COERCE_DEPTH: u64 = 256u64
+
+/// Safe integer upper/lower bound matching ECMAScript Number.MAX_SAFE_INTEGER for bigint-string coercion.
+const MAX_SAFE_INT: i64 = 9007199254740991i64
+const MIN_SAFE_INT: i64 = -9007199254740991i64
+
+/// Mutable per-call state for Pass 2 re-entry cycle guard and `$ref` memoization.
+priv struct ConvertState {
+    entered: Vec<str>,
+    cuts: u64,
+    memo: Map<str, std.json.Value>,
+}
+
+/// Coerces `value` towards `schema` using all 3 passes (optional nulls, TypeBox conversion, and primitive type coercion).
 /// Values that cannot be coerced are returned unchanged so validation can report them.
 pub fn coerce_value(
     schema: pi_schema.types.Schema,
     value: std.json.Value,
 ) -> std.json.Value {
+    let resolver = pi_schema.resolver.Resolver.from_schema(schema)
+    let ctx = pi_schema.validator.ValidationContext {
+        resolver: move resolver,
+        patterns: pi_schema.shared.PatternCache.new(),
+        formats: pi_schema.formats.FormatRegistry.builtin(),
+        draft: schema.draft,
+        smart_unions: false,
+    }
+    coerce_with_context(schema, value, ctx)
+}
+
+/// Runs all 3 coercion passes using a pre-compiled `ValidationContext`.
+pub fn coerce_with_context(
+    schema: pi_schema.types.Schema,
+    value: std.json.Value,
+    ctx: pi_schema.validator.ValidationContext,
+) -> std.json.Value {
+    let base = ctx.resolver.root_base
+    let pass1 = drop_optional_nulls(schema, value, base, ctx, 0u64)
+    let pass2 = convert_only(schema, pass1, ctx)
+    coerce_types(schema, pass2, base, ctx, 0u64)
+}
+
+/// Runs Pass 2 alone (TypeBox Value.Convert rules) using `ctx`.
+pub fn convert_only(
+    schema: pi_schema.types.Schema,
+    value: std.json.Value,
+    ctx: pi_schema.validator.ValidationContext,
+) -> std.json.Value {
+    let state = ConvertState {
+        entered: [],
+        cuts: 0u64,
+        memo: Map.new<str, std.json.Value>(),
+    }
+    convert_lexical(schema, ctx.resolver.root_base, value, ctx, mut state, 0u64)
+}
+
+// =============================================================================
+// Pass 1: drop `null` on optional object properties whose schema rejects `null`
+// =============================================================================
+
+priv fn drop_optional_nulls(
+    schema: pi_schema.types.Schema,
+    value: std.json.Value,
+    base: str,
+    ctx: pi_schema.validator.ValidationContext,
+    depth: u64,
+) -> std.json.Value {
+    if depth > MAX_COERCE_DEPTH {
+        return value.clone()
+    }
+    let b = ctx.resolver.base_for(schema, base)
     match schema.kind {
-        .Boolean => coerce_bool(value),
-        .Integer { .. } => coerce_int(value),
-        .Number { .. } => coerce_number(value),
-        .String { .. } => coerce_string(value),
-        .Null => coerce_null(value),
-        .Array { items, prefix_items, .. } => coerce_array(items, prefix_items, value),
-        .Object { properties, additional_properties, .. } => {
-            coerce_object(properties, additional_properties, value)
-        },
-        .OneOf { schemas } => coerce_union(schemas, value),
-        .AnyOf { schemas } => coerce_union(schemas, value),
-        .AllOf { schemas } => coerce_all_of(schemas, value),
-        .Conditional { cond, then_schema, else_schema } => {
-            if pi_schema.validator.validate(cond.view(), value).ok {
-                if then_schema is .Some(ts) {
-                    return coerce_value(ts.view(), value)
-                }
-            } else if else_schema is .Some(es) {
-                return coerce_value(es.view(), value)
-            }
-            value.clone()
-        },
-        .TypeSet { types } => coerce_type_set(types, value),
-        .Literal { .. } => value.clone(),
-        .Ref { .. } => value.clone(),
-        .Not { .. } => value.clone(),
-        .BoolSchema { .. } => value.clone(),
-        .Any => value.clone(),
-    }
-}
-
-priv fn coerce_type_set(
-    types: Vec<pi_schema.types.JsonType>,
-    value: std.json.Value,
-) -> std.json.Value {
-    if pi_schema.checks.matches_any_type(value, types.view_of()) {
-        return value.clone()
-    }
-    for i in 0u64..types.len() {
-        let candidate = match types[i] {
-            .Boolean => coerce_bool(value),
-            .Integer => coerce_int(value),
-            .Number => coerce_number(value),
-            .String => coerce_string(value),
-            .Null => coerce_null(value),
-            .Array => value.clone(),
-            .Object => value.clone(),
-        }
-        if pi_schema.checks.matches_json_type(candidate, types[i]) {
-            return move candidate
-        }
-    }
-    value.clone()
-}
-
-priv fn coerce_bool(value: std.json.Value) -> std.json.Value {
-    if value.as_str() is .Some(s) {
-        let trimmed = s.trim()
-        if trimmed == "true" {
-            return std.json.Value.Bool { value: true }
-        }
-        if trimmed == "false" {
-            return std.json.Value.Bool { value: false }
-        }
-    }
-    value.clone()
-}
-
-priv fn coerce_int(value: std.json.Value) -> std.json.Value {
-    if value.as_str() is .Some(s) {
-        let trimmed = s.trim()
-        if trimmed.is_empty() {
-            return value.clone()
-        }
-        let parsed_i = std.num.parse_i64(trimmed) catch {
-            std.Malformed { .. } => {
-                let parsed_f = std.num.parse_f64(trimmed) catch {
-                    std.Malformed { .. } => { return value.clone() },
-                }
-                if parsed_f >= -9223372036854775808.0 && parsed_f <= 9223372036854774784.0 {
-                    return std.json.Value.from_i64(parsed_f.to_i64())
-                }
+        .Array { items, prefix_items, is_draft7_tuple, .. } => {
+            let .List { items: elems } = value else {
                 return value.clone()
-            },
-            std.Overflow { .. } => { return value.clone() },
-        }
-        return std.json.Value.from_i64(parsed_i)
-    }
-    if value.is_number() && value.as_i64().is_none() {
-        if value.as_f64() is .Some(f) {
-            if f >= -9223372036854775808.0 && f <= 9223372036854774784.0 {
-                return std.json.Value.from_i64(f.to_i64())
             }
-        }
-    }
-    value.clone()
-}
-
-priv fn coerce_number(value: std.json.Value) -> std.json.Value {
-    if value.as_str() is .Some(s) {
-        let trimmed = s.trim()
-        if trimmed.is_empty() {
-            return value.clone()
-        }
-        let parsed = std.num.parse_f64(trimmed) catch {
-            std.Malformed { .. } => { return value.clone() },
-        }
-        return std.json.Value.from_f64(parsed)
-    }
-    value.clone()
-}
-
-priv fn coerce_string(value: std.json.Value) -> std.json.Value {
-    match value {
-        .Bool { value: b } => std.json.Value.Str { value: if b { "true" } else { "false" } },
-        .Number { value: n } => std.json.Value.Str { value: n.text.clone() },
-        .Null => std.json.Value.Str { value: "null" },
-        _ => value.clone(),
-    }
-}
-
-priv fn coerce_null(value: std.json.Value) -> std.json.Value {
-    if value.as_str() is .Some(s) {
-        let trimmed = s.trim()
-        if trimmed.is_empty() || trimmed == "null" {
-            return std.json.Value.Null
-        }
-    }
-    value.clone()
-}
-
-priv fn coerce_array(
-    items_schema: Option<Box<pi_schema.types.Schema>>,
-    prefix_items: Vec<pi_schema.types.Schema>,
-    value: std.json.Value,
-) -> std.json.Value {
-    let elems = match value {
-        .List { items } => items,
-        _ => { return value.clone() },
-    }
-    if items_schema.is_none() && prefix_items.is_empty() {
-        return value.clone()
-    }
-    let out = std.buf.new<std.json.Value>()
-    for i in 0..elems.len() {
-        let next = if i < prefix_items.len() {
-            coerce_value(prefix_items[i], elems[i])
-        } else if items_schema is .Some(b) {
-            coerce_value(b.view(), elems[i])
-        } else {
-            elems[i].clone()
-        }
-        std.buf.push<std.json.Value>(mut out, move next)
-    }
-    std.json.Value.List { items: move out }
-}
-
-priv fn coerce_object(
-    properties: Vec<pi_schema.types.Property>,
-    additional_properties: pi_schema.types.AdditionalProperties,
-    value: std.json.Value,
-) -> std.json.Value {
-    match value {
-        .Object { keys, values } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..elems.len() {
+                let next = if i < prefix_items.len() {
+                    drop_optional_nulls(prefix_items[i], elems[i], b, ctx, depth + 1u64)
+                } else if !is_draft7_tuple {
+                    match items {
+                        .Some(it) => drop_optional_nulls(it.view(), elems[i], b, ctx, depth + 1u64),
+                        .None => elems[i].clone(),
+                    }
+                } else {
+                    elems[i].clone()
+                }
+                std.buf.push<std.json.Value>(mut out, move next)
+            }
+            std.json.Value.List { items: move out }
+        },
+        .Object { properties, required, pattern_properties, additional_properties, .. } => {
+            let .Object { keys, values } = value else {
+                return value.clone()
+            }
+            let has_extra = !pattern_properties.is_empty()
+                || (additional_properties is .Schema { .. })
+            if properties.is_empty() && !has_extra {
+                return value.clone()
+            }
             let builder = std.json.ObjectBuilder {
                 keys: std.buf.new<str>(),
                 values: std.buf.new<std.json.Value>(),
             }
-            for i in 0..keys.len() {
+            for i in 0u64..keys.len() {
                 let k = keys[i]
                 let v = values[i]
-                let coerced = match find_property(properties, k) {
-                    .Some(idx) => coerce_value(properties[idx].schema, v),
-                    .None => match additional_properties {
-                        .Schema { schema } => coerce_value(schema.view(), v),
-                        _ => v.clone(),
-                    },
+                let cur = v.clone()
+                let matched_decl = false
+                if find_property(properties, k) is .Some(idx) {
+                    matched_decl = true
+                    let prop_s = properties[idx].schema
+                    let is_ref = prop_s.kind is .Ref { .. } || prop_s.kind is .DynamicRef { .. }
+                    if v.is_null()
+                        && !contains_str(required.view_of(), k)
+                        && !is_ref
+                        && !passes_at_base(prop_s, b, std.json.Value.Null, ctx) {
+                        continue
+                    }
+                    cur = drop_optional_nulls(prop_s, cur, b, ctx, depth + 1u64)
                 }
-                builder.push(k, coerced)
+                let matched_any = matched_decl
+                for p in 0u64..pattern_properties.len() {
+                    if ctx.patterns.is_match(pattern_properties[p].name, k) is .Ok(true) {
+                        matched_any = true
+                        cur = drop_optional_nulls(pattern_properties[p].schema, cur, b, ctx, depth + 1u64)
+                    }
+                }
+                if !matched_any {
+                    if additional_properties is .Schema { schema: extra } {
+                        cur = drop_optional_nulls(extra.view(), cur, b, ctx, depth + 1u64)
+                    }
+                }
+                builder.push(k, cur)
             }
             builder.finish()
+        },
+        .AllOf { schemas, synthetic } => {
+            if !synthetic {
+                return value.clone()
+            }
+            let cur = value.clone()
+            for i in 0u64..schemas.len() {
+                cur = drop_optional_nulls(schemas[i], cur, b, ctx, depth + 1u64)
+            }
+            move cur
         },
         _ => value.clone(),
     }
 }
 
-priv fn coerce_union(
-    schemas: Vec<pi_schema.types.Schema>,
+// =============================================================================
+// Pass 2: TypeBox conversion rules with cycle guard & per-call memoization
+// =============================================================================
+
+priv fn convert_lexical(
+    schema: pi_schema.types.Schema,
+    base: str,
     value: std.json.Value,
+    ctx: pi_schema.validator.ValidationContext,
+    mut state: ConvertState,
+    depth: u64,
 ) -> std.json.Value {
-    for i in 0..schemas.len() {
-        if pi_schema.validator.validate(schemas[i], value).ok {
+    let b = ctx.resolver.base_for(schema, base)
+    convert_at_base(schema, b, value, ctx, mut state, depth)
+}
+
+priv fn convert_at_base(
+    schema: pi_schema.types.Schema,
+    b: str,
+    value: std.json.Value,
+    ctx: pi_schema.validator.ValidationContext,
+    mut state: ConvertState,
+    depth: u64,
+) -> std.json.Value {
+    if depth > MAX_COERCE_DEPTH {
+        return value.clone()
+    }
+    match schema.kind {
+        .Ref { target } => {
+            return convert_ref(target, b, value, ctx, mut state, depth)
+        },
+        .DynamicRef { target } => {
+            if ctx.draft == .Draft7 {
+                return value.clone()
+            }
+            return convert_ref(target, b, value, ctx, mut state, depth)
+        },
+        _ => {},
+    }
+
+    if schema.const_value is .Some(cv) {
+        return convert_literal(cv, value)
+    }
+    if schema.enum_values is .Some(vals) {
+        return convert_enum(schema, vals.view_of(), b, value, ctx)
+    }
+
+    match schema.kind {
+        .Literal { value: cv } => convert_literal(cv, value),
+        .AnyOf { schemas } => convert_union(schema, schemas, b, value, ctx, mut state, depth),
+        .OneOf { schemas } => convert_union(schema, schemas, b, value, ctx, mut state, depth),
+        .AllOf { schemas, synthetic } => {
+            convert_all_of(schemas, synthetic, b, value, ctx, mut state, depth)
+        },
+        .String { .. } => try_string(value) ?? value.clone(),
+        .Number { .. } => try_number(value) ?? value.clone(),
+        .Integer { .. } => try_integer(value) ?? value.clone(),
+        .Boolean => try_boolean(value) ?? value.clone(),
+        .Null => try_null(value) ?? value.clone(),
+        .Array { items, prefix_items, is_draft7_tuple, .. } => {
+            convert_array(items, prefix_items, is_draft7_tuple, b, value, ctx, mut state, depth)
+        },
+        .Object { properties, pattern_properties, additional_properties, .. } => {
+            convert_object(properties, pattern_properties, additional_properties, b, value, ctx, mut state, depth)
+        },
+        .Conditional { cond, then_schema, else_schema } => {
+            if passes_at_base(cond.view(), b, value, ctx) {
+                if then_schema is .Some(ts) {
+                    return convert_lexical(ts.view(), b, value, ctx, mut state, depth + 1u64)
+                }
+            } else if else_schema is .Some(es) {
+                return convert_lexical(es.view(), b, value, ctx, mut state, depth + 1u64)
+            }
+            value.clone()
+        },
+        .TypeSet { .. } => value.clone(),
+        .Not { .. } => value.clone(),
+        .BoolSchema { .. } => value.clone(),
+        .Any => value.clone(),
+        .Ref { .. } => value.clone(),
+        .DynamicRef { .. } => value.clone(),
+    }
+}
+
+priv fn convert_ref(
+    target: str,
+    b: str,
+    value: std.json.Value,
+    ctx: pi_schema.validator.ValidationContext,
+    mut state: ConvertState,
+    depth: u64,
+) -> std.json.Value {
+    if ctx.resolver.is_unresolved(target, b) {
+        return value.clone()
+    }
+    let .Ok((target_schema, target_base)) = ctx.resolver.resolve(target, b) else {
+        return value.clone()
+    }
+    if target_schema.kind is .BoolSchema { .. } {
+        return value.clone()
+    }
+    let resolved_uri = pi_schema.resolver.resolve_uri(target, b)
+    let key = "ref:${resolved_uri}\u{0000}${value.encode()}"
+    if contains_str(state.entered.view_of(), key) {
+        state.cuts += 1u64
+        return value.clone()
+    }
+    if state.memo.lookup(key) is .Some(cached) {
+        return move cached
+    }
+    let cuts_before = state.cuts
+    state.entered.push(key.clone())
+    let res = convert_at_base(target_schema, target_base, value, ctx, mut state, depth + 1u64)
+    let _ = state.entered.try_pop()
+    if state.cuts == cuts_before {
+        state.memo.insert(move key, res.clone())
+    }
+    move res
+}
+
+priv fn convert_all_of(
+    schemas: Vec<pi_schema.types.Schema>,
+    synthetic: bool,
+    b: str,
+    value: std.json.Value,
+    ctx: pi_schema.validator.ValidationContext,
+    mut state: ConvertState,
+    depth: u64,
+) -> std.json.Value {
+    if synthetic {
+        // Synthetic multi-keyword node from a single raw JSON Schema object.
+        // If `type` is an array (`TypeSet`), Pass 2 skips single-type keyword holders and defers to Pass 3,
+        // matching upstream `switch (node.type) -> default`.
+        let has_type_set = for i in 0u64..schemas.len() {
+            if schemas[i].kind is .TypeSet { .. } {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_type_set {
+            let cur = value.clone()
+            for i in 0u64..schemas.len() {
+                match schemas[i].kind {
+                    .Ref { .. } | .DynamicRef { .. } | .AllOf { .. } | .AnyOf { .. } | .OneOf { .. } => {
+                        cur = convert_lexical(schemas[i], b, cur, ctx, mut state, depth + 1u64)
+                    },
+                    _ => {},
+                }
+            }
+            return move cur
+        }
+        // When a single raw JSON Schema object combines sibling `properties` with `anyOf`/`oneOf`,
+        // convert each union candidate together with the sibling member schema before checking it.
+        let union_idx: Option<u64> = for i in 0u64..schemas.len() {
+            if schemas[i].kind is .AnyOf { .. } || schemas[i].kind is .OneOf { .. } {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let obj_idx: Option<u64> = for i in 0u64..schemas.len() {
+            if schemas[i].kind is .Object { .. } {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        if union_idx is .Some(ui) && obj_idx is .Some(oi) {
+            let whole = pi_schema.types.Schema {
+                kind: .AllOf { schemas: schemas.clone(), synthetic: true },
+                draft: ctx.draft,
+            }
+            let branches = match schemas[ui].kind {
+                .AnyOf { schemas: bs } => bs,
+                .OneOf { schemas: bs } => bs,
+                _ => [],
+            }
+            let obj_schema = schemas[oi]
+            for i in 0u64..branches.len() {
+                if passes_at_base(branches[i], b, value, ctx) {
+                    return convert_lexical(obj_schema, b, value, ctx, mut state, depth + 1u64)
+                }
+            }
+            for i in 0u64..branches.len() {
+                let branch_conv = convert_lexical(branches[i], b, value, ctx, mut state, depth + 1u64)
+                let with_members = convert_lexical(obj_schema, b, branch_conv, ctx, mut state, depth + 1u64)
+                if passes_at_base(whole, b, with_members, ctx) {
+                    return move with_members
+                }
+            }
+            return convert_lexical(obj_schema, b, value, ctx, mut state, depth + 1u64)
+        }
+    }
+
+    let cur = value.clone()
+    for i in 0u64..schemas.len() {
+        cur = convert_lexical(schemas[i], b, cur, ctx, mut state, depth + 1u64)
+    }
+    move cur
+}
+
+priv fn convert_enum(
+    schema: pi_schema.types.Schema,
+    vals: [std.json.Value],
+    b: str,
+    value: std.json.Value,
+    ctx: pi_schema.validator.ValidationContext,
+) -> std.json.Value {
+    for i in 0u64..vals.len() {
+        if pi_schema.checks.json_eq(vals[i], value) {
             return value.clone()
         }
     }
-    for i in 0..schemas.len() {
-        let candidate = coerce_value(schemas[i], value)
-        if pi_schema.validator.validate(schemas[i], candidate).ok {
+    for i in 0u64..vals.len() {
+        let candidate = convert_literal(vals[i], value)
+        if !pi_schema.checks.json_eq(candidate, value) && passes_at_base(schema, b, candidate, ctx) {
             return move candidate
         }
     }
     value.clone()
 }
 
-priv fn coerce_all_of(
-    schemas: Vec<pi_schema.types.Schema>,
+priv fn convert_union(
+    union_schema: pi_schema.types.Schema,
+    branches: Vec<pi_schema.types.Schema>,
+    b: str,
     value: std.json.Value,
+    ctx: pi_schema.validator.ValidationContext,
+    mut state: ConvertState,
+    depth: u64,
 ) -> std.json.Value {
-    let current = value.clone()
-    for i in 0..schemas.len() {
-        current = coerce_value(schemas[i], current)
+    for i in 0u64..branches.len() {
+        if passes_at_base(branches[i], b, value, ctx) {
+            return value.clone()
+        }
     }
-    move current
+    for i in 0u64..branches.len() {
+        let candidate = convert_lexical(branches[i], b, value, ctx, mut state, depth + 1u64)
+        if passes_at_base(union_schema, b, candidate, ctx) {
+            return move candidate
+        }
+    }
+    value.clone()
+}
+
+priv fn convert_array(
+    items_schema: Option<Box<pi_schema.types.Schema>>,
+    prefix_items: Vec<pi_schema.types.Schema>,
+    is_draft7_tuple: bool,
+    b: str,
+    value: std.json.Value,
+    ctx: pi_schema.validator.ValidationContext,
+    mut state: ConvertState,
+    depth: u64,
+) -> std.json.Value {
+    if !prefix_items.is_empty() {
+        // Tuples convert elements in place and never wrap a single non-array value.
+        let .List { items: elems } = value else {
+            return value.clone()
+        }
+        let out = std.buf.new<std.json.Value>()
+        for i in 0u64..elems.len() {
+            let next = if i < prefix_items.len() {
+                convert_lexical(prefix_items[i], b, elems[i], ctx, mut state, depth + 1u64)
+            } else if !is_draft7_tuple {
+                match items_schema {
+                    .Some(it) => convert_lexical(it.view(), b, elems[i], ctx, mut state, depth + 1u64),
+                    .None => elems[i].clone(),
+                }
+            } else {
+                elems[i].clone()
+            }
+            std.buf.push<std.json.Value>(mut out, move next)
+        }
+        return std.json.Value.List { items: move out }
+    }
+
+    if value is .List { items: elems } {
+        let .Some(it) = items_schema else {
+            return value.clone()
+        }
+        let out = std.buf.new<std.json.Value>()
+        for i in 0u64..elems.len() {
+            let next = convert_lexical(it.view(), b, elems[i], ctx, mut state, depth + 1u64)
+            std.buf.push<std.json.Value>(mut out, move next)
+        }
+        return std.json.Value.List { items: move out }
+    }
+
+    // Single-value wrapping into a 1-element array with re-entry cycle guard.
+    let wrapped = match items_schema {
+        .Some(it) => {
+            let item_s = it.view().to_owned()
+            if item_s.kind is .BoolSchema { .. } {
+                value.clone()
+            } else {
+                let wrap_key = "wrap:${b}:${pi_schema.builders.to_json_schema(item_s)}\u{0000}${value.encode()}"
+                if contains_str(state.entered.view_of(), wrap_key) {
+                    state.cuts += 1u64
+                    value.clone()
+                } else {
+                    state.entered.push(move wrap_key)
+                    let inner = convert_lexical(item_s, b, value, ctx, mut state, depth + 1u64)
+                    let _ = state.entered.try_pop()
+                    move inner
+                }
+            }
+        },
+        .None => value.clone(),
+    }
+    let out = std.buf.new<std.json.Value>()
+    std.buf.push<std.json.Value>(mut out, move wrapped)
+    std.json.Value.List { items: move out }
+}
+
+priv fn convert_object(
+    properties: Vec<pi_schema.types.Property>,
+    pattern_properties: Vec<pi_schema.types.Property>,
+    additional_properties: pi_schema.types.AdditionalProperties,
+    b: str,
+    value: std.json.Value,
+    ctx: pi_schema.validator.ValidationContext,
+    mut state: ConvertState,
+    depth: u64,
+) -> std.json.Value {
+    let .Object { keys, values } = value else {
+        return value.clone()
+    }
+    let builder = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let next = values[i].clone()
+        let matched = false
+        if find_property(properties, k) is .Some(idx) {
+            matched = true
+            next = convert_lexical(properties[idx].schema, b, next, ctx, mut state, depth + 1u64)
+        }
+        for p in 0u64..pattern_properties.len() {
+            if ctx.patterns.is_match(pattern_properties[p].name, k) is .Ok(true) {
+                matched = true
+                next = convert_lexical(pattern_properties[p].schema, b, next, ctx, mut state, depth + 1u64)
+            }
+        }
+        if !matched {
+            if additional_properties is .Schema { schema: extra } {
+                next = convert_lexical(extra.view(), b, next, ctx, mut state, depth + 1u64)
+            }
+        }
+        builder.push(k, next)
+    }
+    builder.finish()
+}
+
+// =============================================================================
+// TypeBox primitive conversions (Pass 2)
+// =============================================================================
+
+priv fn convert_literal(literal: std.json.Value, value: std.json.Value) -> std.json.Value {
+    if pi_schema.checks.json_eq(literal, value) {
+        return value.clone()
+    }
+    let converted: Option<std.json.Value> = match literal {
+        .Str { .. } => try_string(value),
+        .Number { .. } => try_number(value),
+        .Bool { .. } => try_boolean(value),
+        _ => .None,
+    }
+    match converted {
+        .Some(c) if pi_schema.checks.json_eq(c, literal) => move c,
+        _ => value.clone(),
+    }
+}
+
+priv fn try_string(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Str { .. } => .Some(value.clone()),
+        .Bool { value: b } => .Some(std.json.Value.Str { value: if b { "true" } else { "false" } }),
+        .Number { value: n } => .Some(std.json.Value.Str { value: n.text.clone() }),
+        .Null => .Some(std.json.Value.Str { value: "null" }),
+        _ => .None,
+    }
+}
+
+priv fn try_number(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Number { .. } => {
+            if pi_schema.checks.is_finite_json_number(value) {
+                .Some(value.clone())
+            } else {
+                .None
+            }
+        },
+        .Bool { value: b } => .Some(std.json.Value.from_i64(if b { 1i64 } else { 0i64 })),
+        .Null => .Some(std.json.Value.from_i64(0i64)),
+        .Str { value: s } => parse_typebox_number_str(s),
+        _ => .None,
+    }
+}
+
+priv fn try_integer(value: std.json.Value) -> Option<std.json.Value> {
+    let .Some(num_val) = try_number(value) else {
+        return .None
+    }
+    if num_val.as_i64() is .Some(i) {
+        return .Some(std.json.Value.from_i64(i))
+    }
+    if num_val.as_f64() is .Some(f) {
+        if pi_schema.checks.is_finite_f64(f) && f >= -9223372036854775808.0 && f <= 9223372036854774784.0 {
+            return .Some(std.json.Value.from_i64(f.to_i64()))
+        }
+    }
+    .None
+}
+
+priv fn try_boolean(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Bool { .. } => .Some(value.clone()),
+        .Null => .Some(std.json.Value.Bool { value: false }),
+        .Number { .. } => {
+            if value.as_f64() is .Some(f) {
+                if f == 0.0 {
+                    return .Some(std.json.Value.Bool { value: false })
+                }
+                if f == 1.0 {
+                    return .Some(std.json.Value.Bool { value: true })
+                }
+            }
+            .None
+        },
+        .Str { value: s } => {
+            let low = std.text.ascii_lower_str(s)
+            if low == "false" || s == "0" {
+                return .Some(std.json.Value.Bool { value: false })
+            }
+            if low == "true" || s == "1" {
+                return .Some(std.json.Value.Bool { value: true })
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn try_null(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Null => .Some(std.json.Value.Null),
+        .Bool { value: false } => .Some(std.json.Value.Null),
+        .Number { .. } => {
+            if value.as_f64() is .Some(f) && f == 0.0 {
+                .Some(std.json.Value.Null)
+            } else {
+                .None
+            }
+        },
+        .Str { value: s } => {
+            let low = std.text.ascii_lower_str(s)
+            if low == "null" || low == "undefined" || s.is_empty() || s == "0" {
+                .Some(std.json.Value.Null)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_typebox_number_str(s: str) -> Option<std.json.Value> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .Some(std.json.Value.from_i64(0i64))
+    }
+    if is_decimal_numeric_str(trimmed) {
+        if !trimmed.contains(".") && !trimmed.contains("e") && !trimmed.contains("E") && trimmed != "-0" {
+            let parsed_i: Option<i64> = try {
+                let n = std.num.parse_i64(trimmed)?
+                .Some(n)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed_i is .Some(n) {
+                return .Some(std.json.Value.from_i64(n))
+            }
+        }
+        let parsed_f: Option<f64> = try {
+            let f = std.num.parse_f64(trimmed)?
+            .Some(f)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if parsed_f is .Some(f) && pi_schema.checks.is_finite_f64(f) {
+            return .Some(std.json.Value.from_f64(f))
+        }
+    }
+    let low = std.text.ascii_lower_str(s)
+    if low == "false" {
+        return .Some(std.json.Value.from_i64(0i64))
+    }
+    if low == "true" {
+        return .Some(std.json.Value.from_i64(1i64))
+    }
+    // TypeBox BigInt literal suffix (`123n`) within safe IEEE-754 integer range.
+    if s.len() >= 2u64 && s.byte(s.len() - 1u64) == 110u8 {
+        let head = s[0u64..(s.len() - 1u64)]
+        if is_bigint_digits(head) {
+            let parsed_big: Option<i64> = try {
+                let n = std.num.parse_i64(head)?
+                .Some(n)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed_big is .Some(n) && n >= MIN_SAFE_INT && n <= MAX_SAFE_INT {
+                return .Some(std.json.Value.from_i64(n))
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_decimal_numeric_str(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let pos = 0u64
+    let first = s.byte(0u64)
+    if first == 43u8 || first == 45u8 {
+        pos += 1u64
+    }
+    let saw_digit = false
+    while pos < n && is_digit(s.byte(pos)) {
+        saw_digit = true
+        pos += 1u64
+    }
+    if pos < n && s.byte(pos) == 46u8 {
+        pos += 1u64
+        while pos < n && is_digit(s.byte(pos)) {
+            saw_digit = true
+            pos += 1u64
+        }
+    }
+    if !saw_digit {
+        return false
+    }
+    if pos < n && (s.byte(pos) == 101u8 || s.byte(pos) == 69u8) {
+        pos += 1u64
+        if pos < n && (s.byte(pos) == 43u8 || s.byte(pos) == 45u8) {
+            pos += 1u64
+        }
+        let exp_start = pos
+        while pos < n && is_digit(s.byte(pos)) {
+            pos += 1u64
+        }
+        if pos == exp_start {
+            return false
+        }
+    }
+    pos == n
+}
+
+priv fn is_bigint_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let pos = 0u64
+    if s.byte(0u64) == 45u8 {
+        pos += 1u64
+    }
+    if pos >= n {
+        return false
+    }
+    if s.byte(pos) == 48u8 {
+        return pos + 1u64 == n
+    }
+    if s.byte(pos) < 49u8 || s.byte(pos) > 57u8 {
+        return false
+    }
+    pos += 1u64
+    while pos < n {
+        if !is_digit(s.byte(pos)) {
+            return false
+        }
+        pos += 1u64
+    }
+    true
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+// =============================================================================
+// Pass 3: Ajv-style `coerceTypes` fallback for type arrays & nested members
+// =============================================================================
+
+priv fn coerce_types(
+    schema: pi_schema.types.Schema,
+    value: std.json.Value,
+    base: str,
+    ctx: pi_schema.validator.ValidationContext,
+    depth: u64,
+) -> std.json.Value {
+    if depth > MAX_COERCE_DEPTH {
+        return value.clone()
+    }
+    let b = ctx.resolver.base_for(schema, base)
+    match schema.kind {
+        .AllOf { schemas, .. } => {
+            let next = value.clone()
+            for i in 0u64..schemas.len() {
+                next = coerce_types(schemas[i], next, b, ctx, depth + 1u64)
+            }
+            move next
+        },
+        .AnyOf { schemas } => coerce_types_union(schemas, value, b, ctx, depth),
+        .OneOf { schemas } => coerce_types_union(schemas, value, b, ctx, depth),
+        .TypeSet { types } => {
+            if types.len() > 1u64 && pi_schema.checks.matches_any_type(value, types.view_of()) {
+                return value.clone()
+            }
+            for i in 0u64..types.len() {
+                let candidate = coerce_primitive_pass3(value, types[i])
+                if !same_json_kind_and_value(candidate, value) {
+                    return move candidate
+                }
+            }
+            value.clone()
+        },
+        .Number { strict_type: true, .. } => coerce_primitive_pass3(value, .Number),
+        .Integer { strict_type: true, .. } => coerce_primitive_pass3(value, .Integer),
+        .Boolean => coerce_primitive_pass3(value, .Boolean),
+        .String { strict_type: true, .. } => coerce_primitive_pass3(value, .String),
+        .Null => coerce_primitive_pass3(value, .Null),
+        .Object { properties, pattern_properties, additional_properties, .. } => {
+            let .Object { keys, values } = value else {
+                return value.clone()
+            }
+            let builder = std.json.ObjectBuilder {
+                keys: std.buf.new<str>(),
+                values: std.buf.new<std.json.Value>(),
+            }
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let next = values[i].clone()
+                let matched = false
+                if find_property(properties, k) is .Some(idx) {
+                    matched = true
+                    next = coerce_types(properties[idx].schema, next, b, ctx, depth + 1u64)
+                }
+                for p in 0u64..pattern_properties.len() {
+                    if ctx.patterns.is_match(pattern_properties[p].name, k) is .Ok(true) {
+                        matched = true
+                        next = coerce_types(pattern_properties[p].schema, next, b, ctx, depth + 1u64)
+                    }
+                }
+                if !matched {
+                    if additional_properties is .Schema { schema: extra } {
+                        next = coerce_types(extra.view(), next, b, ctx, depth + 1u64)
+                    }
+                }
+                builder.push(k, next)
+            }
+            builder.finish()
+        },
+        .Array { items, prefix_items, is_draft7_tuple, .. } => {
+            let .List { items: elems } = value else {
+                return value.clone()
+            }
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..elems.len() {
+                let next = if i < prefix_items.len() {
+                    coerce_types(prefix_items[i], elems[i], b, ctx, depth + 1u64)
+                } else if !is_draft7_tuple {
+                    match items {
+                        .Some(it) => coerce_types(it.view(), elems[i], b, ctx, depth + 1u64),
+                        .None => elems[i].clone(),
+                    }
+                } else {
+                    elems[i].clone()
+                }
+                std.buf.push<std.json.Value>(mut out, move next)
+            }
+            std.json.Value.List { items: move out }
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn coerce_types_union(
+    branches: Vec<pi_schema.types.Schema>,
+    value: std.json.Value,
+    b: str,
+    ctx: pi_schema.validator.ValidationContext,
+    depth: u64,
+) -> std.json.Value {
+    for i in 0u64..branches.len() {
+        if passes_at_base(branches[i], b, value, ctx) {
+            return value.clone()
+        }
+    }
+    for i in 0u64..branches.len() {
+        let coerced = coerce_types(branches[i], value, b, ctx, depth + 1u64)
+        if passes_at_base(branches[i], b, coerced, ctx) {
+            return move coerced
+        }
+    }
+    value.clone()
+}
+
+priv fn coerce_primitive_pass3(
+    value: std.json.Value,
+    target: pi_schema.types.JsonType,
+) -> std.json.Value {
+    match target {
+        .Number => {
+            match value {
+                .Null => std.json.Value.from_i64(0i64),
+                .Bool { value: b } => std.json.Value.from_i64(if b { 1i64 } else { 0i64 }),
+                .Str { value: s } => {
+                    let trimmed = s.trim()
+                    if trimmed.is_empty() || !is_decimal_numeric_str(trimmed) {
+                        return value.clone()
+                    }
+                    if !trimmed.contains(".") && !trimmed.contains("e") && !trimmed.contains("E") {
+                        let pi: Option<i64> = try {
+                            let n = std.num.parse_i64(trimmed)?
+                            .Some(n)
+                        } catch {
+                            std.Malformed { .. } => .None,
+                            std.Overflow { .. } => .None,
+                        }
+                        if pi is .Some(n) {
+                            return std.json.Value.from_i64(n)
+                        }
+                    }
+                    let pf: Option<f64> = try {
+                        let f = std.num.parse_f64(trimmed)?
+                        .Some(f)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    if pf is .Some(f) && pi_schema.checks.is_finite_f64(f) {
+                        return std.json.Value.from_f64(f)
+                    }
+                    value.clone()
+                },
+                _ => value.clone(),
+            }
+        },
+        .Integer => {
+            match value {
+                .Null => std.json.Value.from_i64(0i64),
+                .Bool { value: b } => std.json.Value.from_i64(if b { 1i64 } else { 0i64 }),
+                .Str { value: s } => {
+                    let trimmed = s.trim()
+                    if trimmed.is_empty() || !is_decimal_numeric_str(trimmed) {
+                        return value.clone()
+                    }
+                    let pi: Option<i64> = try {
+                        let n = std.num.parse_i64(trimmed)?
+                        .Some(n)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                        std.Overflow { .. } => .None,
+                    }
+                    if pi is .Some(n) {
+                        return std.json.Value.from_i64(n)
+                    }
+                    let pf: Option<f64> = try {
+                        let f = std.num.parse_f64(trimmed)?
+                        .Some(f)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    if pf is .Some(f) && pi_schema.checks.is_finite_f64(f) {
+                        if f >= -9223372036854775808.0 && f <= 9223372036854774784.0 {
+                            let tr = f.to_i64()
+                            if tr.to_f64() == f {
+                                return std.json.Value.from_i64(tr)
+                            }
+                        }
+                    }
+                    value.clone()
+                },
+                _ => value.clone(),
+            }
+        },
+        .Boolean => {
+            match value {
+                .Null => std.json.Value.Bool { value: false },
+                .Str { value: s } => {
+                    if s == "true" {
+                        std.json.Value.Bool { value: true }
+                    } else if s == "false" {
+                        std.json.Value.Bool { value: false }
+                    } else {
+                        value.clone()
+                    }
+                },
+                .Number { .. } => {
+                    if value.as_f64() is .Some(f) {
+                        if f == 1.0 {
+                            return std.json.Value.Bool { value: true }
+                        }
+                        if f == 0.0 {
+                            return std.json.Value.Bool { value: false }
+                        }
+                    }
+                    value.clone()
+                },
+                _ => value.clone(),
+            }
+        },
+        .String => {
+            match value {
+                .Null => std.json.Value.Str { value: "" },
+                .Bool { value: b } => std.json.Value.Str { value: if b { "true" } else { "false" } },
+                .Number { value: n } => std.json.Value.Str { value: n.text.clone() },
+                _ => value.clone(),
+            }
+        },
+        .Null => {
+            match value {
+                .Str { value: "" } => std.json.Value.Null,
+                .Bool { value: false } => std.json.Value.Null,
+                .Number { .. } => {
+                    if value.as_f64() is .Some(f) && f == 0.0 {
+                        std.json.Value.Null
+                    } else {
+                        value.clone()
+                    }
+                },
+                _ => value.clone(),
+            }
+        },
+        .Array => value.clone(),
+        .Object => value.clone(),
+    }
+}
+
+priv fn passes_at_base(
+    schema: pi_schema.types.Schema,
+    base: str,
+    value: std.json.Value,
+    ctx: pi_schema.validator.ValidationContext,
+) -> bool {
+    pi_schema.validator.check_at_base(schema, value, base, ctx)
+}
+
+priv fn same_json_kind_and_value(a: std.json.Value, b: std.json.Value) -> bool {
+    pi_schema.checks.json_eq(a, b)
 }
 
 priv fn find_property(properties: Vec<pi_schema.types.Property>, name: str) -> Option<u64> {
@@ -230,4 +1020,13 @@ priv fn find_property(properties: Vec<pi_schema.types.Property>, name: str) -> O
         }
     }
     .None
+}
+
+priv fn contains_str(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
 }
