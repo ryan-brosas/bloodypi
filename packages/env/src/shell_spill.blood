@@ -1,0 +1,278 @@
+// Shell output spill thresholds, coalesced tail windowing, and omitted-output accounting.
+namespace pi_env.shell_spill
+
+/// Output stream origin for shell execution events.
+@derive(Copy, std.Eq, std.Show)
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// Thresholds beyond which complete raw shell output spills to a temporary file.
+@derive(Copy, std.Eq, std.Show)
+pub struct ShellSpillOptions {
+    pub after_bytes: u64,
+    pub after_lines: u64,
+}
+
+/// Tail window and pacing budget shared with a remote daemon's `exec` command.
+@derive(Copy, std.Eq, std.Show)
+pub struct ShellOutputWindow {
+    pub max_bytes: u64,
+    pub max_lines: u64,
+    pub min_interval_ms: u64,
+    pub bytes_per_second: u64,
+}
+
+/// Accounting of decoded output omitted immediately before a windowed output chunk.
+@derive(Copy, std.Eq, std.Show)
+pub struct ShellOutputSkip {
+    pub bytes: u64,
+    pub newlines: u64,
+    pub ends_with_newline: bool,
+}
+
+/// Metadata accompanying one decoded output chunk delivered to a caller.
+@derive(Copy, std.Eq, std.Show)
+pub struct ShellOutputInfo {
+    pub stream: OutputStream,
+    pub skipped: Option<ShellOutputSkip> = .None,
+}
+
+/// Process exit timing recorded when a command's process exited before its timeout expired.
+@derive(Copy, std.Eq, std.Show)
+pub struct ShellExitedBeforeTimeout {
+    pub exit_code: i32,
+    pub after_ms: u64,
+}
+
+/// Successful command result including an optional spill file path when output spilled.
+@derive(std.Eq, std.Show)
+pub struct ShellExecResult {
+    pub exit_code: i32,
+    pub spill_path: Option<str> = .None,
+}
+
+/// Stateful spill threshold tracker accumulating pre-spill prefix bytes until thresholds trip.
+@derive(std.Eq, std.Show)
+pub struct ShellSpillTracker {
+    pub opts: ShellSpillOptions,
+    pub seen_bytes: u64 = 0u64,
+    pub seen_newlines: u64 = 0u64,
+    pub spilled: bool = false,
+    pub prefix: Vec<u8> = [],
+}
+
+/// Coalesced output window retaining at most the trailing `max_bytes` / `max_lines` and tracking omitted text.
+@derive(std.Eq, std.Show)
+pub struct OutputWindowBuffer {
+    pub window: ShellOutputWindow,
+    priv kept: str = "",
+    priv kept_newlines: u64 = 0u64,
+    priv skipped_bytes: u64 = 0u64,
+    priv skipped_newlines: u64 = 0u64,
+    priv skipped_ends_with_newline: bool = false,
+    priv last_stream: OutputStream = .Stdout,
+}
+
+/// Create a `ShellSpillTracker` for `opts`.
+pub fn ShellSpillTracker.new(opts: ShellSpillOptions) -> ShellSpillTracker {
+    ShellSpillTracker { opts: opts }
+}
+
+/// Feed `chunk` into `tracker`; returns `.Some(all_prefix_bytes)` on the exact chunk that triggers spilling.
+pub fn ShellSpillTracker.push(mut tracker: ShellSpillTracker, chunk: [u8]) -> Option<Vec<u8>> {
+    if chunk.len() == 0u64 {
+        return .None
+    }
+    if tracker.spilled {
+        return .None
+    }
+    tracker.seen_bytes += chunk.len()
+    for i in 0u64..chunk.len() {
+        if chunk[i] == 0x0Au8 {
+            tracker.seen_newlines += 1u64
+        }
+    }
+    let trailing_partial = if chunk[chunk.len() - 1u64] == 0x0Au8 { 0u64 } else { 1u64 }
+    let lines = tracker.seen_newlines + trailing_partial
+    if tracker.seen_bytes <= tracker.opts.after_bytes && lines <= tracker.opts.after_lines {
+        for i in 0u64..chunk.len() {
+            tracker.prefix.push(chunk[i])
+        }
+        return .None
+    }
+    tracker.spilled = true
+    let out = std.mem.replace(mut tracker.prefix, [])
+    for i in 0u64..chunk.len() {
+        out.push(chunk[i])
+    }
+    .Some(move out)
+}
+
+/// Create an empty `OutputWindowBuffer` for `window`.
+pub fn OutputWindowBuffer.new(window: ShellOutputWindow) -> OutputWindowBuffer {
+    OutputWindowBuffer { window: window }
+}
+
+/// Append decoded text `chunk` from `stream`, evicting leading UTF-8-safe prefixes beyond `window`.
+pub fn OutputWindowBuffer.push(mut buf: OutputWindowBuffer, text: str, stream: OutputStream) {
+    if text.is_empty() {
+        return
+    }
+    buf.last_stream = stream
+    buf.kept.push(text)
+    buf.kept_newlines += count_newlines(text)
+    trim_window(mut buf)
+}
+
+/// Drain the accumulated window as `(text, ShellOutputInfo)` and reset skipped counters.
+pub fn OutputWindowBuffer.take(mut buf: OutputWindowBuffer) -> Option<(str, ShellOutputInfo)> {
+    if buf.kept.is_empty() && buf.skipped_bytes == 0u64 {
+        return .None
+    }
+    let text = std.mem.replace(mut buf.kept, "")
+    buf.kept_newlines = 0u64
+    let skipped = if buf.skipped_bytes > 0u64 {
+        let s = ShellOutputSkip {
+            bytes: buf.skipped_bytes,
+            newlines: buf.skipped_newlines,
+            ends_with_newline: buf.skipped_ends_with_newline,
+        }
+        buf.skipped_bytes = 0u64
+        buf.skipped_newlines = 0u64
+        buf.skipped_ends_with_newline = false
+        Option<ShellOutputSkip>.Some(s)
+    } else {
+        Option<ShellOutputSkip>.None
+    }
+    .Some((
+        move text,
+        ShellOutputInfo {
+            stream: buf.last_stream,
+            skipped: skipped,
+        },
+    ))
+}
+
+/// Compute the pacing delay in milliseconds for an emitted chunk of `bytes` under `window`.
+pub fn ShellOutputWindow.sample_delay_ms(window: ShellOutputWindow, bytes: u64) -> u64 {
+    let rate_ms = if window.bytes_per_second == 0u64 {
+        0u64
+    } else {
+        (bytes * 1000u64) / window.bytes_per_second
+    }
+    if rate_ms > window.min_interval_ms { rate_ms } else { window.min_interval_ms }
+}
+
+/// Encode `ShellSpillOptions` to the daemon JSON wire format `{ afterBytes, afterLines }`.
+pub fn ShellSpillOptions.to_json(opts: ShellSpillOptions) -> std.json.Value {
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("afterBytes", std.json.Value.from_u64(opts.after_bytes))
+    obj.push("afterLines", std.json.Value.from_u64(opts.after_lines))
+    obj.finish()
+}
+
+/// Encode `ShellOutputWindow` to the daemon JSON wire format.
+pub fn ShellOutputWindow.to_json(window: ShellOutputWindow) -> std.json.Value {
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("maxBytes", std.json.Value.from_u64(window.max_bytes))
+    obj.push("maxLines", std.json.Value.from_u64(window.max_lines))
+    obj.push("minIntervalMs", std.json.Value.from_u64(window.min_interval_ms))
+    obj.push("bytesPerSecond", std.json.Value.from_u64(window.bytes_per_second))
+    obj.finish()
+}
+
+/// Parse `ShellOutputSkip` from a daemon `exec` event's `skipped` JSON object.
+pub fn ShellOutputSkip.from_json(val: std.json.Value) -> Option<ShellOutputSkip> {
+    if !val.is_object() {
+        return .None
+    }
+    let bytes = match val.get_view("bytes") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => return .None,
+    }
+    let newlines = match val.get_view("newlines") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let ends_with_newline = match val.get_view("endsWithNewline") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    .Some(ShellOutputSkip {
+        bytes: bytes,
+        newlines: newlines,
+        ends_with_newline: ends_with_newline,
+    })
+}
+
+fn trim_window(mut buf: OutputWindowBuffer) {
+    // Keep strictly more than the window only when omitting would drop into the kept tail:
+    // keep at least `max_bytes + 1` bytes or `max_lines + 1` newlines when trimming so `skipped`
+    // matches `protocol.md`'s invariant that omitted text is never part of the kept tail.
+    let byte_cap = buf.window.max_bytes + 1u64
+    let line_cap = buf.window.max_lines + 1u64
+
+    let drop_to: u64 = 0u64
+    if buf.kept.len() > byte_cap {
+        let excess = buf.kept.len() - byte_cap
+        drop_to = ceil_char_boundary(buf.kept, excess)
+    }
+
+    if buf.kept_newlines > line_cap {
+        let drop_lines = buf.kept_newlines - line_cap
+        let found: u64 = 0u64
+        let line_cut: u64 = 0u64
+        for i in 0u64..buf.kept.len() {
+            if buf.kept.byte(i) == 0x0Au8 {
+                found += 1u64
+                if found == drop_lines {
+                    line_cut = i + 1u64
+                    break
+                }
+            }
+        }
+        if line_cut > drop_to {
+            drop_to = line_cut
+        }
+    }
+
+    if drop_to == 0u64 {
+        return
+    }
+    if drop_to > buf.kept.len() {
+        drop_to = buf.kept.len()
+    }
+    let dropped = buf.kept[0u64..drop_to]
+    let dropped_nl = count_newlines(dropped)
+    buf.skipped_bytes += dropped.len()
+    buf.skipped_newlines += dropped_nl
+    buf.skipped_ends_with_newline = dropped.len() > 0u64 && dropped.byte(dropped.len() - 1u64) == 0x0Au8
+    buf.kept_newlines -= dropped_nl
+    buf.kept = buf.kept[drop_to..buf.kept.len()].clone()
+}
+
+fn ceil_char_boundary(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1u64
+    }
+    i
+}
+
+fn count_newlines(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0x0Au8 {
+            n += 1u64
+        }
+    }
+    n
+}

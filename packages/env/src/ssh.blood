@@ -1,4 +1,4 @@
-// SSH target parsing, POSIX shell quoting, and injection-safe `ssh` argv construction.
+// SSH target parsing, hardened argv building, host-key management, platform probing, and daemon deployment.
 namespace pi_env.ssh
 
 /// Destination and security options for invoking the system `ssh` client.
@@ -10,6 +10,85 @@ pub struct SshTarget {
     pub identity_file: Option<str> = .None,
     pub known_hosts: Option<str> = .None,
     pub batch_mode: bool = true,
+}
+
+/// Full SSH connection specification matching upstream `SshTarget` + `SshConnectOptions`.
+@derive(std.Eq, std.Show)
+pub struct SshConnectionSpec {
+    pub host: str,
+    pub user: Option<str> = .None,
+    pub port: Option<u16> = .None,
+    pub identity_file: Option<str> = .None,
+    pub identity_agent: Option<str> = .None,
+    pub known_hosts_file: str,
+    pub host_key_alias: str,
+    pub ssh_program: str = "ssh",
+    pub config_file: Option<str> = .None,
+    pub control_path: Option<str> = .None,
+    pub login_shell: bool = false,
+}
+
+/// Host-key verification and SSH failure classification (`Unknown`, `Changed`, `InvalidLine`, `SshFailed`, `Io`).
+@derive(std.Eq, std.Show)
+pub enum HostKeyError {
+    Unknown { host: str, message: str },
+    Changed { host: str, key_type: Option<str>, message: str },
+    InvalidLine { alias: str, line: str },
+    SshFailed { exit_code: Option<i32>, message: str, stderr: str },
+    Io { error: pi_env.errors.EnvError },
+}
+
+/// Parsed plain known-hosts entry (`alias type key [comment]`).
+@derive(std.Eq, std.Show)
+pub struct HostKeyLine {
+    pub alias: str,
+    pub key_type: str,
+    pub key: str,
+    pub raw: str,
+}
+
+/// Result of `scan_host_key`: raw known-hosts lines and `ssh-keygen -lf` fingerprints.
+@derive(std.Eq, std.Show)
+pub struct ScannedHostKeys {
+    pub lines: Vec<str>,
+    pub fingerprints: Vec<str>,
+}
+
+/// Remote CPU architecture normalized for packaged pi-env binaries.
+@derive(Copy, std.Eq, std.Show)
+pub enum RemoteArch {
+    X64,
+    Arm64,
+}
+
+/// Default Windows `sshd` command shell detected during platform probing.
+@derive(Copy, std.Eq, std.Show)
+pub enum WindowsShell {
+    Cmd,
+    PowerShell,
+}
+
+/// Remote system identity detected by `detect_platform` / `parse_platform_probe`.
+@derive(std.Eq, std.Show)
+pub struct RemotePlatform {
+    pub platform: pi_env.paths.Platform,
+    pub arch: RemoteArch,
+    pub home: str,
+    pub data_home: Option<str> = .None,
+    pub shell: Option<WindowsShell> = .None,
+    pub warnings: Vec<str> = [],
+}
+
+/// Precomputed SHA-256 and SSH command plan for checking, deploying, and launching the remote daemon.
+@derive(std.Eq, std.Show)
+pub struct DeployPlan {
+    pub sha256: str,
+    pub remote_path: str,
+    pub check_command: str,
+    pub upload_command: str,
+    pub launch_command: str,
+    pub check_argv: Vec<str>,
+    pub upload_argv: Vec<str>,
 }
 
 /// Parse an SSH target specification (`[ssh://][user@]host[:port]` or `[ssh://][user@][ipv6][:port]`).
@@ -76,6 +155,48 @@ pub fn shell_quote_posix(arg: str) -> str {
     }
     out.push_byte(39u8)
     out.into_str_lossy()
+}
+
+/// Quote `text` as a single PowerShell literal string, doubling embedded single quotes.
+pub fn shell_quote_powershell(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    out.push_byte(39u8)
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == 39u8 {
+            out.push_byte(39u8)
+            out.push_byte(39u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39u8)
+    out.into_str_lossy()
+}
+
+/// Encode a PowerShell script as UTF-16LE base64 for `-EncodedCommand`.
+pub fn encode_powershell_command(script: str) -> str {
+    let utf16 = std.bytes.Bytes.with_capacity(script.len() * 2u64)
+    let pos: u64 = 0u64
+    while pos < script.len() {
+        let dec = std.text.decode_char(script, pos)
+        let cp: u32 = dec.c
+        if cp <= 0xFFFFu32 {
+            utf16.push_byte((cp & 0xFFu32).to_u8())
+            utf16.push_byte(((cp >> 8u32) & 0xFFu32).to_u8())
+        } else {
+            let adj = cp - 0x10000u32
+            let hi = 0xD800u32 + (adj >> 10u32)
+            let lo = 0xDC00u32 + (adj & 0x3FFu32)
+            utf16.push_byte((hi & 0xFFu32).to_u8())
+            utf16.push_byte(((hi >> 8u32) & 0xFFu32).to_u8())
+            utf16.push_byte((lo & 0xFFu32).to_u8())
+            utf16.push_byte(((lo >> 8u32) & 0xFFu32).to_u8())
+        }
+        pos += dec.len
+    }
+    let b64 = std.enc.base64_str(utf16.view_of(), .Standard)
+    "powershell -NoProfile -NonInteractive -EncodedCommand ${b64}"
 }
 
 /// Build the hardened `ssh` argument list (excluding the leading `"ssh"` executable name) up to `-- <host>`.
@@ -156,6 +277,960 @@ pub fn build_ssh_argv(target: SshTarget, remote_cmd: str) -> Result<Vec<str>, pi
         argv.push(remote_cmd.clone())
     }
     .Ok(move argv)
+}
+
+/// Build hardened `ssh` arguments for `SshConnectionSpec` (matching upstream `ssh.ts` `sshArguments`).
+pub fn ssh_spec_arguments(
+    spec: SshConnectionSpec,
+    strict_host_keys: bool = true,
+    known_hosts_override: Option<str> = .None,
+) -> Vec<str> fails { pi_env.errors.EnvError } {
+    if validate_ssh_token("host", spec.host) is .Err(e) {
+        fail e
+    }
+    if validate_ssh_token("host key alias", spec.host_key_alias) is .Err(e) {
+        fail e
+    }
+    if spec.user is .Some(u) {
+        if validate_ssh_token("user", u) is .Err(e) {
+            fail e
+        }
+    }
+    if spec.port is .Some(p) {
+        if p == 0u16 {
+            fail pi_env.errors.EnvError.Invalid { path: "", message: "Invalid port: 0" }
+        }
+    }
+    let kh_path = known_hosts_override ?? spec.known_hosts_file.clone()
+    let quoted_kh = match format_config_path("known hosts file", kh_path) {
+        .Ok(q) => move q,
+        .Err(e) => fail e,
+    }
+    let ctrl_setting = match spec.control_path {
+        .Some(cp) => match format_config_path("control path", cp) {
+            .Ok(q) => "ControlPath=${q}",
+            .Err(e) => fail e,
+        },
+        .None => "ControlPath=none",
+    }
+
+    let args: Vec<str> = []
+    if spec.config_file is .Some(cfg) {
+        args.push("-F")
+        args.push(cfg.clone())
+    }
+    args.push("-T")
+    args.push("-a")
+    args.push("-x")
+    push_option(mut args, "BatchMode=yes")
+    push_option(mut args, "ClearAllForwardings=yes")
+    push_option(mut args, "ForwardAgent=no")
+    push_option(mut args, "ForwardX11=no")
+    push_option(mut args, "ControlMaster=no")
+    push_option(mut args, ctrl_setting)
+    push_option(mut args, "RemoteCommand=none")
+    push_option(mut args, "PermitLocalCommand=no")
+    push_option(mut args, "SendEnv=-*")
+    push_option(mut args, "ConnectTimeout=15")
+    push_option(mut args, "ServerAliveInterval=15")
+    let strict_val = if strict_host_keys { "yes" } else { "accept-new" }
+    push_option(mut args, "StrictHostKeyChecking=${strict_val}")
+    push_option(mut args, "UserKnownHostsFile=${quoted_kh}")
+    push_option(mut args, "GlobalKnownHostsFile=none")
+    push_option(mut args, "IgnoreUnknown=KnownHostsCommand")
+    push_option(mut args, "KnownHostsCommand=none")
+    push_option(mut args, "VerifyHostKeyDNS=no")
+    push_option(mut args, "UpdateHostKeys=no")
+    push_option(mut args, "HashKnownHosts=no")
+    push_option(mut args, "HostKeyAlias=${spec.host_key_alias}")
+    if spec.user is .Some(u) {
+        args.push("-l")
+        args.push(u.clone())
+    }
+    if spec.port is .Some(p) {
+        args.push("-p")
+        args.push("${p}")
+    }
+    if spec.identity_file is .Some(id) {
+        let quoted_id = match format_config_path("identity file", id) {
+            .Ok(q) => move q,
+            .Err(e) => fail e,
+        }
+        push_option(mut args, "IdentityFile=${quoted_id}")
+        push_option(mut args, "IdentitiesOnly=yes")
+    }
+    if spec.identity_agent is .Some(agent) {
+        let quoted_agent = match format_config_path("identity agent", agent) {
+            .Ok(q) => move q,
+            .Err(e) => fail e,
+        }
+        push_option(mut args, "IdentityAgent=${quoted_agent}")
+        push_option(mut args, "PreferredAuthentications=publickey")
+        push_option(mut args, "GSSAPIAuthentication=no")
+        push_option(mut args, "HostbasedAuthentication=no")
+        push_option(mut args, "PKCS11Provider=none")
+        push_option(mut args, "AddKeysToAgent=no")
+    }
+    args.push("--")
+    args.push(spec.host.clone())
+    args
+}
+
+/// Classify `ssh` stderr diagnostics into `HostKeyError.Changed`, `HostKeyError.Unknown`, or `HostKeyError.SshFailed`.
+pub fn classify_ssh_stderr(host: str, exit_code: i32, stderr: str) -> HostKeyError {
+    if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+        return .Changed {
+            host: host.clone(),
+            key_type: .None,
+            message: "The host key of ${host} changed; remove the old key to continue",
+        }
+    }
+    if stderr.contains("Host key verification failed") || contains_no_host_key_known(stderr) {
+        return .Unknown {
+            host: host.clone(),
+            message: "The host key of ${host} is not trusted yet",
+        }
+    }
+    let trimmed = stderr.trim()
+    .SshFailed {
+        exit_code: .Some(exit_code),
+        message: "ssh ${host} failed with exit code ${exit_code}: ${trimmed}",
+        stderr: stderr.clone(),
+    }
+}
+
+/// Parse and validate one plain known-hosts line (`alias type base64-key [comment]`) for `alias`.
+pub fn parse_host_key_line(alias: str, line: str) -> HostKeyLine fails { HostKeyError } {
+    let trimmed = line.trim()
+    let fields = split_ws(trimmed)
+    if fields.len() < 3u64 {
+        fail .InvalidLine { alias: alias.clone(), line: line.clone() }
+    }
+    let host = fields[0u64]
+    let key_type = fields[1u64]
+    let key = fields[2u64]
+    if host != alias || !is_valid_host_key_type(key_type) || !is_valid_base64_key(key) {
+        fail .InvalidLine { alias: alias.clone(), line: line.clone() }
+    }
+    HostKeyLine {
+        alias: alias.clone(),
+        key_type: key_type.clone(),
+        key: key.clone(),
+        raw: trimmed.clone(),
+    }
+}
+
+/// Check `presented_lines` for `alias` against trusted entries in `known_hosts_file`.
+/// Fails `HostKeyError.Unknown` if no key is stored for `alias`, or `HostKeyError.Changed` on mismatch.
+pub fn check_host_key(
+    known_hosts_file: str,
+    host: str,
+    alias: str,
+    presented_lines: [str],
+) needs { std.sys.Fs } fails { HostKeyError } {
+    let existing = read_known_hosts_lines(known_hosts_file)?
+    let trusted: Map<str, str> = Map.new()
+    for i in 0u64..existing.len() {
+        let fields = split_ws(existing[i].trim())
+        if fields.len() >= 3u64 && fields[0u64] == alias {
+            trusted.insert(fields[1u64].clone(), fields[2u64].clone())
+        }
+    }
+    if trusted.len() == 0u64 {
+        fail .Unknown {
+            host: host.clone(),
+            message: "The host key of ${host} is not trusted yet",
+        }
+    }
+    let matched_any = false
+    for i in 0u64..presented_lines.len() {
+        let parsed = parse_host_key_line(alias, presented_lines[i])?
+        if trusted.lookup(parsed.key_type) is .Some(expected) {
+            if expected != parsed.key {
+                fail .Changed {
+                    host: host.clone(),
+                    key_type: .Some(parsed.key_type.clone()),
+                    message: "The ${parsed.key_type} host key of ${host} changed; remove the old key to continue",
+                }
+            }
+            matched_any = true
+        }
+    }
+    if !matched_any {
+        fail .Unknown {
+            host: host.clone(),
+            message: "The host key of ${host} is not trusted yet",
+        }
+    }
+}
+
+/// Add validated host-key `lines` for `alias` to `known_hosts_file`, refusing changed keys for an already-trusted type.
+pub fn accept_host_key(
+    known_hosts_file: str,
+    host: str,
+    alias: str,
+    lines: [str],
+) needs { std.sys.Fs } fails { HostKeyError } {
+    let parsed_lines: Vec<HostKeyLine> = Vec.with_capacity(lines.len())
+    for i in 0u64..lines.len() {
+        parsed_lines.push(parse_host_key_line(alias, lines[i])?)
+    }
+    let existing = read_known_hosts_lines(known_hosts_file)?
+    let trusted: Map<str, str> = Map.new()
+    for i in 0u64..existing.len() {
+        let fields = split_ws(existing[i].trim())
+        if fields.len() >= 3u64 && fields[0u64] == alias {
+            trusted.insert(fields[1u64].clone(), fields[2u64].clone())
+        }
+    }
+    let added: Vec<str> = []
+    for i in 0u64..parsed_lines.len() {
+        let item = parsed_lines[i]
+        match trusted.lookup(item.key_type) {
+            .Some(known) => {
+                if known != item.key {
+                    fail .Changed {
+                        host: host.clone(),
+                        key_type: .Some(item.key_type.clone()),
+                        message: "The ${item.key_type} host key of ${host} changed; forget the old key first",
+                    }
+                }
+            }
+            .None => {
+                trusted.insert(item.key_type.clone(), item.key.clone())
+                added.push(item.raw.clone())
+            }
+        }
+    }
+    let merged: Vec<str> = Vec.with_capacity(existing.len() + added.len())
+    for i in 0u64..existing.len() {
+        merged.push(existing[i].clone())
+    }
+    for i in 0u64..added.len() {
+        merged.push(added[i].clone())
+    }
+    write_known_hosts_lines(known_hosts_file, merged.view_of())?
+}
+
+/// Remove every trusted host key stored under `alias` from `known_hosts_file`.
+pub fn forget_host_key(
+    known_hosts_file: str,
+    alias: str,
+) needs { std.sys.Fs } fails { HostKeyError } {
+    let existing = read_known_hosts_lines(known_hosts_file)?
+    let kept: Vec<str> = []
+    for i in 0u64..existing.len() {
+        let fields = split_ws(existing[i].trim())
+        if fields.is_empty() || fields[0u64] != alias {
+            kept.push(existing[i].clone())
+        }
+    }
+    write_known_hosts_lines(known_hosts_file, kept.view_of())?
+}
+
+/// Probe `spec` once with `StrictHostKeyChecking=accept-new` into a temporary file and return its host keys & fingerprints.
+pub fn scan_host_key(
+    spec: SshConnectionSpec,
+) -> ScannedHostKeys needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { HostKeyError } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let seed = std.sys.Fs.temp_seed("pi-env-hostkey")
+    let dir = std.path.join(tmp, "pi-env-hostkey-${seed.0}-${seed.1}")
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch {
+        err => fail .Io { error: pi_env.errors.EnvError.from_io(err) }
+    }
+    let scanned = std.path.join(dir, "known_hosts")
+    let res: Result<ScannedHostKeys, HostKeyError> = try {
+        let args = try {
+            ssh_spec_arguments(spec, false, .Some(scanned.clone()))?
+        } catch {
+            err => fail .Io { error: err }
+        }
+        args.push("exit 0")
+        // Authentication may fail once the server presented its host key; propagate timeouts/cancellations.
+        match try pi_env.process.run_command_exec(
+            spec.ssh_program,
+            args,
+            pi_env.process.ProcessOptions { timeout_ms: .Some(60_000u64) },
+        ) {
+            .Ok(_) => {}
+            .Err(.Timeout { message }) => fail .Io { error: .Timeout { message: move message } },
+            .Err(.Cancelled { message }) => fail .Io { error: .Cancelled { message: move message } },
+            .Err(_) => {}
+        }
+        let lines = read_known_hosts_lines(scanned)?
+        if lines.is_empty() {
+            fail .SshFailed {
+                exit_code: .None,
+                message: "No host key received from ${spec.host}",
+                stderr: "",
+            }
+        }
+        let fp_out = try {
+            pi_env.process.run_command_exec(
+                "ssh-keygen",
+                ["-lf", scanned.clone()],
+                pi_env.process.ProcessOptions { timeout_ms: .Some(10_000u64) },
+            )?
+        } catch {
+            err => fail .Io { error: err }
+        }
+        let fingerprints: Vec<str> = []
+        let raw_fp = fp_out.stdout.split("\n")
+        for i in 0u64..raw_fp.len() {
+            let line = raw_fp[i].trim()
+            if !line.is_empty() {
+                fingerprints.push(line.clone())
+            }
+        }
+        Result<ScannedHostKeys, HostKeyError>.Ok(ScannedHostKeys {
+            lines: move lines,
+            fingerprints: move fingerprints,
+        })
+    } catch {
+        err => Result<ScannedHostKeys, HostKeyError>.Err(err)
+    }
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Return the POSIX platform detection command run over `ssh`.
+pub fn posix_probe_command() -> str {
+    "sh -c 'echo PI-ENV-PROBE; uname -s; uname -m; uname -o 2>/dev/null || echo -; printf \"%s\\n\" \"$$HOME\" \"$${TMPDIR:--}\" \"$${LD_PRELOAD:--}\"'"
+}
+
+/// Return the Windows PowerShell platform detection command run over `ssh`.
+pub fn windows_probe_command() -> str {
+    encode_powershell_command(
+        "'PI-ENV-PROBE'; 'Windows'; [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString(); '-'; $$HOME; '-'; '-'; if ($$env:LOCALAPPDATA) { $$env:LOCALAPPDATA } else { '-' }",
+    )
+}
+
+/// Parse the stdout of `posix_probe_command()` or `windows_probe_command()`, skipping any login banner.
+pub fn parse_platform_probe(
+    host: str,
+    output: str,
+    windows_shell: Option<WindowsShell> = .None,
+) -> RemotePlatform fails { pi_env.errors.EnvError } {
+    let norm = output.replace("\r\n", "\n")
+    let lines = norm.split("\n")
+    let start_opt: Option<u64> = for i in 0u64..lines.len() {
+        if lines[i] == "PI-ENV-PROBE" {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(start) = start_opt else {
+        let trimmed = output.trim()
+        fail pi_env.errors.EnvError.Invalid {
+            path: "",
+            message: "Unexpected answer from ${host}: ${trimmed}",
+        }
+    }
+    let system = line_at(lines.view_of(), start + 1u64, "")
+    let machine = line_at(lines.view_of(), start + 2u64, "")
+    let os_name = line_at(lines.view_of(), start + 3u64, "-")
+    let home = line_at(lines.view_of(), start + 4u64, "")
+    let tmpdir = line_at(lines.view_of(), start + 5u64, "-")
+    let preload = line_at(lines.view_of(), start + 6u64, "-")
+    let data_home_raw = line_at(lines.view_of(), start + 7u64, "-")
+
+    let arch = normalize_arch(machine)?
+    if system == "Windows" {
+        validate_remote_home(host, home, .Windows)?
+        let data_home: Option<str> = if data_home_raw != "-"
+            && std.path.is_abs_in(.Windows, data_home_raw)
+            && !has_cmd_special(data_home_raw)
+        {
+            .Some(data_home_raw.clone())
+        } else {
+            .None
+        }
+        return RemotePlatform {
+            platform: .Windows,
+            arch: arch,
+            home: move home,
+            data_home: move data_home,
+            shell: windows_shell,
+            warnings: [],
+        }
+    }
+    if system == "Darwin" {
+        validate_remote_home(host, home, .Posix)?
+        return RemotePlatform {
+            platform: .MacOS,
+            arch: arch,
+            home: move home,
+        }
+    }
+    if system == "Linux" {
+        validate_remote_home(host, home, .Posix)?
+        let is_android = os_name == "Android"
+        let warnings: Vec<str> = []
+        if is_android {
+            if tmpdir == "-" {
+                warnings.push("TMPDIR is not set; Termux's sshd normally sets it to $$PREFIX/tmp.")
+            }
+            if !preload.contains("termux-exec") {
+                warnings.push("termux-exec is not loaded (LD_PRELOAD); scripts with #!/usr/bin/env shebangs will fail.")
+            }
+            warnings.push("Android may suspend Termux; run termux-wake-lock on the device to keep the connection alive.")
+        }
+        return RemotePlatform {
+            platform: if is_android { .Android } else { .Linux },
+            arch: arch,
+            home: move home,
+            warnings: move warnings,
+        }
+    }
+    fail pi_env.errors.EnvError.Invalid {
+        path: "",
+        message: "Unsupported remote system: ${system}",
+    }
+}
+
+/// Detect the remote machine's platform, architecture, home directory, and Windows shell over `ssh`.
+pub fn detect_platform(
+    spec: SshConnectionSpec,
+) -> RemotePlatform needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { HostKeyError } {
+    let posix_res: Result<str, HostKeyError> = try {
+        Result<str, HostKeyError>.Ok(run_ssh_command(spec, posix_probe_command(), 60_000u64)?)
+    } catch {
+        err => Result<str, HostKeyError>.Err(err)
+    }
+    let output = match move posix_res {
+        .Ok(out) => {
+            if out.contains("MINGW") || out.contains("MSYS") || out.contains("CYGWIN") {
+                run_ssh_command(spec, windows_probe_command(), 60_000u64)?
+            } else {
+                out
+            }
+        }
+        .Err(err) => match err {
+            .Unknown { .. } | .Changed { .. } => fail err,
+            _ => run_ssh_command(spec, windows_probe_command(), 60_000u64)?,
+        },
+    }
+    let win_shell: Option<WindowsShell> = if output.contains("\nWindows\n") || output.contains("\r\nWindows\r\n") {
+        let probe_sh = run_ssh_command(spec, "echo %OS%", 30_000u64)?
+        if probe_sh.contains("Windows_NT") {
+            .Some(.Cmd)
+        } else {
+            .Some(.PowerShell)
+        }
+    } else {
+        .None
+    }
+    try {
+        parse_platform_probe(spec.host, output, win_shell)?
+    } catch {
+        err => fail .Io { error: err }
+    }
+}
+
+/// Compute lowercase hex SHA-256 of a daemon binary's bytes.
+pub fn compute_binary_sha256(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+/// Compute the version-pinned remote path for a daemon binary with `sha256_hex` inside `remote_tools_dir`.
+pub fn remote_daemon_path(remote: RemotePlatform, sha256_hex: str) -> str {
+    let prefix_len = if sha256_hex.len() >= 32u64 { 32u64 } else { sha256_hex.len() }
+    let short_hash = sha256_hex[0u64..prefix_len]
+    let tools = pi_env.paths.remote_tools_dir(remote.platform, remote.home, remote.data_home)
+    match remote.platform {
+        .Windows => std.path.join_in(.Windows, tools, "pi-env-${short_hash}.exe"),
+        .Linux | .MacOS | .Android => std.path.join_in(.Posix, tools, "pi-env-${short_hash}"),
+    }
+}
+
+/// Build the remote shell command checking whether `remote_file` already matches `sha256_hex`.
+pub fn build_check_daemon_command(remote: RemotePlatform, remote_file: str, sha256_hex: str) -> str {
+    if remote.platform == .Windows {
+        let qf = shell_quote_powershell(remote_file)
+        return encode_powershell_command(
+            "$$f = ${qf}; if ((Test-Path -LiteralPath $$f) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath $$f).Hash.ToLower() -eq '${sha256_hex}')) { 'present' } else { 'missing' }",
+        )
+    }
+    let qf = shell_quote_posix(remote_file)
+    let script = "${POSIX_HASH_FN}; f=${qf}; if [ -f \"$$f\" ] && [ \"$$(hash \"$$f\")\" = ${sha256_hex} ]; then echo present; elif [ \"$$(hash /dev/null)\" = none ]; then echo nohash; else echo missing; fi"
+    "sh -c ${shell_quote_posix(script)}"
+}
+
+/// Build the remote shell command accepting binary upload on stdin, verifying `sha256_hex`, and renaming atomically.
+pub fn build_deploy_daemon_command(remote: RemotePlatform, remote_file: str, sha256_hex: str) -> str {
+    if remote.platform == .Windows {
+        let qf = shell_quote_powershell(remote_file)
+        let lines: Vec<str> = [
+            "$$ErrorActionPreference = 'Stop'",
+            "$$f = ${qf}",
+            "$$d = Split-Path -Parent $$f",
+            "New-Item -ItemType Directory -Force -Path $$d | Out-Null",
+            "$$t = Join-Path $$d ('.pi-env-' + [guid]::NewGuid().ToString() + '.tmp')",
+            "$$text = New-Object System.Text.StringBuilder",
+            "foreach ($$line in $$input) { if ($$line -eq 'PI-ENV-END') { break }; [void]$$text.Append($$line) }",
+            "$$bytes = [Convert]::FromBase64String($$text.ToString())",
+            "$$out = [IO.File]::Open($$t, 'CreateNew', 'Write', 'None'); $$out.Write($$bytes, 0, $$bytes.Length); $$out.Close()",
+            "if ((Get-FileHash -Algorithm SHA256 -LiteralPath $$t).Hash.ToLower() -ne '${sha256_hex}') { Remove-Item -LiteralPath $$t; throw 'pi-env upload is corrupt' }",
+            "Move-Item -Force -LiteralPath $$t -Destination $$f",
+            "Get-ChildItem -LiteralPath $$d -Filter 'pi-env-*.exe' | Where-Object { $$_.FullName -ne $$f } | ForEach-Object { Remove-Item -LiteralPath $$_.FullName -ErrorAction SilentlyContinue }",
+            "'deployed'",
+        ]
+        return encode_powershell_command(std.text.join(lines, "; "))
+    }
+    let qf = shell_quote_posix(remote_file)
+    let lines: Vec<str> = [
+        "set -e",
+        POSIX_HASH_FN,
+        "f=${qf}",
+        "d=$$(dirname \"$$f\")",
+        "mkdir -p \"$$d\"",
+        "chmod 700 \"$$d\"",
+        "t=$$(mktemp \"$$d/.pi-env.XXXXXX\")",
+        "cat > \"$$t\"",
+        "if [ \"$$(hash \"$$t\")\" != ${sha256_hex} ]; then rm -f \"$$t\"; echo \"pi-env upload is corrupt\" >&2; exit 1; fi",
+        "chmod 700 \"$$t\"",
+        "mv -f \"$$t\" \"$$f\"",
+        "for old in \"$$d\"/pi-env-*; do [ \"$$old\" = \"$$f\" ] || rm -f \"$$old\"; done",
+        "echo deployed",
+    ]
+    let script = std.text.join(lines, "\n")
+    "sh -c ${shell_quote_posix(script)}"
+}
+
+/// Build the remote launch prefix for starting `remote_file` (before `serve --token <hex>`).
+pub fn build_launch_daemon_command(
+    remote: RemotePlatform,
+    remote_file: str,
+    login_shell: bool = false,
+) -> str fails { pi_env.errors.EnvError } {
+    if remote.platform == .Windows {
+        if remote.shell == .Some(.PowerShell) {
+            return "& ${shell_quote_powershell(remote_file)}"
+        }
+        if has_cmd_special(remote_file) {
+            fail pi_env.errors.EnvError.Invalid {
+                path: remote_file.clone(),
+                message: "cmd.exe cannot start pi-env at path with special characters",
+            }
+        }
+        if remote_file.contains(" ") {
+            return "\"${remote_file}\""
+        }
+        return remote_file.clone()
+    }
+    if login_shell {
+        return "exec \"$$SHELL\" -lc 'exec \"$$0\" \"$$@\"' ${shell_quote_posix(remote_file)}"
+    }
+    shell_quote_posix(remote_file)
+}
+
+/// Build the complete `ssh` argv launching the deployed daemon (`[ssh, ..., --, host, launch, serve, --token, token]`).
+pub fn build_ssh_daemon_argv(
+    spec: SshConnectionSpec,
+    remote: RemotePlatform,
+    remote_file: str,
+    token: str,
+) -> Vec<str> fails { pi_env.errors.EnvError } {
+    let flags = ssh_spec_arguments(spec, true, .None)?
+    let launch = build_launch_daemon_command(remote, remote_file, spec.login_shell)?
+    let argv = Vec.with_capacity<str>(flags.len() + 5u64)
+    argv.push(spec.ssh_program.clone())
+    for i in 0u64..flags.len() {
+        argv.push(flags[i].clone())
+    }
+    argv.push(move launch)
+    argv.push("serve")
+    argv.push("--token")
+    argv.push(token.clone())
+    argv
+}
+
+/// Build a full `DeployPlan` (SHA-256, remote path, check/upload/launch commands and `ssh` argvs) for `binary_bytes`.
+pub fn deploy_daemon_commands(
+    spec: SshConnectionSpec,
+    remote: RemotePlatform,
+    binary_bytes: [u8],
+) -> DeployPlan fails { pi_env.errors.EnvError } {
+    let sha = compute_binary_sha256(binary_bytes)
+    let remote_file = remote_daemon_path(remote, sha)
+    let check_cmd = build_check_daemon_command(remote, remote_file, sha)
+    let upload_cmd = build_deploy_daemon_command(remote, remote_file, sha)
+    let launch_cmd = build_launch_daemon_command(remote, remote_file, spec.login_shell)?
+    let base_flags = ssh_spec_arguments(spec, true, .None)?
+
+    let check_argv = Vec.with_capacity<str>(base_flags.len() + 2u64)
+    check_argv.push(spec.ssh_program.clone())
+    for i in 0u64..base_flags.len() {
+        check_argv.push(base_flags[i].clone())
+    }
+    check_argv.push(check_cmd.clone())
+
+    let upload_argv = Vec.with_capacity<str>(base_flags.len() + 2u64)
+    upload_argv.push(spec.ssh_program.clone())
+    for i in 0u64..base_flags.len() {
+        upload_argv.push(base_flags[i].clone())
+    }
+    upload_argv.push(upload_cmd.clone())
+
+    DeployPlan {
+        sha256: move sha,
+        remote_path: move remote_file,
+        check_command: move check_cmd,
+        upload_command: move upload_cmd,
+        launch_command: move launch_cmd,
+        check_argv: move check_argv,
+        upload_argv: move upload_argv,
+    }
+}
+
+/// Verify or upload `binary_path` to the remote machine over `ssh`, checking its SHA-256 before returning `remote_path`.
+pub fn deploy_daemon(
+    spec: SshConnectionSpec,
+    remote: RemotePlatform,
+    binary_path: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { HostKeyError } {
+    let bytes = try {
+        std.sys.Fs.read(binary_path)?
+    } catch {
+        err => fail .Io { error: pi_env.errors.EnvError.from_io(err) }
+    }
+    let plan = try {
+        deploy_daemon_commands(spec, remote, bytes.view_of())?
+    } catch {
+        err => fail .Io { error: err }
+    }
+    let state_out = run_ssh_command(spec, plan.check_command, 60_000u64)?
+    let state = last_non_empty_line(state_out)
+    if state == "present" {
+        return plan.remote_path
+    }
+    if state == "nohash" {
+        fail .SshFailed {
+            exit_code: .None,
+            message: "${spec.host} has no sha256sum, shasum or openssl to verify pi-env",
+            stderr: "",
+        }
+    }
+    let payload = if remote.platform == .Windows {
+        let b64 = std.enc.base64_str(bytes.view_of(), .Standard)
+        let framed = wrap_base64_lines(b64)
+        std.bytes.of_str("${framed}PI-ENV-END\n")
+    } else {
+        move bytes
+    }
+    run_ssh_with_stdin(spec, plan.upload_command, payload.view_of(), 300_000u64)?
+    plan.remote_path
+}
+
+const POSIX_HASH_FN: str = "hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$$1\" | cut -d' ' -f1; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 \"$$1\" | cut -d' ' -f1; elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 \"$$1\" | sed 's/.*= //'; else echo none; fi; }"
+
+fn run_ssh_command(
+    spec: SshConnectionSpec,
+    remote_cmd: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { HostKeyError } {
+    let args = try {
+        ssh_spec_arguments(spec, true, .None)?
+    } catch {
+        err => fail .Io { error: err }
+    }
+    args.push(remote_cmd.clone())
+    let out = try {
+        pi_env.process.run_command_exec(
+            spec.ssh_program,
+            args,
+            pi_env.process.ProcessOptions { timeout_ms: .Some(timeout_ms) },
+        )?
+    } catch {
+        err => fail .Io { error: err }
+    }
+    if out.exit_code != 0 {
+        fail classify_ssh_stderr(spec.host, out.exit_code, out.stderr)
+    }
+    out.stdout
+}
+
+fn run_ssh_with_stdin(
+    spec: SshConnectionSpec,
+    remote_cmd: str,
+    stdin_bytes: [u8],
+    timeout_ms: u64,
+) -> () needs { std.sys.Process } fails { HostKeyError } {
+    let args = try {
+        ssh_spec_arguments(spec, true, .None)?
+    } catch {
+        err => fail .Io { error: err }
+    }
+    args.push(remote_cmd.clone())
+    let cmd = std.sys.Command {
+        program: spec.ssh_program.clone(),
+        args: move args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: timeout_ms * 1_000_000u64,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, spawn_opts)?
+    } catch {
+        err => fail .Io { error: pi_env.errors.EnvError.from_io(err) }
+    }
+    let write_ok = try {
+        child.write_all(stdin_bytes)?
+        Result<(), pi_env.errors.EnvError>.Ok(())
+    } catch {
+        err => Result<(), pi_env.errors.EnvError>.Err(pi_env.errors.EnvError.from_io(err))
+    }
+    child.close_stdin()
+    let output = try {
+        child.close()?
+    } catch {
+        err => fail .Io { error: pi_env.errors.EnvError.from_io(err) }
+    }
+    if write_ok is .Err(e) {
+        fail .Io { error: e }
+    }
+    let code = match output.status {
+        .Code { code: c } => c.to_i32(),
+        .Signal { number } => 128 + number.to_i32(),
+        .Unknown => -1,
+    }
+    if code != 0 {
+        fail classify_ssh_stderr(spec.host, code, output.stderr)
+    }
+}
+
+fn read_known_hosts_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { HostKeyError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail .Io { error: pi_env.errors.EnvError.from_io(err) }
+    }
+    if !exists {
+        return []
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { error: pi_env.errors.EnvError.Io { message: "failed reading known_hosts: ${path}" } }
+        std.Malformed { .. } => fail .Io { error: pi_env.errors.EnvError.Invalid { path: path.clone(), message: "known_hosts is not valid UTF-8" } }
+    }
+    let out: Vec<str> = []
+    let raw = text.split("\n")
+    for i in 0u64..raw.len() {
+        if !raw[i].is_empty() {
+            out.push(raw[i].clone())
+        }
+    }
+    out
+}
+
+fn write_known_hosts_lines(path: str, lines: [str]) needs { std.sys.Fs } fails { HostKeyError } {
+    let parent_opt: Option<str> = try {
+        Option<str>.Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                err => fail .Io { error: pi_env.errors.EnvError.from_io(err) }
+            }
+        }
+    }
+    let content = if lines.len() == 0u64 {
+        ""
+    } else {
+        let joined = std.bytes.Bytes.new()
+        for i in 0u64..lines.len() {
+            joined.push_str(lines[i])
+            joined.push_byte(10u8)
+        }
+        joined.into_str_lossy()
+    }
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(content))?
+    } catch {
+        err => fail .Io { error: pi_env.errors.EnvError.from_io(err) }
+    }
+}
+
+fn normalize_arch(machine: str) -> RemoteArch fails { pi_env.errors.EnvError } {
+    let lower = std.text.ascii_lower_str(machine)
+    match lower {
+        "x86_64" | "amd64" | "x64" => .X64,
+        "aarch64" | "arm64" => .Arm64,
+        _ => fail pi_env.errors.EnvError.Invalid {
+            path: "",
+            message: "Unsupported remote architecture: ${machine}",
+        },
+    }
+}
+
+fn validate_remote_home(host: str, home: str, flavor: std.path.PathFlavor) -> () fails { pi_env.errors.EnvError } {
+    if !std.path.is_abs_in(flavor, home) || has_control_char(home) {
+        fail pi_env.errors.EnvError.Invalid {
+            path: home.clone(),
+            message: "${host} reported no usable home directory",
+        }
+    }
+}
+
+fn has_control_char(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn has_cmd_special(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 || b == 34u8 || b == 38u8 || b == 60u8 || b == 62u8
+            || b == 40u8 || b == 41u8 || b == 64u8 || b == 94u8 || b == 124u8 || b == 37u8 || b == 33u8
+        {
+            return true
+        }
+    }
+    false
+}
+
+fn contains_no_host_key_known(stderr: str) -> bool {
+    if !stderr.contains("host key is known") {
+        return false
+    }
+    stderr.contains("No ")
+}
+
+fn is_valid_host_key_type(t: str) -> bool {
+    if t.starts_with("ssh-") {
+        return t.len() > 4u64 && is_key_type_chars(t[4u64..t.len()], false)
+    }
+    if t.starts_with("ecdsa-sha2-") {
+        return t.len() > 11u64 && is_key_type_chars(t[11u64..t.len()], false)
+    }
+    if t.starts_with("sk-") {
+        return t.len() > 3u64 && is_key_type_chars(t[3u64..t.len()], true)
+    }
+    false
+}
+
+fn is_key_type_chars(s: str, allow_at_dot: bool) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || (allow_at_dot && (b == 64u8 || b == 46u8))
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn is_valid_base64_key(k: str) -> bool {
+    if k.is_empty() {
+        return false
+    }
+    let eq_count: u64 = 0u64
+    for i in 0u64..k.len() {
+        let b = k.byte(i)
+        if b == 61u8 {
+            eq_count += 1u64
+            if eq_count > 2u64 {
+                return false
+            }
+        } else {
+            if eq_count > 0u64 {
+                return false
+            }
+            let ok = (b >= 65u8 && b <= 90u8)
+                || (b >= 97u8 && b <= 122u8)
+                || (b >= 48u8 && b <= 57u8)
+                || b == 43u8 || b == 47u8
+            if !ok {
+                return false
+            }
+        }
+    }
+    k.len() > eq_count
+}
+
+fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 13u8) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 && s.byte(i) != 13u8 {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+fn line_at(lines: [str], idx: u64, fallback: str) -> str {
+    if idx < lines.len() {
+        lines[idx].clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+fn last_non_empty_line(text: str) -> str {
+    let raw = text.split("\n")
+    let last = ""
+    for i in 0u64..raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() {
+            last = t.clone()
+        }
+    }
+    last
+}
+
+fn wrap_base64_lines(b64: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(b64.len() + b64.len() / 76u64 + 2u64)
+    let i: u64 = 0u64
+    while i < b64.len() {
+        let end = if i + 76u64 < b64.len() { i + 76u64 } else { b64.len() }
+        out.push_str(b64[i..end])
+        out.push_byte(10u8)
+        i = end
+    }
+    out.into_str_lossy()
 }
 
 fn push_option(mut args: Vec<str>, setting: str) {

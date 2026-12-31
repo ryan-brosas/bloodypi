@@ -1,0 +1,386 @@
+// Big-endian wire protocol frame codec and `PI-ENV <token>\n` sync-line scanner.
+namespace pi_env.frame
+
+/// Maximum wire frame body length (16 MiB), matching `upstream-pi/packages/env/docs/protocol.md`.
+pub const MAX_FRAME_BYTES: u64 = 16_777_216u64
+/// Fixed outer frame header size: `u32 length | u8 type | u32 id | u32 json_length`.
+pub const FRAME_HEADER_BYTES: u64 = 13u64
+/// Fixed inner header size counted inside `length`: `u8 type | u32 id | u32 json_length`.
+pub const FRAME_INNER_HEADER_BYTES: u64 = 9u64
+/// Prefix of the daemon stdout synchronization line.
+pub const SYNC_PREFIX: str = "PI-ENV "
+/// Maximum buffered pre-sync shell startup noise kept before sliding the scan window (1 MiB).
+pub const MAX_SYNC_NOISE_BYTES: u64 = 1_048_576u64
+
+/// Wire frame discriminator byte (`protocol.md`).
+@derive(Copy, std.Eq, std.Show)
+pub enum FrameType {
+    Request,
+    Result,
+    Error,
+    Event,
+    Cancel,
+    Ping,
+}
+
+/// Wire framing and sync-line validation errors.
+@derive(std.Eq, std.Show)
+pub enum FrameError {
+    TooLarge { length: u64 },
+    InvalidLength { length: u64 },
+    UnknownType { raw: u8 },
+    JsonLengthOutOfRange { json_length: u64, body_length: u64 },
+    MalformedJson { message: str },
+    JsonNotObject,
+    InvalidToken { message: str },
+}
+
+/// One decoded wire frame carrying a validated UTF-8 JSON object string and raw payload bytes.
+@derive(std.Eq, std.Show)
+pub struct Frame {
+    pub kind: FrameType,
+    pub id: u32,
+    pub json_text: str,
+    pub payload: Vec<u8>,
+}
+
+/// Outcome of scanning buffered daemon stdout for the `PI-ENV <token>\n` sync line.
+@derive(std.Eq, std.Show)
+pub struct SyncLineResult {
+    pub synced: bool,
+    pub noise: str,
+}
+
+/// Incremental stream decoder skipping pre-sync shell noise and extracting big-endian wire frames.
+pub struct FrameDecoder {
+    priv marker: Vec<u8>,
+    priv synced: bool,
+    priv buf: Vec<u8> = [],
+    priv offset: u64 = 0u64,
+    priv pending_noise: str = "",
+}
+
+/// Convert `FrameType` to its wire byte (`1..=6`).
+pub fn FrameType.to_byte(kind: FrameType) -> u8 {
+    match kind {
+        .Request => 1u8,
+        .Result => 2u8,
+        .Error => 3u8,
+        .Event => 4u8,
+        .Cancel => 5u8,
+        .Ping => 6u8,
+    }
+}
+
+/// Parse a wire type byte (`1..=6`) into `FrameType`.
+pub fn FrameType.from_byte(raw: u8) -> FrameType fails { FrameError } {
+    match raw {
+        1u8 => .Request,
+        2u8 => .Result,
+        3u8 => .Error,
+        4u8 => .Event,
+        5u8 => .Cancel,
+        6u8 => .Ping,
+        _ => fail .UnknownType { raw: raw },
+    }
+}
+
+/// Format `FrameError` as a concise diagnostic string.
+pub fn FrameError.describe(err: FrameError) -> str {
+    match err {
+        .TooLarge { length } => "frame length ${length} exceeds 16 MiB limit",
+        .InvalidLength { length } => "frame length ${length} is smaller than 9-byte header",
+        .UnknownType { raw } => "unknown frame type byte ${raw}",
+        .JsonLengthOutOfRange { json_length, body_length } => {
+            "json length ${json_length} exceeds frame body length ${body_length}"
+        }
+        .MalformedJson { message } => "malformed frame json: ${message}",
+        .JsonNotObject => "frame json must be a JSON object",
+        .InvalidToken { message } => "invalid sync token: ${message}",
+    }
+}
+
+/// Parse `frame.json_text` into a validated JSON object `std.json.Value`.
+pub fn Frame.parse_json(frame: Frame) -> std.json.Value fails { FrameError } {
+    let val = try {
+        std.json.Value.parse(frame.json_text)?
+    } catch {
+        bad => fail .MalformedJson { message: bad.format() }
+    }
+    if !val.is_object() {
+        fail .JsonNotObject
+    }
+    val
+}
+
+/// Validate `token` and format the sync line `"PI-ENV <token>\n"`.
+pub fn format_sync_line(token: str) -> str fails { FrameError } {
+    validate_token(token)?
+    "${SYNC_PREFIX}${token}\n"
+}
+
+/// Encode the sync line `"PI-ENV <token>\n"` as UTF-8 bytes.
+pub fn encode_sync_line(token: str) -> Vec<u8> fails { FrameError } {
+    let line = format_sync_line(token)?
+    std.bytes.of_str(line)
+}
+
+/// Encode one big-endian wire frame, validating JSON-object syntax and the 16 MiB frame limit.
+pub fn encode_frame(
+    kind: FrameType,
+    id: u32,
+    json_text: str,
+    payload: [u8],
+) -> Vec<u8> fails { FrameError } {
+    let parsed = try {
+        std.json.Value.parse(json_text)?
+    } catch {
+        bad => fail .MalformedJson { message: bad.format() }
+    }
+    if !parsed.is_object() {
+        fail .JsonNotObject
+    }
+    encode_frame_unchecked_json(kind, id, json_text, payload)?
+}
+
+/// Encode one big-endian wire frame from a `std.json.Value` object and raw payload bytes.
+pub fn encode_frame_value(
+    kind: FrameType,
+    id: u32,
+    json: std.json.Value,
+    payload: [u8],
+) -> Vec<u8> fails { FrameError } {
+    if !json.is_object() {
+        fail .JsonNotObject
+    }
+    encode_frame_unchecked_json(kind, id, json.encode(), payload)?
+}
+
+/// Decode one complete frame from the start of `bytes`, returning `.None` if truncated/incomplete.
+pub fn decode_frame_once(bytes: [u8]) -> Option<(Frame, u64)> fails { FrameError } {
+    if bytes.len() < 4u64 {
+        return .None
+    }
+    let body_len = std.bytes.load_u32_be(bytes, 0u64).to_u64()
+    if body_len < FRAME_INNER_HEADER_BYTES {
+        fail .InvalidLength { length: body_len }
+    }
+    if body_len > MAX_FRAME_BYTES {
+        fail .TooLarge { length: body_len }
+    }
+    let total_len = 4u64 + body_len
+    if bytes.len() < total_len {
+        return .None
+    }
+    let kind = FrameType.from_byte(bytes[4u64])?
+    let id = std.bytes.load_u32_be(bytes, 5u64)
+    let json_len = std.bytes.load_u32_be(bytes, 9u64).to_u64()
+    if FRAME_INNER_HEADER_BYTES + json_len > body_len {
+        fail .JsonLengthOutOfRange { json_length: json_len, body_length: body_len }
+    }
+    let json_start = FRAME_HEADER_BYTES
+    let json_end = json_start + json_len
+    let json_slice = copy_range(bytes, json_start, json_end)
+    let json_text = try {
+        std.text.from_utf8_slice(json_slice.view_of())?
+    } catch {
+        std.Malformed { at } => fail .MalformedJson { message: "invalid UTF-8 at byte ${at}" }
+    }
+    let parsed = try {
+        std.json.Value.parse(json_text)?
+    } catch {
+        bad => fail .MalformedJson { message: bad.format() }
+    }
+    if !parsed.is_object() {
+        fail .JsonNotObject
+    }
+    let payload = copy_range(bytes, json_end, total_len)
+    .Some((
+        Frame {
+            kind: kind,
+            id: id,
+            json_text: move json_text,
+            payload: move payload,
+        },
+        total_len,
+    ))
+}
+
+/// Create a `FrameDecoder` awaiting the sync line `"PI-ENV <token>\n"` before decoding frames.
+pub fn FrameDecoder.new(token: str) -> FrameDecoder fails { FrameError } {
+    let marker = encode_sync_line(token)?
+    FrameDecoder {
+        marker: move marker,
+        synced: false,
+    }
+}
+
+/// Create an already-synced `FrameDecoder` for streams without a sync line (such as internal holder sockets).
+pub fn FrameDecoder.new_synced() -> FrameDecoder {
+    FrameDecoder {
+        marker: [],
+        synced: true,
+    }
+}
+
+/// Append received stream bytes into `d`.
+pub fn FrameDecoder.push(mut d: FrameDecoder, chunk: [u8]) {
+    if chunk.len() == 0u64 {
+        return
+    }
+    for i in 0u64..chunk.len() {
+        d.buf.push(chunk[i])
+    }
+}
+
+/// Return whether the sync line has already been observed.
+pub fn FrameDecoder.is_synced(d: FrameDecoder) -> bool {
+    d.synced
+}
+
+/// Return the number of unconsumed bytes currently buffered in `d`.
+pub fn FrameDecoder.buffered_len(d: FrameDecoder) -> u64 {
+    d.buf.len() - d.offset
+}
+
+/// Take any trimmed shell startup noise discarded when the sync line was matched.
+pub fn FrameDecoder.take_sync_noise(mut d: FrameDecoder) -> str {
+    std.mem.replace(mut d.pending_noise, "")
+}
+
+/// Scan buffered bytes for `PI-ENV <token>\n`, discarding startup noise and capping unsynced buffer at 1 MiB.
+pub fn FrameDecoder.try_sync(mut d: FrameDecoder) -> SyncLineResult {
+    if d.synced {
+        return SyncLineResult { synced: true, noise: "" }
+    }
+    let avail = d.buf.len() - d.offset
+    let marker_len = d.marker.len()
+    if avail < marker_len {
+        return SyncLineResult { synced: false, noise: "" }
+    }
+    let found = find_subslice(d.buf.view_of(), d.offset, d.buf.len(), d.marker.view_of())
+    if found is .Some(idx) {
+        let noise_bytes = copy_range(d.buf.view_of(), d.offset, idx)
+        let noise = std.text.from_utf8_lossy(noise_bytes.view_of()).trim().clone()
+        if !noise.is_empty() {
+            d.pending_noise = noise.clone()
+        }
+        d.offset = idx + marker_len
+        compact_if_needed(mut d)
+        d.synced = true
+        return SyncLineResult { synced: true, noise: move noise }
+    }
+    if avail > MAX_SYNC_NOISE_BYTES {
+        d.offset = d.buf.len() - marker_len
+        compact_if_needed(mut d)
+    }
+    SyncLineResult { synced: false, noise: "" }
+}
+
+/// Decode and consume the next complete frame from `d`, returning `.None` if more bytes are needed.
+pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<Frame> fails { FrameError } {
+    if !d.synced {
+        let res = d.try_sync()
+        if !res.synced {
+            return .None
+        }
+    }
+    let avail = d.buf.len() - d.offset
+    if avail < 4u64 {
+        return .None
+    }
+    let slice = copy_range(d.buf.view_of(), d.offset, d.buf.len())
+    let decoded = decode_frame_once(slice.view_of())?
+    let .Some((frame, consumed)) = move decoded else {
+        return .None
+    }
+    d.offset += consumed
+    compact_if_needed(mut d)
+    .Some(move frame)
+}
+
+fn encode_frame_unchecked_json(
+    kind: FrameType,
+    id: u32,
+    json_text: str,
+    payload: [u8],
+) -> Vec<u8> fails { FrameError } {
+    let json_bytes = std.bytes.of_str(json_text)
+    let body_len = FRAME_INNER_HEADER_BYTES + json_bytes.len() + payload.len()
+    if body_len > MAX_FRAME_BYTES {
+        fail .TooLarge { length: body_len }
+    }
+    let out = std.bytes.Bytes.with_capacity(4u64 + body_len)
+    out.push_u32_be(body_len.to_u32())
+    out.push_byte(kind.to_byte())
+    out.push_u32_be(id)
+    out.push_u32_be(json_bytes.len().to_u32())
+    out.push_bytes(json_bytes.view_of())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn validate_token(token: str) -> () fails { FrameError } {
+    if token.is_empty() {
+        fail .InvalidToken { message: "token must not be empty" }
+    }
+    for i in 0u64..token.len() {
+        let b = token.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            fail .InvalidToken { message: "token contains whitespace or control bytes" }
+        }
+    }
+}
+
+fn compact_if_needed(mut d: FrameDecoder) {
+    if d.offset == 0u64 {
+        return
+    }
+    if d.offset >= d.buf.len() {
+        d.buf.clear()
+        d.offset = 0u64
+        return
+    }
+    if d.offset >= 65_536u64 && d.offset * 2u64 >= d.buf.len() {
+        let rem = copy_range(d.buf.view_of(), d.offset, d.buf.len())
+        d.buf = move rem
+        d.offset = 0u64
+    }
+}
+
+fn copy_range(src: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(to - from)
+    for i in from..to {
+        out.push(src[i])
+    }
+    out
+}
+
+fn find_subslice(haystack: [u8], start: u64, end: u64, needle: [u8]) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return .Some(start)
+    }
+    if end < start || end - start < nlen {
+        return .None
+    }
+    let last = end - nlen
+    let first = needle[0u64]
+    let i = start
+    while i <= last {
+        if haystack[i] == first {
+            let matched = for j in 1u64..nlen {
+                if haystack[i + j] != needle[j] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
