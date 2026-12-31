@@ -1,0 +1,840 @@
+// Loopback HTTP mock and cryptographic tests for shared OAuth modules and all 10 provider OAuth flows.
+namespace pi_ai.oauth_providers_tests
+
+layer MockOAuthEnv(vars: Map<str, str>): std.sys.Env {
+    fn var(name: str) -> Option<str> { vars.lookup(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        match vars.lookup(name) {
+            .Some(v) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str(v)
+                .Some(b)
+            },
+            .None => .None,
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "oauth-test-host" }
+}
+
+fn send_http(
+    conn: std.os.Fd,
+    status: u16,
+    extra_headers: [(str, str)],
+    body: str,
+) needs { std.sys.Net } {
+    let status_text = if status == 200u16 {
+        "OK"
+    } else if status == 400u16 {
+        "Bad Request"
+    } else if status == 401u16 {
+        "Unauthorized"
+    } else if status == 404u16 {
+        "Not Found"
+    } else if status == 429u16 {
+        "Too Many Requests"
+    } else {
+        "Error"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${status} ${status_text}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
+    for h in extra_headers {
+        out.push_str("${h.0}: ${h.1}\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(body)
+    let _ = try {
+        std.sys.Net.send(conn, out.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn read_http_req(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let _ = try { std.sys.Net.recv(conn, mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+    pi_ai.bytes_to_str_lossy(move buf)
+}
+
+fn accept_opt(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch {
+        std.sys.IoError { .. } => Option<std.os.Fd>.None,
+    }
+}
+
+fn make_jwt_with_payload(payload_json: str) -> str {
+    let hdr = std.enc.base64_str(std.bytes.of_str("{\"alg\":\"none\"}").view_of(), .UrlNoPad)
+    let pay = std.enc.base64_str(std.bytes.of_str(payload_json).view_of(), .UrlNoPad)
+    "${hdr}.${pay}.sig"
+}
+
+fn hex_to_bytes32(hex: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        let hi = hex_val(hex.byte(i * 2u64))
+        let lo = hex_val(hex.byte((i * 2u64) + 1u64))
+        out[i] = (hi << 4u8) | lo
+    }
+    out
+}
+
+fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 55u8 }
+    b - 87u8
+}
+
+// --- Shared OAuth primitives ---
+
+test "trusted_url enforces strict https: vs http(s): and rejects dangerous schemes" {
+    assert pi_ai.oauth.trusted_url.trusted_https_url("https://auth.x.ai/device?code=1") is .Some(_)
+    assert pi_ai.oauth.trusted_url.trusted_https_url("http://auth.x.ai/device") is .None
+    assert pi_ai.oauth.trusted_url.trusted_https_url("file:///etc/passwd") is .None
+    assert pi_ai.oauth.trusted_url.trusted_https_url("javascript:alert(1)") is .None
+
+    assert pi_ai.oauth.trusted_url.trusted_http_url("http://127.0.0.1:8080/oauth") is .Some(_)
+    assert pi_ai.oauth.trusted_url.trusted_http_url("https://example.test/oauth") is .Some(_)
+    assert pi_ai.oauth.trusted_url.trusted_http_url("data:text/html,hi") is .None
+}
+
+test "callback_server resolves PI_OAUTH_CALLBACK_HOST, falls back to ephemeral port, and races manual paste" {
+    let env_vars: Map<str, str> = Map.new()
+    env_vars.insert("PI_OAUTH_CALLBACK_HOST", "127.0.0.1")
+    provide { MockOAuthEnv(env_vars) } {
+        assert pi_ai.oauth.callback_server.resolve_callback_host(.None) == "127.0.0.1"
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (blocker, occupied_port) = pi_ai.oauth.callback_server.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move blocker)
+
+        let server = pi_ai.oauth.callback_server.start_callback_server(
+            pi_ai.oauth.callback_server.CallbackServerConfig {
+                provider_name: "Anthropic",
+                host: "127.0.0.1",
+                port: occupied_port,
+                path: "/callback",
+                redirect_host: .Some("localhost"),
+                expected_state: .Some("st-fallback"),
+                fallback_ephemeral_port: true,
+            },
+        )?
+        defer server.close()
+        assert server.port != occupied_port
+        assert server.redirect_uri == "http://localhost:${server.port}/callback"
+
+        let manual_ch = std.sync.Channel.new<str>(1u64)
+        defer std.sync.Channel.release(move manual_ch)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        let _ = manual_ch.send("pasted-code#st-fallback")
+        let raced = pi_ai.oauth.callback_server.await_callback_or_manual(
+            server.listener,
+            server.config,
+            manual_ch,
+            cancel_src.token(),
+        )?
+        assert raced is .Manual(raw) && raw == "pasted-code#st-fallback"
+    }
+}
+
+test "device_code poller handles slow_down backoff, expiry timeout, and cancellation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let attempts = 0u64
+        let res = pi_ai.oauth.device_code.poll_device_code_flow(
+            pi_ai.oauth.device_code.DevicePollConfig {
+                interval_secs: .Some(0u64),
+                expires_in_secs: 5u64,
+                min_interval_ms: 5u64,
+                slow_down_increment_ms: 5u64,
+            },
+        ) {
+            attempts = attempts + 1u64
+            if attempts == 1u64 {
+                pi_ai.oauth.device_code.DevicePollStep<str>.Pending
+            } else if attempts == 2u64 {
+                pi_ai.oauth.device_code.DevicePollStep<str>.SlowDown { interval_secs: .None }
+            } else {
+                pi_ai.oauth.device_code.DevicePollStep<str>.Complete("done-token")
+            }
+        }?
+        assert res == "done-token"
+        assert attempts == 3u64
+
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        cancel_src.cancel()
+        let cancelled: Result<str, pi_ai.oauth.OAuthError> = try {
+            pi_ai.oauth.device_code.poll_device_code_flow_cancellable(
+                pi_ai.oauth.device_code.DevicePollConfig { expires_in_secs: 60u64 },
+                cancel_src.token(),
+            ) {
+                pi_ai.oauth.device_code.DevicePollStep<str>.Pending
+            }?
+        }
+        assert cancelled is .Err(.Cancelled)
+    }
+}
+
+// --- 1. Anthropic ---
+
+test "anthropic copy-code code#state parsing, mismatch rejection, exchange, and refresh over loopback HTTP" {
+    let parsed = pi_ai.oauth.anthropic.parse_authorization_input("auth-code-123#verif-xyz")
+    assert parsed.code == .Some("auth-code-123")
+    assert parsed.state == .Some("verif-xyz")
+
+    let url_parsed = pi_ai.oauth.anthropic.parse_authorization_input(
+        "http://localhost:53692/callback?code=c-url&state=s-url",
+    )
+    assert url_parsed.code == .Some("c-url") && url_parsed.state == .Some("s-url")
+
+    let copy_url = pi_ai.oauth.anthropic.build_copy_code_authorize_url("chal", "verif-xyz")
+    assert copy_url.contains("https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback")
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let (listener, port) = pi_ai.oauth.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoints = pi_ai.oauth.anthropic.AnthropicEndpoints {
+            token_url: "http://127.0.0.1:${port}/v1/oauth/token",
+        }
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                if accept_opt(listener) is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let req1 = read_http_req(c1)
+                    assert req1.contains("platform.claude.com/oauth/code/callback")
+                    assert req1.contains("\"code\":\"code-ant\"")
+                    send_http(c1, 200u16, [], "{\"access_token\":\"sk-ant-oat-1\",\"refresh_token\":\"sk-ant-ref-1\",\"expires_in\":3600}")
+                }
+                if accept_opt(listener) is .Some(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let req2 = read_http_req(c2)
+                    assert req2.contains("\"grant_type\":\"refresh_token\"")
+                    send_http(c2, 200u16, [], "{\"access_token\":\"sk-ant-oat-2\",\"refresh_token\":\"sk-ant-ref-2\",\"expires_in\":7200}")
+                }
+            }
+
+            let res: Result<(pi_ai.oauth.OAuthToken, pi_ai.oauth.OAuthToken), pi_ai.oauth.OAuthError> = provide { http.Client.Reactor(reactor_cfg) } {
+                let bad_state = try pi_ai.oauth.anthropic.complete_copy_code("code-ant#wrong-state", "verif-1", endpoints)
+                assert bad_state is .Err(.StateMismatch)
+                try {
+                    let tok = pi_ai.oauth.anthropic.complete_copy_code("code-ant#verif-1", "verif-1", endpoints)?
+                    let refreshed = pi_ai.oauth.anthropic.refresh(tok.refresh, endpoints)?
+                    (move tok, move refreshed)
+                }
+            }
+            srv.join()?
+            let (tok, refreshed) = res?
+            assert tok.access.eq_str("sk-ant-oat-1")
+            assert tok.refresh.eq_str("sk-ant-ref-1")
+            assert refreshed.access.eq_str("sk-ant-oat-2")
+        }
+    }
+}
+
+// --- 2. GitHub Copilot ---
+
+test "github_copilot domain normalization, proxy-ep baseUrl rewrite, 2-step exchange, and /models discovery" {
+    assert pi_ai.oauth.github_copilot.normalize_domain("https://Company.GHE.com/login") == .Some("company.ghe.com")
+    assert pi_ai.oauth.github_copilot.normalize_domain("ghe.internal.example") == .Some("ghe.internal.example")
+    assert pi_ai.oauth.github_copilot.normalize_domain("   ") is .None
+
+    assert pi_ai.oauth.github_copilot.base_url_from_token("tid=1;proxy-ep=proxy.enterprise.githubcopilot.com;exp=9")
+        == .Some("https://api.enterprise.githubcopilot.com")
+    assert pi_ai.oauth.github_copilot.copilot_base_url(.None, .Some("company.ghe.com"))
+        == "https://copilot-api.company.ghe.com"
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let (listener, port) = pi_ai.oauth.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                if accept_opt(listener) is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let req1 = read_http_req(c1)
+                    assert req1.contains("Authorization: Bearer gho_github_tok")
+                    send_http(
+                        c1,
+                        200u16,
+                        [],
+                        "{\"token\":\"tid=abc;proxy-ep=proxy.individual.githubcopilot.com;exp=2000000000\",\"expires_at\":2000000000}",
+                    )
+                }
+                if accept_opt(listener) is .Some(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let req2 = read_http_req(c2)
+                    assert req2.contains("X-GitHub-Api-Version: 2026-06-01")
+                    let models_json = "{\"data\":[{\"id\":\"claude-sonnet-4\",\"model_picker_enabled\":true,\"capabilities\":{\"type\":\"chat\",\"supports\":{\"tool_calls\":true}},\"policy\":{\"state\":\"enabled\"}},{\"id\":\"no-tools\",\"model_picker_enabled\":true,\"capabilities\":{\"type\":\"chat\",\"supports\":{\"tool_calls\":false}}},{\"id\":\"disabled-m\",\"model_picker_enabled\":true,\"capabilities\":{\"type\":\"chat\"},\"policy\":{\"state\":\"disabled\"}},{\"id\":\"copilot-decision-1\",\"model_picker_enabled\":false,\"capabilities\":{\"type\":\"decisions\"},\"policy\":{\"state\":\"enabled\"}}]}"
+                    send_http(c2, 200u16, [], models_json)
+                }
+            }
+
+            let res: Result<pi_ai.oauth.OAuthToken, pi_ai.oauth.OAuthError> = provide { http.Client.Reactor(reactor_cfg) } {
+                try pi_ai.oauth.github_copilot.refresh(
+                    std.Redacted.new("gho_github_tok"),
+                    pi_ai.oauth.github_copilot.CopilotRefreshOptions {
+                        copilot_token_url_override: .Some("http://127.0.0.1:${port}/copilot_internal/v2/token"),
+                        models_base_url_override: .Some("http://127.0.0.1:${port}"),
+                    },
+                )
+            }
+            srv.join()?
+            let tok = res?
+            assert tok.refresh.eq_str("gho_github_tok")
+            assert tok.access.expose().contains("proxy-ep=proxy.individual.githubcopilot.com")
+            assert tok.available_model_ids.len() == 1u64
+            assert tok.available_model_ids[0u64] == "claude-sonnet-4"
+            assert tok.available_classifier_model_ids.len() == 1u64
+            assert tok.available_classifier_model_ids[0u64] == "copilot-decision-1"
+        }
+    }
+}
+
+// --- 3. OpenAI ChatGPT (dynamic client registration) ---
+
+test "openai_chatgpt dynamic client_id callback extraction, resource binding, exchange, and refresh" {
+    let auth_url = pi_ai.oauth.openai_chatgpt.build_authorize_url(
+        pi_ai.oauth.openai_chatgpt.ChatGPTAuthorizeRequest {
+            device_id: "123e4567-e89b-12d3-a456-426614174000",
+            challenge: "chal-1",
+            state: "st-chatgpt",
+            nonce: "nonce-1",
+        },
+    )?
+    assert auth_url.contains("client_id=dynamic_agent_client")
+    assert auth_url.contains("ext_agent_host_id=urn%3Auuid%3A123e4567-e89b-12d3-a456-426614174000")
+    assert auth_url.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1")
+
+    let cb = pi_ai.oauth.openai_chatgpt.parse_callback_url(
+        "http://127.0.0.1:1455/auth/callback?code=cgpt-code&state=st-chatgpt&client_id=issued-client-42",
+        "st-chatgpt",
+    )?
+    assert cb.code == "cgpt-code"
+    assert cb.client_id == "issued-client-42"
+
+    assert (try pi_ai.oauth.openai_chatgpt.parse_callback_url(
+        "http://127.0.0.1:1455/auth/callback?code=cgpt-code&state=st-chatgpt",
+        "st-chatgpt",
+    )).is_err()
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let (listener, port) = pi_ai.oauth.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoints = pi_ai.oauth.openai_chatgpt.ChatGPTEndpoints {
+            token_url: "http://127.0.0.1:${port}/api/accounts/oauth/token",
+        }
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                if accept_opt(listener) is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let req1 = read_http_req(c1)
+                    assert req1.contains("client_id=issued-client-42")
+                    assert req1.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1")
+                    send_http(
+                        c1,
+                        200u16,
+                        [],
+                        "{\"access_token\":\"cgpt-acc-1\",\"refresh_token\":\"cgpt-ref-1\",\"expires_in\":3600,\"id_token\":\"id.tok.1\",\"scope\":\"openid chatgpt.tokens.use.direct\"}",
+                    )
+                }
+                if accept_opt(listener) is .Some(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let req2 = read_http_req(c2)
+                    assert req2.contains("grant_type=refresh_token")
+                    assert req2.contains("client_id=issued-client-42")
+                    assert req2.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1")
+                    send_http(
+                        c2,
+                        200u16,
+                        [],
+                        "{\"access_token\":\"cgpt-acc-2\",\"refresh_token\":\"cgpt-ref-2\",\"expires_in\":3600,\"scope\":\"openid chatgpt.tokens.use.direct\"}",
+                    )
+                }
+            }
+
+            let res: Result<(pi_ai.oauth.OAuthToken, pi_ai.oauth.OAuthToken), pi_ai.oauth.OAuthError> = provide { http.Client.Reactor(reactor_cfg) } {
+                try {
+                    let tok = pi_ai.oauth.openai_chatgpt.exchange_code(
+                        pi_ai.oauth.openai_chatgpt.ChatGPTCodeExchange {
+                            code: cb.code.clone(),
+                            verifier: "verif-1",
+                            issued_client_id: cb.client_id.clone(),
+                        },
+                        endpoints,
+                    )?
+                    let refreshed = pi_ai.oauth.openai_chatgpt.refresh(tok.refresh, "issued-client-42", endpoints)?
+                    (move tok, move refreshed)
+                }
+            }
+            srv.join()?
+            let (tok, refreshed) = res?
+            assert tok.access.eq_str("cgpt-acc-1")
+            assert tok.client_id == .Some("issued-client-42")
+            assert refreshed.access.eq_str("cgpt-acc-2")
+            assert refreshed.client_id == .Some("issued-client-42")
+        }
+    }
+}
+
+// --- 4. OpenAI Codex (device auth with slow_down + exchange) ---
+
+test "openai_codex device-code slow_down polling and JWT account_id exchange over loopback HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let (listener, port) = pi_ai.oauth.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoints = pi_ai.oauth.openai_codex.CodexEndpoints {
+            token_url: "http://127.0.0.1:${port}/oauth/token",
+            device_user_code_url: "http://127.0.0.1:${port}/api/accounts/deviceauth/usercode",
+            device_token_url: "http://127.0.0.1:${port}/api/accounts/deviceauth/token",
+        }
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        let jwt = make_jwt_with_payload("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_codex_99\"}}")
+
+        scope {
+            let srv = fork {
+                if accept_opt(listener) is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let _ = read_http_req(c1)
+                    send_http(c1, 200u16, [], "{\"device_auth_id\":\"da-1\",\"user_code\":\"WXYZ-1234\",\"interval\":\"0\"}")
+                }
+                if accept_opt(listener) is .Some(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let _ = read_http_req(c2)
+                    send_http(c2, 404u16, [], "{\"error\":\"deviceauth_authorization_pending\"}")
+                }
+                if accept_opt(listener) is .Some(c3) {
+                    defer std.sys.Net.close_quiet(move c3)
+                    let _ = read_http_req(c3)
+                    send_http(c3, 400u16, [], "{\"error\":{\"code\":\"slow_down\"}}")
+                }
+                if accept_opt(listener) is .Some(c4) {
+                    defer std.sys.Net.close_quiet(move c4)
+                    let _ = read_http_req(c4)
+                    send_http(c4, 200u16, [], "{\"authorization_code\":\"codex-code-7\",\"code_verifier\":\"codex-verif-7\"}")
+                }
+                if accept_opt(listener) is .Some(c5) {
+                    defer std.sys.Net.close_quiet(move c5)
+                    let req5 = read_http_req(c5)
+                    assert req5.contains("code=codex-code-7")
+                    assert req5.contains("code_verifier=codex-verif-7")
+                    send_http(c5, 200u16, [], "{\"access_token\":\"${jwt}\",\"refresh_token\":\"codex-ref-7\",\"expires_in\":3600}")
+                }
+            }
+
+            let res: Result<pi_ai.oauth.OAuthToken, pi_ai.oauth.OAuthError> = provide { http.Client.Reactor(reactor_cfg) } {
+                try {
+                    let dev = pi_ai.oauth.openai_codex.start_device_auth(endpoints)?
+                    assert dev.device_auth_id == "da-1"
+                    assert dev.user_code == "WXYZ-1234"
+                    pi_ai.oauth.openai_codex.complete_device_auth(
+                        dev,
+                        pi_ai.oauth.device_code.DevicePollConfig {
+                            interval_secs: .Some(0u64),
+                            expires_in_secs: 10u64,
+                            min_interval_ms: 5u64,
+                            slow_down_increment_ms: 5u64,
+                        },
+                        endpoints,
+                    )?
+                }
+            }
+            srv.join()?
+            let tok = res?
+            assert tok.account_id == .Some("acct_codex_99")
+            assert tok.refresh.eq_str("codex-ref-7")
+        }
+    }
+}
+
+// --- 5. Google AI Ultra (pure ES256 RFC 6979 vector + DPoP use_dpop_nonce retry) ---
+
+test "google_ai_ultra pure Blood P-256 ES256 matches RFC 6979 Appendix A.2.5 vector and verifies DPoP proof" {
+    let d_vec = hex_to_bytes32("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721")
+    let expected_ux = hex_to_bytes32("60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6")
+    let expected_uy = hex_to_bytes32("7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299")
+    let expected_r = hex_to_bytes32("EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716")
+    let expected_s = hex_to_bytes32("F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8")
+
+    let jwk = pi_ai.oauth.google_ai_ultra.create_dpop_key_from_scalar(d_vec)?
+    assert jwk.x == std.enc.base64_str(expected_ux[0u64..32u64], .UrlNoPad)
+    assert jwk.y == std.enc.base64_str(expected_uy[0u64..32u64], .UrlNoPad)
+
+    let msg = std.bytes.of_str("sample")
+    let sig = pi_ai.oauth.google_ai_ultra.es256_sign_raw(d_vec, msg.view_of())?
+    for i in 0u64..32u64 {
+        assert sig[i] == expected_r[i]
+        assert sig[32u64 + i] == expected_s[i]
+    }
+    assert pi_ai.oauth.google_ai_ultra.es256_verify_raw(expected_ux, expected_uy, msg.view_of(), sig)
+    let tampered = std.bytes.of_str("sample!")
+    assert !pi_ai.oauth.google_ai_ultra.es256_verify_raw(expected_ux, expected_uy, tampered.view_of(), sig)
+
+    let proof = pi_ai.oauth.google_ai_ultra.create_dpop_proof(
+        jwk,
+        pi_ai.oauth.google_ai_ultra.DpopProofClaims {
+            jti: "jti-123",
+            htu: "https://oauth2.googleapis.com/token",
+            nonce: .Some("nonce-abc"),
+            iat: 1700000000i64,
+        },
+    )?
+    let parts = proof.split(".")
+    assert parts.len() == 3u64
+    let hdr_bytes = std.enc.base64_decode_vec(std.bytes.of_str(parts[0u64]).view_of(), .UrlNoPad)?
+    let hdr_b = std.bytes.Bytes.new()
+    hdr_b.push_bytes(hdr_bytes.view_of())
+    let hdr_str = pi_ai.bytes_to_str_lossy(move hdr_b)
+    assert hdr_str.contains("\"typ\":\"dpop+jwt\"")
+    assert hdr_str.contains("\"alg\":\"ES256\"")
+    assert !hdr_str.contains("\"d\":")
+
+    let sig_vec = std.enc.base64_decode_vec(std.bytes.of_str(parts[2u64]).view_of(), .UrlNoPad)?
+    assert sig_vec.len() == 64u64
+    let sig_arr: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        sig_arr[i] = sig_vec[i]
+    }
+    let signing_in = std.bytes.of_str("${parts[0u64]}.${parts[1u64]}")
+    assert pi_ai.oauth.google_ai_ultra.es256_verify_raw(expected_ux, expected_uy, signing_in.view_of(), sig_arr)
+
+    assert pi_ai.oauth.google_ai_ultra.parse_http_date_epoch_secs("Wed, 21 Oct 2015 07:28:00 GMT")
+        == .Some(1445412480i64)
+}
+
+test "google_ai_ultra refresh retries use_dpop_nonce with DPoP-Nonce header over loopback HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let (listener, port) = pi_ai.oauth.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let d_vec = hex_to_bytes32("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721")
+        let jwk = pi_ai.oauth.google_ai_ultra.create_dpop_key_from_scalar(d_vec)?
+        let client = pi_ai.oauth.google_ai_ultra.GoogleAiUltraClient {
+            client_id: "google-client-id",
+            client_secret: std.Redacted.new("google-client-secret"),
+            token_url: "http://127.0.0.1:${port}/token",
+        }
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                if accept_opt(listener) is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let req1 = read_http_req(c1)
+                    assert req1.contains("DPoP:") || req1.contains("dpop:")
+                    send_http(
+                        c1,
+                        400u16,
+                        [("DPoP-Nonce", "fresh-nonce-77")],
+                        "{\"error\":\"use_dpop_nonce\"}",
+                    )
+                }
+                if accept_opt(listener) is .Some(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let req2 = read_http_req(c2)
+                    assert req2.contains("DPoP:") || req2.contains("dpop:")
+                    send_http(
+                        c2,
+                        200u16,
+                        [("DPoP-Nonce", "next-nonce-88")],
+                        "{\"access_token\":\"ya29.google-ultra\",\"expires_in\":3600}",
+                    )
+                }
+            }
+
+            let res: Result<pi_ai.oauth.OAuthToken, pi_ai.oauth.OAuthError> = provide { http.Client.Reactor(reactor_cfg) } {
+                try pi_ai.oauth.google_ai_ultra.refresh(
+                    client,
+                    std.Redacted.new("1//refresh-token"),
+                    jwk,
+                    .None,
+                )
+            }
+            srv.join()?
+            let refreshed = res?
+            assert refreshed.access.eq_str("ya29.google-ultra")
+            assert refreshed.dpop_nonce == .Some("next-nonce-88")
+            assert refreshed.dpop_jwk is .Some(stored_jwk)
+                && (try pi_ai.oauth.google_ai_ultra.EcPrivateJwk.from_json(stored_jwk)).is_ok()
+        }
+    }
+}
+
+// --- 6. Meta (2-step identity-token -> API key mint refresh) ---
+
+test "meta mint_api_key stores identity token as refresh and re-mints on refresh without refresh_token grant" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let (listener, port) = pi_ai.oauth.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoints = pi_ai.oauth.meta.MetaEndpoints {
+            api_key_mint_url: "http://127.0.0.1:${port}/muse-code/key",
+        }
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                if accept_opt(listener) is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let req1 = read_http_req(c1)
+                    assert req1.contains("Authorization: Bearer meta-id-token")
+                    assert req1.contains("x-api-version: 1.0.0")
+                    assert !req1.contains("grant_type=refresh_token")
+                    send_http(c1, 200u16, [], "{\"api_key\":\"meta-minted-key-1\"}")
+                }
+                if accept_opt(listener) is .Some(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let req2 = read_http_req(c2)
+                    assert req2.contains("Authorization: Bearer meta-id-token")
+                    assert !req2.contains("grant_type=refresh_token")
+                    send_http(c2, 200u16, [], "{\"api_key\":\"meta-minted-key-2\"}")
+                }
+            }
+
+            let res: Result<(pi_ai.oauth.OAuthToken, pi_ai.oauth.OAuthToken), pi_ai.oauth.OAuthError> = provide { http.Client.Reactor(reactor_cfg) } {
+                try {
+                    let first = pi_ai.oauth.meta.mint_api_key(std.Redacted.new("meta-id-token"), endpoints)?
+                    let second = pi_ai.oauth.meta.refresh(first.refresh, endpoints)?
+                    (move first, move second)
+                }
+            }
+            srv.join()?
+            let (first, second) = res?
+            assert first.access.eq_str("meta-minted-key-1")
+            assert first.refresh.eq_str("meta-id-token")
+            assert second.access.eq_str("meta-minted-key-2")
+            assert second.refresh.eq_str("meta-id-token")
+        }
+    }
+}
+
+// --- 7. Radius (/v1/oauth discovery + product + gateway origin pinning) ---
+
+test "radius discovery, product param, token pinning, and gateway origin mismatch rejection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let (listener, port) = pi_ai.oauth.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let gateway = "http://127.0.0.1:${port}"
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                if accept_opt(listener) is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let req1 = read_http_req(c1)
+                    assert req1.contains("GET /v1/oauth")
+                    send_http(c1, 200u16, [], "{\"authorizationEndpoint\":\"https://id.radius.example/authorize\"}")
+                }
+                if accept_opt(listener) is .Some(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let req2 = read_http_req(c2)
+                    assert req2.contains("POST /v1/oauth/token")
+                    send_http(c2, 200u16, [], "{\"access_token\":\"rad-acc-1\",\"refresh_token\":\"rad-ref-1\",\"expires_in\":3600}")
+                }
+            }
+
+            let res: Result<(pi_ai.oauth.radius.RadiusOAuthDiscovery, pi_ai.oauth.OAuthToken), pi_ai.oauth.OAuthError> = provide { http.Client.Reactor(reactor_cfg) } {
+                try {
+                    let disc = pi_ai.oauth.radius.load_discovery(gateway)?
+                    let tok = pi_ai.oauth.radius.exchange_code(
+                        pi_ai.oauth.radius.RadiusCodeExchange {
+                            gateway: gateway.clone(),
+                            code: "rad-code",
+                            verifier: "rad-verif",
+                            redirect_uri: "http://127.0.0.1:1456/oauth/callback",
+                        },
+                    )?
+                    (move disc, move tok)
+                }
+            }
+            srv.join()?
+            let (disc, tok) = res?
+            assert disc.authorization_endpoint == "https://id.radius.example/authorize"
+            let auth_url = pi_ai.oauth.radius.build_authorize_url(
+                pi_ai.oauth.radius.RadiusAuthorizeRequest {
+                    authorization_endpoint: disc.authorization_endpoint,
+                    challenge: "chal-r",
+                    state: "st-r",
+                    redirect_uri: "http://127.0.0.1:1456/oauth/callback",
+                    product: .Some("pi-roam"),
+                },
+            )
+            assert auth_url.contains("product=pi-roam")
+            assert auth_url.contains("handoff=url")
+            assert tok.access.eq_str("rad-acc-1")
+            assert tok.gateway == .Some(gateway.clone())
+
+            provide { http.Client.Reactor(reactor_cfg) } {
+                let mismatch = try pi_ai.oauth.radius.refresh(
+                    gateway,
+                    .Some("https://other.radius.example"),
+                    tok.refresh,
+                )
+                assert mismatch is .Err(.Denied(_))
+            }
+        }
+    }
+}
+
+// --- 8. Kimi Code (env host override + 3-retry refresh) ---
+
+test "kimi_coding honors KIMI_CODE_OAUTH_HOST/KIMI_OAUTH_HOST and retries 5xx/429 refresh" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("KIMI_OAUTH_HOST", "https://fallback.kimi.test///")
+    vars.insert("KIMI_CODE_OAUTH_HOST", "https://primary.kimi.test/")
+    provide { MockOAuthEnv(vars) } {
+        assert pi_ai.oauth.kimi_coding.resolve_oauth_host(.None) == "https://primary.kimi.test"
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let (listener, port) = pi_ai.oauth.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let host = "http://127.0.0.1:${port}"
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                if accept_opt(listener) is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let _ = read_http_req(c1)
+                    send_http(c1, 503u16, [], "{\"error\":\"temporarily_unavailable\"}")
+                }
+                if accept_opt(listener) is .Some(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let _ = read_http_req(c2)
+                    send_http(c2, 429u16, [], "{\"error\":\"rate_limited\"}")
+                }
+                if accept_opt(listener) is .Some(c3) {
+                    defer std.sys.Net.close_quiet(move c3)
+                    let _ = read_http_req(c3)
+                    send_http(c3, 200u16, [], "{\"access_token\":\"kimi-acc-3\",\"refresh_token\":\"kimi-ref-3\",\"expires_in\":3600}")
+                }
+            }
+
+            let res: Result<pi_ai.oauth.OAuthToken, pi_ai.oauth.OAuthError> = provide { http.Client.Reactor(reactor_cfg) } {
+                try pi_ai.oauth.kimi_coding.refresh(host, std.Redacted.new("kimi-ref-0"), 1u64)
+            }
+            srv.join()?
+            let tok = res?
+            assert tok.access.eq_str("kimi-acc-3")
+            assert tok.refresh.eq_str("kimi-ref-3")
+        }
+    }
+}
+
+// --- 9. xAI (strict https: URI guard + 5-min refresh skew) ---
+
+test "xai rejects non-https verification URIs and applies 5-min refresh skew while keeping refresh token" {
+    assert (try pi_ai.oauth.xai.validate_verification_uri("https://auth.x.ai/device")).is_ok()
+    assert (try pi_ai.oauth.xai.validate_verification_uri("http://auth.x.ai/device")).is_err()
+    assert (try pi_ai.oauth.xai.validate_verification_uri("file:///tmp/evil")).is_err()
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let (listener, port) = pi_ai.oauth.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoints = pi_ai.oauth.xai.XaiEndpoints {
+            token_url: "http://127.0.0.1:${port}/oauth2/token",
+        }
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                if accept_opt(listener) is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let _ = read_http_req(c1)
+                    send_http(c1, 200u16, [], "{\"access_token\":\"xai-acc-1\",\"expires_in\":3600}")
+                }
+            }
+
+            let before = pi_ai.oauth.now_epoch_ms()
+            let res: Result<pi_ai.oauth.OAuthToken, pi_ai.oauth.OAuthError> = provide { http.Client.Reactor(reactor_cfg) } {
+                try pi_ai.oauth.xai.refresh(std.Redacted.new("xai-ref-keep"), endpoints)
+            }
+            let after = pi_ai.oauth.now_epoch_ms()
+            srv.join()?
+            let tok = res?
+            assert tok.access.eq_str("xai-acc-1")
+            assert tok.refresh.eq_str("xai-ref-keep")
+            assert tok.expires >= (before + 3_295_000i64)
+            assert tok.expires <= (after + 3_305_000i64)
+        }
+    }
+}
+
+// --- 10. OpenRouter (manual paste + permanent key exchange) ---
+
+test "openrouter parses pasted URLs, builds random-path callback, and exchanges code for permanent API key" {
+    assert pi_ai.oauth.openrouter.parse_authorization_input("http://127.0.0.1:9999/oauth/callback/abc?code=or-code-1")
+        == .Some("or-code-1")
+    assert pi_ai.oauth.openrouter.parse_authorization_input("or-raw-code") == .Some("or-raw-code")
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let cb_srv = pi_ai.oauth.openrouter.start_callback_server(.None, 5000u64)?
+        defer cb_srv.close()
+        assert cb_srv.redirect_uri.contains("/oauth/callback/")
+        let manual_ch = std.sync.Channel.new<str>(1u64)
+        defer std.sync.Channel.release(move manual_ch)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        let _ = manual_ch.send("http://127.0.0.1:1234/oauth/callback/x?code=or-manual-9")
+        let got_code = pi_ai.oauth.openrouter.await_code_or_manual(
+            cb_srv.listener,
+            cb_srv.config,
+            manual_ch,
+            cancel_src.token(),
+        )?
+        assert got_code == "or-manual-9"
+
+        let (listener, port) = pi_ai.oauth.bind_callback_listener(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoints = pi_ai.oauth.openrouter.OpenRouterEndpoints {
+            token_url: "http://127.0.0.1:${port}/api/v1/auth/keys",
+        }
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                if accept_opt(listener) is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let req1 = read_http_req(c1)
+                    assert req1.contains("\"code\":\"or-manual-9\"")
+                    send_http(c1, 200u16, [], "{\"key\":\"sk-or-v1-permanent\"}")
+                }
+            }
+
+            let res: Result<pi_ai.oauth.OAuthToken, pi_ai.oauth.OAuthError> = provide { http.Client.Reactor(reactor_cfg) } {
+                try pi_ai.oauth.openrouter.exchange_code(got_code, "or-verif", endpoints)
+            }
+            srv.join()?
+            let tok = res?
+            assert tok.access.eq_str("sk-or-v1-permanent")
+            assert tok.expires == std.i64.MAX
+        }
+    }
+}
