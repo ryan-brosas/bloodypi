@@ -115,7 +115,7 @@ The layout mirrors the [upstream package](https://github.com/earendil-works/pi/t
 - `src/utils/overflow.blood`: Context window and request-size overflow detection (`pi_ai.utils.overflow`).
 - `src/utils/retry.blood`: Retry policy configuration, `Retry-After` parsing, and exponential backoff delay (`pi_ai.utils.retry`).
 - `src/utils/provider_retry.blood`: HTTP status, header, and provider error text retry classification (`pi_ai.utils.provider_retry`).
-- `src/utils/sanitize_unicode.blood`: Unicode text sanitization stripping NUL, disallowed C0 controls, and lone surrogate escapes (`pi_ai.utils.sanitize_unicode`).
+- `src/utils/sanitize_unicode.blood`: Unicode text sanitization stripping NUL and disallowed C0 controls while preserving literal escape notation, plus raw-JSON lone-surrogate escape cleaning (`pi_ai.utils.sanitize_unicode`).
 - `src/utils/streaming_json.blood`: Incremental and tolerant parser for partial streamed JSON (`pi_ai.utils.streaming_json`).
 - `src/utils/validation.blood`: Tool call JSON argument coercion and JSON Schema validation (`pi_ai.utils.validation`).
 
