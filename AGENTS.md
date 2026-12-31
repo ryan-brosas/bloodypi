@@ -99,6 +99,7 @@ Multiple sessions may edit different files in this worktree concurrently. Never 
 Do not duplicate subsystem details here. Start at [docs/README.md](docs/README.md) and read only the row for your task:
 
 - [docs/README.md](docs/README.md) — Task-routed doc hub (`ai`, `tools`, `tui`, `durable`, `chord`, `coding-agent`, `evals`)
+- [docs/glossary.md](docs/glossary.md) — Canonical Kiva naming glossary, package map, and boundary allowlist
 - [docs/process.md](docs/process.md) — Docs-with-code maintenance and API review rules
 - [docs/slices.md](docs/slices.md) — 15-package vertical slice map and carry-over ledger
 - [docs/benchmarks.md](docs/benchmarks.md) — `./bloodypi` vs `pi` benchmark methodology and results

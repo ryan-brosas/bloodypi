@@ -3,7 +3,7 @@
 BloodyPi is a 15-package Blood `0.0.26` workspace (`workspace.blood`) layered bottom-up. `schema`, `telemetry`, and `env` provide foundational contracts. `ai` and `mcp` implement LLM wire protocols, `FauxServer` loopback testing, multi-type model catalogs, and persistent stdio and HTTP MCP transports. `agent` drives the multi-turn tool-calling loop with `LiveQueues`, `DeliveryMode`, and `Config.headers`. `tui` renders the terminal interface. `bloodmode`, `jobs`, `repomap`, `review`, `durable`, and `chord` provide sandboxed Lua 5.1 codemode execution, background OS job control, repository cartography, structural diff review, durable storage, and cross-process object hosting. `coding-agent` (`pi_coding_agent.main`) separates cwd-bound services (`AgentServices`) from live session state (`SessionRuntime`) across algebraic `layer` boundaries (`CredentialService`, `FileMutationQueue`, `ToolCatalog`, `ModelBridge`, `WorkerGate`, `CodemodeHostBridge`), keeps credentials in `std.Redacted`, processes images in pure Blood via `image`, and compiles to a single native binary with no JS runtime. `evals` hosts evaluation suites.
 
 Read only your task's row in order and in full. Never read whole `upstream-pi/` bulk sources, `docs/benchmarks.md` raw logs, or full test files unrelated to your change.
-Core docs include this README, [docs.json](docs.json) (the navigation catalog validated for zero orphans and zero slug collisions), [process.md](process.md), [slices.md](slices.md), and [testing.md](testing.md) (less the task's skips), about 6k tokens (bytes divided by 3.5).
+Core docs include this README, [docs.json](docs.json) (the navigation catalog validated for zero orphans and zero slug collisions), [glossary.md](glossary.md), [process.md](process.md), [slices.md](slices.md), and [testing.md](testing.md) (less the task's skips).
 [verify-bloodypi](../.agents/skills/verify-bloodypi/SKILL.md) covers build, test, lint, PTY/TUI, models/auth, tools E2E, and RPC checks.
 
 ## User guides
@@ -18,6 +18,7 @@ Core docs include this README, [docs.json](docs.json) (the navigation catalog va
 - [Repository cartography](packages-repomap.md) covers the native `pi_repomap` extractor, heat-diffusion `pi_repomap.substrate`, built-in `map` tool, and `bloodypi map` CLI.
 - [Structural review](packages-review.md) covers the native `pi_review` structural analysis, policy gating, built-in `review` tool, and `bloodypi review` CLI.
 - [Testing and verification](testing.md) covers the real-runtime test ladder, `FauxServer` harness, `scripts/test/fixtures/`, `property_fuzz_tests.blood`, package test map, isolated `--db` commands, and release gates.
+- [Naming glossary and context map](glossary.md) defines the canonical Kiva rename map (packages, lore vocabulary, CLI subcommands, tools, `KIVAT_*` env vars, boundary allowlist, and CI naming guard spec).
 
 ## Package READMEs
 
