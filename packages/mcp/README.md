@@ -1,6 +1,6 @@
 # pi_mcp
 
-Model Context Protocol (MCP) client package in Blood. It implements JSON-RPC 2.0 framing, schema and content conversion, OAuth 2.1 discovery and sign-in, persistent stdio, pipe, in-memory, and Streamable HTTP transports, and a scripted in-memory mock server for tests.
+Model Context Protocol (MCP) client package in Blood. It implements JSON-RPC 2.0 framing, schema and content conversion, OAuth 2.1 discovery and sign-in, and persistent stdio, pipe, in-memory, and Streamable HTTP transports. Test fixtures, including a scripted in-memory mock server, live under `scripts/test/`.
 
 ## Purpose and layer
 
@@ -65,7 +65,7 @@ The directory layout matches `upstream-pi/packages/mcp/src`. Existing public nam
 | `src/transports/in_memory.blood` | `pi_mcp.transports.in_memory` | Deterministic bidirectional `InMemoryTransport` and `InMemoryEndpoint` backed by `std.sync.Channel<str>`. |
 | `src/transports/pipe.blood` | `pi_mcp.transports.pipe` | `PipeTransport` framing JSON-RPC lines over byte buffers or read and write callbacks. |
 | `src/transports/stdio.blood` | `pi_mcp.stdio_client` | `PersistentStdioClient` managing one child process across tool, resource, prompt, ping, logging, and cancel calls. |
-| `src/transports/streamable_http.blood` | `pi_mcp.http_client` | `HttpMcpClient` with version negotiation, `pi_ai.sse.Parser` SSE consumption, `Last-Event-ID`, `retry` delay capture, and `401` `WWW-Authenticate` surfacing. |
+| `src/transports/streamable_http.blood` | `pi_mcp.http_client` | `HttpMcpClient` with version negotiation, incremental `http.SseParser` SSE streaming (`poll_sse_stream` / `poll_sse_stream_with`), `Last-Event-ID`, `retry` delay capture, and `401` `WWW-Authenticate` surfacing. |
 
 ### OAuth (`src/oauth/`)
 
@@ -81,13 +81,12 @@ The directory layout matches `upstream-pi/packages/mcp/src`. Existing public nam
 | `src/oauth/sign_in.blood` | `pi_mcp.oauth.sign_in` | Two-step sign-in start and state-validated completion. |
 | `src/oauth/provider.blood` | `pi_mcp.oauth.provider` | Thread-safe `McpOAuthTokenStore` serializing concurrent token refreshes. |
 
-### Testing (`src/testing/` and `scripts/test/`)
+### Testing (`scripts/test/`)
 
-`src/testing/lib.blood` (`pi_mcp.testing`) provides `MockMcpServer` and `MockMcpServerConfig` serving `initialize`, `ping`, paginated `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`, paginated `prompts/list`, `prompts/get`, `logging/setLevel`, and `notifications/cancelled` over `InMemoryEndpoint`.
-
-`scripts/test/` holds the test-only batch:
+`packages/mcp/src/` is strictly runtime-only. `scripts/test/` holds the test-only batch and shared test fixtures:
 
 - `scripts/test/helpers.blood`: Shared persistent stdio test script helper.
+- `scripts/test/mock_server_tests.blood`: Scripted `MockMcpServer` (`pi_mcp.tests.mock_server`) serving `initialize`, `ping`, paginated `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`, paginated `prompts/list`, `prompts/get`, `logging/setLevel`, and `notifications/cancelled` over `InMemoryEndpoint`, plus mock server error-path tests.
 - `scripts/test/client_tests.blood`: Persistent stdio reuse, `McpManager` dispatch, and the 1,000-page limit.
 - `scripts/test/protocol_tests.blood`: Redaction, structured results, and JSON-RPC response ID matching.
 - `scripts/test/stdio_tests.blood`: Stdio child process environment overlay, chunked framing, deadlines, and ID collision handling.

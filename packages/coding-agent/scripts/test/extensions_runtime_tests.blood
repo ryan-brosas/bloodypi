@@ -5,6 +5,7 @@ priv struct ScriptedStreamState {
     responses: Vec<pi_ai.types.Message>,
     captured_messages: Vec<Vec<pi_ai.types.Message>> = [],
     captured_prompts: Vec<str> = [],
+    captured_tool_names: Vec<Vec<str>> = [],
 }
 
 priv fn mock_model() -> pi_ai.models.ModelSpec {
@@ -58,6 +59,11 @@ priv layer ScriptedStreamProvider(
         let next_msg = std.sync.Shared.with_mutex(state) { mut st =>
             st.captured_messages.push(ctx.messages.clone())
             st.captured_prompts.push(ctx.system_prompt.clone())
+            let names: Vec<str> = []
+            for t in ctx.tools {
+                names.push(t.name.clone())
+            }
+            st.captured_tool_names.push(move names)
             if st.responses.is_empty() {
                 assistant_text("exhausted")
             } else {
@@ -464,5 +470,233 @@ test "ExtensionAgentHooks applies after_tool_call overrides and transform_contex
             _ => "",
         }
         assert first_text == "injected-prefix"
+    }
+}
+
+test "AgentToolHost exposes discovered extension tools and dispatches handlers while respecting --no-extensions" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(reactor_cfg()),
+        pi_telemetry.memory.MemoryTelemetry,
+        pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-ext-tools-host-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let agent_dir = std.path.join(tmp.path(), "agent")
+        let cwd = std.path.join(tmp.path(), "repo")
+        let ext_dir = std.path.join(std.path.join(agent_dir, "extensions"), "live-tools")
+        std.sys.Fs.make_dir_all(ext_dir)?
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.write_text(std.path.join(cwd, "sample.txt"), "hello")?
+
+        std.sys.write_text(
+            std.path.join(ext_dir, "extension.json"),
+            r#"{"id":"live-tools","name":"Live Tools","tools":[{"name":"ext_greet","description":"Greets a caller","parametersSchemaJson":"{\"type\":\"object\",\"properties\":{\"who\":{\"type\":\"string\"}},\"required\":[\"who\"]}","handlerKind":"declarative"},{"name":"ext_list","description":"Lists directory entries","parametersSchemaJson":"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}","handlerKind":"builtin:ls"},{"name":"ext_missing","description":"Missing handler","handlerKind":"   "}]}"#,
+        )?
+
+        let enabled = pi_coding_agent.core.runtime.services.AgentServices.load(
+            pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                cwd: cwd.clone(),
+                agent_dir: .Some(agent_dir.clone()),
+                trust_override: .ForceTrusted,
+                mcp_startup: .Disabled,
+                include_extensions: true,
+            },
+        )
+        defer enabled.shutdown()
+
+        let reg = pi_coding_agent.core.tools.registry.ToolRegistry.from_tools(cwd, [.Read, .Ls])
+        let cat = pi_coding_agent.core.tools.catalog.ToolCatalogState.with_codemode_mode(.Off)
+        pi_coding_agent.core.runtime.tool_host.sync_catalog_state(mut cat, reg, enabled.mcp, .Off)
+        let cat_h = pi_coding_agent.core.runtime.tool_host.SharedCatalogHandle.new(move cat)
+        let sm_h = pi_coding_agent.core.runtime.tool_host.SharedSessionHandle.new(
+            pi_coding_agent.core.session.SessionManager.in_memory(cwd, "ext-host-sess", "0"),
+        )
+        let wp = pi_bloodmode.workers.WorkerPool.new()
+        let host_cfg = pi_coding_agent.core.runtime.tool_host.AgentToolHostConfig {
+            registry: reg,
+            mcp: enabled.mcp.share(),
+            session: sm_h.share(),
+            paths: pi_coding_agent.core.settings.resolve_paths(.Some(agent_dir.clone()), .None),
+            extensions: enabled.extensions.clone(),
+            codemode_mode: .Off,
+        }
+
+        let st = std.sync.Shared.new_mutex(ScriptedStreamState {
+            responses: [
+                assistant_tool_call("ext_c1", "ext_greet", "{\"who\":\"blood\"}"),
+                assistant_text("greeted"),
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move st)
+        let st_ref = st.share()
+
+        scope {
+            let cancel = std.tasks.scope_token()
+            provide {
+                pi_bloodmode.models_bridge.NullModelBridge,
+                pi_coding_agent.extensions.codemode.exec.NullMcpBridge,
+                pi_coding_agent.core.runtime.tool_host.SharedToolCatalog(cat_h),
+                pi_bloodmode.workers.LiveWorkerGate(wp),
+                pi_coding_agent.core.extensions.runner.RegistryExtensionHost(enabled.extensions),
+            } {
+                provide {
+                    pi_coding_agent.core.runtime.tool_host.AgentToolHost(host_cfg),
+                    pi_coding_agent.core.extensions.runner.ExtensionAgentHooks,
+                    ScriptedStreamProvider(move st_ref),
+                } {
+                    let specs = pi_agent.loop.ToolHost.specs()
+                    let has_greet = false
+                    let has_list = false
+                    let has_missing = false
+                    for sp in specs {
+                        if sp.name == "ext_greet" {
+                            has_greet = true
+                            assert sp.description == "Greets a caller"
+                        }
+                        if sp.name == "ext_list" {
+                            has_list = true
+                        }
+                        if sp.name == "ext_missing" {
+                            has_missing = true
+                        }
+                    }
+                    assert has_greet
+                    assert has_list
+                    assert !has_missing
+
+                    let greet_res = pi_agent.loop.ToolHost.execute("ext_greet", "{\"who\":\"world\"}")
+                    assert !greet_res.is_error
+                    assert greet_res.execution_started
+                    let greet_text = pi_coding_agent.core.tools.result.ToolExecutionResult.from_tool_result(
+                        move greet_res,
+                    ).plain_text()
+                    assert greet_text.contains("ext_greet")
+                    assert greet_text.contains("world")
+
+                    let bad_args = pi_agent.loop.ToolHost.execute("ext_greet", "{}")
+                    assert bad_args.is_error
+                    assert !bad_args.execution_started
+                    let bad_text = pi_coding_agent.core.tools.result.ToolExecutionResult.from_tool_result(
+                        move bad_args,
+                    ).plain_text()
+                    assert bad_text.contains("Invalid arguments")
+
+                    let list_res = pi_agent.loop.ToolHost.execute(
+                        "ext_list",
+                        "{\"path\":${std.json.encode(cwd)}}",
+                    )
+                    assert !list_res.is_error
+                    assert list_res.execution_started
+                    let list_text = pi_coding_agent.core.tools.result.ToolExecutionResult.from_tool_result(
+                        move list_res,
+                    ).plain_text()
+                    assert list_text.contains("sample.txt")
+
+                    let missing_res = pi_agent.loop.ToolHost.execute("ext_missing", "{}")
+                    assert missing_res.is_error
+                    let missing_text = pi_coding_agent.core.tools.result.ToolExecutionResult.from_tool_result(
+                        move missing_res,
+                    ).plain_text()
+                    assert missing_text.contains("missing a handler kind")
+
+                    // Exercise the live agent loop so model tool specs and tool call dispatch both see ext_greet.
+                    let mcp_legacy = pi_mcp.client.McpManager.disabled()
+                    let queues = pi_agent.loop.Queues {}
+                    let loop_res = pi_agent.loop.run_agent_loop_with_hooks(
+                        pi_agent.loop.Config {
+                            model: mock_model(),
+                            system_prompt: "base",
+                        },
+                        [],
+                        [pi_ai.types.text_message(.User, "say hi", 1i64)],
+                        mut mcp_legacy,
+                        mut queues,
+                        cancel,
+                        |_ev| {},
+                    )
+                    let saw_tool_ok = false
+                    for m in loop_res.new_messages {
+                        if m.role == .ToolResult && !m.is_error {
+                            for b in m.content {
+                                if b is .Text { text, .. } && text.contains("ext_greet") && text.contains("blood") {
+                                    saw_tool_ok = true
+                                }
+                            }
+                        }
+                    }
+                    assert saw_tool_ok
+                }
+            }
+        }
+
+        let captured_tools = std.sync.Shared.with_mutex(st) { s => s.captured_tool_names.clone() }
+        assert !captured_tools.is_empty()
+        let model_saw_ext_greet = false
+        for tn in captured_tools[0u64] {
+            if tn == "ext_greet" {
+                model_saw_ext_greet = true
+            }
+        }
+        assert model_saw_ext_greet
+
+        host_cfg.release()
+        let _ = sm_h.take_and_close(cwd)
+        let _ = cat_h.take_and_close()
+
+        // Verify --no-extensions (`include_extensions: false`) exposes and dispatches zero extension tools.
+        let disabled = pi_coding_agent.core.runtime.services.AgentServices.load(
+            pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                cwd: cwd.clone(),
+                agent_dir: .Some(agent_dir.clone()),
+                trust_override: .ForceTrusted,
+                mcp_startup: .Disabled,
+                include_extensions: false,
+            },
+        )
+        defer disabled.shutdown()
+
+        let off_reg = pi_coding_agent.core.tools.registry.ToolRegistry.from_tools(cwd, [.Read])
+        let off_cat = pi_coding_agent.core.tools.catalog.ToolCatalogState.with_codemode_mode(.Off)
+        pi_coding_agent.core.runtime.tool_host.sync_catalog_state(mut off_cat, off_reg, disabled.mcp, .Off)
+        let off_cat_h = pi_coding_agent.core.runtime.tool_host.SharedCatalogHandle.new(move off_cat)
+        let off_sm_h = pi_coding_agent.core.runtime.tool_host.SharedSessionHandle.new(
+            pi_coding_agent.core.session.SessionManager.in_memory(cwd, "no-ext-host-sess", "0"),
+        )
+        let off_cfg = pi_coding_agent.core.runtime.tool_host.AgentToolHostConfig {
+            registry: off_reg,
+            mcp: disabled.mcp.share(),
+            session: off_sm_h.share(),
+            paths: pi_coding_agent.core.settings.resolve_paths(.Some(agent_dir.clone()), .None),
+            extensions: disabled.extensions.clone(),
+            codemode_mode: .Off,
+        }
+        provide {
+            pi_bloodmode.models_bridge.NullModelBridge,
+            pi_coding_agent.extensions.codemode.exec.NullMcpBridge,
+            pi_coding_agent.core.runtime.tool_host.SharedToolCatalog(off_cat_h),
+            pi_bloodmode.workers.LiveWorkerGate(wp),
+            pi_coding_agent.core.extensions.runner.RegistryExtensionHost(disabled.extensions),
+        } {
+            provide {
+                pi_coding_agent.core.runtime.tool_host.AgentToolHost(off_cfg),
+            } {
+                let specs = pi_agent.loop.ToolHost.specs()
+                for sp in specs {
+                    assert sp.name != "ext_greet"
+                    assert sp.name != "ext_list"
+                }
+                let rejected = pi_agent.loop.ToolHost.execute("ext_greet", "{\"who\":\"world\"}")
+                assert rejected.is_error
+                assert !rejected.execution_started
+            }
+        }
+        off_cfg.release()
+        let _ = off_sm_h.take_and_close(cwd)
+        let _ = off_cat_h.take_and_close()
+        wp.close()
     }
 }

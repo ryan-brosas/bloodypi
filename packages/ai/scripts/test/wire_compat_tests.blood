@@ -771,3 +771,301 @@ test "client.stream attaches default User-Agent, honors HTTP-date Retry-After, a
         }
     }
 }
+
+// --- OpenAI custom (grammar) tool decoding and history replay ---
+
+test "openai_responses decodes custom_tool_call streaming deltas/done and replays custom_tool_call + custom_tool_call_output" {
+    let model = mk_model(.OpenAIResponses, "openai", "gpt-5", "https://api.openai.com/v1")
+    model.compat.supports_openai_grammar_tools = .Some(true)
+
+    let sql_tool = pi_ai.types.ToolSpec {
+        name: "sql_exec",
+        description: "Run SQL",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
+        constrained_sampling: .Some(.Grammar { definition: "start: \"SELECT \" /.+/", syntax: "lark" }),
+    }
+    let fn_tool = pi_ai.types.ToolSpec {
+        name: "lookup",
+        description: "Lookup key",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"string\"}},\"required\":[\"k\"]}",
+    }
+    let tools: Vec<pi_ai.types.ToolSpec> = [move sql_tool, move fn_tool]
+
+    // 1. Decode custom_tool_call streaming deltas, input.done, and output_item.done.
+    let dec = pi_ai.openai_responses.Decoder.new_with_tools(model, 50i64, tools.view_of())
+    let streamed_json_deltas = ""
+    let started_count = 0u64
+    let ended_count = 0u64
+    let events = [
+        pi_ai.sse.Event {
+            event: "response.output_item.added",
+            data: "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_1\",\"call_id\":\"call_sql_1\",\"name\":\"sql_exec\"}}",
+        },
+        pi_ai.sse.Event {
+            event: "response.custom_tool_call_input.delta",
+            data: "{\"type\":\"response.custom_tool_call_input.delta\",\"output_index\":0,\"delta\":\"SELECT \"}",
+        },
+        pi_ai.sse.Event {
+            event: "response.custom_tool_call_input.delta",
+            data: "{\"type\":\"response.custom_tool_call_input.delta\",\"output_index\":0,\"delta\":\"\\\"col\\\" FROM t\"}",
+        },
+        pi_ai.sse.Event {
+            event: "response.custom_tool_call_input.done",
+            data: "{\"type\":\"response.custom_tool_call_input.done\",\"output_index\":0,\"input\":\"SELECT \\\"col\\\" FROM t\"}",
+        },
+        pi_ai.sse.Event {
+            event: "response.output_item.done",
+            data: "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_1\",\"call_id\":\"call_sql_1\",\"name\":\"sql_exec\",\"input\":\"SELECT \\\"col\\\" FROM t\"}}",
+        },
+        pi_ai.sse.Event {
+            event: "response.completed",
+            data: "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ctc\",\"status\":\"completed\"}}",
+        },
+    ]
+    for ev in events {
+        dec.feed_sse(ev, |delta, _u| {
+            match delta {
+                .ToolCallStart { id, tool_name, .. } => {
+                    assert id == "call_sql_1"
+                    assert tool_name == "sql_exec"
+                    started_count += 1u64
+                },
+                .ToolCallDelta { delta: piece, .. } => {
+                    streamed_json_deltas.push(piece)
+                },
+                .ToolCallEnd { .. } => {
+                    ended_count += 1u64
+                },
+                _ => (),
+            }
+        })
+    }
+    let msg = dec.finish()
+    assert msg.stop_reason == .Some(.ToolUse)
+    assert started_count == 1u64
+    assert ended_count == 1u64
+    assert streamed_json_deltas == "{\"query\":\"SELECT \\\"col\\\" FROM t\"}"
+    assert msg.content.len() == 1u64
+    if msg.content[0u64] is .ToolCall { id, name, arguments_json, .. } {
+        assert id == "call_sql_1"
+        assert name == "sql_exec"
+        assert arguments_json == "{\"query\":\"SELECT \\\"col\\\" FROM t\"}"
+        let parsed_args = std.json.Value.parse(arguments_json)?
+        assert pi_ai.json_str(parsed_args, "query") == .Some("SELECT \"col\" FROM t")
+    } else {
+        assert false
+    }
+
+    // 2. Unfinished custom_tool_call (missing response.output_item.done) is rejected on completion.
+    let unfinished = pi_ai.openai_responses.Decoder.new_with_tools(model, 51i64, tools.view_of())
+    unfinished.feed_sse(
+        pi_ai.sse.Event {
+            data: "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_2\",\"call_id\":\"call_sql_2\",\"name\":\"sql_exec\"}}",
+        },
+        |_d, _u| (),
+    )
+    unfinished.feed_sse(
+        pi_ai.sse.Event {
+            data: "{\"type\":\"response.custom_tool_call_input.done\",\"output_index\":0,\"input\":\"SELECT 1\"}",
+        },
+        |_d, _u| (),
+    )
+    unfinished.feed_sse(
+        pi_ai.sse.Event {
+            data: "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}",
+        },
+        |_d, _u| (),
+    )
+    let bad_msg = unfinished.finish()
+    assert bad_msg.stop_reason == .Some(.Error)
+
+    // 3. History replay emits custom_tool_call / custom_tool_call_output for grammar tools
+    //    and preserves function_call / function_call_output for regular tools.
+    let replay_ctx = pi_ai.types.ModelContext {
+        messages: [
+            pi_ai.types.text_message(.User, "Run both", 1i64),
+            pi_ai.types.Message {
+                role: .Assistant,
+                content: [
+                    .ToolCall { id: "call_sql_1", name: "sql_exec", arguments_json: "{\"query\":\"SELECT \\\"col\\\" FROM t\"}" },
+                    .ToolCall { id: "call_fn_1", name: "lookup", arguments_json: "{\"k\":\"v\"}" },
+                ],
+                timestamp: 2i64,
+            },
+            pi_ai.types.Message {
+                role: .ToolResult,
+                content: [.Text { text: "rows=1" }],
+                timestamp: 3i64,
+                tool_call_id: .Some("call_sql_1"),
+                tool_name: .None,
+            },
+            pi_ai.types.Message {
+                role: .ToolResult,
+                content: [.Text { text: "found" }],
+                timestamp: 4i64,
+                tool_call_id: .Some("call_fn_1"),
+                tool_name: .Some("lookup"),
+            },
+        ],
+        tools: tools.clone(),
+    }
+    let replay_req = pi_ai.openai_responses.build_request(model, replay_ctx, pi_ai.StreamOptions {}, std.Redacted.new("sk-test"))
+    let replay_body = std.json.Value.parse(replay_req.body_json)?
+    let .Some(input) = replay_body.get_view("input") else { assert false; return }
+    assert input.len() == 5u64
+    let .Some(i1) = input.at_view(1u64) else { assert false; return }
+    assert pi_ai.json_str(i1, "type") == .Some("custom_tool_call")
+    assert pi_ai.json_str(i1, "call_id") == .Some("call_sql_1")
+    assert pi_ai.json_str(i1, "name") == .Some("sql_exec")
+    assert pi_ai.json_str(i1, "input") == .Some("SELECT \"col\" FROM t")
+    let .Some(i2) = input.at_view(2u64) else { assert false; return }
+    assert pi_ai.json_str(i2, "type") == .Some("function_call")
+    assert pi_ai.json_str(i2, "call_id") == .Some("call_fn_1")
+    let .Some(i3) = input.at_view(3u64) else { assert false; return }
+    assert pi_ai.json_str(i3, "type") == .Some("custom_tool_call_output")
+    assert pi_ai.json_str(i3, "call_id") == .Some("call_sql_1")
+    assert pi_ai.json_str(i3, "output") == .Some("rows=1")
+    let .Some(i4) = input.at_view(4u64) else { assert false; return }
+    assert pi_ai.json_str(i4, "type") == .Some("function_call_output")
+    assert pi_ai.json_str(i4, "call_id") == .Some("call_fn_1")
+}
+
+test "openai_completions decodes custom tool_calls chunks and replays custom tool calls in history" {
+    let model = mk_model(.OpenAICompletions, "openai", "gpt-5", "https://api.openai.com/v1")
+    model.compat.supports_openai_grammar_tools = .Some(true)
+
+    let sql_tool = pi_ai.types.ToolSpec {
+        name: "sql_exec",
+        description: "Run SQL",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
+        constrained_sampling: .Some(.Grammar { definition: "start: \"SELECT \" /.+/", syntax: "lark" }),
+    }
+    let fn_tool = pi_ai.types.ToolSpec {
+        name: "lookup",
+        description: "Lookup key",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"string\"}},\"required\":[\"k\"]}",
+    }
+    let tools: Vec<pi_ai.types.ToolSpec> = [move sql_tool, move fn_tool]
+
+    // 1. Decode chunked Chat Completions tool_calls[].type == "custom".
+    let dec = pi_ai.openai_completions.Decoder.new_with_tools(model, 60i64, tools.view_of())
+    let streamed_json_deltas = ""
+    let ended_count = 0u64
+    let chunks = [
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_c1\",\"type\":\"custom\",\"custom\":{\"name\":\"sql_exec\",\"input\":\"SELECT \"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"custom\":{\"input\":\"\\\"a\\\"\\nFROM b\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "[DONE]",
+    ]
+    for c in chunks {
+        dec.feed_sse(pi_ai.sse.Event { data: c.clone() }, |delta, _u| {
+            match delta {
+                .ToolCallDelta { delta: piece, .. } => streamed_json_deltas.push(piece),
+                .ToolCallEnd { .. } => { ended_count += 1u64 },
+                _ => (),
+            }
+        })
+    }
+    let msg = dec.finish()
+    assert msg.stop_reason == .Some(.ToolUse)
+    assert ended_count == 1u64
+    assert streamed_json_deltas == "{\"query\":\"SELECT \\\"a\\\"\\nFROM b\"}"
+    assert msg.content.len() == 1u64
+    if msg.content[0u64] is .ToolCall { id, name, arguments_json, .. } {
+        assert id == "call_c1"
+        assert name == "sql_exec"
+        assert arguments_json == "{\"query\":\"SELECT \\\"a\\\"\\nFROM b\"}"
+        let parsed = std.json.Value.parse(arguments_json)?
+        assert pi_ai.json_str(parsed, "query") == .Some("SELECT \"a\"\nFROM b")
+    } else {
+        assert false
+    }
+
+    // 2. History replay emits type:"custom" with custom.name / custom.input for grammar tools.
+    let replay_ctx = pi_ai.types.ModelContext {
+        messages: [
+            pi_ai.types.text_message(.User, "Run SQL", 1i64),
+            pi_ai.types.Message {
+                role: .Assistant,
+                content: [
+                    .ToolCall { id: "call_c1", name: "sql_exec", arguments_json: "{\"query\":\"SELECT \\\"a\\\"\\nFROM b\"}" },
+                    .ToolCall { id: "call_f1", name: "lookup", arguments_json: "{\"k\":\"v\"}" },
+                ],
+                timestamp: 2i64,
+            },
+            pi_ai.types.Message {
+                role: .ToolResult,
+                content: [.Text { text: "ok" }],
+                timestamp: 3i64,
+                tool_call_id: .Some("call_c1"),
+                tool_name: .Some("sql_exec"),
+            },
+        ],
+        tools: tools.clone(),
+    }
+    let req = pi_ai.openai_completions.build_request(model, replay_ctx, pi_ai.StreamOptions {}, std.Redacted.new("sk-test"))
+    let body = std.json.Value.parse(req.body_json)?
+    let .Some(msgs) = body.get_view("messages") else { assert false; return }
+    let .Some(asst) = msgs.at_view(1u64) else { assert false; return }
+    let .Some(tcs) = asst.get_view("tool_calls") else { assert false; return }
+    assert tcs.len() == 2u64
+    let .Some(tc0) = tcs.at_view(0u64) else { assert false; return }
+    assert pi_ai.json_str(tc0, "type") == .Some("custom")
+    assert pi_ai.json_str(tc0, "id") == .Some("call_c1")
+    let .Some(custom0) = tc0.get_view("custom") else { assert false; return }
+    assert pi_ai.json_str(custom0, "name") == .Some("sql_exec")
+    assert pi_ai.json_str(custom0, "input") == .Some("SELECT \"a\"\nFROM b")
+    let .Some(tc1) = tcs.at_view(1u64) else { assert false; return }
+    assert pi_ai.json_str(tc1, "type") == .Some("function")
+}
+
+test "client.stream decodes live OpenAI Responses custom_tool_call end-to-end with inferred parameter property" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server_task = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let req_buf = std.bytes.Bytes.new()
+                let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                let sse = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_live\",\"call_id\":\"call_live_1\",\"name\":\"sql_exec\"}}\n\nevent: response.custom_tool_call_input.delta\ndata: {\"type\":\"response.custom_tool_call_input.delta\",\"output_index\":0,\"delta\":\"SELECT live\"}\n\nevent: response.custom_tool_call_input.done\ndata: {\"type\":\"response.custom_tool_call_input.done\",\"output_index\":0,\"input\":\"SELECT live\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_live\",\"call_id\":\"call_live_1\",\"name\":\"sql_exec\",\"input\":\"SELECT live\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_live\",\"status\":\"completed\"}}\n\n"
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n${sse}"
+                let _ = std.sys.Net.send(conn, resp)?
+                pi_ai.bytes_to_str_lossy(move req_buf)
+            }
+
+            let model = mk_model(.OpenAIResponses, "openai", "gpt-5", "http://127.0.0.1:${port}/v1")
+            model.compat.supports_openai_grammar_tools = .Some(true)
+            let ctx = pi_ai.types.ModelContext {
+                messages: [pi_ai.types.text_message(.User, "Run SQL", 1i64)],
+                tools: [pi_ai.types.ToolSpec {
+                    name: "sql_exec",
+                    description: "Run SQL",
+                    parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
+                    constrained_sampling: .Some(.Grammar { definition: "start: \"SELECT \" /[a-z]+/", syntax: "lark" }),
+                }],
+            }
+            provide { http.Client.Reactor(reactor_cfg()) } {
+                let msg = pi_ai.client.stream(model, ctx, pi_ai.StreamOptions { api_key: .Some("sk-test"), max_retries: 0u64 }, |_d, _u| true)
+                assert msg.stop_reason == .Some(.ToolUse)
+                assert msg.content.len() == 1u64
+                if msg.content[0u64] is .ToolCall { id, name, arguments_json, .. } {
+                    assert id == "call_live_1"
+                    assert name == "sql_exec"
+                    assert arguments_json == "{\"query\":\"SELECT live\"}"
+                } else {
+                    assert false
+                }
+            }
+            let raw_req = server_task.join()?
+            assert raw_req.contains("\"type\":\"custom\"")
+        }
+    }
+}

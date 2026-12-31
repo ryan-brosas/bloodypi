@@ -264,7 +264,30 @@ pub fn HttpMcpClient.send_cancelled(
 pub fn HttpMcpClient.poll_sse_stream(
     mut c: HttpMcpClient,
 ) -> Result<Vec<pi_mcp.types.McpServerNotification>, str> needs { http.Client } {
+    poll_sse_stream_inner(mut c, .None, true, |_n| true)
+}
+
+/// Streams server-sent MCP notifications incrementally without waiting for EOF.
+/// Invokes `on_notification` as each complete SSE notification frame arrives and stops when
+/// `on_notification` returns `false`, `max_events` notifications are received, or the server
+/// closes the stream. Any notifications, `Last-Event-ID`, or `retry:` delay parsed before a
+/// subsequent read error remain recorded on the client.
+pub fn HttpMcpClient.poll_sse_stream_with(
+    mut c: HttpMcpClient,
+    max_events: Option<u64>,
+    on_notification: |pi_mcp.types.McpServerNotification| -> bool,
+) -> Result<Vec<pi_mcp.types.McpServerNotification>, str> needs { http.Client } {
+    poll_sse_stream_inner(mut c, max_events, false, on_notification)
+}
+
+priv fn poll_sse_stream_inner(
+    mut c: HttpMcpClient,
+    max_events: Option<u64>,
+    stop_after_first_batch: bool,
+    on_notification: |pi_mcp.types.McpServerNotification| -> bool,
+) -> Result<Vec<pi_mcp.types.McpServerNotification>, str> needs { http.Client } {
     let req = http.ClientRequest.get(c.url)
+        .with_timeout(http.ClientTimeout.streaming())
     let req = try {
         let r = req.with_header("Accept", "text/event-stream")?
         let r = if c.last_event_id is .Some(eid) {
@@ -287,24 +310,73 @@ pub fn HttpMcpClient.poll_sse_stream(
     if resp_headers.get("mcp-session-id") is .Some(new_sid) {
         c.session_id = .Some(move new_sid)
     }
-    let text = read_response_body_text(move body)?
     if status == 405u16 {
+        http.Client.close_body_quiet(move body)
         return .Ok([])
     }
     if status == 401u16 || status == 403u16 {
+        http.Client.close_body_quiet(move body)
         c.last_auth_challenge = resp_headers.get("www-authenticate")
         c.state = .NeedsAuth
         return .Err("MCP HTTP authentication required (${status})")
     }
     if status < 200u16 || status >= 300u16 {
+        let text = read_response_body_text(move body)?
         return .Err("MCP HTTP ${status}: ${text}")
     }
     c.last_auth_challenge = .None
-    let before = c.notifications.len()
-    let _ = parse_sse_stream_body(mut c, text, .None)
+
+    let parser = http.SseParser.new()
     let arrived: Vec<pi_mcp.types.McpServerNotification> = []
-    for i in before..c.notifications.len() {
-        arrived.push(c.notifications[i].clone())
+    let stop = false
+    let read_err: Option<str> = .None
+
+    loop {
+        if stop {
+            break
+        }
+        let chunk = try { http.Client.read_body(mut body, 16384u64)? } catch {
+            err => {
+                read_err = .Some(err.describe())
+                break
+            },
+        }
+        if !chunk.data.is_empty() {
+            if feed_sse_notifications_chunk(
+                mut c,
+                mut parser,
+                chunk.data.view_of(),
+                max_events,
+                mut arrived,
+                mut stop,
+                on_notification,
+            ) is .Err(msg) {
+                read_err = .Some(move msg)
+                break
+            }
+        }
+        if chunk.done {
+            if !stop && (parser.has_data || parser.line.len() > 0u64) {
+                let flush: [u8] = "\n\n"
+                let _ = feed_sse_notifications_chunk(
+                    mut c,
+                    mut parser,
+                    flush,
+                    max_events,
+                    mut arrived,
+                    mut stop,
+                    on_notification,
+                )
+            }
+            break
+        }
+        if stop_after_first_batch && !arrived.is_empty() {
+            break
+        }
+    }
+    http.Client.close_body_quiet(move body)
+    if read_err is .Some(msg) {
+        return .Err(move msg)
     }
     .Ok(move arrived)
 }
@@ -444,12 +516,189 @@ priv fn read_response_body_text(move body: http.BodyHandle) -> Result<str, str> 
     }
 }
 
-priv fn is_sse_response(resp_headers: http.ClientHeaders, text: str) -> bool {
+priv fn is_sse_content_type(resp_headers: http.ClientHeaders) -> bool {
     if resp_headers.get("content-type") is .Some(ct) {
-        let media = ct.lower()
-        if media.starts_with("text/event-stream") {
-            return true
+        return ct.lower().starts_with("text/event-stream")
+    }
+    false
+}
+
+priv fn sync_sse_cursor(mut c: HttpMcpClient, parser: http.SseParser) {
+    if !parser.last_id.is_empty() {
+        c.last_event_id = .Some(parser.last_id.clone())
+    }
+    if parser.retry_ms is .Some(ms) {
+        c.reconnect_delay_ms = .Some(ms)
+    }
+}
+
+priv fn feed_sse_notifications_chunk(
+    mut c: HttpMcpClient,
+    mut parser: http.SseParser,
+    bytes: [u8],
+    max_events: Option<u64>,
+    mut arrived: Vec<pi_mcp.types.McpServerNotification>,
+    mut stop: bool,
+    on_notification: |pi_mcp.types.McpServerNotification| -> bool,
+) -> Result<(), str> {
+    let at = 0u64
+    loop {
+        let ev_opt = try { parser.step(bytes, mut at)? } catch {
+            http.BadReply { at: bad_at } => {
+                sync_sse_cursor(mut c, parser)
+                return .Err("Malformed MCP SSE stream at byte ${bad_at}")
+            },
         }
+        sync_sse_cursor(mut c, parser)
+        let .Some(ev) = ev_opt else { break }
+        if !ev.id.is_empty() {
+            c.last_event_id = .Some(ev.id.clone())
+        }
+        if ev.retry is .Some(ms) {
+            c.reconnect_delay_ms = .Some(ms)
+        }
+        if !ev.event.is_empty() && ev.event != "message" {
+            continue
+        }
+        let payload = ev.data.trim()
+        if payload.is_empty() || payload == "[DONE]" {
+            continue
+        }
+        if pi_mcp.protocol.parse_rpc_notification(payload) is .Some(notif) {
+            c.notifications.push(notif.clone())
+            arrived.push(notif.clone())
+            if !on_notification(notif) {
+                stop = true
+                break
+            }
+            if max_events is .Some(limit) && limit > 0u64 && arrived.len() >= limit {
+                stop = true
+                break
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn feed_sse_response_chunk(
+    mut c: HttpMcpClient,
+    mut parser: http.SseParser,
+    bytes: [u8],
+    expected_id: Option<u64>,
+    mut matched: Option<str>,
+    mut fallback_resp: Option<str>,
+    mut last_payload: Option<str>,
+) -> Result<(), str> {
+    let at = 0u64
+    loop {
+        let ev_opt = try { parser.step(bytes, mut at)? } catch {
+            http.BadReply { at: bad_at } => {
+                sync_sse_cursor(mut c, parser)
+                return .Err("Malformed MCP SSE stream at byte ${bad_at}")
+            },
+        }
+        sync_sse_cursor(mut c, parser)
+        let .Some(ev) = ev_opt else { break }
+        if !ev.id.is_empty() {
+            c.last_event_id = .Some(ev.id.clone())
+        }
+        if ev.retry is .Some(ms) {
+            c.reconnect_delay_ms = .Some(ms)
+        }
+        if !ev.event.is_empty() && ev.event != "message" {
+            continue
+        }
+        let payload = ev.data.trim()
+        if payload.is_empty() || payload == "[DONE]" {
+            continue
+        }
+        if pi_mcp.protocol.parse_rpc_notification(payload) is .Some(notif) {
+            c.notifications.push(move notif)
+            continue
+        }
+        if expected_id is .Some(id) && pi_mcp.protocol.response_matches_id(payload, id) {
+            matched = .Some(move payload)
+            continue
+        }
+        if pi_mcp.protocol.is_rpc_response(payload) {
+            fallback_resp = .Some(move payload)
+            continue
+        }
+        last_payload = .Some(move payload)
+    }
+    .Ok(())
+}
+
+priv fn stream_sse_response_body(
+    mut c: HttpMcpClient,
+    move body: http.BodyHandle,
+    expected_id: Option<u64>,
+) -> Result<str, str> needs { http.Client } {
+    let parser = http.SseParser.new()
+    let matched: Option<str> = .None
+    let fallback_resp: Option<str> = .None
+    let last_payload: Option<str> = .None
+    let read_err: Option<str> = .None
+
+    loop {
+        let chunk = try { http.Client.read_body(mut body, 16384u64)? } catch {
+            err => {
+                read_err = .Some(err.describe())
+                break
+            },
+        }
+        if !chunk.data.is_empty() {
+            if feed_sse_response_chunk(
+                mut c,
+                mut parser,
+                chunk.data.view_of(),
+                expected_id,
+                mut matched,
+                mut fallback_resp,
+                mut last_payload,
+            ) is .Err(msg) {
+                read_err = .Some(move msg)
+                break
+            }
+        }
+        if chunk.done {
+            if parser.has_data || parser.line.len() > 0u64 {
+                let flush: [u8] = "\n\n"
+                let _ = feed_sse_response_chunk(
+                    mut c,
+                    mut parser,
+                    flush,
+                    expected_id,
+                    mut matched,
+                    mut fallback_resp,
+                    mut last_payload,
+                )
+            }
+            break
+        }
+        if expected_id.is_some() && matched.is_some() {
+            break
+        }
+    }
+    http.Client.close_body_quiet(move body)
+    if matched is .Some(m) {
+        return .Ok(move m)
+    }
+    if read_err is .Some(msg) {
+        return .Err(move msg)
+    }
+    if fallback_resp is .Some(r) {
+        return .Ok(move r)
+    }
+    if last_payload is .Some(p) {
+        return .Ok(move p)
+    }
+    .Ok("")
+}
+
+priv fn is_sse_response(resp_headers: http.ClientHeaders, text: str) -> bool {
+    if is_sse_content_type(resp_headers) {
+        return true
     }
     let trimmed = text.trim()
     if trimmed.is_empty() || trimmed.starts_with("{") || trimmed.starts_with("[") {
@@ -580,7 +829,9 @@ fn post_jsonrpc_for_id(
     body_json: str,
     expected_id: Option<u64>,
 ) -> Result<str, str> needs { http.Client } {
-    let req = http.ClientRequest.post(c.url).with_json_body(body_json)
+    let req = http.ClientRequest.post(c.url)
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout.streaming())
     let req = try {
         let r = req.with_header("Accept", "application/json, text/event-stream")?
         with_mcp_headers(c, move r)?
@@ -599,16 +850,21 @@ fn post_jsonrpc_for_id(
         c.session_id = .Some(move new_sid)
     }
 
-    let text = read_response_body_text(move body)?
     if status == 401u16 || status == 403u16 {
+        http.Client.close_body_quiet(move body)
         c.last_auth_challenge = resp_headers.get("www-authenticate")
         c.state = .NeedsAuth
         return .Err("MCP HTTP authentication required (${status})")
     }
     if status < 200u16 || status >= 300u16 {
+        let text = read_response_body_text(move body)?
         return .Err("MCP HTTP ${status}: ${text}")
     }
     c.last_auth_challenge = .None
+    if is_sse_content_type(resp_headers) {
+        return stream_sse_response_body(mut c, move body, expected_id)
+    }
+    let text = read_response_body_text(move body)?
     if is_sse_response(resp_headers, text) {
         return .Ok(parse_sse_stream_body(mut c, text, expected_id))
     }
