@@ -1,0 +1,437 @@
+// Owns PKCE authorization URL construction, RFC 8707 resource indicators, token exchange, and refresh.
+namespace pi_mcp.oauth.flow
+
+@derive(Copy, Eq, Show)
+pub enum ClientAuthMethod {
+    ClientSecretBasic,
+    ClientSecretPost,
+    NoneAuth,
+}
+
+pub struct AuthorizationUrlParams {
+    pub authorization_endpoint: str,
+    pub client_id: str,
+    pub redirect_uri: str,
+    pub code_challenge: str,
+    pub state: str,
+    pub scope: Option<str> = .None,
+    pub resource: Option<str> = .None,
+}
+
+pub struct TokenExchangeRequest {
+    pub token_endpoint: str,
+    pub client_id: str,
+    pub client_secret: Option<std.Redacted<str>> = .None,
+    pub code: str,
+    pub code_verifier: std.Redacted<str>,
+    pub redirect_uri: str,
+    pub resource: Option<str> = .None,
+    pub requested_scope: Option<str> = .None,
+    pub auth_methods_supported: Vec<str> = [],
+    pub preferred_auth_method: Option<str> = .None,
+}
+
+pub struct RefreshTokenRequest {
+    pub token_endpoint: str,
+    pub client_id: str,
+    pub client_secret: Option<std.Redacted<str>> = .None,
+    pub refresh_token: std.Redacted<str>,
+    pub resource: Option<str> = .None,
+    pub existing_scope: Option<str> = .None,
+    pub auth_methods_supported: Vec<str> = [],
+    pub preferred_auth_method: Option<str> = .None,
+}
+
+pub fn build_authorization_url(
+    params: AuthorizationUrlParams,
+) -> Result<str, pi_mcp.oauth.errors.McpOAuthError> {
+    // Reject non-HTTPS (non-loopback) authorization endpoints before handing the URL to a browser launcher.
+    if !pi_mcp.oauth.types.is_secure_oauth_url(params.authorization_endpoint) {
+        return .Err(.DiscoveryFailed("Refusing non-HTTPS authorization endpoint: ${params.authorization_endpoint}"))
+    }
+    if params.client_id.is_empty() || params.redirect_uri.is_empty()
+        || params.code_challenge.is_empty() || params.state.is_empty() {
+        return .Err(.DiscoveryFailed("Authorization URL requires client_id, redirect_uri, code_challenge, and state"))
+    }
+    let sep = if params.authorization_endpoint.contains("?") { "&" } else { "?" }
+    let out = std.bytes.Bytes.new()
+    out.push_str(params.authorization_endpoint)
+    out.push_str(sep)
+    push_form_pair(mut out, "response_type", "code", true)
+    push_form_pair(mut out, "client_id", params.client_id, false)
+    push_form_pair(mut out, "code_challenge", params.code_challenge, false)
+    push_form_pair(mut out, "code_challenge_method", "S256", false)
+    push_form_pair(mut out, "redirect_uri", params.redirect_uri, false)
+    push_form_pair(mut out, "state", params.state, false)
+    if params.scope is .Some(sc) {
+        let trimmed = sc.trim()
+        if !trimmed.is_empty() {
+            push_form_pair(mut out, "scope", trimmed, false)
+            if scope_contains(trimmed, "offline_access") {
+                push_form_pair(mut out, "prompt", "consent", false)
+            }
+        }
+    }
+    if params.resource is .Some(res) {
+        let trimmed = res.trim()
+        if !trimmed.is_empty() {
+            push_form_pair(mut out, "resource", trimmed, false)
+        }
+    }
+    .Ok(pi_ai.bytes_to_str_lossy(move out))
+}
+
+// Preserves existing granted scopes alongside newly challenged scopes (SEP-2350).
+pub fn step_up_scope(granted: Option<str>, challenged: Option<str>) -> Option<str> {
+    let ch = match challenged {
+        .Some(c) if !c.trim().is_empty() => c.clone(),
+        _ => return .None,
+    }
+    merge_scopes(granted, .Some(move ch))
+}
+
+pub fn merge_scopes(first: Option<str>, second: Option<str>) -> Option<str> {
+    let merged: Vec<str> = []
+    if first is .Some(a) {
+        append_unique_scopes(mut merged, a)
+    }
+    if second is .Some(b) {
+        append_unique_scopes(mut merged, b)
+    }
+    if merged.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(merged, " "))
+    }
+}
+
+pub fn select_client_auth_method(
+    has_secret: bool,
+    preferred: Option<str>,
+    supported: [str],
+) -> ClientAuthMethod {
+    if preferred is .Some(hint) {
+        let allowed = supported.len == 0u64 || slice_contains_str(supported, hint)
+        if allowed {
+            if hint == "client_secret_basic" && has_secret { return .ClientSecretBasic }
+            if hint == "client_secret_post" && has_secret { return .ClientSecretPost }
+            if hint == "none" { return .NoneAuth }
+        }
+    }
+    if supported.len == 0u64 {
+        return if has_secret { .ClientSecretBasic } else { .NoneAuth }
+    }
+    if has_secret && slice_contains_str(supported, "client_secret_basic") {
+        return .ClientSecretBasic
+    }
+    if has_secret && slice_contains_str(supported, "client_secret_post") {
+        return .ClientSecretPost
+    }
+    if slice_contains_str(supported, "none") {
+        return .NoneAuth
+    }
+    if has_secret { .ClientSecretPost } else { .NoneAuth }
+}
+
+pub fn parse_token_response(
+    json: str,
+    fallback_refresh: Option<std.Redacted<str>>,
+    fallback_scope: Option<str>,
+    now_ms: i64,
+    is_refresh: bool,
+) -> Result<pi_mcp.oauth.types.McpOAuthToken, pi_mcp.oauth.errors.McpOAuthError> {
+    let doc = try { std.json.Value.parse(json.trim())? } catch {
+        std.json.Bad { .. } => return .Err(token_err(is_refresh, "Invalid token JSON response")),
+    }
+    if !(doc is .Object { .. }) {
+        return .Err(token_err(is_refresh, "Invalid token response: expected JSON object"))
+    }
+    if pi_ai.json_str(doc, "error") is .Some(err_code) {
+        if !err_code.is_empty() {
+            let desc = match pi_ai.json_str(doc, "error_description") {
+                .Some(d) if !d.is_empty() => "${err_code}: ${d}",
+                _ => move err_code,
+            }
+            return .Err(token_err(is_refresh, desc))
+        }
+    }
+    let access = match pi_ai.json_str(doc, "access_token") {
+        .Some(tok) if !tok.is_empty() => move tok,
+        _ => return .Err(token_err(is_refresh, "Missing access_token in token response")),
+    }
+    let token_type = match pi_ai.json_str(doc, "token_type") {
+        .Some(t) if !t.is_empty() => move t,
+        _ => "Bearer",
+    }
+    let refresh_token: Option<std.Redacted<str>> = match pi_ai.json_str(doc, "refresh_token") {
+        .Some(r) if !r.is_empty() => .Some(std.Redacted.new(move r)),
+        _ => pi_mcp.oauth.types.clone_opt_redacted(fallback_refresh),
+    }
+    let expires_at_ms = parse_expires_at_ms(doc, now_ms, is_refresh)?
+    let scope: Option<str> = match pi_ai.json_str(doc, "scope") {
+        .Some(sc) if !sc.trim().is_empty() => .Some(sc.trim()),
+        _ => fallback_scope.clone(),
+    }
+    .Ok(pi_mcp.oauth.types.McpOAuthToken {
+        access_token: std.Redacted.new(move access),
+        refresh_token: move refresh_token,
+        expires_at_ms: expires_at_ms,
+        token_type: move token_type,
+        scope: move scope,
+    })
+}
+
+pub fn exchange_code_for_token(
+    req: TokenExchangeRequest,
+) -> Result<pi_mcp.oauth.types.McpOAuthToken, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock } {
+    if !pi_mcp.oauth.types.is_secure_oauth_url(req.token_endpoint) {
+        return .Err(.TokenExchangeFailed("Refusing to send OAuth credentials to non-HTTPS endpoint: ${req.token_endpoint}"))
+    }
+    let form = std.bytes.Bytes.new()
+    push_form_pair(mut form, "grant_type", "authorization_code", true)
+    push_form_pair(mut form, "code", req.code, false)
+    push_form_pair(mut form, "code_verifier", req.code_verifier.expose(), false)
+    push_form_pair(mut form, "redirect_uri", req.redirect_uri, false)
+    if req.resource is .Some(res) {
+        let trimmed = res.trim()
+        if !trimmed.is_empty() {
+            push_form_pair(mut form, "resource", trimmed, false)
+        }
+    }
+    let auth_method = select_client_auth_method(
+        req.client_secret.is_some(),
+        req.preferred_auth_method,
+        req.auth_methods_supported.view_of(),
+    )
+    let auth_header = apply_client_auth(auth_method, req.client_id, req.client_secret, mut form)
+    let (status, resp_body) = post_token_form(req.token_endpoint, pi_ai.bytes_to_str_lossy(move form), auth_header, false)?
+    check_token_response_body(status, resp_body, .None, req.requested_scope, now_epoch_ms(), false)
+}
+
+pub fn refresh_access_token(
+    req: RefreshTokenRequest,
+) -> Result<pi_mcp.oauth.types.McpOAuthToken, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock } {
+    if !pi_mcp.oauth.types.is_secure_oauth_url(req.token_endpoint) {
+        return .Err(.RefreshFailed("Refusing to send OAuth credentials to non-HTTPS endpoint: ${req.token_endpoint}"))
+    }
+    let form = std.bytes.Bytes.new()
+    push_form_pair(mut form, "grant_type", "refresh_token", true)
+    push_form_pair(mut form, "refresh_token", req.refresh_token.expose(), false)
+    if req.resource is .Some(res) {
+        let trimmed = res.trim()
+        if !trimmed.is_empty() {
+            push_form_pair(mut form, "resource", trimmed, false)
+        }
+    }
+    let auth_method = select_client_auth_method(
+        req.client_secret.is_some(),
+        req.preferred_auth_method,
+        req.auth_methods_supported.view_of(),
+    )
+    let auth_header = apply_client_auth(auth_method, req.client_id, req.client_secret, mut form)
+    let (status, resp_body) = post_token_form(req.token_endpoint, pi_ai.bytes_to_str_lossy(move form), auth_header, true)?
+    let fallback_refresh: Option<std.Redacted<str>> = .Some(pi_mcp.oauth.types.clone_redacted(req.refresh_token))
+    check_token_response_body(status, resp_body, fallback_refresh, req.existing_scope, now_epoch_ms(), true)
+}
+
+priv fn check_token_response_body(
+    status: u16,
+    resp_body: str,
+    fallback_refresh: Option<std.Redacted<str>>,
+    fallback_scope: Option<str>,
+    now_ms: i64,
+    is_refresh: bool,
+) -> Result<pi_mcp.oauth.types.McpOAuthToken, pi_mcp.oauth.errors.McpOAuthError> {
+    // Servers may report structured OAuth errors with any status, so check JSON error fields first.
+    if pi_ai.parse_json_obj(resp_body) is .Some(doc) {
+        if pi_ai.json_str(doc, "error") is .Some(err_code) {
+            if !err_code.is_empty() {
+                let desc = match pi_ai.json_str(doc, "error_description") {
+                    .Some(d) if !d.is_empty() => "${err_code}: ${d}",
+                    _ => move err_code,
+                }
+                return .Err(token_err(is_refresh, desc))
+            }
+        }
+    }
+    if status < 200u16 || status >= 300u16 {
+        return .Err(token_err(is_refresh, "HTTP ${status}: ${resp_body}"))
+    }
+    parse_token_response(resp_body, fallback_refresh, fallback_scope, now_ms, is_refresh)
+}
+
+priv fn post_token_form(
+    token_endpoint: str,
+    form_body: str,
+    auth_header: Option<std.Redacted<str>>,
+    is_refresh: bool,
+) -> Result<(u16, str), pi_mcp.oauth.errors.McpOAuthError> needs { http.Client } {
+    let req = try {
+        let r = http.ClientRequest.post(token_endpoint)
+            .with_header("Accept", "application/json")?
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_text_body(form_body)
+        if auth_header is .Some(hdr) {
+            r = r.with_header("Authorization", hdr.expose())?
+        }
+        r
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => return .Err(token_err(is_refresh, "Invalid HTTP header")),
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        err => return .Err(token_err(is_refresh, "HTTP request failed: ${err.describe()}")),
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(resp.body.view_of())
+    .Ok((resp.status, pi_ai.bytes_to_str_lossy(move b)))
+}
+
+priv fn apply_client_auth(
+    method: ClientAuthMethod,
+    client_id: str,
+    client_secret: Option<std.Redacted<str>>,
+    mut form: std.bytes.Bytes,
+) -> Option<std.Redacted<str>> {
+    match method {
+        .ClientSecretBasic => match client_secret {
+            .Some(sec) => {
+                let raw_creds = "${client_id}:${sec.expose()}"
+                let encoded = std.enc.base64_str(std.bytes.of_str(raw_creds).view_of(), .Standard)
+                .Some(std.Redacted.new("Basic ${encoded}"))
+            },
+            .None => {
+                push_form_pair(mut form, "client_id", client_id, false)
+                .None
+            },
+        },
+        .ClientSecretPost => {
+            push_form_pair(mut form, "client_id", client_id, false)
+            if client_secret is .Some(sec) {
+                push_form_pair(mut form, "client_secret", sec.expose(), false)
+            }
+            .None
+        },
+        .NoneAuth => {
+            push_form_pair(mut form, "client_id", client_id, false)
+            .None
+        },
+    }
+}
+
+priv fn parse_expires_at_ms(
+    doc: std.json.Value,
+    now_ms: i64,
+    is_refresh: bool,
+) -> Result<Option<i64>, pi_mcp.oauth.errors.McpOAuthError> {
+    match doc.get_view("expires_in") {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            if v.as_str() is .Some(s) {
+                let trimmed = s.trim()
+                if trimmed.is_empty() {
+                    return .Ok(.None)
+                }
+                let parsed = try { std.num.parse_i64(trimmed)? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        return .Err(token_err(is_refresh, "Invalid expires_in"))
+                    },
+                }
+                let exp = expires_at_from_seconds(parsed, now_ms, is_refresh)?
+                return .Ok(.Some(exp))
+            }
+            match v.as_i64() {
+                .Some(secs) => {
+                    let exp = expires_at_from_seconds(secs, now_ms, is_refresh)?
+                    .Ok(.Some(exp))
+                },
+                .None => .Err(token_err(is_refresh, "Invalid expires_in")),
+            }
+        },
+    }
+}
+
+priv fn expires_at_from_seconds(
+    secs: i64,
+    now_ms: i64,
+    is_refresh: bool,
+) -> Result<i64, pi_mcp.oauth.errors.McpOAuthError> {
+    if secs < 0i64 || secs > std.i64.MAX / 1000i64 {
+        return .Err(token_err(is_refresh, "Invalid expires_in"))
+    }
+    let delta_ms = secs * 1000i64
+    if now_ms > 0i64 && delta_ms > std.i64.MAX - now_ms {
+        return .Err(token_err(is_refresh, "Invalid expires_in"))
+    }
+    .Ok(now_ms + delta_ms)
+}
+
+priv fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn token_err(is_refresh: bool, msg: str) -> pi_mcp.oauth.errors.McpOAuthError {
+    if is_refresh {
+        .RefreshFailed(msg.clone())
+    } else {
+        .TokenExchangeFailed(msg.clone())
+    }
+}
+
+priv fn push_form_pair(mut out: std.bytes.Bytes, key: str, value: str, first: bool) {
+    if !first { out.push_byte(38u8) }
+    out.push_str(pi_ai.oauth.url_encode(key))
+    out.push_byte(61u8)
+    out.push_str(pi_ai.oauth.url_encode(value))
+}
+
+priv fn append_unique_scopes(mut dst: Vec<str>, raw: str) {
+    for part in split_ascii_ws(raw) {
+        if !dst.contains(part) {
+            dst.push(part.clone())
+        }
+    }
+}
+
+priv fn scope_contains(scope: str, needle: str) -> bool {
+    for part in split_ascii_ws(scope) {
+        if part == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_ascii_ws(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(raw)
+    let s = bytes.view_of()
+    let i = 0u64
+    while i < s.len {
+        while i < s.len && (s[i] == 32u8 || s[i] == 9u8 || s[i] == 13u8 || s[i] == 10u8) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < s.len && s[i] != 32u8 && s[i] != 9u8 && s[i] != 13u8 && s[i] != 10u8 {
+            i = i + 1u64
+        }
+        if i > start {
+            out.push(raw[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn slice_contains_str(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}

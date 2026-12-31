@@ -1,0 +1,468 @@
+// Tests trust-gated extension discovery, registry operations, ExtensionHost, and ExtensionAgentHooks with pi_agent.loop.
+namespace pi_coding_agent.extensions_runtime_tests
+
+priv struct ScriptedStreamState {
+    responses: Vec<pi_ai.types.Message>,
+    captured_messages: Vec<Vec<pi_ai.types.Message>> = [],
+    captured_prompts: Vec<str> = [],
+}
+
+priv fn mock_model() -> pi_ai.models.ModelSpec {
+    pi_ai.models.ModelSpec {
+        id: "mock-ext-1",
+        name: "Mock Extension Model",
+        api: .OpenAICompletions,
+        api_raw: "openai-completions",
+        provider: "openai",
+        base_url: "http://127.0.0.1:1/v1",
+        reasoning: false,
+        context_window: 128000u64,
+        max_tokens: 4096u64,
+    }
+}
+
+priv fn reactor_cfg() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+}
+
+priv fn assistant_text(text: str) -> pi_ai.types.Message {
+    pi_ai.types.Message {
+        role: .Assistant,
+        content: [.Text { text: text.clone() }],
+        timestamp: 10i64,
+        stop_reason: .Some(.Stop),
+    }
+}
+
+priv fn assistant_tool_call(id: str, name: str, args_json: str) -> pi_ai.types.Message {
+    pi_ai.types.Message {
+        role: .Assistant,
+        content: [.ToolCall { id: id.clone(), name: name.clone(), arguments_json: args_json.clone() }],
+        timestamp: 10i64,
+        stop_reason: .Some(.ToolUse),
+    }
+}
+
+priv layer ScriptedStreamProvider(
+    move state: std.sync.Shared<std.sync.Mutex<ScriptedStreamState>>,
+): pi_agent.loop.StreamProvider {
+    fn stream_cancellable(
+        _model: pi_ai.models.ModelSpec,
+        ctx: pi_ai.types.ModelContext,
+        _opts: pi_ai.StreamOptions,
+        _cancel: std.tasks.CancelToken,
+        on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+    ) -> pi_ai.types.Message {
+        let next_msg = std.sync.Shared.with_mutex(state) { mut st =>
+            st.captured_messages.push(ctx.messages.clone())
+            st.captured_prompts.push(ctx.system_prompt.clone())
+            if st.responses.is_empty() {
+                assistant_text("exhausted")
+            } else {
+                let first = st.responses[0u64].clone()
+                let rest: Vec<pi_ai.types.Message> = []
+                for i in 1u64..st.responses.len() {
+                    rest.push(st.responses[i].clone())
+                }
+                st.responses = move rest
+                first
+            }
+        }
+        let u = pi_ai.types.Usage {}
+        let _ = on_delta(.Start, u)
+        let reason = next_msg.stop_reason ?? .Stop
+        let _ = on_delta(.Done { reason: reason, message: next_msg.clone() }, u)
+        next_msg
+    }
+}
+
+priv layer RecordingToolHost(
+    move executed: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): pi_agent.loop.ToolHost {
+    fn specs() -> Vec<pi_ai.types.ToolSpec> {
+        [
+            pi_ai.types.ToolSpec {
+                name: "echo",
+                description: "Echo text",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}",
+            },
+            pi_ai.types.ToolSpec {
+                name: "alpha",
+                description: "Alpha tool",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            },
+        ]
+    }
+
+    fn execute(name: str, args_json: str) -> pi_ai.types.ToolResult {
+        std.sync.Shared.with_mutex(executed) { mut log =>
+            log.push("${name}:${args_json}")
+        }
+        pi_ai.types.ToolResult {
+            content: [.Text { text: "original:${name}" }],
+            details_json: "{\"ran\":true}",
+        }
+    }
+}
+
+test "discover_extensions enforces project trust and reports malformed manifests" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-ext-disc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let agent_dir = std.path.join(tmp.path(), "agent")
+        let cwd = std.path.join(tmp.path(), "repo")
+        let user_ext = std.path.join(std.path.join(agent_dir, "extensions"), "user-helper")
+        let proj_ext = std.path.join(std.path.join(std.path.join(cwd, ".bloodypi"), "extensions"), "proj-helper")
+        let broken_ext = std.path.join(std.path.join(agent_dir, "extensions"), "broken-ext")
+        std.sys.Fs.make_dir_all(user_ext)?
+        std.sys.Fs.make_dir_all(proj_ext)?
+        std.sys.Fs.make_dir_all(broken_ext)?
+
+        std.sys.write_text(
+            std.path.join(user_ext, "extension.json"),
+            "{\"id\":\"user-helper\",\"name\":\"User Helper\",\"version\":\"1.2.0\",\"description\":\"Global helper\"}",
+        )?
+        std.sys.write_text(
+            std.path.join(proj_ext, "extension.json"),
+            "{\"id\":\"proj-helper\",\"name\":\"Project Helper\",\"version\":\"0.3.0\",\"description\":\"Project helper\"}",
+        )?
+        std.sys.write_text(std.path.join(broken_ext, "extension.json"), "{not-json")?
+
+        let untrusted = pi_coding_agent.core.extensions.discover_extensions(agent_dir, cwd, .Untrusted)
+        assert untrusted.manifests.len() == 1u64
+        assert untrusted.manifests[0u64].id == "user-helper"
+        assert untrusted.manifests[0u64].trusted
+        assert untrusted.skipped_untrusted_paths.len() == 1u64
+        assert untrusted.skipped_untrusted_paths[0u64].ends_with("proj-helper/extension.json")
+        let has_skip_diag = for d in untrusted.diagnostics {
+            if d.kind == .SkippedUntrusted { break true }
+        } else {
+            false
+        }
+        let has_bad_diag = for d in untrusted.diagnostics {
+            if d.kind == .InvalidManifest { break true }
+        } else {
+            false
+        }
+        assert has_skip_diag
+        assert has_bad_diag
+
+        let trusted = pi_coding_agent.core.extensions.discover_extensions(agent_dir, cwd, .Trusted)
+        assert trusted.skipped_untrusted_paths.is_empty()
+        assert trusted.manifests.len() == 2u64
+        let reg = pi_coding_agent.core.extensions.build_registry(trusted)
+        assert reg.manifests.len() == 2u64
+    }
+}
+
+test "AgentServices.load and SessionRuntime skip extension discovery when include_extensions is false" {
+    provide { std.sys.Host } {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-no-ext-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let agent_dir = std.path.join(tmp.path(), "agent")
+        let cwd = std.path.join(tmp.path(), "repo")
+        let user_ext = std.path.join(std.path.join(agent_dir, "extensions"), "user-helper")
+        let proj_ext = std.path.join(std.path.join(std.path.join(cwd, ".bloodypi"), "extensions"), "proj-helper")
+        let broken_ext = std.path.join(std.path.join(agent_dir, "extensions"), "broken-ext")
+        std.sys.Fs.make_dir_all(user_ext)?
+        std.sys.Fs.make_dir_all(proj_ext)?
+        std.sys.Fs.make_dir_all(broken_ext)?
+
+        std.sys.write_text(
+            std.path.join(user_ext, "extension.json"),
+            "{\"id\":\"user-helper\",\"name\":\"User Helper\",\"commands\":[{\"name\":\"/ext-hi\",\"template\":\"HELLO $1\"}],\"tools\":[{\"name\":\"ext_tool\",\"description\":\"Demo\",\"handlerKind\":\"declarative\"}]}",
+        )?
+        std.sys.write_text(
+            std.path.join(proj_ext, "extension.json"),
+            "{\"id\":\"proj-helper\",\"name\":\"Project Helper\"}",
+        )?
+        std.sys.write_text(std.path.join(broken_ext, "extension.json"), "{not-json")?
+
+        let enabled = pi_coding_agent.core.runtime.services.AgentServices.load(
+            pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                cwd: cwd.clone(),
+                agent_dir: .Some(agent_dir.clone()),
+                trust_override: .ForceTrusted,
+                mcp_startup: .Disabled,
+                include_extensions: true,
+            },
+        )
+        defer enabled.shutdown()
+        assert enabled.extensions.manifests.len() == 2u64
+        assert enabled.extensions.expand_slash_command("/ext-hi world") == .Some("HELLO world")
+        assert enabled.extensions.find_tool("ext_tool").is_some()
+
+        let disabled_trusted = pi_coding_agent.core.runtime.services.AgentServices.load(
+            pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                cwd: cwd.clone(),
+                agent_dir: .Some(agent_dir.clone()),
+                trust_override: .ForceTrusted,
+                mcp_startup: .Disabled,
+                include_extensions: false,
+            },
+        )
+        defer disabled_trusted.shutdown()
+        assert disabled_trusted.extensions.manifests.is_empty()
+        assert disabled_trusted.extensions.slash_commands.is_empty()
+        assert disabled_trusted.extensions.tool_specs().is_empty()
+        let saw_ext_err = for d in disabled_trusted.diagnostics {
+            if d.message.contains("extension.json") { break true }
+        } else { false }
+        assert !saw_ext_err
+
+        let disabled_untrusted = pi_coding_agent.core.runtime.services.AgentServices.load(
+            pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                cwd: cwd.clone(),
+                agent_dir: .Some(agent_dir.clone()),
+                trust_override: .ForceUntrusted,
+                mcp_startup: .Disabled,
+                include_extensions: false,
+            },
+        )
+        defer disabled_untrusted.shutdown()
+        assert disabled_untrusted.extensions.manifests.is_empty()
+        assert disabled_untrusted.skipped_untrusted_paths.is_empty()
+
+        let rt = pi_coding_agent.core.runtime.create_session_runtime(
+            pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                    cwd: cwd.clone(),
+                    agent_dir: .Some(agent_dir.clone()),
+                    trust_override: .ForceTrusted,
+                    mcp_startup: .Disabled,
+                    include_extensions: false,
+                },
+                explicit_model: .Some(mock_model()),
+                persist_session: false,
+            },
+        )
+        defer rt.shutdown()
+        assert rt.services.extensions.manifests.is_empty()
+        rt.reload_services()
+        assert rt.services.extensions.manifests.is_empty()
+    }
+    }
+}
+
+test "ExtensionRegistry supports custom slash commands, dynamic tools, input transforms, and CI headers" {
+    let reg = pi_coding_agent.core.extensions.runner.ExtensionRegistry.new()
+    reg.register_manifest(pi_coding_agent.core.extensions.types.ExtensionManifest {
+        id: "demo",
+        name: "Demo Extension",
+        version: "1.0.0",
+        description: "Demo",
+        source_path: "/tmp/demo/extension.json",
+        trusted: true,
+    })
+    reg.register_slash_command(pi_coding_agent.core.extensions.types.CustomSlashCommand {
+        name: "/review-pr",
+        description: "Review a PR",
+        template: "Review PR #$1 focusing on $2",
+    })
+    reg.register_tool(pi_coding_agent.core.extensions.types.DynamicToolDef {
+        spec: pi_ai.types.ToolSpec {
+            name: "deploy_check",
+            description: "Checks deployment readiness",
+            parameters_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        handler_kind: "builtin-check",
+    })
+    reg.add_input_transform(pi_coding_agent.core.extensions.runner.InputTransformRule {
+        prefix_match: "fix:",
+        replacement_prefix: "Please fix: ",
+        handled: false,
+    })
+    reg.add_input_transform(pi_coding_agent.core.extensions.runner.InputTransformRule {
+        prefix_match: "!stop",
+        handled: true,
+    })
+    reg.set_header_override("X-Custom-Trace", "TRACE-1")
+    reg.set_header_override("x-custom-trace", "TRACE-2")
+
+    assert reg.find_slash_command("review-pr") is .Some(cmd) && cmd.description == "Review a PR"
+    assert reg.expand_slash_command("/review-pr 42 security") == .Some("Review PR #42 focusing on security")
+    assert reg.expand_slash_command("/unknown 1") == .None
+
+    assert reg.tool_specs().len() == 1u64
+    assert reg.find_tool("deploy_check") is .Some(def) && def.handler_kind == "builtin-check"
+
+    let rewritten = reg.dispatch_event(.Input { text: "fix:build error" })
+    assert rewritten.modified_text == .Some("Please fix: build error")
+    assert !rewritten.handled
+
+    let short_circuited = reg.dispatch_event(.Input { text: "!stop now" })
+    assert short_circuited.handled
+
+    let merged = reg.apply_headers([("Authorization", "BEARER"), ("X-Custom-Trace", "OLD")])
+    assert pi_ai.utils.headers.get_header_ci(merged.view_of(), "x-custom-trace") == .Some("TRACE-2")
+    assert pi_ai.utils.headers.get_header_ci(merged.view_of(), "authorization") == .Some("BEARER")
+
+    // Default NoopExtensionHost vs RegistryExtensionHost.
+    provide { pi_coding_agent.core.extensions.runner.NoopExtensionHost } {
+        assert pi_coding_agent.core.extensions.runner.ExtensionHost.manifests().is_empty()
+    }
+    provide { pi_coding_agent.core.extensions.runner.RegistryExtensionHost(reg) } {
+        assert pi_coding_agent.core.extensions.runner.ExtensionHost.manifests().len() == 1u64
+        assert pi_coding_agent.core.extensions.runner.ExtensionHost.slash_commands().len() == 1u64
+        assert pi_coding_agent.core.extensions.runner.ExtensionHost.dynamic_tools().len() == 1u64
+    }
+}
+
+test "ExtensionAgentHooks blocks and terminates tool batch in pi_agent.loop (#5998)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(reactor_cfg()) } {
+        let reg = pi_coding_agent.core.extensions.runner.ExtensionRegistry.new()
+        reg.block_tool("echo", "Blocked by terminating policy", true)
+
+        let st = std.sync.Shared.new_mutex(ScriptedStreamState {
+            responses: [
+                assistant_tool_call("c1", "echo", "{\"text\":\"hello\"}"),
+                assistant_text("should not run"),
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move st)
+
+        let executed = std.sync.Shared.new_mutex(Vec<str>.new())
+        defer std.sync.Shared.release_mutex(move executed)
+
+        let cfg = pi_agent.loop.Config {
+            model: mock_model(),
+            system_prompt: "base prompt",
+        }
+        let mcp = pi_mcp.client.McpManager.disabled()
+        let queues = pi_agent.loop.Queues {}
+        let st_ref = st.share()
+        let exec_ref = executed.share()
+        let saw_error_end = false
+
+        scope {
+            let cancel = std.tasks.scope_token()
+            let res = provide {
+                RecordingToolHost(move exec_ref),
+                pi_coding_agent.core.extensions.runner.RegistryExtensionHost(reg),
+                pi_coding_agent.core.extensions.runner.ExtensionAgentHooks,
+                ScriptedStreamProvider(move st_ref),
+            } {
+                pi_agent.loop.run_agent_loop_with_hooks(
+                    cfg,
+                    [],
+                    [pi_ai.types.text_message(.User, "hi", 1i64)],
+                    mut mcp,
+                    mut queues,
+                    cancel,
+                    |ev| {
+                        if ev is .ToolExecutionEnd { is_error, .. } && is_error {
+                            saw_error_end = true
+                        }
+                    },
+                )
+            }
+            assert !res.aborted
+            assert saw_error_end
+            let has_blocked_result = false
+            for m in res.new_messages {
+                if m.role == .ToolResult && m.is_error {
+                    for b in m.content {
+                        if b is .Text { text, .. } && text.contains("Blocked by terminating policy") {
+                            has_blocked_result = true
+                        }
+                    }
+                }
+            }
+            assert has_blocked_result
+        }
+
+        let ran = std.sync.Shared.with_mutex(executed) { log => log.clone() }
+        assert ran.is_empty()
+        let pending = std.sync.Shared.with_mutex(st) { s => s.responses.len() }
+        let reqs = std.sync.Shared.with_mutex(st) { s => s.captured_messages.len() }
+        assert pending == 1u64
+        assert reqs == 1u64
+    }
+}
+
+test "ExtensionAgentHooks applies after_tool_call overrides and transform_context in pi_agent.loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(reactor_cfg()) } {
+        let reg = pi_coding_agent.core.extensions.runner.ExtensionRegistry.new()
+        reg.add_after_tool_override(pi_coding_agent.core.extensions.runner.AfterToolOverrideRule {
+            tool_name: "alpha",
+            content: .Some([.Text { text: "overridden-output" }]),
+            details_json: .Some("{\"patched\":true}"),
+            is_error: .Some(false),
+        })
+        reg.drop_custom_context_type("ephemeral_note")
+        reg.add_context_prefix_message(pi_ai.types.text_message(.User, "injected-prefix", 0i64))
+        reg.set_system_prompt_override(.Some("extension-system-prompt"))
+
+        let st = std.sync.Shared.new_mutex(ScriptedStreamState {
+            responses: [
+                assistant_tool_call("c1", "alpha", "{}"),
+                assistant_text("final reply"),
+            ],
+        })
+        defer std.sync.Shared.release_mutex(move st)
+
+        let executed = std.sync.Shared.new_mutex(Vec<str>.new())
+        defer std.sync.Shared.release_mutex(move executed)
+
+        let dropped_msg = pi_ai.types.Message {
+            role: .Custom,
+            content: [.Text { text: "should-be-dropped" }],
+            custom_type: .Some("ephemeral_note"),
+        }
+        let cfg = pi_agent.loop.Config {
+            model: mock_model(),
+            system_prompt: "base prompt",
+        }
+        let mcp = pi_mcp.client.McpManager.disabled()
+        let queues = pi_agent.loop.Queues {}
+        let st_ref = st.share()
+        let exec_ref = executed.share()
+
+        scope {
+            let cancel = std.tasks.scope_token()
+            let res = provide {
+                RecordingToolHost(move exec_ref),
+                pi_coding_agent.core.extensions.runner.RegistryExtensionHost(reg),
+                pi_coding_agent.core.extensions.runner.ExtensionAgentHooks,
+                ScriptedStreamProvider(move st_ref),
+            } {
+                pi_agent.loop.run_agent_loop_with_hooks(
+                    cfg,
+                    [dropped_msg],
+                    [pi_ai.types.text_message(.User, "run alpha", 1i64)],
+                    mut mcp,
+                    mut queues,
+                    cancel,
+                    |_ev| {},
+                )
+            }
+            let saw_override = false
+            for m in res.new_messages {
+                if m.role == .ToolResult {
+                    for b in m.content {
+                        if b is .Text { text, .. } && text == "overridden-output" {
+                            saw_override = true
+                        }
+                    }
+                }
+            }
+            assert saw_override
+        }
+
+        let captured_prompts = std.sync.Shared.with_mutex(st) { s => s.captured_prompts.clone() }
+        let captured_msgs = std.sync.Shared.with_mutex(st) { s => s.captured_messages.clone() }
+        assert captured_prompts.len() == 2u64
+        assert captured_prompts[0u64] == "extension-system-prompt"
+        assert !captured_msgs[0u64].is_empty()
+        let first_text = match captured_msgs[0u64][0u64].content[0u64] {
+            .Text { text, .. } => text.clone(),
+            _ => "",
+        }
+        assert first_text == "injected-prefix"
+    }
+}

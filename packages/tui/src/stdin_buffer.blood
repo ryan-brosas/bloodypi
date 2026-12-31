@@ -1,0 +1,450 @@
+// Buffers raw stdin chunks and splits complete CSI, OSC, DCS, APC, SS3, and bracketed-paste sequences.
+namespace pi_tui.stdin_buffer
+
+@derive(Eq, Show)
+pub enum StdinEvent {
+    Data { sequence: str },
+    Paste { text: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum SequenceStatus {
+    Complete,
+    Incomplete,
+    NotEscape,
+}
+
+pub struct StdinBuffer {
+    pub buffer: str,
+    pub paste_mode: bool,
+    pub paste_buffer: str,
+    pub timeout_ms: u64,
+    pub escape_timeout_ms: u64,
+    priv pending_kitty_printable: Option<u32>,
+}
+
+const ESC: u8 = 0x1bu8
+const DEFAULT_SEQUENCE_TIMEOUT_MS: u64 = 50
+const DEFAULT_ESCAPE_TIMEOUT_MS: u64 = 10
+const BRACKETED_PASTE_START: str = "\x1b[200~"
+const BRACKETED_PASTE_END: str = "\x1b[201~"
+
+pub fn StdinBuffer.new() -> StdinBuffer {
+    StdinBuffer.with_timeouts(DEFAULT_SEQUENCE_TIMEOUT_MS, DEFAULT_ESCAPE_TIMEOUT_MS)
+}
+
+pub fn StdinBuffer.with_timeouts(timeout_ms: u64, escape_timeout_ms: u64) -> StdinBuffer {
+    StdinBuffer {
+        buffer: "",
+        paste_mode: false,
+        paste_buffer: "",
+        timeout_ms,
+        escape_timeout_ms,
+        pending_kitty_printable: .None,
+    }
+}
+
+pub fn StdinBuffer.pending(b: StdinBuffer) -> str {
+    b.buffer.clone()
+}
+
+pub fn StdinBuffer.is_in_paste(b: StdinBuffer) -> bool {
+    b.paste_mode
+}
+
+pub fn StdinBuffer.clear(mut b: StdinBuffer) {
+    b.buffer = ""
+    b.paste_mode = false
+    b.paste_buffer = ""
+    b.pending_kitty_printable = .None
+}
+
+pub fn StdinBuffer.flush(mut b: StdinBuffer) -> Vec<str> {
+    if b.buffer.is_empty() {
+        return []
+    }
+    let out: Vec<str> = [b.buffer.clone()]
+    b.buffer = ""
+    b.pending_kitty_printable = .None
+    out
+}
+
+// Recognized terminal reply headers wait for their terminator instead of timing out,
+// so delayed replies (e.g. Ghostty OSC 4/10/11) cannot turn into typed text or Ctrl+G.
+pub fn StdinBuffer.pending_timeout_ms(b: StdinBuffer) -> Option<u64> {
+    if b.buffer.is_empty() || b.paste_mode {
+        return .None
+    }
+    if is_terminal_reply_header(b.buffer) {
+        return .None
+    }
+    if b.buffer == "\x1b" {
+        return .Some(b.escape_timeout_ms)
+    }
+    .Some(b.timeout_ms)
+}
+
+pub fn StdinBuffer.flush_timeout(mut b: StdinBuffer) -> Vec<StdinEvent> {
+    if b.buffer.is_empty() || b.paste_mode || is_terminal_reply_header(b.buffer) {
+        return []
+    }
+    let seq = b.buffer.clone()
+    b.buffer = ""
+    b.pending_kitty_printable = .None
+    let events: Vec<StdinEvent> = []
+    if seq.len() > 2 && is_control_string(seq) {
+        // Recover legacy Alt+] / Alt+P / Alt+_ and reparse the batched tail.
+        let alt_end = next_char_end(seq, 1)
+        emit_data(mut b, seq[0..alt_end].clone(), mut events)
+        let tail_events = b.process(seq[alt_end..seq.len()].clone())
+        for ev in tail_events {
+            events.push(ev.clone())
+        }
+    } else {
+        emit_data(mut b, seq, mut events)
+    }
+    events
+}
+
+pub fn StdinBuffer.process_bytes(mut b: StdinBuffer, bytes: [u8]) -> Vec<StdinEvent> {
+    // Legacy terminals encode Alt+key as a single high byte (> 127).
+    if bytes.len == 1 && bytes[0] > 127u8 {
+        let low = bytes[0] & 0x7fu8
+        let s = "\x1b"
+        std.text.push_byte(mut s, low)
+        return b.process(s)
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    b.process(text)
+}
+
+pub fn StdinBuffer.process(mut b: StdinBuffer, data: str) -> Vec<StdinEvent> {
+    let events: Vec<StdinEvent> = []
+    process_into(mut b, data, mut events)
+    events
+}
+
+priv fn process_into(mut b: StdinBuffer, data: str, mut events: Vec<StdinEvent>) {
+    if data.is_empty() && b.buffer.is_empty() && !b.paste_mode {
+        emit_data(mut b, "", mut events)
+        return
+    }
+    b.buffer.push(data)
+
+    if b.paste_mode {
+        b.paste_buffer.push(b.buffer)
+        b.buffer = ""
+        let end_idx = std.bytes.find(b.paste_buffer, 0, b.paste_buffer.len(), BRACKETED_PASTE_END)
+        if end_idx < b.paste_buffer.len() {
+            let content = b.paste_buffer[0..end_idx].clone()
+            let after_start = end_idx + BRACKETED_PASTE_END.len()
+            let remaining = b.paste_buffer[after_start..b.paste_buffer.len()].clone()
+            b.paste_mode = false
+            b.paste_buffer = ""
+            b.pending_kitty_printable = .None
+            events.push(.Paste { text: content })
+            if !remaining.is_empty() {
+                process_into(mut b, remaining, mut events)
+            }
+        }
+        return
+    }
+
+    let start_idx = std.bytes.find(b.buffer, 0, b.buffer.len(), BRACKETED_PASTE_START)
+    if start_idx < b.buffer.len() {
+        if start_idx > 0 {
+            let before = b.buffer[0..start_idx].clone()
+            let (seqs, _rem) = extract_complete_sequences(before)
+            for s in seqs {
+                emit_data(mut b, s, mut events)
+            }
+        }
+        b.pending_kitty_printable = .None
+        let after_marker = start_idx + BRACKETED_PASTE_START.len()
+        b.paste_buffer = b.buffer[after_marker..b.buffer.len()].clone()
+        b.buffer = ""
+        b.paste_mode = true
+
+        let end_idx = std.bytes.find(b.paste_buffer, 0, b.paste_buffer.len(), BRACKETED_PASTE_END)
+        if end_idx < b.paste_buffer.len() {
+            let content = b.paste_buffer[0..end_idx].clone()
+            let after_end = end_idx + BRACKETED_PASTE_END.len()
+            let remaining = b.paste_buffer[after_end..b.paste_buffer.len()].clone()
+            b.paste_mode = false
+            b.paste_buffer = ""
+            b.pending_kitty_printable = .None
+            events.push(.Paste { text: content })
+            if !remaining.is_empty() {
+                process_into(mut b, remaining, mut events)
+            }
+        }
+        return
+    }
+
+    let (seqs, rem) = extract_complete_sequences(b.buffer)
+    b.buffer = rem
+    for s in seqs {
+        emit_data(mut b, s, mut events)
+    }
+}
+
+priv fn emit_data(mut b: StdinBuffer, sequence: str, mut events: Vec<StdinEvent>) {
+    if !sequence.is_empty() {
+        let d = std.text.decode_char(sequence, 0)
+        if d.len == sequence.len() {
+            let cp: u32 = d.c
+            if b.pending_kitty_printable == .Some(cp) {
+                b.pending_kitty_printable = .None
+                return
+            }
+        }
+    }
+    b.pending_kitty_printable = parse_unmodified_kitty_printable(sequence)
+    events.push(.Data { sequence: sequence.clone() })
+}
+
+priv fn is_control_string(data: str) -> bool {
+    data.starts_with("\x1b]") || data.starts_with("\x1bP") || data.starts_with("\x1b_")
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_lower_ascii(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_terminal_reply_header(data: str) -> bool {
+    if data.starts_with("\x1b]10;")
+        || data.starts_with("\x1b]11;")
+        || data.starts_with("\x1b]12;")
+        || data.starts_with("\x1b]7501;?")
+        || data.starts_with("\x1bP>|")
+    {
+        return true
+    }
+    // OSC 4;<1-3 digits>;
+    if data.starts_with("\x1b]4;") {
+        let i = 4u64
+        let digits = 0u64
+        while i < data.len() && is_digit(data.byte(i)) && digits < 3 {
+            i += 1
+            digits += 1
+        }
+        if digits > 0 && i < data.len() && data.byte(i) == ';' {
+            return true
+        }
+    }
+    // Kitty graphics APC reply: ESC _ G (<key>=<digits>,)* <key>=<digits> ;
+    if data.starts_with("\x1b_G") {
+        let i = 3u64
+        let pairs = 0u64
+        while i < data.len() {
+            if !is_lower_ascii(data.byte(i)) {
+                return false
+            }
+            i += 1
+            if i >= data.len() || data.byte(i) != '=' {
+                return false
+            }
+            i += 1
+            let d = 0u64
+            while i < data.len() && is_digit(data.byte(i)) {
+                i += 1
+                d += 1
+            }
+            if d == 0 || i >= data.len() {
+                return false
+            }
+            pairs += 1
+            let sep = data.byte(i)
+            if sep == ';' {
+                return pairs > 0
+            }
+            if sep == ',' {
+                i += 1
+            } else {
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_complete_csi(data: str) -> SequenceStatus {
+    if data.len() < 3 {
+        return .Incomplete
+    }
+    let last = data.byte(data.len() - 1)
+    if last >= 0x40u8 && last <= 0x7eu8 {
+        if data.byte(2) == '<' {
+            if last != 'M' && last != 'm' {
+                return .Incomplete
+            }
+            let body = data[3..(data.len() - 1)].clone()
+            let parts = body.split(";")
+            if parts.len() == 3 && is_all_digits(parts[0]) && is_all_digits(parts[1]) && is_all_digits(parts[2]) {
+                return .Complete
+            }
+            return .Incomplete
+        }
+        return .Complete
+    }
+    .Incomplete
+}
+
+pub fn is_complete_sequence(data: str) -> SequenceStatus {
+    if data.is_empty() || data.byte(0) != ESC {
+        return .NotEscape
+    }
+    if data.len() == 1 {
+        return .Incomplete
+    }
+    let second = data.byte(1)
+    if second == '[' {
+        if data.starts_with("\x1b[M") {
+            return if data.len() >= 6 { .Complete } else { .Incomplete }
+        }
+        return is_complete_csi(data)
+    }
+    if second == ']' {
+        if data.ends_with("\x1b\\") || data.ends_with("\x07") {
+            return .Complete
+        }
+        return .Incomplete
+    }
+    if second == 'P' || second == '_' {
+        if data.ends_with("\x1b\\") {
+            return .Complete
+        }
+        return .Incomplete
+    }
+    if second == 'O' {
+        return if data.len() >= 3 { .Complete } else { .Incomplete }
+    }
+    .Complete
+}
+
+priv fn next_char_end(s: str, pos: u64) -> u64 {
+    if pos >= s.len() {
+        return s.len()
+    }
+    let d = std.text.decode_char(s, pos)
+    pos + d.len
+}
+
+priv fn parse_unmodified_kitty_printable(seq: str) -> Option<u32> {
+    if !seq.starts_with("\x1b[") || !seq.ends_with("u") || seq.len() < 4 {
+        return .None
+    }
+    let body = seq[2..(seq.len() - 1)]
+    let i = 0u64
+    while i < body.len() && is_digit(body.byte(i)) {
+        i += 1
+    }
+    if i == 0 {
+        return .None
+    }
+    // Only unmodified CSI-u sequences: digits optionally followed by :shifted / :base (no ';').
+    for j in i..body.len() {
+        let b = body.byte(j)
+        if b != ':' && !is_digit(b) {
+            return .None
+        }
+    }
+    let cp = std.text.parse_u64(body[0..i]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if cp >= 32 && cp <= 0x10ffffu64 {
+        return .Some(cp.to_u32())
+    }
+    .None
+}
+
+priv fn extract_complete_sequences(buffer: str) -> (Vec<str>, str) {
+    let sequences: Vec<str> = []
+    let pos = 0u64
+    let n = buffer.len()
+
+    while pos < n {
+        if buffer.byte(pos) == ESC {
+            let remaining = buffer[pos..n]
+            let rem_len = remaining.len()
+            let term_reply = is_control_string(remaining) && is_terminal_reply_header(remaining)
+            let seq_end = 1u64
+            let completed = false
+
+            while seq_end <= rem_len {
+                if term_reply && seq_end > 2 {
+                    let prev_b = remaining.byte(seq_end - 1)
+                    if prev_b == 0x18u8 || prev_b == 0x1au8 {
+                        // CAN / SUB cancels an unterminated reply without eating subsequent keys.
+                        pos += seq_end
+                        completed = true
+                        break
+                    }
+                    if prev_b == ESC && seq_end < rem_len && remaining.byte(seq_end) != '\\' {
+                        pos += seq_end - 1
+                        completed = true
+                        break
+                    }
+                }
+                let candidate = remaining[0..seq_end]
+                match is_complete_sequence(candidate) {
+                    .Complete => {
+                        // WezTerm Kitty Escape press + release arrive as \x1b\x1b[27;...u.
+                        if candidate == "\x1b\x1b" && seq_end < rem_len {
+                            let next_b = remaining.byte(seq_end)
+                            if next_b == '[' || next_b == ']' || next_b == 'O' || next_b == 'P' || next_b == '_' {
+                                sequences.push("\x1b")
+                                pos += 1
+                                completed = true
+                                break
+                            }
+                        }
+                        sequences.push(candidate.clone())
+                        pos += seq_end
+                        completed = true
+                        break
+                    },
+                    .Incomplete => {
+                        if seq_end == rem_len {
+                            break
+                        }
+                        seq_end = next_char_end(remaining, seq_end)
+                    },
+                    .NotEscape => {
+                        sequences.push(candidate.clone())
+                        pos += seq_end
+                        completed = true
+                        break
+                    },
+                }
+            }
+
+            if !completed {
+                return (sequences, remaining.clone())
+            }
+        } else {
+            let end = next_char_end(buffer, pos)
+            sequences.push(buffer[pos..end].clone())
+            pos = end
+        }
+    }
+
+    (sequences, "")
+}

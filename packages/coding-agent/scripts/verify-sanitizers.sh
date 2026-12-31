@@ -10,7 +10,8 @@ trap 'rm -rf "$DB"' EXIT
 
 echo "[verify-sanitizers] ASan release suite..."
 blood --db "$DB" test --release --asan \
-    packages/schema/src/schema_tests.blood \
+    packages/schema/scripts/test/schema_tests.blood \
+    packages/schema/scripts/test/formats_tests.blood \
     packages/coding-agent/scripts/test/session-manager/session_tests.blood \
     packages/coding-agent/scripts/test/compaction_tests.blood \
     packages/coding-agent/scripts/test/edit_write_tests.blood \

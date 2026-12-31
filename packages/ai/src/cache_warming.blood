@@ -1,0 +1,176 @@
+// Prompt cache warming economics, TTL scheduling, and break-even turn calculations.
+namespace pi_ai.cache_warming
+
+pub const CACHE_WARMING_MAX_AGE_MS: i64 = 3_600_000i64
+pub const CACHE_WARMING_MAX_IDLE_AGE_MS: i64 = 1_800_000i64
+pub const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS: f64 = 0.05
+pub const CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY: f64 = 0.15
+
+@derive(Copy, Eq, Show)
+pub struct CacheWarmingPolicy {
+    pub short_ttl_secs: u64 = 300u64,
+    pub long_ttl_secs: u64 = 3600u64,
+    pub min_prefix_tokens: u64 = 1024u64,
+    pub safety_margin_secs: u64 = 30u64,
+}
+
+@derive(Eq, Show)
+pub struct CacheWarmingDecision {
+    pub should_warm: bool,
+    pub reason: str,
+    pub estimated_savings_usd: f64,
+    pub next_warm_at_ms: i64,
+}
+
+/// Returns the expected number of future turns needed for a warm refresh (paid at `cache_read`)
+/// to recoup its cost against avoiding a cache miss (`cache_write`, or `input` when `cache_write == 0`).
+/// Returns +Infinity when caching does not reduce cost.
+pub fn break_even_turns(rates: pi_ai.models.ModelCostRates) -> f64 {
+    let miss_rate = effective_miss_rate(rates)
+    let miss_delta = miss_rate - rates.cache_read
+    if miss_delta <= 0.0 {
+        return positive_infinity()
+    }
+    if rates.cache_read <= 0.0 {
+        return 0.0
+    }
+    rates.cache_read / miss_delta
+}
+
+/// Evaluates whether a cached prefix should be warmed right now based on token threshold,
+/// TTL safety window, and expected net USD savings over future turns.
+pub fn evaluate_cache_warming(
+    prefix_tokens: u64,
+    last_request_ms: i64,
+    now_ms: i64,
+    expected_future_turns: f64,
+    rates: pi_ai.models.ModelCostRates,
+    policy: CacheWarmingPolicy,
+) -> CacheWarmingDecision {
+    if prefix_tokens < policy.min_prefix_tokens {
+        return CacheWarmingDecision {
+            should_warm: false,
+            reason: "prefix below minimum token threshold",
+            estimated_savings_usd: 0.0,
+            next_warm_at_ms: 0i64,
+        }
+    }
+    if policy.short_ttl_secs == 0u64 || policy.short_ttl_secs <= policy.safety_margin_secs {
+        return CacheWarmingDecision {
+            should_warm: false,
+            reason: "cache ttl too short for warming",
+            estimated_savings_usd: 0.0,
+            next_warm_at_ms: 0i64,
+        }
+    }
+    if expected_future_turns <= 0.0 {
+        return CacheWarmingDecision {
+            should_warm: false,
+            reason: "no expected future turns",
+            estimated_savings_usd: 0.0,
+            next_warm_at_ms: 0i64,
+        }
+    }
+
+    let miss_rate = effective_miss_rate(rates)
+    if miss_rate <= 0.0 && rates.cache_read <= 0.0 {
+        return CacheWarmingDecision {
+            should_warm: false,
+            reason: "model pricing unavailable",
+            estimated_savings_usd: 0.0,
+            next_warm_at_ms: 0i64,
+        }
+    }
+
+    let prefix_m = prefix_tokens.to_f64() / 1_000_000.0
+    let warm_cost = (prefix_m * rates.cache_read) + (rates.output / 1_000_000.0)
+    let miss_delta = miss_rate - rates.cache_read
+    if miss_delta <= 0.0 {
+        return CacheWarmingDecision {
+            should_warm: false,
+            reason: "cache read is not cheaper than cache miss",
+            estimated_savings_usd: -warm_cost,
+            next_warm_at_ms: 0i64,
+        }
+    }
+
+    let miss_cost = prefix_m * miss_delta
+    let estimated_savings = (expected_future_turns * miss_cost) - warm_cost
+    if estimated_savings <= 0.0 {
+        return CacheWarmingDecision {
+            should_warm: false,
+            reason: "expected savings below break-even",
+            estimated_savings_usd: estimated_savings,
+            next_warm_at_ms: 0i64,
+        }
+    }
+
+    let ttl_ms = (policy.short_ttl_secs * 1000u64).to_i64()
+    let margin_ms = (policy.safety_margin_secs * 1000u64).to_i64()
+    let warm_delay_ms = ttl_ms - margin_ms
+    let scheduled_warm_ms = last_request_ms + warm_delay_ms
+    let elapsed_ms = now_ms - last_request_ms
+
+    if elapsed_ms >= ttl_ms {
+        return CacheWarmingDecision {
+            should_warm: false,
+            reason: "cache entry already expired",
+            estimated_savings_usd: 0.0,
+            next_warm_at_ms: 0i64,
+        }
+    }
+    if now_ms < scheduled_warm_ms {
+        return CacheWarmingDecision {
+            should_warm: false,
+            reason: "cache entry still fresh",
+            estimated_savings_usd: estimated_savings,
+            next_warm_at_ms: scheduled_warm_ms,
+        }
+    }
+
+    CacheWarmingDecision {
+        should_warm: true,
+        reason: "warm cache before expiry",
+        estimated_savings_usd: estimated_savings,
+        next_warm_at_ms: now_ms + warm_delay_ms,
+    }
+}
+
+/// Refreshes at 90% of `ttl_ms` while preserving at least 10 seconds of margin.
+/// Returns `.None` when `ttl_ms <= 10_000`.
+pub fn get_cache_warming_delay_ms(ttl_ms: u64) -> Option<u64> {
+    if ttl_ms <= 10_000u64 {
+        return .None
+    }
+    let ninety_pct = (ttl_ms * 9u64) / 10u64
+    let minus_margin = ttl_ms - 10_000u64
+    let delay = if ninety_pct < minus_margin { ninety_pct } else { minus_margin }
+    .Some(if delay < 1u64 { 1u64 } else { delay })
+}
+
+/// Returns whether replaying a request with a one-token output cap preserves its prompt cache key.
+/// Anthropic budget-based thinking derives `budget_tokens` from `max_tokens`, invalidating the cache key
+/// unless adaptive thinking is forced.
+pub fn is_cache_warming_replayable(
+    model: pi_ai.models.ModelSpec,
+    thinking: pi_ai.types.ThinkingLevel,
+) -> bool {
+    if thinking == .Off || model.api != .AnthropicMessages {
+        return true
+    }
+    model.compat.force_adaptive_thinking == .Some(true)
+}
+
+priv fn effective_miss_rate(rates: pi_ai.models.ModelCostRates) -> f64 {
+    if rates.cache_write > 0.0 {
+        rates.cache_write
+    } else {
+        rates.input
+    }
+}
+
+priv fn positive_infinity() -> f64 {
+    // IEEE 754 +Infinity bit pattern.
+    std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+}
+

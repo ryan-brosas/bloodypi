@@ -1,21 +1,42 @@
-// Streams one assistant response and closes failed attempts before retrying.
+// Streams one assistant response via StreamProvider, applying client identity headers and retry policy.
 namespace pi_agent.loop
+
+pub const DEFAULT_AGENT_CLIENT_NAME: str = "pi-agent-core"
+
+pub fn default_agent_identity() -> pi_ai.utils.identity.ClientIdentity {
+    pi_ai.utils.identity.ClientIdentity {
+        name: DEFAULT_AGENT_CLIENT_NAME,
+        version: pi_ai.utils.identity.DEFAULT_AI_VERSION,
+        runtime: .Some(pi_ai.utils.identity.DEFAULT_AI_RUNTIME),
+    }
+}
+
+pub fn build_stream_options(config: Config) -> pi_ai.StreamOptions {
+    let headers = config.headers.clone()
+    if config.identity is .Some(id) {
+        let merged = pi_ai.utils.identity.merge_identity(default_agent_identity(), id)
+        let ua = pi_ai.utils.identity.format_user_agent(merged)
+        headers = pi_ai.utils.headers.merge_headers_ci([("User-Agent", move ua)], headers.view_of())
+    }
+    pi_ai.StreamOptions {
+        api_key_secret: clone_opt_redacted(config.api_key),
+        auth_path: config.auth_path.clone(),
+        thinking: config.thinking,
+        headers: move headers,
+    }
+}
 
 // Repeat only the current model call. Its input already includes completed tool results,
 // and failed partial messages must never become part of the next request.
 fn stream_turn(
     config: Config,
     model_ctx: pi_ai.types.ModelContext,
+    context_before_turn: [pi_ai.types.Message],
     live: LiveQueues,
     cancel: std.tasks.CancelToken,
     on_event: |pi_agent.events.AgentEvent| -> (),
-) -> pi_ai.types.Message needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let stream_opts = pi_ai.StreamOptions {
-        api_key_secret: clone_opt_redacted(config.api_key),
-        auth_path: config.auth_path.clone(),
-        thinking: config.thinking,
-        headers: config.headers.clone(),
-    }
+) -> pi_ai.types.Message needs { StreamProvider, AgentHooks, std.sys.Clock, std.tasks.Tasks } {
+    let stream_opts = build_stream_options(config)
     let attempt = 0u64
     let result = loop {
         let placeholder = pi_ai.types.Message {
@@ -27,7 +48,7 @@ fn stream_turn(
         }
         on_event(.MessageStart { message: move placeholder })
 
-        let msg = pi_ai.client.stream_cancellable(
+        let msg = StreamProvider.stream_cancellable(
             config.model,
             model_ctx,
             stream_opts,
@@ -42,11 +63,26 @@ fn stream_turn(
         // A failed attempt ends here, even if the user cancels the subsequent retry wait.
         // Only a completed response passes an open turn to the tool loop.
         if msg.stop_reason != .Some(.Error) && msg.stop_reason != .Some(.Aborted) { break move msg }
+
+        let retry_delay: Option<u64> = if cancel.is_cancelled() || msg.stop_reason == .Some(.Aborted) {
+            .None
+        } else if msg.error_message is .Some(detail) {
+            config.retry.next_delay_ms(attempt, detail)
+        } else {
+            .None
+        }
+
+        let .Some(delay) = retry_delay else {
+            let ctx_with_msg = context_before_turn.to_vec()
+            ctx_with_msg.push(msg.clone())
+            let _ = AgentHooks.finish_turn(msg, [], ctx_with_msg.view_of())
+            on_event(.TurnEnd { message: msg.clone(), tool_results: [], usage: msg.usage })
+            break move msg
+        }
+
         on_event(.TurnEnd { message: msg.clone(), tool_results: [], usage: msg.usage })
-        if cancel.is_cancelled() || msg.stop_reason == .Some(.Aborted) { break move msg }
-        let .Some(detail) = msg.error_message else { break move msg }
-        let .Some(delay) = config.retry.next_delay_ms(attempt, detail) else { break move msg }
-        attempt += 1
+        let detail = msg.error_message.clone() ?? "Model error"
+        attempt += 1u64
         on_event(.AgentEnd { messages: [msg.clone()], will_retry: true })
         live.set_retry_waiting(true)
         on_event(.AutoRetryStart {
@@ -55,32 +91,24 @@ fn stream_turn(
             delay_ms: delay,
             error_message: detail.clone(),
         })
-        let _ = cancel.wait_timeout(delay * 1_000_000)
+        let _ = cancel.wait_timeout(delay * 1_000_000u64)
         live.set_retry_waiting(false)
         if cancel.is_cancelled() {
             msg.stop_reason = .Some(.Aborted)
             msg.error_message = .None
+            let ctx_with_msg = context_before_turn.to_vec()
+            ctx_with_msg.push(msg.clone())
+            let _ = AgentHooks.finish_turn(msg, [], ctx_with_msg.view_of())
             break move msg
         }
         on_event(.AgentStart)
         on_event(.TurnStart)
     }
-    if attempt > 0 {
+    if attempt > 0u64 {
         let cancelled = result.stop_reason == .Some(.Aborted) || cancel.is_cancelled()
         let success = result.stop_reason != .Some(.Error) && !cancelled
         let final_error: Option<str> = if cancelled { .Some("Retry cancelled") } else { result.error_message.clone() }
         on_event(.AutoRetryEnd { success: success, attempt: attempt, final_error: move final_error })
     }
     move result
-}
-
-fn clone_opt_redacted(opt: Option<std.Redacted<str>>) -> Option<std.Redacted<str>> {
-    match opt {
-        .Some(sec) => {
-            let copy = ""
-            copy.push(sec.expose())
-            .Some(std.Redacted.new(move copy))
-        },
-        .None => .None,
-    }
 }

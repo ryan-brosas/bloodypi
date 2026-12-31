@@ -1,0 +1,598 @@
+// SQLite-backed durable storage powered by bsqlite with versioned schema migrations.
+namespace pi_durable.storage.sqlite
+
+pub const CURRENT_SCHEMA_VERSION: u64 = 2u64
+
+pub linear struct SqliteStorage {
+    priv db: bsqlite.Database,
+    pub path: Option<str>,
+    pub read_only: bool,
+    pub next_seq: u64,
+}
+
+pub fn SqliteStorage.open_file(path: str) -> SqliteStorage needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch {
+        err => fail sqlite_err("open_file", err),
+    }
+    errdefer bsqlite.Database.close(move db)
+    configure_file_pragmas(mut db)?
+    apply_migrations(mut db)?
+    let next_seq = read_persisted_seq(mut db)?
+    SqliteStorage {
+        db: move db,
+        path: .Some(path.clone()),
+        read_only: false,
+        next_seq: next_seq,
+    }
+}
+
+pub fn SqliteStorage.open_file_read_only(
+    path: str,
+) -> SqliteStorage needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let db = try { bsqlite.Database.open(path)? } catch {
+        err => fail sqlite_err("open_file_read_only", err),
+    }
+    errdefer bsqlite.Database.close(move db)
+    let next_seq = read_persisted_seq_if_present(mut db)?
+    SqliteStorage {
+        db: move db,
+        path: .Some(path.clone()),
+        read_only: true,
+        next_seq: next_seq,
+    }
+}
+
+pub fn SqliteStorage.open_memory() -> SqliteStorage needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let db = try { bsqlite.Database.open_memory_rw()? } catch {
+        err => fail sqlite_err("open_memory", err),
+    }
+    errdefer bsqlite.Database.close(move db)
+    apply_migrations(mut db)?
+    SqliteStorage {
+        db: move db,
+        path: .None,
+        read_only: false,
+        next_seq: 0u64,
+    }
+}
+
+pub fn SqliteStorage.close(move s: SqliteStorage) needs { std.sys.Fs } {
+    let SqliteStorage { db, path: _, read_only: _, next_seq: _ } = move s
+    bsqlite.Database.close(move db)
+}
+
+pub fn SqliteStorage.last_seq(s: SqliteStorage) -> u64 {
+    s.next_seq
+}
+
+pub fn SqliteStorage.schema_version(
+    mut s: SqliteStorage,
+) -> u64 needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let rs = try {
+        s.db.query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")?
+    } catch {
+        err => fail sqlite_err("schema_version", err),
+    }
+    if rs.len() > 0u64 && rs.cell(0u64, 0u64) is .Some(v) {
+        let n = v.as_i64() ?? 0i64
+        if n > 0i64 { return n.to_u64() }
+    }
+    0u64
+}
+
+pub fn SqliteStorage.create_conversation(
+    mut s: SqliteStorage,
+    id: u64,
+    title: str,
+    now_ms: i64,
+) -> u64 needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    check_writable(s, "create_conversation")?
+    let seq = allocate_seq(mut s)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(id.to_i64()),
+        bsqlite.OwnedVal.Int(seq.to_i64()),
+        bsqlite.OwnedVal.text(title),
+        bsqlite.OwnedVal.Int(now_ms),
+    ]
+    try {
+        let _ = s.db.exec_params("""
+            INSERT INTO durable_conversations (id, seq, title, created_at_ms)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                seq = excluded.seq,
+                title = excluded.title,
+                created_at_ms = excluded.created_at_ms
+        """, params.view_of())?
+    } catch {
+        err => fail sqlite_err("create_conversation", err),
+    }
+    seq
+}
+
+pub fn SqliteStorage.has_conversation(
+    mut s: SqliteStorage,
+    conversation_id: u64,
+) -> bool needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(conversation_id.to_i64())]
+    let rs = try {
+        s.db.query_params("SELECT 1 FROM durable_conversations WHERE id = ? LIMIT 1", params.view_of())?
+    } catch {
+        err => fail sqlite_err("has_conversation", err),
+    }
+    rs.len() > 0u64
+}
+
+pub fn SqliteStorage.append_entry(
+    mut s: SqliteStorage,
+    move entry: pi_durable.entries.EntryRecord,
+) -> u64 needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    check_writable(s, "append_entry")?
+    let seq = allocate_seq(mut s)?
+    entry.seq = seq
+    let record_json = pi_durable.entries.encode_entry_jsonl(entry)
+    let kind_str = pi_durable.entries.entry_kind_to_str(entry.kind)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(entry.id.to_i64()),
+        bsqlite.OwnedVal.Int(seq.to_i64()),
+        bsqlite.OwnedVal.Int(entry.conversation_id.to_i64()),
+        bsqlite.OwnedVal.text(kind_str),
+        bsqlite.OwnedVal.text(record_json),
+        bsqlite.OwnedVal.Int(entry.timestamp_ms),
+    ]
+    try {
+        let _ = s.db.exec_params("""
+            INSERT INTO durable_entries (id, seq, conversation_id, kind, record_json, timestamp_ms)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                seq = excluded.seq,
+                conversation_id = excluded.conversation_id,
+                kind = excluded.kind,
+                record_json = excluded.record_json,
+                timestamp_ms = excluded.timestamp_ms
+        """, params.view_of())?
+    } catch {
+        err => fail sqlite_err("append_entry", err),
+    }
+    seq
+}
+
+pub fn SqliteStorage.load_entries(
+    mut s: SqliteStorage,
+    conversation_id: u64,
+) -> Vec<pi_durable.entries.EntryRecord> needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(conversation_id.to_i64())]
+    let rs = try {
+        s.db.query_params("""
+            SELECT record_json FROM durable_entries
+            WHERE conversation_id = ?
+            ORDER BY seq ASC, id ASC
+        """, params.view_of())?
+    } catch {
+        err => fail sqlite_err("load_entries", err),
+    }
+    let out: Vec<pi_durable.entries.EntryRecord> = []
+    for i in 0u64..rs.len() {
+        let raw = text_cell(rs, i, 0u64, "load_entries")?
+        let rec = pi_durable.entries.decode_entry_jsonl(raw)?
+        out.push(move rec)
+    }
+    out
+}
+
+pub fn SqliteStorage.save_doc(
+    mut s: SqliteStorage,
+    move snap: pi_durable.documents.DocSnapshot,
+) -> u64 needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    check_writable(s, "save_doc")?
+    let seq = allocate_seq(mut s)?
+    snap.seq = seq
+    let snap_json = pi_durable.documents.encode_doc_snapshot_jsonl(snap)
+    let scope_str = pi_durable.documents.doc_scope_to_str(snap.address.scope)
+    let key_val = match snap.address.key {
+        .Some(k) => bsqlite.OwnedVal.text(k),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(snap.doc_id.to_i64()),
+        bsqlite.OwnedVal.Int(seq.to_i64()),
+        bsqlite.OwnedVal.text(snap.address.kind),
+        bsqlite.OwnedVal.text(scope_str),
+        bsqlite.OwnedVal.Int(snap.address.owner_id.to_i64()),
+        move key_val,
+        bsqlite.OwnedVal.Int(snap.version.to_i64()),
+        bsqlite.OwnedVal.text(snap_json),
+    ]
+    try {
+        let _ = s.db.exec_params("""
+            INSERT INTO durable_docs (doc_id, seq, kind, scope, owner_id, doc_key, version, snapshot_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(doc_id) DO UPDATE SET
+                seq = excluded.seq,
+                kind = excluded.kind,
+                scope = excluded.scope,
+                owner_id = excluded.owner_id,
+                doc_key = excluded.doc_key,
+                version = excluded.version,
+                snapshot_json = excluded.snapshot_json
+        """, params.view_of())?
+    } catch {
+        err => fail sqlite_err("save_doc", err),
+    }
+    seq
+}
+
+pub fn SqliteStorage.save_doc_delta(
+    mut s: SqliteStorage,
+    move delta: pi_durable.documents.DocDelta,
+) -> u64 needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    check_writable(s, "save_doc_delta")?
+    let seq = allocate_seq(mut s)?
+    delta.seq = seq
+    let delta_json = pi_durable.documents.encode_doc_delta_jsonl(delta)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(delta.doc_id.to_i64()),
+        bsqlite.OwnedVal.Int(seq.to_i64()),
+        bsqlite.OwnedVal.text(delta_json),
+    ]
+    try {
+        let _ = s.db.exec_params("""
+            INSERT INTO durable_doc_deltas (doc_id, seq, delta_json)
+            VALUES (?, ?, ?)
+        """, params.view_of())?
+    } catch {
+        err => fail sqlite_err("save_doc_delta", err),
+    }
+    seq
+}
+
+pub fn SqliteStorage.load_doc(
+    mut s: SqliteStorage,
+    doc_id: u64,
+) -> Option<pi_durable.documents.DocSnapshot> needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(doc_id.to_i64())]
+    let rs = try {
+        s.db.query_params("SELECT snapshot_json FROM durable_docs WHERE doc_id = ? LIMIT 1", params.view_of())?
+    } catch {
+        err => fail sqlite_err("load_doc", err),
+    }
+    if rs.len() == 0u64 {
+        return .None
+    }
+    let raw = text_cell(rs, 0u64, 0u64, "load_doc")?
+    let snap = pi_durable.documents.decode_doc_snapshot_jsonl(raw)?
+    .Some(move snap)
+}
+
+pub fn SqliteStorage.load_doc_state(
+    mut s: SqliteStorage,
+    doc_id: u64,
+) -> Option<str> needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let snap = s.load_doc(doc_id)?
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(doc_id.to_i64())]
+    let rs = try {
+        s.db.query_params("""
+            SELECT delta_json FROM durable_doc_deltas
+            WHERE doc_id = ?
+            ORDER BY seq ASC
+        """, params.view_of())?
+    } catch {
+        err => fail sqlite_err("load_doc_state", err),
+    }
+    let deltas: Vec<pi_durable.documents.DocDelta> = []
+    for i in 0u64..rs.len() {
+        let raw = text_cell(rs, i, 0u64, "load_doc_state")?
+        let d = pi_durable.documents.decode_doc_delta_jsonl(raw)?
+        deltas.push(move d)
+    }
+    if snap is .None && deltas.len() == 0u64 {
+        return .None
+    }
+    let state = pi_durable.documents.replay_document(snap, deltas.view_of())?
+    .Some(move state)
+}
+
+pub fn SqliteStorage.upsert_task(
+    mut s: SqliteStorage,
+    move task: pi_durable.tasks.TaskRecord,
+) -> u64 needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    check_writable(s, "upsert_task")?
+    let seq = allocate_seq(mut s)?
+    let record_json = pi_durable.tasks.encode_task_jsonl(task)
+    let status_str = pi_durable.tasks.task_status_to_str(task.status)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(task.id.to_i64()),
+        bsqlite.OwnedVal.Int(seq.to_i64()),
+        bsqlite.OwnedVal.Int(task.conversation_id.to_i64()),
+        bsqlite.OwnedVal.text(task.kind),
+        bsqlite.OwnedVal.text(status_str),
+        bsqlite.OwnedVal.text(record_json),
+        bsqlite.OwnedVal.Int(task.updated_at_ms),
+    ]
+    try {
+        let _ = s.db.exec_params("""
+            INSERT INTO durable_tasks (id, seq, conversation_id, kind, status, record_json, updated_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                seq = excluded.seq,
+                conversation_id = excluded.conversation_id,
+                kind = excluded.kind,
+                status = excluded.status,
+                record_json = excluded.record_json,
+                updated_at_ms = excluded.updated_at_ms
+        """, params.view_of())?
+    } catch {
+        err => fail sqlite_err("upsert_task", err),
+    }
+    seq
+}
+
+pub fn SqliteStorage.load_task(
+    mut s: SqliteStorage,
+    task_id: u64,
+) -> Option<pi_durable.tasks.TaskRecord> needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(task_id.to_i64())]
+    let rs = try {
+        s.db.query_params("SELECT record_json FROM durable_tasks WHERE id = ? LIMIT 1", params.view_of())?
+    } catch {
+        err => fail sqlite_err("load_task", err),
+    }
+    if rs.len() == 0u64 {
+        return .None
+    }
+    let raw = text_cell(rs, 0u64, 0u64, "load_task")?
+    let task = pi_durable.tasks.decode_task_jsonl(raw)?
+    .Some(move task)
+}
+
+pub fn SqliteStorage.load_tasks(
+    mut s: SqliteStorage,
+    conversation_id: u64,
+) -> Vec<pi_durable.tasks.TaskRecord> needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(conversation_id.to_i64())]
+    let rs = try {
+        s.db.query_params("""
+            SELECT record_json FROM durable_tasks
+            WHERE conversation_id = ?
+            ORDER BY id ASC
+        """, params.view_of())?
+    } catch {
+        err => fail sqlite_err("load_tasks", err),
+    }
+    let out: Vec<pi_durable.tasks.TaskRecord> = []
+    for i in 0u64..rs.len() {
+        let raw = text_cell(rs, i, 0u64, "load_tasks")?
+        let task = pi_durable.tasks.decode_task_jsonl(raw)?
+        out.push(move task)
+    }
+    out
+}
+
+priv fn sqlite_err(op: str, err: bsqlite.Error) -> pi_durable.errors.DurableError {
+    pi_durable.errors.DurableError.StorageRequestError {
+        message: "sqlite $op failed: ${std.text.show(err)}",
+    }
+}
+
+priv fn check_writable(s: SqliteStorage, op: str) fails { pi_durable.errors.DurableError } {
+    if s.read_only {
+        fail pi_durable.errors.DurableError.ReadOnlySession { operation: op.clone() }
+    }
+}
+
+priv fn text_cell(
+    rs: bsqlite.RowSet,
+    row: u64,
+    col: u64,
+    op: str,
+) -> str fails { pi_durable.errors.DurableError } {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fail pi_durable.errors.DurableError.StorageRequestError {
+        message: "sqlite $op returned unexpected column type",
+    }
+}
+
+priv fn configure_file_pragmas(
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    try {
+        let _ = db.exec("PRAGMA busy_timeout = 5000")?
+        let jm = db.query("PRAGMA journal_mode")?
+        let is_wal = jm.len() > 0u64 && jm.cell(0u64, 0u64) is .Some(v) && v.as_str() == .Some("wal")
+        if !is_wal {
+            let _ = db.exec("PRAGMA journal_mode = WAL")?
+        }
+        let _ = db.exec("PRAGMA synchronous = NORMAL")?
+    } catch {
+        err => fail sqlite_err("configure_pragmas", err),
+    }
+}
+
+priv fn apply_migrations(
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    try {
+        let _ = db.exec("""
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at_ms INTEGER NOT NULL
+            );
+        """)?
+        let ver_rs = db.query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")?
+        let cur_ver: i64 = if ver_rs.len() > 0u64 && ver_rs.cell(0u64, 0u64) is .Some(v) {
+            v.as_i64() ?? 0i64
+        } else {
+            0i64
+        }
+        if cur_ver < 1i64 {
+            let _ = db.exec("""
+                CREATE TABLE IF NOT EXISTS durable_conversations (
+                    id INTEGER PRIMARY KEY,
+                    seq INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS durable_entries (
+                    id INTEGER PRIMARY KEY,
+                    seq INTEGER NOT NULL,
+                    conversation_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_durable_entries_conv ON durable_entries(conversation_id, seq);
+                CREATE TABLE IF NOT EXISTS durable_docs (
+                    doc_id INTEGER PRIMARY KEY,
+                    seq INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    owner_id INTEGER NOT NULL,
+                    doc_key TEXT,
+                    version INTEGER NOT NULL,
+                    snapshot_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_durable_docs_owner ON durable_docs(kind, scope, owner_id);
+                CREATE TABLE IF NOT EXISTS durable_doc_deltas (
+                    doc_id INTEGER NOT NULL,
+                    seq INTEGER NOT NULL,
+                    delta_json TEXT NOT NULL,
+                    PRIMARY KEY (doc_id, seq)
+                );
+                CREATE TABLE IF NOT EXISTS durable_tasks (
+                    id INTEGER PRIMARY KEY,
+                    seq INTEGER NOT NULL,
+                    conversation_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_durable_tasks_conv ON durable_tasks(conversation_id, status);
+            """)?
+            let m1_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(1i64),
+                bsqlite.OwnedVal.text("v1_core_tables"),
+                bsqlite.OwnedVal.Int(0i64),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                m1_params.view_of(),
+            )?
+        }
+        if cur_ver < 2i64 {
+            let _ = db.exec("""
+                CREATE TABLE IF NOT EXISTS durable_meta (
+                    k TEXT PRIMARY KEY,
+                    v INTEGER NOT NULL
+                );
+            """)?
+            // Seed next_seq from existing v1 rows so post-migration writes stay strictly monotonic.
+            let seed_seq = max_existing_seq(mut db)?
+            let seed_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text("next_seq"),
+                bsqlite.OwnedVal.Int(seed_seq),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO durable_meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO NOTHING",
+                seed_params.view_of(),
+            )?
+            let m2_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(2i64),
+                bsqlite.OwnedVal.text("v2_meta_seq"),
+                bsqlite.OwnedVal.Int(0i64),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                m2_params.view_of(),
+            )?
+        }
+    } catch {
+        err => fail sqlite_err("apply_migrations", err),
+    }
+}
+
+priv fn max_existing_seq(
+    mut db: bsqlite.Database,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let queries: Vec<str> = [
+        "SELECT COALESCE(MAX(seq), 0) FROM durable_conversations",
+        "SELECT COALESCE(MAX(seq), 0) FROM durable_entries",
+        "SELECT COALESCE(MAX(seq), 0) FROM durable_docs",
+        "SELECT COALESCE(MAX(seq), 0) FROM durable_doc_deltas",
+        "SELECT COALESCE(MAX(seq), 0) FROM durable_tasks",
+    ]
+    let best = 0i64
+    for sql in queries {
+        let cur = max_table_seq(mut db, sql)?
+        if cur > best {
+            best = cur
+        }
+    }
+    best
+}
+
+priv fn max_table_seq(
+    mut db: bsqlite.Database,
+    sql: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    if rs.len() > 0u64 && rs.cell(0u64, 0u64) is .Some(v) {
+        let n = v.as_i64() ?? 0i64
+        if n > 0i64 { return n }
+    }
+    0i64
+}
+
+priv fn read_persisted_seq(
+    mut db: bsqlite.Database,
+) -> u64 needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("next_seq")]
+    let rs = try {
+        db.query_params("SELECT v FROM durable_meta WHERE k = ?", params.view_of())?
+    } catch {
+        err => fail sqlite_err("read_persisted_seq", err),
+    }
+    if rs.len() > 0u64 && rs.cell(0u64, 0u64) is .Some(v) {
+        let n = v.as_i64() ?? 0i64
+        if n > 0i64 { return n.to_u64() }
+    }
+    0u64
+}
+
+priv fn read_persisted_seq_if_present(
+    mut db: bsqlite.Database,
+) -> u64 needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let rs = try {
+        db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='durable_meta'")?
+    } catch {
+        err => fail sqlite_err("check_meta_table", err),
+    }
+    if rs.len() == 0u64 {
+        return 0u64
+    }
+    read_persisted_seq(mut db)?
+}
+
+priv fn allocate_seq(
+    mut s: SqliteStorage,
+) -> u64 needs { std.sys.Fs } fails { pi_durable.errors.DurableError } {
+    let next = s.next_seq + 1u64
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("next_seq"),
+        bsqlite.OwnedVal.Int(next.to_i64()),
+    ]
+    try {
+        let _ = s.db.exec_params("""
+            INSERT INTO durable_meta (k, v) VALUES (?, ?)
+            ON CONFLICT(k) DO UPDATE SET v = excluded.v
+        """, params.view_of())?
+    } catch {
+        err => fail sqlite_err("allocate_seq", err),
+    }
+    s.next_seq = next
+    next
+}

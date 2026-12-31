@@ -6,6 +6,7 @@ pub struct TuiRunOptions {
     pub session_name: Option<str> = .None,
     pub agent_dir: Option<str> = .None,
     pub no_prompt_templates: bool = false,
+    pub no_extensions: bool = false,
     pub extra_prompt_templates: Vec<str> = [],
     pub open_resume_picker: bool = false,
     pub initial_prompt: Option<str> = .None,
@@ -21,7 +22,9 @@ pub struct UiHostState {
     pub prompt_templates: Vec<pi_coding_agent.core.resources.PromptTemplate>,
     pub agent_dir_arg: Option<str>,
     pub no_prompt_templates: bool,
+    pub include_extensions: bool = true,
     pub extra_prompt_templates: Vec<str>,
+    pub extensions: pi_coding_agent.core.extensions.runner.ExtensionRegistry = pi_coding_agent.core.extensions.runner.ExtensionRegistry.new(),
 }
 
 pub fn UiHostState.from_runtime(
@@ -32,6 +35,7 @@ pub fn UiHostState.from_runtime(
     let cwd = runtime.services.cwd.clone()
     let paths = clone_paths(runtime.services.paths)
     let trust = runtime.services.trust_decision
+    let include_extensions = runtime.init_request.include_extensions && !opts.no_extensions
     UiHostState {
         cwd: cwd.clone(),
         paths: clone_paths(paths),
@@ -41,7 +45,13 @@ pub fn UiHostState.from_runtime(
         prompt_templates: clone_templates(runtime.services.resources.prompt_templates.view_of()),
         agent_dir_arg: opts.agent_dir.clone(),
         no_prompt_templates: opts.no_prompt_templates,
+        include_extensions: include_extensions,
         extra_prompt_templates: clone_str_vec(opts.extra_prompt_templates.view_of()),
+        extensions: if include_extensions {
+            runtime.services.extensions.clone()
+        } else {
+            pi_coding_agent.core.extensions.runner.ExtensionRegistry.new()
+        },
     }
 }
 
@@ -69,6 +79,10 @@ pub fn run_interactive_session(
     defer std.sync.Channel.release(move rx_ch)
     let req_ch = std.sync.Channel.new<pi_coding_agent.modes.interactive.actor.AgentReq>(64u64)
     defer std.sync.Channel.close_drain(move req_ch, |move r| pi_coding_agent.modes.interactive.actor.close_agent_req(move r))
+    let sync_slot = pi_coding_agent.modes.interactive.actor.UiSyncSlot.new()
+    defer sync_slot.close()
+    init_program_reporter(sync_slot, runtime)
+
     let rt_ch = std.sync.Channel.new<pi_coding_agent.core.runtime.session_runtime.SessionRuntime>(1u64)
     defer std.sync.Channel.close_drain(move rt_ch, |move r| r.shutdown())
     match rt_ch.send(move runtime) {
@@ -77,8 +91,6 @@ pub fn run_interactive_session(
         .Err(.Closed { item }) => item.shutdown(),
     }
 
-    let sync_slot = pi_coding_agent.modes.interactive.actor.UiSyncSlot.new()
-    defer sync_slot.close()
     let actor_sync_ch = std.sync.Channel.new<pi_coding_agent.modes.interactive.actor.UiSyncSlot>(1u64)
     defer std.sync.Channel.close_drain(move actor_sync_ch, |move s| s.close())
     match actor_sync_ch.send(sync_slot.share()) {
@@ -106,13 +118,14 @@ pub fn run_interactive_session(
         }
         let active_cancel: Option<std.tasks.CancelSource> = .None
         if opts.initial_prompt is .Some(text) {
-            submit_prompt(mut active_cancel, host.prompt_templates.view_of(), req_sink, text, opts.initial_images.clone())
+            submit_prompt(mut active_cancel, host, sync_slot, req_sink, text, opts.initial_images.clone())
         }
         let rc = provide { SlotUiSync(sync_slot) } {
             pi_tui.runtime.run_interactive(mut tui_state, wch, rx_ch, |mut ts, cmd| {
                 dispatch_ui_command(mut ts, cmd, mut host, sync_slot, mut active_cancel, req_sink)
             })
         }
+        clear_program_reporter(sync_slot)
         match move active_cancel {
             .Some(cs) => { cs.cancel(); std.tasks.CancelSource.close(move cs) },
             .None => (),
@@ -131,7 +144,7 @@ pub fn run_interactive_session(
 /// `pi_tui.runtime.UiSync` layer draining actor snapshots from `UiSyncSlot` on every UI wake.
 pub layer SlotUiSync(
     sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
-): pi_tui.runtime.UiSync needs { std.sys.Fs } {
+): pi_tui.runtime.UiSync needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     fn image_cache() -> pi_tui.terminal_image.ImageCache {
         let cache = pi_tui.terminal_image.ImageCache.new()
         cache.set_decoder(.Some(pi_coding_agent.utils.image_process.decode_oriented_image))
@@ -143,7 +156,11 @@ pub layer SlotUiSync(
     }
 
     fn sync(mut state: pi_tui.state.TuiState) -> bool {
-        drain_ui_sync_slot(mut state, sync_slot)
+        let now_ms = monotonic_ms()
+        flush_program_reporter(sync_slot, now_ms)
+        let opened_dialog = sync_pending_dialog(mut state, sync_slot, now_ms)
+        let synced_snap = drain_ui_sync_slot(mut state, sync_slot)
+        opened_dialog || synced_snap
     }
 
     fn finish(mut state: pi_tui.state.TuiState) {
@@ -226,7 +243,13 @@ pub fn dispatch_ui_command(
     std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
 } {
     sync_host_state(mut host, ts.footer.cwd, sync_slot)
-    handle_ui_command(mut ts, cmd, mut host, sync_slot.live, mut active_cancel, req_sink)
+    let now_ms = monotonic_ms()
+    flush_program_reporter(sync_slot, now_ms)
+    let _ = sync_pending_dialog(mut ts, sync_slot, now_ms)
+    if ts.footer.status_message is .Some(msg) && msg.starts_with("Error:") {
+        write_program_status(sync_slot.on_error(msg, now_ms))
+    }
+    handle_ui_command(mut ts, cmd, mut host, sync_slot, mut active_cancel, req_sink)
 }
 
 priv fn evaluate_host_trust(
@@ -291,13 +314,21 @@ priv fn handle_ui_command(
     mut ts: pi_tui.state.TuiState,
     cmd: pi_tui.state.UiCommand,
     mut host: UiHostState,
-    live: pi_agent.loop.LiveQueues,
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
     mut active_cancel: Option<std.tasks.CancelSource>,
     req_sink: std.sync.Sink<pi_coding_agent.modes.interactive.actor.AgentReq>,
 ) needs { http.Client, pi_coding_agent.core.runtime.auth_service.CredentialService, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let live = sync_slot.live
     match cmd {
-        .SubmitPrompt { text } => submit_prompt(mut active_cancel, host.prompt_templates.view_of(), req_sink, text, []),
+        .SubmitPrompt { text } => {
+            if sync_slot.is_dialog_open() {
+                handle_open_dialog_input(mut ts, sync_slot, text, monotonic_ms())
+            } else {
+                submit_prompt(mut active_cancel, host, sync_slot, req_sink, text, [])
+            }
+        },
         .RunBash { command, exclude_from_context } => {
+            write_program_status(sync_slot.on_busy(monotonic_ms()))
             let bash_id = "bash-${ts.next_block_id}"
             let _ = ts.push_bash_execution(bash_id, command, exclude_from_context)
             send_cmd(req_sink, .RunBash { id: move bash_id, command: command.clone(), exclude_from_context: exclude_from_context })
@@ -309,8 +340,18 @@ priv fn handle_ui_command(
                 ts.footer.status_message = .Some("No queued messages to restore")
             }
         },
-        .AbortStream => if active_cancel is .Some(cs) { cs.cancel() },
+        .AbortStream => {
+            let now_ms = monotonic_ms()
+            if active_cancel is .Some(cs) { cs.cancel() }
+            if sync_slot.timeout_dialog(now_ms) is .Some((_, em)) {
+                ts.footer.status_message = .None
+                write_program_status(em)
+                ts.push_notice("Dialog dismissed.", false)
+            }
+            write_program_status(sync_slot.on_idle(now_ms))
+        },
         .Compact { custom_instructions } => {
+            write_program_status(sync_slot.on_progress(0u8, monotonic_ms()))
             let cs = std.tasks.CancelSource.new()
             let actor_cs = cs.share()
             pi_coding_agent.modes.interactive.actor.swap_cancel_slot(mut active_cancel, .Some(cs), true)
@@ -337,7 +378,11 @@ priv fn handle_ui_command(
         .ForkSession => send_cmd(req_sink, .ForkSession),
         .ForkAt { entry_id } => send_cmd(req_sink, .ForkAt { entry_id: entry_id.clone() }),
         .SetEntryLabel { entry_id, label } => send_cmd(req_sink, .SetEntryLabel { entry_id: entry_id.clone(), label: label.clone() }),
-        .RenameSession { name } => { ts.footer.session_name = .Some(name.clone()); send_cmd(req_sink, .RenameSession { name: name.clone() }) },
+        .RenameSession { name } => {
+            ts.footer.session_name = .Some(name.clone())
+            write_program_status(sync_slot.set_session_name(.Some(name.clone()), monotonic_ms()))
+            send_cmd(req_sink, .RenameSession { name: name.clone() })
+        },
         .PreviewTheme { name } => pi_coding_agent.modes.interactive.themes.apply_theme_with_trust(mut ts, name, host.paths.agent_dir, host.cwd, host.trust),
         .SetTheme { name } => apply_setting_pair(mut ts, mut host, "theme", name, req_sink),
         .SetSetting { key, value } => apply_setting_pair(mut ts, mut host, key, value, req_sink),
@@ -364,6 +409,10 @@ priv fn handle_ui_command(
         .ReportBug { description } => ts.push_notice(pi_coding_agent.core.session_ops.collect_bug_report(description, host.cwd, ts.footer.model_id), false),
         .Quit => {
             if active_cancel is .Some(cs) { cs.cancel() }
+            if sync_slot.timeout_dialog(monotonic_ms()) is .Some((_, em)) {
+                ts.footer.status_message = .None
+                write_program_status(em)
+            }
             pi_coding_agent.modes.interactive.actor.send_req(req_sink, .Shutdown)
         },
     }
@@ -371,16 +420,170 @@ priv fn handle_ui_command(
 
 priv fn submit_prompt(
     mut active_cancel: Option<std.tasks.CancelSource>,
-    templates: [pi_coding_agent.core.resources.PromptTemplate],
+    host: UiHostState,
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
     req_sink: std.sync.Sink<pi_coding_agent.modes.interactive.actor.AgentReq>,
     text: str,
     move images: Vec<pi_ai.types.ContentBlock>,
-) {
+) needs { std.sys.Clock, std.sys.Stdio } {
+    let expanded = host.extensions.expand_slash_command(text)
+        ?? pi_coding_agent.core.resources.expand_prompt_template(text, host.prompt_templates.view_of())
+        ?? text.clone()
+    let hook_res = host.extensions.dispatch_event(.Input { text: expanded.clone() })
+    if hook_res.handled {
+        return
+    }
+    let final_text = hook_res.modified_text ?? move expanded
+    write_program_status(sync_slot.on_busy(monotonic_ms()))
     let cs = std.tasks.CancelSource.new()
     let actor_cs = cs.share()
     pi_coding_agent.modes.interactive.actor.swap_cancel_slot(mut active_cancel, .Some(cs), true)
-    let expanded = pi_coding_agent.core.resources.expand_prompt_template(text, templates) ?? text.clone()
-    pi_coding_agent.modes.interactive.actor.send_req(req_sink, .Prompt { text: expanded, images: move images, cancel_source: move actor_cs })
+    pi_coding_agent.modes.interactive.actor.send_req(req_sink, .Prompt { text: move final_text, images: move images, cancel_source: move actor_cs })
+}
+
+priv fn init_program_reporter(
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
+    runtime: pi_coding_agent.core.runtime.session_runtime.SessionRuntime,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let token_opt: Option<std.Redacted<str>> = match std.sys.Env.var(pi_tui.program_resume.PROGRAM_RESUME_TOKEN_ENV) {
+        .Some(raw) if !raw.trim().is_empty() => .Some(std.Redacted.new(move raw)),
+        _ => .None,
+    }
+    sync_slot.configure_reporter("bloodypi", std.os.current_pid().to_u64(), move token_opt)
+    write_program_status(sync_slot.set_session_name(runtime.session.get_session_name(), monotonic_ms()))
+    if build_resume_command(runtime.session.file_path, runtime.services.cwd) is .Some(cmd) {
+        if sync_slot.report_resume(.Some(move cmd), wall_epoch_secs()) is .Some(seq) {
+            write_ansi(seq)
+        }
+    }
+}
+
+priv fn clear_program_reporter(
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    write_program_status(sync_slot.on_idle(monotonic_ms()))
+    if sync_slot.clear_resume(wall_epoch_secs()) is .Some(clear_seq) {
+        write_ansi(clear_seq)
+    }
+}
+
+priv fn build_resume_command(
+    session_file: Option<str>,
+    cwd: str,
+) -> Option<pi_tui.program_resume.ProgramResumeCommand> {
+    let .Some(file) = session_file else { return .None }
+    .Some(pi_tui.program_resume.ProgramResumeCommand {
+        argv: ["bloodypi", "--session", file.clone()],
+        cwd: .Some(cwd.clone()),
+    })
+}
+
+priv fn flush_program_reporter(
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
+    now_ms: u64,
+) needs { std.sys.Stdio } {
+    for seq in sync_slot.take_pending_ansi(now_ms) {
+        if !seq.is_empty() {
+            write_ansi(seq)
+        }
+    }
+}
+
+priv fn write_program_status(
+    em_opt: Option<pi_coding_agent.modes.interactive.components.ProgramStatusEmission>,
+) needs { std.sys.Stdio } {
+    if em_opt is .Some(em) {
+        if !em.osc7501.is_empty() {
+            write_ansi(em.osc7501)
+        }
+        if !em.osc9_4.is_empty() {
+            write_ansi(em.osc9_4)
+        }
+    }
+}
+
+priv fn monotonic_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn wall_epoch_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+priv fn sync_pending_dialog(
+    mut ts: pi_tui.state.TuiState,
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
+    now_ms: u64,
+) -> bool needs { std.sys.Stdio } {
+    let .Some(req) = sync_slot.take_pending_dialog() else {
+        return false
+    }
+    open_dialog_in_tui(mut ts, sync_slot, req, now_ms)
+    true
+}
+
+priv fn open_dialog_in_tui(
+    mut ts: pi_tui.state.TuiState,
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
+    req: pi_coding_agent.core.extensions.types.ExtensionUiDialogRequest,
+    now_ms: u64,
+) needs { std.sys.Stdio } {
+    let cols = if ts.viewport_cols > 0u16 { ts.viewport_cols.to_u64() } else { 80u64 }
+    let rows = if ts.viewport_rows > 0u16 { ts.viewport_rows.to_u64() } else { 24u64 }
+    let opened = sync_slot.open_active_dialog(req, cols, rows, now_ms)
+    ts.push_notice(format_dialog_notice(opened.lines.view_of(), opened.rect), false)
+    ts.footer.status_message = .Some(move opened.status_hint)
+    write_program_status(opened.emission)
+}
+
+priv fn handle_open_dialog_input(
+    mut ts: pi_tui.state.TuiState,
+    sync_slot: pi_coding_agent.modes.interactive.actor.UiSyncSlot,
+    text: str,
+    now_ms: u64,
+) needs { std.sys.Stdio } {
+    match sync_slot.handle_dialog_input(text, now_ms) {
+        .Completed { response, emission } => {
+            ts.footer.status_message = .None
+            write_program_status(emission)
+            ts.push_notice(format_dialog_response(response), false)
+        },
+        .Updated { lines } => {
+            if !lines.is_empty() {
+                ts.push_notice(std.text.join(lines, "\n"), false)
+            }
+        },
+    }
+}
+
+priv fn format_dialog_notice(
+    lines: [str],
+    rect: pi_tui.layout_node.LayoutRect,
+) -> str {
+    let max_w = if rect.width > 4u64 { rect.width } else { 40u64 }
+    let out: Vec<str> = []
+    for line in lines {
+        if line.len() > max_w {
+            let cut = line.floor_char_boundary(max_w)
+            out.push(line[0u64..cut].clone())
+        } else {
+            out.push(line.clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn format_dialog_response(
+    resp: pi_coding_agent.core.extensions.types.ExtensionUiDialogResponse,
+) -> str {
+    match resp {
+        .Confirmed { accepted } => if accepted { "Dialog confirmed." } else { "Dialog declined." },
+        .Selected { value, .. } => "Dialog selected: ${value}",
+        .Submitted { .. } => "Dialog submitted.",
+        .Cancelled => "Dialog cancelled.",
+        .TimedOut => "Dialog dismissed.",
+    }
 }
 
 /// Applies CLI startup choices to a fresh UI state: the resume picker overlay and the echo of the initial prompt.
@@ -493,6 +696,14 @@ priv fn reload_host_prompts(mut host: UiHostState) needs { std.sys.Env, std.sys.
         host.prompt_templates = pi_coding_agent.core.resources.load_prompt_templates_with_trust(
             host.paths.agent_dir, host.cwd, host.extra_prompt_templates.view_of(), host.trust,
         )
+    }
+    if host.include_extensions {
+        let discovered_ext = pi_coding_agent.core.extensions.discover_extensions(
+            host.paths.agent_dir, host.cwd, host.trust,
+        )
+        host.extensions = pi_coding_agent.core.extensions.build_registry(discovered_ext)
+    } else {
+        host.extensions = pi_coding_agent.core.extensions.runner.ExtensionRegistry.new()
     }
 }
 

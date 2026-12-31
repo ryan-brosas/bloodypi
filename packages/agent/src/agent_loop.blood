@@ -1,16 +1,50 @@
-// Runs multi-turn conversations and pairs every completed tool call with its result.
+// Runs multi-turn conversations with lifecycle hooks, schema validation, and ordered tool batches.
 namespace pi_agent.loop
 
+const MAX_SCHEMA_DEPTH: u64 = 64u64
+const DEFS_PREFIX: str = "#/$$defs/"
+const DEFINITIONS_PREFIX: str = "#/definitions/"
+
+priv struct ToolCallItem {
+    id: str,
+    name: str,
+    arguments_json: str,
+}
+
+priv struct FinalizedToolOutcome {
+    call_id: str,
+    tool_name: str,
+    result: pi_ai.types.ToolResult,
+    duration_ms: Option<u64> = .None,
+    terminate: bool = false,
+}
+
+priv struct ExecutedToolBatch {
+    messages: Vec<pi_ai.types.Message> = [],
+    terminate: bool = false,
+}
+
+priv enum PreparedToolStep {
+    Immediate { outcome: FinalizedToolOutcome },
+    Ready { call: ToolCallItem, effective_args_json: str },
+}
+
 pub fn is_context_overflow_error(msg: str) -> bool {
+    if pi_ai.utils.overflow.is_overflow_error_message(msg) {
+        return true
+    }
     let low = msg.lower()
+    if low.starts_with("throttling error:") ||
+        low.starts_with("service unavailable:") ||
+        low.contains("rate limit") ||
+        low.contains("too many requests") {
+        return false
+    }
+    // Preserve legacy substring matches not covered by pi_ai.utils.overflow.
     if low.contains("context length") { return true }
-    if low.contains("context_length_exceeded") { return true }
     if low.contains("maximum context") { return true }
-    if low.contains("prompt is too long") { return true }
-    if low.contains("too many tokens") { return true }
     if low.contains("token limit") { return true }
     if low.contains("exceeds the model") { return true }
-    if low.contains("request_too_large") { return true }
     // Some gateways report a byte ceiling as an invalid request instead of HTTP 413.
     if low.starts_with("http 413:") || low.contains("api error (413):") { return true }
     if low.contains("decoded body exceeds ") && low.contains(" bytes") { return true }
@@ -28,6 +62,22 @@ pub fn run_agent_loop(
     cancel: std.tasks.CancelToken,
     on_event: |pi_agent.events.AgentEvent| -> (),
 ) -> LoopResult needs { ToolHost, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let env_snap = capture_env_snapshot()
+    provide { SnapshotEnv(env_snap), NoopAgentHooks, LiveStreamProvider } {
+        run_agent_loop_with_hooks(config, history, prompts, mut mcp, mut queues, cancel, on_event)
+    }
+}
+
+/// Static-queue entry point accepting custom `AgentHooks` and `StreamProvider` layers.
+pub fn run_agent_loop_with_hooks(
+    config: Config,
+    history: [pi_ai.types.Message],
+    prompts: Vec<pi_ai.types.Message>,
+    mut mcp: pi_mcp.client.McpManager,
+    mut queues: Queues,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> LoopResult needs { ToolHost, AgentHooks, StreamProvider, http.Client, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let live = LiveQueues.new()
     for t in queues.steering {
         live.push_steering(t)
@@ -35,7 +85,7 @@ pub fn run_agent_loop(
     for t in queues.follow_up {
         live.push_follow_up(t)
     }
-    let result = run_agent_loop_live(config, history, prompts, mut mcp, live, cancel, on_event)
+    let result = run_agent_loop_live_with_hooks(config, history, prompts, mut mcp, live, cancel, on_event)
     queues.steering = live.drain_steering()
     queues.follow_up = live.drain_follow_up()
     LiveQueues.close(move live)
@@ -53,6 +103,23 @@ pub fn run_agent_loop_live(
     cancel: std.tasks.CancelToken,
     on_event: |pi_agent.events.AgentEvent| -> (),
 ) -> LoopResult needs { ToolHost, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let env_snap = capture_env_snapshot()
+    provide { SnapshotEnv(env_snap), NoopAgentHooks, LiveStreamProvider } {
+        run_agent_loop_live_with_hooks(config, history, prompts, mut mcp, live, cancel, on_event)
+    }
+}
+
+/// Runs the live agent loop with custom `AgentHooks` and `StreamProvider` services.
+pub fn run_agent_loop_live_with_hooks(
+    config: Config,
+    history: [pi_ai.types.Message],
+    prompts: Vec<pi_ai.types.Message>,
+    mut mcp: pi_mcp.client.McpManager,
+    live: LiveQueues,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> LoopResult needs { ToolHost, AgentHooks, StreamProvider, http.Client, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let active_config = config.clone_config()
     let working: Vec<pi_ai.types.Message> = []
     for h in history {
         working.push(h.clone())
@@ -64,8 +131,8 @@ pub fn run_agent_loop_live(
     // The caller has already submitted these prompts. Keep them in the transcript
     // even if cancellation or a zero budget prevents the first model request.
     let result = LoopResult { aborted: cancel.is_cancelled() }
-    let budget = if result.aborted { 0u64 } else { config.max_turns }
-    if budget > 0 { on_event(.TurnStart) }
+    let budget = if result.aborted { 0u64 } else { active_config.max_turns }
+    if budget > 0u64 { on_event(.TurnStart) }
     for p in prompts {
         on_event(.MessageStart { message: p.clone() })
         on_event(.MessageEnd { message: p.clone() })
@@ -74,6 +141,10 @@ pub fn run_agent_loop_live(
     }
 
     let had_calls = false
+    let explicit_continuation = false
+    let last_assistant: Option<pi_ai.types.Message> = .None
+    let last_tool_results: Vec<pi_ai.types.Message> = []
+
     for turn in 0u64..budget {
         if turn > 0u64 {
             if cancel.is_cancelled() {
@@ -82,22 +153,72 @@ pub fn run_agent_loop_live(
             }
             // Once claimed, queued inputs belong to this turn even if cancellation
             // arrives before the next provider request.
-            let pending = live.drain_steering_inputs_mode(config.steering_mode)
-            if pending.is_empty() && !had_calls {
-                pending = live.drain_follow_up_inputs_mode(config.follow_up_mode)
-                if pending.is_empty() { break }
+            let pending = live.drain_steering_inputs_mode(active_config.steering_mode)
+            if !pending.is_empty() || had_calls {
+                explicit_continuation = false
+            } else {
+                pending = live.drain_follow_up_inputs_mode(active_config.follow_up_mode)
+                if !pending.is_empty() {
+                    explicit_continuation = false
+                } else if explicit_continuation {
+                    explicit_continuation = false
+                } else {
+                    break
+                }
             }
+
+            let prepared_messages: Vec<pi_ai.types.Message> = []
+            if last_assistant is .Some(prev_asst) {
+                if AgentHooks.prepare_next_turn(
+                    prev_asst,
+                    last_tool_results.view_of(),
+                    working.view_of(),
+                ) is .Some(upd) {
+                    apply_turn_update(mut active_config, upd, mut prepared_messages)
+                }
+            }
+            // Preparation can take time (e.g. compaction); pick up steering queued while it ran.
+            if pending.is_empty() {
+                pending = live.drain_steering_inputs_mode(active_config.steering_mode)
+            }
+
             on_event(.TurnStart)
+            for pm in prepared_messages {
+                on_event(.MessageStart { message: pm.clone() })
+                on_event(.MessageEnd { message: pm.clone() })
+                working.push(pm.clone())
+                new_messages.push(pm.clone())
+            }
             append_user_messages(pending.view_of(), mut working, mut new_messages, on_event)
         }
 
-        // Tools activated during the previous turn must be visible on the next request.
-        let model_ctx = pi_ai.types.ModelContext {
-            system_prompt: config.system_prompt.clone(),
-            messages: working.clone(),
-            tools: collect_turn_tools(mcp),
+        if AgentHooks.prepare_request(
+            active_config.model,
+            active_config.thinking,
+            active_config.system_prompt,
+            working.view_of(),
+        ) is .Some(req_upd) {
+            let req_extra: Vec<pi_ai.types.Message> = []
+            apply_turn_update(mut active_config, req_upd, mut req_extra)
+            for em in req_extra {
+                on_event(.MessageStart { message: em.clone() })
+                on_event(.MessageEnd { message: em.clone() })
+                working.push(em.clone())
+                new_messages.push(em.clone())
+            }
         }
-        let assistant = stream_turn(config, model_ctx, live, cancel, on_event)
+
+        let transformed = AgentHooks.transform_context(working.view_of())
+        let llm_messages = AgentHooks.convert_to_llm(transformed.view_of())
+
+        // Tools activated during the previous turn must be visible on the next request.
+        let turn_tools = collect_turn_tools(mcp)
+        let model_ctx = pi_ai.types.ModelContext {
+            system_prompt: active_config.system_prompt.clone(),
+            messages: move llm_messages,
+            tools: turn_tools.clone(),
+        }
+        let assistant = stream_turn(active_config, model_ctx, working.view_of(), live, cancel, on_event)
         working.push(assistant.clone())
         new_messages.push(assistant.clone())
         let turn_usage = assistant.usage
@@ -111,14 +232,29 @@ pub fn run_agent_loop_live(
         }
         if assistant.stop_reason == .Some(.Error) {
             let detail = assistant.error_message.clone() ?? "Model error"
-            result.overflow_detected = is_context_overflow_error(detail)
+            let cw: Option<u64> = if active_config.model.context_window > 0u64 {
+                .Some(active_config.model.context_window)
+            } else {
+                .None
+            }
+            result.overflow_detected = is_context_overflow_error(detail) ||
+                pi_ai.utils.overflow.is_context_overflow(assistant, cw)
             result.error_message = .Some(move detail)
             result.aborted = cancel.is_cancelled()
             break
         }
 
-        let results = run_tool_batch(assistant, mut mcp, live, cancel, on_event)
-        for msg in results {
+        let batch = run_tool_batch(
+            active_config,
+            turn_tools.view_of(),
+            assistant,
+            working.view_of(),
+            mut mcp,
+            live,
+            cancel,
+            on_event,
+        )
+        for msg in batch.messages {
             if msg.usage is .Some(usage) {
                 turn_usage = match turn_usage {
                     .Some(prev) => .Some(pi_ai.types.combine_usage(prev, usage)),
@@ -129,17 +265,76 @@ pub fn run_agent_loop_live(
             working.push(msg.clone())
             new_messages.push(msg.clone())
         }
-        had_calls = !results.is_empty()
-        on_event(.TurnEnd { message: move assistant, tool_results: move results, usage: turn_usage })
+        had_calls = !batch.messages.is_empty() && !batch.terminate
+
+        let decision = AgentHooks.finish_turn(assistant, batch.messages.view_of(), working.view_of())
+        last_assistant = .Some(assistant.clone())
+        last_tool_results = batch.messages.clone()
+        on_event(.TurnEnd { message: move assistant, tool_results: move batch.messages, usage: turn_usage })
 
         // An abort can arrive during the last tool or the turn_end callback.
         result.aborted = cancel.is_cancelled()
-        if result.aborted { break }
+        if result.aborted || decision == .End { break }
+        explicit_continuation = decision == .Continue
     }
 
     on_event(.AgentEnd { messages: new_messages.clone(), will_retry: false })
     result.new_messages = move new_messages
     result
+}
+
+/// Validates and coerces tool arguments JSON against a JSON Schema string.
+/// Returns the compacted coerced JSON string on success, or a diagnostic on failure.
+pub fn validate_tool_args_json(tool_name: str, schema_json: str, args_json: str) -> Result<str, str> {
+    let trimmed = args_json.trim()
+    let raw_input = if trimmed.is_empty() { "{}" } else { trimmed }
+    let parsed_args = match (try std.json.Value.parse(raw_input)) {
+        .Ok(v) => move v,
+        .Err(err) => {
+            return .Err("Invalid arguments for tool \"$tool_name\": ${err.format()}\n\nReceived arguments:\n$args_json")
+        },
+    }
+
+    let trimmed_schema = schema_json.trim()
+    if trimmed_schema.is_empty() || trimmed_schema == "{}" {
+        return .Ok(parsed_args.encode())
+    }
+    let schema_val = match (try std.json.Value.parse(trimmed_schema)) {
+        .Ok(v) => move v,
+        .Err(_) => return .Ok(parsed_args.encode()),
+    }
+    if !schema_val.is_object() {
+        return .Ok(parsed_args.encode())
+    }
+
+    let stripped = strip_optional_nulls_json(schema_val, parsed_args, schema_val, 0u64)
+    let coerced = coerce_json_value(schema_val, stripped, schema_val, 0u64)
+    let errors: Vec<str> = []
+    validate_json_value(schema_val, coerced, "$", schema_val, 0u64, mut errors)
+    if errors.is_empty() {
+        return .Ok(coerced.encode())
+    }
+    let details = std.text.join(errors, "\n")
+    .Err("Validation failed for tool \"$tool_name\":\n$details\n\nReceived arguments:\n$args_json")
+}
+
+priv fn apply_turn_update(
+    mut cfg: Config,
+    upd: TurnUpdate,
+    mut extra_out: Vec<pi_ai.types.Message>,
+) {
+    if upd.system_prompt is .Some(sp) {
+        cfg.system_prompt = sp.clone()
+    }
+    if upd.model is .Some(m) {
+        cfg.model = m.clone()
+    }
+    if upd.thinking is .Some(th) {
+        cfg.thinking = th
+    }
+    for msg in upd.extra_messages {
+        extra_out.push(msg.clone())
+    }
 }
 
 fn collect_turn_tools(mcp: pi_mcp.client.McpManager) -> Vec<pi_ai.types.ToolSpec> needs { ToolHost } {
@@ -161,66 +356,423 @@ fn collect_turn_tools(mcp: pi_mcp.client.McpManager) -> Vec<pi_ai.types.ToolSpec
 // Every call in a completed assistant message needs an ordered result, even after an
 // interruption. Only tools that start execution get a measured duration.
 priv fn run_tool_batch(
+    config: Config,
+    turn_tools: [pi_ai.types.ToolSpec],
     assistant: pi_ai.types.Message,
+    context: [pi_ai.types.Message],
     mut mcp: pi_mcp.client.McpManager,
     live: LiveQueues,
     cancel: std.tasks.CancelToken,
     on_event: |pi_agent.events.AgentEvent| -> (),
-) -> Vec<pi_ai.types.Message> needs { ToolHost, http.Client, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
-    let results: Vec<pi_ai.types.Message> = []
-    let steered = false
+) -> ExecutedToolBatch needs { ToolHost, AgentHooks, http.Client, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let calls: Vec<ToolCallItem> = []
     for block in assistant.content {
-        let .ToolCall { id, name, arguments_json, .. } = block else { continue }
+        if block is .ToolCall { id, name, arguments_json, .. } {
+            calls.push(ToolCallItem {
+                id: id.clone(),
+                name: name.clone(),
+                arguments_json: arguments_json.clone(),
+            })
+        }
+    }
+    if calls.is_empty() {
+        return ExecutedToolBatch {}
+    }
+    if assistant.stop_reason == .Some(.Length) {
+        return fail_truncated_tool_calls(calls.view_of(), on_event)
+    }
+
+    let has_sequential = for call in calls {
+        if ToolHost.execution_mode(call.name) == .Sequential {
+            break true
+        }
+    } else {
+        false
+    }
+    if config.tool_execution == .Parallel && calls.len() > 1u64 && !has_sequential {
+        return run_tool_batch_parallel(
+            config,
+            turn_tools,
+            assistant,
+            calls.view_of(),
+            context,
+            mut mcp,
+            cancel,
+            on_event,
+        )
+    }
+    run_tool_batch_sequential(
+        config,
+        turn_tools,
+        assistant,
+        calls.view_of(),
+        context,
+        mut mcp,
+        live,
+        cancel,
+        on_event,
+    )
+}
+
+priv fn fail_truncated_tool_calls(
+    calls: [ToolCallItem],
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> ExecutedToolBatch needs { std.sys.Clock } {
+    let messages: Vec<pi_ai.types.Message> = []
+    for call in calls {
         on_event(.ToolExecutionStart {
-            tool_call_id: id.clone(),
-            tool_name: name.clone(),
-            args_json: arguments_json.clone(),
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args_json: call.arguments_json.clone(),
         })
-        let duration: Option<u64> = .None
-        let res = if cancel.is_cancelled() {
-            pi_ai.types.ToolResult.rejected("Operation aborted")
-        } else if assistant.stop_reason == .Some(.Length) {
-            pi_ai.types.ToolResult.rejected("Tool call \"${name}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.")
-        } else if steered {
-            pi_ai.types.ToolResult.rejected("Skipped due to queued user message.")
-        } else {
-            let is_mcp = mcp.has_tool(name)
-            let start = std.sys.Clock.now()
-            let executed = if is_mcp {
-                mcp.call_tool(name, arguments_json)
-            } else {
-                ToolHost.execute_cancellable(name, arguments_json, cancel)
-            }
-            if executed.execution_started {
-                let end = std.sys.Clock.now()
-                duration = .Some(if end >= start { (end - start) / 1_000_000u64 } else { 0u64 })
-            }
-            move executed
+        let outcome = FinalizedToolOutcome {
+            call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            result: pi_ai.types.ToolResult.rejected("Tool call \"${call.name}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."),
+            duration_ms: .None,
+            terminate: false,
         }
-        on_event(.ToolExecutionEnd {
-            tool_call_id: id.clone(),
-            tool_name: name.clone(),
-            result: res.clone(),
-            is_error: res.is_error,
-            duration_ms: duration,
-        })
-        let msg = pi_ai.types.Message {
-            role: .ToolResult,
-            content: move res.content,
-            timestamp: now_ms(),
-            tool_call_id: .Some(id.clone()),
-            tool_name: .Some(name.clone()),
-            details_json: .Some(move res.details_json),
-            duration_ms: duration,
-            is_error: res.is_error,
-            usage: res.usage,
-        }
+        emit_tool_execution_end(outcome, on_event)
+        let msg = build_tool_result_message(outcome)
         on_event(.MessageStart { message: msg.clone() })
         on_event(.MessageEnd { message: msg.clone() })
-        results.push(move msg)
+        messages.push(move msg)
+    }
+    ExecutedToolBatch { messages: move messages, terminate: false }
+}
+
+priv fn run_tool_batch_sequential(
+    config: Config,
+    turn_tools: [pi_ai.types.ToolSpec],
+    assistant: pi_ai.types.Message,
+    calls: [ToolCallItem],
+    context: [pi_ai.types.Message],
+    mut mcp: pi_mcp.client.McpManager,
+    live: LiveQueues,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> ExecutedToolBatch needs { ToolHost, AgentHooks, http.Client, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let outcomes: Vec<FinalizedToolOutcome> = []
+    let messages: Vec<pi_ai.types.Message> = []
+    let steered = false
+    for call in calls {
+        on_event(.ToolExecutionStart {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args_json: call.arguments_json.clone(),
+        })
+        let step = prepare_tool_call(config, turn_tools, assistant, call, context, steered, cancel)
+        let outcome = match move step {
+            .Immediate { outcome } => move outcome,
+            .Ready { call: ready_call, effective_args_json } => {
+                execute_and_finalize_tool_call(
+                    ready_call,
+                    effective_args_json,
+                    assistant,
+                    context,
+                    mut mcp,
+                    cancel,
+                    on_event,
+                )
+            },
+        }
+        emit_tool_execution_end(outcome, on_event)
+        let msg = build_tool_result_message(outcome)
+        on_event(.MessageStart { message: msg.clone() })
+        on_event(.MessageEnd { message: msg.clone() })
+        messages.push(move msg)
+        outcomes.push(move outcome)
         steered = steered || live.has_steering()
     }
-    results
+    ExecutedToolBatch {
+        messages: move messages,
+        terminate: should_terminate_tool_batch(outcomes.view_of()),
+    }
+}
+
+priv fn run_tool_batch_parallel(
+    config: Config,
+    turn_tools: [pi_ai.types.ToolSpec],
+    assistant: pi_ai.types.Message,
+    calls: [ToolCallItem],
+    context: [pi_ai.types.Message],
+    mut mcp: pi_mcp.client.McpManager,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> ExecutedToolBatch needs { ToolHost, AgentHooks, http.Client, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let prepared: Vec<PreparedToolStep> = []
+    for call in calls {
+        on_event(.ToolExecutionStart {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args_json: call.arguments_json.clone(),
+        })
+        let step = prepare_tool_call(config, turn_tools, assistant, call, context, false, cancel)
+        match move step {
+            .Immediate { outcome } => {
+                emit_tool_execution_end(outcome, on_event)
+                prepared.push(.Immediate { outcome: move outcome })
+            },
+            .Ready { call: ready_call, effective_args_json } => {
+                prepared.push(.Ready { call: move ready_call, effective_args_json: move effective_args_json })
+            },
+        }
+    }
+
+    // ToolHost and on_event are non-shareable in Blood 0.0.26, so execute prepared calls
+    // deterministically while preserving parallel batch event ordering: all starts and
+    // immediate blocks first, execution ends as each completes, then tool-result messages
+    // in assistant source order.
+    let outcomes: Vec<FinalizedToolOutcome> = []
+    for step in prepared {
+        match step {
+            .Immediate { outcome } => outcomes.push(outcome.clone()),
+            .Ready { call: ready_call, effective_args_json } => {
+                let outcome = if cancel.is_cancelled() {
+                    FinalizedToolOutcome {
+                        call_id: ready_call.id.clone(),
+                        tool_name: ready_call.name.clone(),
+                        result: pi_ai.types.ToolResult.rejected("Operation aborted"),
+                        duration_ms: .None,
+                        terminate: false,
+                    }
+                } else {
+                    execute_and_finalize_tool_call(
+                        ready_call,
+                        effective_args_json,
+                        assistant,
+                        context,
+                        mut mcp,
+                        cancel,
+                        on_event,
+                    )
+                }
+                emit_tool_execution_end(outcome, on_event)
+                outcomes.push(move outcome)
+            },
+        }
+    }
+
+    let messages: Vec<pi_ai.types.Message> = []
+    for outcome in outcomes {
+        let msg = build_tool_result_message(outcome)
+        on_event(.MessageStart { message: msg.clone() })
+        on_event(.MessageEnd { message: msg.clone() })
+        messages.push(move msg)
+    }
+    ExecutedToolBatch {
+        messages: move messages,
+        terminate: should_terminate_tool_batch(outcomes.view_of()),
+    }
+}
+
+priv fn prepare_tool_call(
+    config: Config,
+    turn_tools: [pi_ai.types.ToolSpec],
+    assistant: pi_ai.types.Message,
+    call: ToolCallItem,
+    context: [pi_ai.types.Message],
+    steered: bool,
+    cancel: std.tasks.CancelToken,
+) -> PreparedToolStep needs { AgentHooks, std.tasks.Tasks } {
+    if cancel.is_cancelled() {
+        return .Immediate {
+            outcome: FinalizedToolOutcome {
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                result: pi_ai.types.ToolResult.rejected("Operation aborted"),
+                duration_ms: .None,
+                terminate: false,
+            },
+        }
+    }
+    if steered {
+        return .Immediate {
+            outcome: FinalizedToolOutcome {
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                result: pi_ai.types.ToolResult.rejected("Skipped due to queued user message."),
+                duration_ms: .None,
+                terminate: false,
+            },
+        }
+    }
+
+    let effective_args = call.arguments_json.clone()
+    if config.validate_tool_args {
+        let schema_json = find_tool_schema_json(turn_tools, call.name)
+        match validate_tool_args_json(call.name, schema_json, call.arguments_json) {
+            .Ok(coerced) => effective_args = move coerced,
+            .Err(err_msg) => {
+                return .Immediate {
+                    outcome: FinalizedToolOutcome {
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        result: pi_ai.types.ToolResult.rejected(move err_msg),
+                        duration_ms: .None,
+                        terminate: false,
+                    },
+                }
+            },
+        }
+    }
+
+    let before = AgentHooks.before_tool_call(call.id, call.name, effective_args, assistant, context)
+    if cancel.is_cancelled() {
+        return .Immediate {
+            outcome: FinalizedToolOutcome {
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                result: pi_ai.types.ToolResult.rejected("Operation aborted"),
+                duration_ms: .None,
+                terminate: false,
+            },
+        }
+    }
+    if before.block {
+        let reason = before.reason.clone() ?? "Tool execution was blocked"
+        return .Immediate {
+            outcome: FinalizedToolOutcome {
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                result: pi_ai.types.ToolResult.rejected(move reason),
+                duration_ms: .None,
+                terminate: before.terminate,
+            },
+        }
+    }
+
+    .Ready {
+        call: call.clone(),
+        effective_args_json: move effective_args,
+    }
+}
+
+priv fn execute_and_finalize_tool_call(
+    call: ToolCallItem,
+    effective_args_json: str,
+    assistant: pi_ai.types.Message,
+    context: [pi_ai.types.Message],
+    mut mcp: pi_mcp.client.McpManager,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> FinalizedToolOutcome needs { ToolHost, AgentHooks, http.Client, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let is_mcp = mcp.has_tool(call.name)
+    let start = std.sys.Clock.now()
+    let executed = if is_mcp {
+        mcp.call_tool(call.name, effective_args_json)
+    } else {
+        ToolHost.execute_streaming(call.name, effective_args_json, cancel, |partial| {
+            on_event(.ToolExecutionUpdate {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                args_json: effective_args_json.clone(),
+                partial_result: partial.clone(),
+            })
+        })
+    }
+    let duration: Option<u64> = if executed.execution_started {
+        let end = std.sys.Clock.now()
+        .Some(if end >= start { (end - start) / 1_000_000u64 } else { 0u64 })
+    } else {
+        .None
+    }
+
+    let after = AgentHooks.after_tool_call(call.id, call.name, effective_args_json, executed, assistant, context)
+    let (finalized, terminate) = apply_after_tool_call(move executed, move after)
+    FinalizedToolOutcome {
+        call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        result: move finalized,
+        duration_ms: duration,
+        terminate: terminate,
+    }
+}
+
+priv fn apply_after_tool_call(
+    move base: pi_ai.types.ToolResult,
+    move after: AfterToolCallResult,
+) -> (pi_ai.types.ToolResult, bool) {
+    let content_replaced = after.content.is_some()
+    let next_content = match move after.content {
+        .Some(c) => move c,
+        .None => move base.content,
+    }
+    let next_details = match move after.details_json {
+        .Some(d) => move d,
+        .None => move base.details_json,
+    }
+    // Structured content not replaced alongside content may no longer match it.
+    let next_structured: Option<str> = match move after.structured_content_json {
+        .Some(sc) => .Some(move sc),
+        .None => if content_replaced { .None } else { move base.structured_content_json },
+    }
+    let next_is_error = match after.is_error {
+        .Some(e) => e,
+        .None => base.is_error,
+    }
+    let next_usage: Option<pi_ai.types.Usage> = match after.usage {
+        .Some(u) => .Some(u),
+        .None => base.usage,
+    }
+    let terminate = after.terminate ?? false
+    let finalized = pi_ai.types.ToolResult {
+        execution_started: base.execution_started,
+        content: move next_content,
+        details_json: move next_details,
+        is_error: next_is_error,
+        structured_content_json: move next_structured,
+        usage: next_usage,
+    }
+    (move finalized, terminate)
+}
+
+priv fn should_terminate_tool_batch(outcomes: [FinalizedToolOutcome]) -> bool {
+    if outcomes.is_empty() {
+        return false
+    }
+    for outcome in outcomes {
+        if !outcome.terminate {
+            return false
+        }
+    }
+    true
+}
+
+priv fn emit_tool_execution_end(
+    outcome: FinalizedToolOutcome,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) {
+    on_event(.ToolExecutionEnd {
+        tool_call_id: outcome.call_id.clone(),
+        tool_name: outcome.tool_name.clone(),
+        result: outcome.result.clone(),
+        is_error: outcome.result.is_error,
+        duration_ms: outcome.duration_ms,
+    })
+}
+
+priv fn build_tool_result_message(outcome: FinalizedToolOutcome) -> pi_ai.types.Message needs { std.sys.Clock } {
+    pi_ai.types.Message {
+        role: .ToolResult,
+        content: outcome.result.content.clone(),
+        timestamp: now_ms(),
+        tool_call_id: .Some(outcome.call_id.clone()),
+        tool_name: .Some(outcome.tool_name.clone()),
+        details_json: .Some(outcome.result.details_json.clone()),
+        duration_ms: outcome.duration_ms,
+        is_error: outcome.result.is_error,
+        usage: outcome.result.usage,
+    }
+}
+
+priv fn find_tool_schema_json(tools: [pi_ai.types.ToolSpec], name: str) -> str {
+    for ts in tools {
+        if ts.name == name {
+            return ts.parameters_schema_json.clone()
+        }
+    }
+    ""
 }
 
 fn now_ms() -> i64 needs { std.sys.Clock } {
@@ -235,21 +787,480 @@ fn append_user_messages(
 ) needs { std.sys.Clock } {
     let ts = now_ms()
     for item in items {
-        let blocks: Vec<pi_ai.types.ContentBlock> = []
-        if !item.text.is_empty() || item.images.is_empty() {
-            blocks.push(.Text { text: item.text.clone() })
-        }
-        for img in item.images {
-            blocks.push(img.clone())
-        }
-        let msg = pi_ai.types.Message {
-            role: .User,
-            content: move blocks,
-            timestamp: ts,
-        }
+        let msg = queued_input_to_message(item, ts)
         on_event(.MessageStart { message: msg.clone() })
         on_event(.MessageEnd { message: msg.clone() })
         working.push(msg.clone())
         new_msgs.push(move msg)
+    }
+}
+
+fn queued_input_to_message(item: QueuedInput, ts: i64) -> pi_ai.types.Message {
+    let blocks: Vec<pi_ai.types.ContentBlock> = []
+    if !item.text.is_empty() || item.images.is_empty() {
+        blocks.push(.Text { text: item.text.clone() })
+    }
+    for img in item.images {
+        blocks.push(img.clone())
+    }
+    pi_ai.types.Message {
+        role: .User,
+        content: move blocks,
+        timestamp: ts,
+    }
+}
+
+// JSON Schema argument coercion, optional-null stripping, and validation helpers.
+priv fn resolve_schema_ref(schema: std.json.Value, root: std.json.Value, depth: u64) -> Option<std.json.Value> {
+    if depth > MAX_SCHEMA_DEPTH { return .None }
+    let ref_str = match schema.get_view("$$ref") {
+        .Some(rv) => match rv.as_str() {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if ref_str.starts_with(DEFS_PREFIX) {
+        let name = ref_str[DEFS_PREFIX.len()..ref_str.len()].clone()
+        if root.get_view("$$defs") is .Some(defs) {
+            if defs.get_view(name) is .Some(target) {
+                return .Some(target.to_owned())
+            }
+        }
+    }
+    if ref_str.starts_with(DEFINITIONS_PREFIX) {
+        let name = ref_str[DEFINITIONS_PREFIX.len()..ref_str.len()].clone()
+        if root.get_view("definitions") is .Some(defs) {
+            if defs.get_view(name) is .Some(target) {
+                return .Some(target.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn schema_allows_null_json(schema: std.json.Value, root: std.json.Value, depth: u64) -> bool {
+    if depth > MAX_SCHEMA_DEPTH { return false }
+    if resolve_schema_ref(schema, root, depth) is .Some(target) {
+        return schema_allows_null_json(target, root, depth + 1u64)
+    }
+    if schema.get_view("type") is .Some(tv) {
+        if tv.as_str() == .Some("null") { return true }
+        if tv.is_array() {
+            for i in 0u64..tv.len() {
+                if tv.at_view(i) is .Some(item) && item.as_str() == .Some("null") {
+                    return true
+                }
+            }
+        }
+    }
+    if schema.get_view("const") is .Some(cv) && cv.is_null() {
+        return true
+    }
+    for kw in ["anyOf", "oneOf"] {
+        if schema.get_view(kw) is .Some(arr) && arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(sub) && schema_allows_null_json(sub.to_owned(), root, depth + 1u64) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn json_array_contains_str(arr: std.json.Value, needle: str) -> bool {
+    if !arr.is_array() { return false }
+    for i in 0u64..arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) && s == needle {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn strip_optional_nulls_json(
+    schema: std.json.Value,
+    value: std.json.Value,
+    root: std.json.Value,
+    depth: u64,
+) -> std.json.Value {
+    if depth > MAX_SCHEMA_DEPTH { return value.clone() }
+    if resolve_schema_ref(schema, root, depth) is .Some(target) {
+        return strip_optional_nulls_json(target, value, root, depth + 1u64)
+    }
+    match value {
+        .Object { keys, values } => {
+            let props_opt = schema.get_view("properties")
+            let req_opt = schema.get_view("required")
+            let add_opt = schema.get_view("additionalProperties")
+            let builder = std.json.ObjectBuilder {
+                keys: std.buf.new<str>(),
+                values: std.buf.new<std.json.Value>(),
+            }
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                let prop_schema_opt: Option<std.json.Value> = match props_opt {
+                    .Some(props) => match props.get_view(k) {
+                        .Some(ps) => .Some(ps.to_owned()),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                match move prop_schema_opt {
+                    .Some(ps) => {
+                        let is_req = match req_opt {
+                            .Some(req) => json_array_contains_str(req.to_owned(), k),
+                            .None => false,
+                        }
+                        if v.is_null() && !is_req && !schema_allows_null_json(ps, root, depth + 1u64) {
+                            continue
+                        }
+                        let next_v = strip_optional_nulls_json(ps, v, root, depth + 1u64)
+                        builder.push(k, next_v)
+                    },
+                    .None => {
+                        let next_v = match add_opt {
+                            .Some(ap) if ap.is_object() => strip_optional_nulls_json(ap.to_owned(), v, root, depth + 1u64),
+                            _ => v.clone(),
+                        }
+                        builder.push(k, next_v)
+                    },
+                }
+            }
+            builder.finish()
+        },
+        .List { items } => {
+            match schema.get_view("items") {
+                .Some(item_schema) if item_schema.is_object() => {
+                    let sub = item_schema.to_owned()
+                    let out = std.buf.new<std.json.Value>()
+                    for i in 0u64..items.len() {
+                        std.buf.push<std.json.Value>(
+                            mut out,
+                            strip_optional_nulls_json(sub, items[i], root, depth + 1u64),
+                        )
+                    }
+                    std.json.Value.List { items: move out }
+                },
+                _ => value.clone(),
+            }
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn coerce_json_value(
+    schema: std.json.Value,
+    value: std.json.Value,
+    root: std.json.Value,
+    depth: u64,
+) -> std.json.Value {
+    if depth > MAX_SCHEMA_DEPTH { return value.clone() }
+    if resolve_schema_ref(schema, root, depth) is .Some(target) {
+        return coerce_json_value(target, value, root, depth + 1u64)
+    }
+    let type_str: Option<str> = match schema.get_view("type") {
+        .Some(tv) => tv.as_str(),
+        .None => .None,
+    }
+    if type_str == .Some("boolean") {
+        if value.as_str() is .Some(s) {
+            let t = s.trim()
+            if t == "true" { return std.json.Value.Bool { value: true } }
+            if t == "false" { return std.json.Value.Bool { value: false } }
+        }
+        return value.clone()
+    }
+    if type_str == .Some("integer") {
+        if value.as_str() is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() {
+                if (try { Option<i64>.Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }) is .Some(n) {
+                    return std.json.Value.from_i64(n)
+                }
+            }
+        }
+        return value.clone()
+    }
+    if type_str == .Some("number") {
+        if value.as_str() is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() {
+                if (try { Option<f64>.Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => .None }) is .Some(f) {
+                    return std.json.Value.from_f64(f)
+                }
+            }
+        }
+        return value.clone()
+    }
+    match value {
+        .Object { keys, values } => {
+            let props_opt = schema.get_view("properties")
+            let add_opt = schema.get_view("additionalProperties")
+            let builder = std.json.ObjectBuilder {
+                keys: std.buf.new<str>(),
+                values: std.buf.new<std.json.Value>(),
+            }
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                let next_v = match props_opt {
+                    .Some(props) => match props.get_view(k) {
+                        .Some(ps) => coerce_json_value(ps.to_owned(), v, root, depth + 1u64),
+                        .None => match add_opt {
+                            .Some(ap) if ap.is_object() => coerce_json_value(ap.to_owned(), v, root, depth + 1u64),
+                            _ => v.clone(),
+                        },
+                    },
+                    .None => v.clone(),
+                }
+                builder.push(k, next_v)
+            }
+            builder.finish()
+        },
+        .List { items } => {
+            match schema.get_view("items") {
+                .Some(item_schema) if item_schema.is_object() => {
+                    let sub = item_schema.to_owned()
+                    let out = std.buf.new<std.json.Value>()
+                    for i in 0u64..items.len() {
+                        std.buf.push<std.json.Value>(
+                            mut out,
+                            coerce_json_value(sub, items[i], root, depth + 1u64),
+                        )
+                    }
+                    std.json.Value.List { items: move out }
+                },
+                _ => value.clone(),
+            }
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn json_type_matches(expected: str, value: std.json.Value) -> bool {
+    if expected == "object" { return value.is_object() }
+    if expected == "array" { return value.is_array() }
+    if expected == "string" { return value.as_str().is_some() }
+    if expected == "boolean" { return value.is_bool() }
+    if expected == "null" { return value.is_null() }
+    if expected == "number" { return value.is_number() }
+    if expected == "integer" {
+        if !value.is_number() { return false }
+        if value.as_i64().is_some() { return true }
+        if value.as_f64() is .Some(f) {
+            return f == f.to_i64().to_f64()
+        }
+        return false
+    }
+    true
+}
+
+priv fn json_value_type_name(value: std.json.Value) -> str {
+    if value.is_null() { return "null" }
+    if value.is_bool() { return "boolean" }
+    if value.is_number() { return "number" }
+    if value.as_str().is_some() { return "string" }
+    if value.is_array() { return "array" }
+    if value.is_object() { return "object" }
+    "unknown"
+}
+
+priv fn validate_json_value(
+    schema: std.json.Value,
+    value: std.json.Value,
+    path: str,
+    root: std.json.Value,
+    depth: u64,
+    mut out: Vec<str>,
+) {
+    if depth > MAX_SCHEMA_DEPTH {
+        out.push("  - $path: schema nesting exceeds maximum depth")
+        return
+    }
+    if resolve_schema_ref(schema, root, depth) is .Some(target) {
+        validate_json_value(target, value, path, root, depth + 1u64, mut out)
+        return
+    }
+
+    if schema.get_view("const") is .Some(cv) {
+        if value.encode() != cv.to_owned().encode() {
+            out.push("  - $path: expected ${cv.to_owned().encode()}")
+        }
+    }
+    if schema.get_view("enum") is .Some(ev) && ev.is_array() {
+        let enc = value.encode()
+        let ok = for i in 0u64..ev.len() {
+            if ev.at_view(i) is .Some(item) && item.to_owned().encode() == enc {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            out.push("  - $path: value is not one of the allowed enum values")
+        }
+    }
+
+    if schema.get_view("type") is .Some(tv) {
+        if tv.as_str() is .Some(expected) {
+            if !json_type_matches(expected, value) {
+                out.push("  - $path: expected $expected, got ${json_value_type_name(value)}")
+                return
+            }
+        } else if tv.is_array() {
+            let ok = for i in 0u64..tv.len() {
+                if tv.at_view(i) is .Some(item) {
+                    if item.as_str() is .Some(expected) && json_type_matches(expected, value) {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if !ok {
+                out.push("  - $path: unexpected type ${json_value_type_name(value)}")
+                return
+            }
+        }
+    }
+
+    if value.as_str() is .Some(s) {
+        if schema.get_view("minLength") is .Some(ml) {
+            if ml.as_u64() is .Some(min_len) && s.len() < min_len {
+                out.push("  - $path: string length ${s.len()} is less than minLength $min_len")
+            }
+        }
+        if schema.get_view("maxLength") is .Some(ml) {
+            if ml.as_u64() is .Some(max_len) && s.len() > max_len {
+                out.push("  - $path: string length ${s.len()} exceeds maxLength $max_len")
+            }
+        }
+    }
+
+    if value.is_number() {
+        if value.as_f64() is .Some(n) {
+            if schema.get_view("minimum") is .Some(mv) {
+                if mv.as_f64() is .Some(min_v) && n < min_v {
+                    out.push("  - $path: value $n is less than minimum $min_v")
+                }
+            }
+            if schema.get_view("maximum") is .Some(mv) {
+                if mv.as_f64() is .Some(max_v) && n > max_v {
+                    out.push("  - $path: value $n exceeds maximum $max_v")
+                }
+            }
+            if schema.get_view("exclusiveMinimum") is .Some(mv) {
+                if mv.as_f64() is .Some(min_v) && n <= min_v {
+                    out.push("  - $path: value $n must be greater than $min_v")
+                }
+            }
+            if schema.get_view("exclusiveMaximum") is .Some(mv) {
+                if mv.as_f64() is .Some(max_v) && n >= max_v {
+                    out.push("  - $path: value $n must be less than $max_v")
+                }
+            }
+        }
+    }
+
+    if value.is_array() {
+        let len = value.len()
+        if schema.get_view("minItems") is .Some(mv) {
+            if mv.as_u64() is .Some(min_i) && len < min_i {
+                out.push("  - $path: array has $len items, minimum is $min_i")
+            }
+        }
+        if schema.get_view("maxItems") is .Some(mv) {
+            if mv.as_u64() is .Some(max_i) && len > max_i {
+                out.push("  - $path: array has $len items, maximum is $max_i")
+            }
+        }
+        if schema.get_view("items") is .Some(item_schema) && item_schema.is_object() {
+            let sub = item_schema.to_owned()
+            for i in 0u64..len {
+                if value.at_view(i) is .Some(elem) {
+                    validate_json_value(sub, elem.to_owned(), "$path[$i]", root, depth + 1u64, mut out)
+                }
+            }
+        }
+    }
+
+    if value is .Object { keys, values } {
+        if schema.get_view("required") is .Some(req) && req.is_array() {
+            for i in 0u64..req.len() {
+                if req.at_view(i) is .Some(rk) {
+                    if rk.as_str() is .Some(req_name) {
+                        if value.get_view(req_name).is_none() {
+                            out.push("  - $path: missing required property \"$req_name\"")
+                        }
+                    }
+                }
+            }
+        }
+        let props_opt = schema.get_view("properties")
+        let add_opt = schema.get_view("additionalProperties")
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            let prop_path = "$path.$k"
+            let found_prop = match props_opt {
+                .Some(props) => match props.get_view(k) {
+                    .Some(ps) => {
+                        validate_json_value(ps.to_owned(), v, prop_path, root, depth + 1u64, mut out)
+                        true
+                    },
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !found_prop {
+                if add_opt is .Some(ap) {
+                    if ap.as_bool() == .Some(false) {
+                        out.push("  - $prop_path: additional property \"$k\" is not allowed")
+                    } else if ap.is_object() {
+                        validate_json_value(ap.to_owned(), v, prop_path, root, depth + 1u64, mut out)
+                    }
+                }
+            }
+        }
+    }
+
+    if schema.get_view("allOf") is .Some(arr) && arr.is_array() {
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(sub) {
+                validate_json_value(sub.to_owned(), value, path, root, depth + 1u64, mut out)
+            }
+        }
+    }
+    if schema.get_view("anyOf") is .Some(arr) && arr.is_array() {
+        let matched = for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(sub) {
+                let probe: Vec<str> = []
+                validate_json_value(sub.to_owned(), value, path, root, depth + 1u64, mut probe)
+                if probe.is_empty() { break true }
+            }
+        } else {
+            false
+        }
+        if !matched {
+            out.push("  - $path: value did not match anyOf schema")
+        }
+    }
+    if schema.get_view("oneOf") is .Some(arr) && arr.is_array() {
+        let count = 0u64
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(sub) {
+                let probe: Vec<str> = []
+                validate_json_value(sub.to_owned(), value, path, root, depth + 1u64, mut probe)
+                if probe.is_empty() { count += 1u64 }
+            }
+        }
+        if count != 1u64 {
+            out.push("  - $path: value matched $count oneOf schemas, expected 1")
+        }
     }
 }

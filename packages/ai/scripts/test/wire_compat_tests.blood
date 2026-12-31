@@ -1,0 +1,773 @@
+// Unit and loopback tests for wire-compat flags, constrained sampling, Azure routing, and client retry/error handling.
+namespace pi_ai.wire_compat_tests
+
+priv fn mk_model(api: pi_ai.models.ApiKind, provider: str, id: str, base_url: str) -> pi_ai.models.ModelSpec {
+    pi_ai.models.ModelSpec {
+        id: id.clone(),
+        name: "Wire Test Model",
+        api: api,
+        api_raw: pi_ai.models.api_kind_to_str(api),
+        provider: provider.clone(),
+        base_url: base_url.clone(),
+        reasoning: true,
+        context_window: 128000u64,
+        max_tokens: 16384u64,
+        cost: pi_ai.models.ModelCostRates {
+            input: 2.0,
+            output: 10.0,
+            cache_read: 0.2,
+            cache_write: 2.5,
+        },
+    }
+}
+
+priv fn approx_eq(a: f64, b: f64) -> bool {
+    let d = a - b
+    d > -0.000001 && d < 0.000001
+}
+
+priv fn with_nul(a: str, b: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(a)
+    buf.push_byte(0u8)
+    buf.push_str(b)
+    pi_ai.bytes_to_str_lossy(move buf)
+}
+
+priv fn reactor_cfg() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+}
+
+// --- Azure OpenAI config ---
+
+test "azure_openai_config parses deployment map, resolves deployment, and builds Responses URLs" {
+    let map = pi_ai.api.azure_openai_config.parse_deployment_name_map(
+        "gpt-4o=prod-gpt4o, gpt-5 = preview-gpt5 , , badentry, empty=",
+    )
+    assert pi_ai.api.azure_openai_config.resolve_azure_deployment("gpt-4o", map) == "prod-gpt4o"
+    assert pi_ai.api.azure_openai_config.resolve_azure_deployment("gpt-5", map) == "preview-gpt5"
+    assert pi_ai.api.azure_openai_config.resolve_azure_deployment("unmapped-model", map) == "unmapped-model"
+
+    assert pi_ai.api.azure_openai_config.normalize_azure_base_url("https://my-res.openai.azure.com/")
+        == "https://my-res.openai.azure.com/openai/v1"
+    assert pi_ai.api.azure_openai_config.normalize_azure_base_url("https://my-res.cognitiveservices.azure.com/openai")
+        == "https://my-res.cognitiveservices.azure.com/openai/v1"
+    assert pi_ai.api.azure_openai_config.normalize_azure_base_url("https://my-res.ai.azure.com/openai/v1/responses")
+        == "https://my-res.ai.azure.com/openai/v1"
+    assert pi_ai.api.azure_openai_config.normalize_azure_base_url("https://custom.gateway.test/v1/")
+        == "https://custom.gateway.test/v1"
+
+    assert pi_ai.api.azure_openai_config.build_azure_responses_url(
+        "https://my-res.openai.azure.com",
+        "prod-gpt4o",
+        "2025-04-01-preview",
+    ) == "https://my-res.openai.azure.com/openai/deployments/prod-gpt4o/responses?api-version=2025-04-01-preview"
+
+    assert pi_ai.api.azure_openai_config.build_azure_responses_url(
+        "https://my-res.openai.azure.com/openai",
+        "prod-gpt4o",
+        "v1",
+    ) == "https://my-res.openai.azure.com/openai/deployments/prod-gpt4o/responses?api-version=v1"
+
+    assert pi_ai.api.azure_openai_config.build_azure_responses_url(
+        "https://my-res.openai.azure.com/openai/v1",
+        "gpt-4o",
+        "2025-04-01-preview",
+    ) == "https://my-res.openai.azure.com/openai/v1/responses?api-version=2025-04-01-preview"
+
+    assert pi_ai.api.azure_openai_config.build_azure_responses_url(
+        "https://my-res.openai.azure.com/openai/v1/responses?api-version=v1",
+        "gpt-4o",
+        "2025-04-01-preview",
+    ) == "https://my-res.openai.azure.com/openai/v1/responses?api-version=v1"
+}
+
+// --- Constrained sampling ---
+
+test "constrained_sampling validates strict schemas and grammar tools against model capabilities" {
+    let basic_oai = mk_model(.OpenAIResponses, "openai", "gpt-5", "https://api.openai.com/v1")
+    assert !pi_ai.api.constrained_sampling.supports_strict_tool_schema(basic_oai)
+
+    let gemini3 = mk_model(.GoogleGenerativeAI, "google", "gemini-3-pro", "https://generativelanguage.googleapis.com/v1beta")
+    assert pi_ai.api.constrained_sampling.supports_strict_tool_schema(gemini3)
+
+    let strict_tool = pi_ai.types.ToolSpec {
+        name: "lookup",
+        description: "Lookup record",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+        constrained_sampling: .Some(.StrictJsonSchema { schema_json: "" }),
+    }
+    assert pi_ai.api.constrained_sampling.validate_constrained_sampling_for_model(basic_oai, [strict_tool.clone()]).is_err()
+
+    basic_oai.compat.supports_strict_mode = .Some(true)
+    assert pi_ai.api.constrained_sampling.supports_strict_tool_schema(basic_oai)
+    assert pi_ai.api.constrained_sampling.validate_constrained_sampling_for_model(basic_oai, [strict_tool.clone()]).is_ok()
+
+    // Unsupported keyword ($ref) fails strict validation.
+    let bad_strict = pi_ai.types.ToolSpec {
+        name: "bad_ref",
+        description: "Uses ref",
+        parameters_schema_json: "{\"type\":\"object\",\"$$ref\":\"#/defs/x\"}",
+        constrained_sampling: .Some(.StrictJsonSchema { schema_json: "" }),
+    }
+    assert pi_ai.api.constrained_sampling.validate_constrained_sampling_for_model(basic_oai, [bad_strict]).is_err()
+
+    // Grammar tool requires supports_openai_grammar_tools, valid syntax, non-empty definition, and 1 required string prop.
+    let grammar_tool = pi_ai.types.ToolSpec {
+        name: "sql_exec",
+        description: "Execute SQL",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
+        constrained_sampling: .Some(.Grammar { definition: "start: \"SELECT \" /[a-z]+/", syntax: "lark" }),
+    }
+    assert pi_ai.api.constrained_sampling.validate_constrained_sampling_for_model(basic_oai, [grammar_tool.clone()]).is_err()
+
+    basic_oai.compat.supports_openai_grammar_tools = .Some(true)
+    assert pi_ai.api.constrained_sampling.validate_constrained_sampling_for_model(basic_oai, [grammar_tool.clone()]).is_ok()
+
+    let bad_syntax_tool = pi_ai.types.ToolSpec {
+        name: "bad_syn",
+        description: "Bad syntax",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}",
+        constrained_sampling: .Some(.Grammar { definition: "start: /a/", syntax: "bnf" }),
+    }
+    assert pi_ai.api.constrained_sampling.validate_constrained_sampling_for_model(basic_oai, [bad_syntax_tool]).is_err()
+
+    let buf = std.bytes.Bytes.new()
+    pi_ai.api.constrained_sampling.encode_openai_grammar_tool_into(mut buf, grammar_tool, "start: /ok/", "regex")
+    let doc = std.json.Value.parse(pi_ai.bytes_to_str_lossy(move buf))?
+    assert pi_ai.json_str(doc, "type") == .Some("custom")
+    assert pi_ai.json_str(doc, "name") == .Some("sql_exec")
+    let .Some(fmt) = doc.get_view("format") else { assert false; return }
+    assert pi_ai.json_str(fmt, "type") == .Some("grammar")
+    assert pi_ai.json_str(fmt, "syntax") == .Some("regex")
+    assert pi_ai.json_str(fmt, "definition") == .Some("start: /ok/")
+}
+
+// --- OpenAI Completions wire compat ---
+
+test "openai_completions enforces supports_store, supports_developer_role, supports_temperature, and supports_strict_mode" {
+    let model = mk_model(.OpenAICompletions, "openai", "o3-mini", "https://api.openai.com/v1")
+    let ctx = pi_ai.types.ModelContext {
+        system_prompt: "Follow rules",
+        messages: [pi_ai.types.text_message(.User, "Hi", 1i64)],
+        tools: [
+            pi_ai.types.ToolSpec {
+                name: "strict_fn",
+                description: "Strict tool",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"},\"opt\":{\"type\":\"number\"}},\"required\":[\"x\"]}",
+                constrained_sampling: .Some(.StrictJsonSchema { schema_json: "" }),
+            },
+            pi_ai.types.ToolSpec {
+                name: "plain_fn",
+                description: "Plain tool",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"y\":{\"type\":\"string\"}}}",
+            },
+        ],
+    }
+
+    // Default OpenAI reasoning model: store=false, developer role, temperature kept.
+    let opts = pi_ai.StreamOptions { temperature: .Some(0.4), thinking: .Medium }
+    let req1 = pi_ai.openai_completions.build_request(model, ctx, opts, std.Redacted.new("sk-test"))
+    let body1 = std.json.Value.parse(req1.body_json)?
+    assert pi_ai.json_bool(body1, "store") == .Some(false)
+    assert body1.get_view("temperature").is_some()
+    let .Some(msgs1) = body1.get_view("messages") else { assert false; return }
+    let .Some(m0) = msgs1.at_view(0u64) else { assert false; return }
+    assert pi_ai.json_str(m0, "role") == .Some("developer")
+
+    // Explicitly disable store, developer role, temperature, and enable strict mode.
+    model.compat.supports_store = .Some(false)
+    model.compat.supports_developer_role = .Some(false)
+    model.compat.supports_temperature = .Some(false)
+    model.compat.supports_strict_mode = .Some(true)
+    let req2 = pi_ai.openai_completions.build_request(model, ctx, opts, std.Redacted.new("sk-test"))
+    let body2 = std.json.Value.parse(req2.body_json)?
+    assert body2.get_view("store").is_none()
+    assert body2.get_view("temperature").is_none()
+    let .Some(msgs2) = body2.get_view("messages") else { assert false; return }
+    let .Some(m0_sys) = msgs2.at_view(0u64) else { assert false; return }
+    assert pi_ai.json_str(m0_sys, "role") == .Some("system")
+    let .Some(tools2) = body2.get_view("tools") else { assert false; return }
+    let .Some(t0) = tools2.at_view(0u64) else { assert false; return }
+    let .Some(f0) = t0.get_view("function") else { assert false; return }
+    assert pi_ai.json_bool(f0, "strict") == .Some(true)
+    let .Some(params0) = f0.get_view("parameters") else { assert false; return }
+    assert pi_ai.json_bool(params0, "additionalProperties") == .Some(false)
+    let .Some(t1) = tools2.at_view(1u64) else { assert false; return }
+    let .Some(f1) = t1.get_view("function") else { assert false; return }
+    assert pi_ai.json_bool(f1, "strict") == .Some(false)
+}
+
+test "openai_completions encodes all thinking formats, budget fields, level maps, and chat_template_kwargs" {
+    let ctx = pi_ai.types.ModelContext { messages: [pi_ai.types.text_message(.User, "Solve", 1i64)] }
+    let key = std.Redacted.new("sk-test")
+
+    // 1. OpenAI with thinking_level_map + thinking_token_budget_field
+    let m_oai = mk_model(.OpenAICompletions, "custom", "r1", "https://proxy.example/v1")
+    m_oai.compat.thinking_format = .Some(.OpenAI)
+    m_oai.compat.supports_reasoning_effort = .Some(true)
+    m_oai.compat.thinking_token_budget_field = .Some(.ThinkingBudgetTokens)
+    m_oai.thinking_level_map = .Some(pi_ai.models.ThinkingLevelMap { high: .Some("ultra"), off: .Some("minimal") })
+    let b_oai = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_oai, ctx, pi_ai.StreamOptions { thinking: .High, max_tokens: .Some(8192u64) }, key).body_json,
+    )?
+    assert pi_ai.json_str(b_oai, "reasoning_effort") == .Some("ultra")
+    assert pi_ai.json_u64(b_oai, "thinking_budget_tokens") == .Some(7168u64)
+    let b_oai_off = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_oai, ctx, pi_ai.StreamOptions { thinking: .Off }, key).body_json,
+    )?
+    assert pi_ai.json_str(b_oai_off, "reasoning_effort") == .Some("minimal")
+
+    // 2. OpenRouter nested reasoning object
+    let m_or = mk_model(.OpenAICompletions, "openrouter", "openai/o3", "https://openrouter.ai/api/v1")
+    let b_or = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_or, ctx, pi_ai.StreamOptions { thinking: .Low }, key).body_json,
+    )?
+    assert b_or.get_view("reasoning") is .Some(r) && pi_ai.json_str(r, "effort") == .Some("low")
+    let b_or_off = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_or, ctx, pi_ai.StreamOptions { thinking: .Off }, key).body_json,
+    )?
+    assert b_or_off.get_view("reasoning") is .Some(r) && pi_ai.json_str(r, "effort") == .Some("none")
+
+    // 3. DeepSeek thinking object (enabled / disabled)
+    let m_ds = mk_model(.OpenAICompletions, "deepseek", "deepseek-reasoner", "https://api.deepseek.com/v1")
+    let b_ds = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_ds, ctx, pi_ai.StreamOptions { thinking: .Medium }, key).body_json,
+    )?
+    assert b_ds.get_view("thinking") is .Some(th) && pi_ai.json_str(th, "type") == .Some("enabled")
+    let b_ds_off = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_ds, ctx, pi_ai.StreamOptions { thinking: .Off }, key).body_json,
+    )?
+    assert b_ds_off.get_view("thinking") is .Some(th) && pi_ai.json_str(th, "type") == .Some("disabled")
+
+    // 4. Qwen enable_thinking & QwenChatTemplate
+    let m_qwen = mk_model(.OpenAICompletions, "custom", "qwen3", "https://proxy.example/v1")
+    m_qwen.compat.thinking_format = .Some(.Qwen)
+    let b_qwen = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_qwen, ctx, pi_ai.StreamOptions { thinking: .High }, key).body_json,
+    )?
+    assert pi_ai.json_bool(b_qwen, "enable_thinking") == .Some(true)
+    m_qwen.compat.thinking_format = .Some(.QwenChatTemplate)
+    let b_qct = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_qwen, ctx, pi_ai.StreamOptions { thinking: .Off }, key).body_json,
+    )?
+    let .Some(ctk_q) = b_qct.get_view("chat_template_kwargs") else { assert false; return }
+    assert pi_ai.json_bool(ctk_q, "enable_thinking") == .Some(false)
+    assert pi_ai.json_bool(ctk_q, "preserve_thinking") == .Some(true)
+
+    // 5. Z.ai thinking + clear_thinking: false + zai_tool_stream
+    let m_zai = mk_model(.OpenAICompletions, "zai", "glm-4.5", "https://api.z.ai/api/paas/v4")
+    m_zai.compat.zai_tool_stream = .Some(true)
+    let ctx_with_tool = pi_ai.types.ModelContext {
+        messages: [pi_ai.types.text_message(.User, "Run", 1i64)],
+        tools: [pi_ai.types.ToolSpec { name: "ls", description: "List", parameters_schema_json: "{\"type\":\"object\",\"properties\":{}}" }],
+    }
+    let b_zai = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_zai, ctx_with_tool, pi_ai.StreamOptions { thinking: .Medium }, key).body_json,
+    )?
+    let .Some(zth) = b_zai.get_view("thinking") else { assert false; return }
+    assert pi_ai.json_str(zth, "type") == .Some("enabled")
+    assert pi_ai.json_bool(zth, "clear_thinking") == .Some(false)
+    assert pi_ai.json_bool(b_zai, "tool_stream") == .Some(true)
+
+    // 6. ChatTemplate with $var substitution
+    let m_ct = mk_model(.OpenAICompletions, "custom", "vllm-model", "https://vllm.local/v1")
+    m_ct.compat.thinking_format = .Some(.ChatTemplate)
+    m_ct.compat.chat_template_kwargs_json = .Some(
+        "{\"thinking\":{\"$$var\":\"thinking.enabled\"},\"effort\":{\"$$var\":\"thinking.effort\",\"omitWhenOff\":true},\"static_flag\":true}",
+    )
+    let b_ct_on = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_ct, ctx, pi_ai.StreamOptions { thinking: .High }, key).body_json,
+    )?
+    let .Some(kw_on) = b_ct_on.get_view("chat_template_kwargs") else { assert false; return }
+    assert pi_ai.json_bool(kw_on, "thinking") == .Some(true)
+    assert pi_ai.json_str(kw_on, "effort") == .Some("high")
+    assert pi_ai.json_bool(kw_on, "static_flag") == .Some(true)
+    let b_ct_off = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_ct, ctx, pi_ai.StreamOptions { thinking: .Off }, key).body_json,
+    )?
+    let .Some(kw_off) = b_ct_off.get_view("chat_template_kwargs") else { assert false; return }
+    assert pi_ai.json_bool(kw_off, "thinking") == .Some(false)
+    assert kw_off.get_view("effort").is_none()
+
+    // 7. Together + StringThinking + Baseten
+    let m_tog = mk_model(.OpenAICompletions, "together", "deepseek-r1", "https://api.together.xyz/v1")
+    let b_tog = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_tog, ctx, pi_ai.StreamOptions { thinking: .Low }, key).body_json,
+    )?
+    assert b_tog.get_view("reasoning") is .Some(r) && pi_ai.json_bool(r, "enabled") == .Some(true)
+
+    let m_st = mk_model(.OpenAICompletions, "custom", "st-model", "https://proxy.example/v1")
+    m_st.compat.thinking_format = .Some(.StringThinking)
+    let b_st = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_st, ctx, pi_ai.StreamOptions { thinking: .Medium }, key).body_json,
+    )?
+    assert pi_ai.json_str(b_st, "thinking") == .Some("medium")
+
+    let m_bt = mk_model(.OpenAICompletions, "baseten", "bt-model", "https://inference.baseten.co/v1")
+    m_bt.compat.thinking_format = .Some(.Baseten)
+    m_bt.compat.chat_template_args_json = .Some("{\"enable_thinking\":{\"$$var\":\"thinking.enabled\"}}")
+    let b_bt = std.json.Value.parse(
+        pi_ai.openai_completions.build_request(m_bt, ctx, pi_ai.StreamOptions { thinking: .High }, key).body_json,
+    )?
+    assert b_bt.get_view("chat_template_args") is .Some(a) && pi_ai.json_bool(a, "enable_thinking") == .Some(true)
+}
+
+test "openai_completions enforces message/tool history compat flags, routing JSON, session affinity, and sanitization" {
+    let model = mk_model(.OpenAICompletions, "openrouter", "anthropic/claude-sonnet-4", "https://openrouter.ai/api/v1")
+    model.compat.requires_tools_with_tool_history = .Some(true)
+    model.compat.requires_non_null_assistant_content = .Some(true)
+    model.compat.requires_tool_result_name = .Some(true)
+    model.compat.requires_assistant_after_tool_result = .Some(true)
+    model.compat.requires_tool_call_id = .Some(true)
+    model.compat.open_router_routing_json = .Some("{\"order\":[\"anthropic\",\"bedrock\"],\"allow_fallbacks\":false}")
+    model.compat.vercel_gateway_routing_json = .Some("{\"only\":[\"vertex\"]}")
+    model.compat.send_session_affinity_headers = .Some(true)
+    model.compat.session_affinity_format = .Some(.OpenRouter)
+
+    let ctx = pi_ai.types.ModelContext {
+        system_prompt: with_nul("Sys\\uD800clean", "ok"),
+        messages: [
+            pi_ai.types.text_message(.User, "First", 1i64),
+            pi_ai.types.Message {
+                role: .Assistant,
+                content: [.ToolCall { id: "call_very_long_id_12345", name: "read", arguments_json: "{\"path\":\"a\"}" }],
+                timestamp: 2i64,
+            },
+            pi_ai.types.Message {
+                role: .ToolResult,
+                content: [.Text { text: "File\\uDFFFdata" }],
+                timestamp: 3i64,
+                tool_call_id: .Some("call_very_long_id_12345"),
+                tool_name: .Some("read"),
+            },
+            pi_ai.types.text_message(.User, "Next question", 4i64),
+        ],
+        tools: [],
+    }
+    let req = pi_ai.openai_completions.build_request_with_session(
+        model,
+        ctx,
+        pi_ai.StreamOptions {},
+        std.Redacted.new("or-key"),
+        .Some("sess-42"),
+    )
+    assert pi_ai.utils.headers.get_header_ci(req.headers.view_of(), "x-session-id") == .Some("sess-42")
+    assert pi_ai.utils.headers.get_header_ci(req.headers.view_of(), "session_id").is_none()
+
+    // Also verify OpenAI & OpenAINoSession affinity formats.
+    let m_aff = mk_model(.OpenAICompletions, "openai", "gpt-4o", "https://api.openai.com/v1")
+    m_aff.compat.send_session_affinity_headers = .Some(true)
+    m_aff.compat.session_affinity_format = .Some(.OpenAI)
+    let r_oai = pi_ai.openai_completions.build_request_with_session(m_aff, ctx, pi_ai.StreamOptions {}, std.Redacted.new("k"), .Some("s1"))
+    assert pi_ai.utils.headers.get_header_ci(r_oai.headers.view_of(), "session_id") == .Some("s1")
+    assert pi_ai.utils.headers.get_header_ci(r_oai.headers.view_of(), "x-client-request-id") == .Some("s1")
+    assert pi_ai.utils.headers.get_header_ci(r_oai.headers.view_of(), "x-session-affinity") == .Some("s1")
+    m_aff.compat.session_affinity_format = .Some(.OpenAINoSession)
+    let r_nos = pi_ai.openai_completions.build_request_with_session(m_aff, ctx, pi_ai.StreamOptions {}, std.Redacted.new("k"), .Some("s2"))
+    assert pi_ai.utils.headers.get_header_ci(r_nos.headers.view_of(), "session_id").is_none()
+    assert pi_ai.utils.headers.get_header_ci(r_nos.headers.view_of(), "x-client-request-id") == .Some("s2")
+    assert pi_ai.utils.headers.get_header_ci(r_nos.headers.view_of(), "x-session-affinity") == .Some("s2")
+
+    let body = std.json.Value.parse(req.body_json)?
+    // Empty tools emitted because history contains tool calls/results.
+    assert body.get_view("tools") is .Some(tarr) && tarr.is_array() && tarr.len() == 0u64
+    // OpenRouter routing & Vercel gateway routing emitted.
+    assert body.get_view("provider") is .Some(p) && pi_ai.json_bool(p, "allow_fallbacks") == .Some(false)
+    assert body.get_view("providerOptions") is .Some(po) && po.get_view("gateway").is_some()
+
+    let .Some(msgs) = body.get_view("messages") else { assert false; return }
+    // Expect: system, user("First"), assistant(tool_calls, content:""), tool(name:"read"), synthetic assistant, user("Next question")
+    assert msgs.len() == 6u64
+    let .Some(sys_m) = msgs.at_view(0u64) else { assert false; return }
+    assert pi_ai.json_str(sys_m, "content") == .Some("Syscleanok")
+    let .Some(asst_m) = msgs.at_view(2u64) else { assert false; return }
+    assert pi_ai.json_str(asst_m, "content") == .Some("")
+    let .Some(tcs) = asst_m.get_view("tool_calls") else { assert false; return }
+    let .Some(tc0) = tcs.at_view(0u64) else { assert false; return }
+    let .Some(norm_tc_id) = pi_ai.json_str(tc0, "id") else { assert false; return }
+    assert norm_tc_id.len() == 9u64
+    let .Some(tool_m) = msgs.at_view(3u64) else { assert false; return }
+    assert pi_ai.json_str(tool_m, "tool_call_id") == .Some(norm_tc_id)
+    assert pi_ai.json_str(tool_m, "name") == .Some("read")
+    assert pi_ai.json_str(tool_m, "content") == .Some("Filedata")
+    let .Some(bridge_m) = msgs.at_view(4u64) else { assert false; return }
+    assert pi_ai.json_str(bridge_m, "role") == .Some("assistant")
+}
+
+test "openai_completions Decoder reconciles OpenRouter provider and BYOK costs and captures response_model" {
+    let model = mk_model(.OpenAICompletions, "openrouter", "openai/gpt-4o", "https://openrouter.ai/api/v1")
+
+    // Direct OpenRouter reported cost overrides rate calculation.
+    let dec1 = pi_ai.openai_completions.Decoder.new(model, 10i64)
+    dec1.feed_sse(
+        pi_ai.sse.Event { data: "{\"id\":\"gen-1\",\"model\":\"openai/gpt-4o-2024-11-20\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}" },
+        |_d, _u| (),
+    )
+    dec1.feed_sse(
+        pi_ai.sse.Event { data: "{\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150,\"cost\":0.0123}}" },
+        |_d, _u| (),
+    )
+    dec1.feed_sse(pi_ai.sse.Event { data: "[DONE]" }, |_d, _u| ())
+    let msg1 = dec1.finish()
+    assert msg1.response_id == .Some("gen-1")
+    assert msg1.response_model == .Some("openai/gpt-4o-2024-11-20")
+    assert msg1.usage is .Some(_)
+    if msg1.usage is .Some(u) {
+        assert approx_eq(u.cost.total, 0.0123)
+        assert u.cost.total_from_provider is .Some(tp) && approx_eq(tp, 0.0123)
+    }
+
+    // BYOK cost adds upstream_inference_cost onto OpenRouter cost.
+    let dec2 = pi_ai.openai_completions.Decoder.new(model, 20i64)
+    dec2.feed_sse(
+        pi_ai.sse.Event { data: "{\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"cost\":0.001,\"is_byok\":true,\"cost_details\":{\"upstream_inference_cost\":0.004}}}" },
+        |_d, _u| (),
+    )
+    dec2.feed_sse(pi_ai.sse.Event { data: "[DONE]" }, |_d, _u| ())
+    let msg2 = dec2.finish()
+    if msg2.usage is .Some(u2) {
+        assert approx_eq(u2.cost.total, 0.005)
+        assert u2.cost.total_from_provider is .Some(tp2) && approx_eq(tp2, 0.005)
+    } else {
+        assert false
+    }
+}
+
+// --- OpenAI Responses compat, Azure routing, grammar tools, response_model ---
+
+test "openai_responses enforces compat flags, grammar tool serialization, Azure deployment routing, and response_model" {
+    let model = mk_model(.OpenAIResponses, "openai", "gpt-5", "https://api.openai.com/v1")
+    model.compat.supports_store = .Some(false)
+    model.compat.supports_temperature = .Some(false)
+    model.compat.supports_strict_mode = .Some(true)
+    model.compat.supports_openai_grammar_tools = .Some(true)
+    model.compat.send_session_affinity_headers = .Some(true)
+    model.compat.session_affinity_format = .Some(.OpenAI)
+    model.thinking_level_map = .Some(pi_ai.models.ThinkingLevelMap { high: .Some("xhigh") })
+
+    let ctx = pi_ai.types.ModelContext {
+        system_prompt: "Be concise\\uD800!",
+        messages: [pi_ai.types.text_message(.User, "Run query", 1i64)],
+        tools: [
+            pi_ai.types.ToolSpec {
+                name: "sql",
+                description: "Run SQL",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}",
+                constrained_sampling: .Some(.Grammar { definition: "start: \"SELECT 1\"", syntax: "lark" }),
+            },
+            pi_ai.types.ToolSpec {
+                name: "lookup",
+                description: "Lookup",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"string\"}},\"required\":[\"k\"]}",
+                constrained_sampling: .Some(.StrictJsonSchema { schema_json: "" }),
+            },
+        ],
+    }
+    let req = pi_ai.openai_responses.build_request_with_session(
+        model,
+        ctx,
+        pi_ai.StreamOptions { temperature: .Some(0.7), thinking: .High },
+        std.Redacted.new("sk-oai"),
+        .Some("resp-sess-9"),
+    )
+    assert pi_ai.utils.headers.get_header_ci(req.headers.view_of(), "session-id") == .Some("resp-sess-9")
+    assert pi_ai.utils.headers.get_header_ci(req.headers.view_of(), "x-client-request-id") == .Some("resp-sess-9")
+
+    let body = std.json.Value.parse(req.body_json)?
+    assert body.get_view("store").is_none()
+    assert body.get_view("temperature").is_none()
+    assert pi_ai.json_str(body, "instructions") == .Some("Be concise!")
+    assert body.get_view("reasoning") is .Some(r) && pi_ai.json_str(r, "effort") == .Some("xhigh")
+
+    let .Some(tools) = body.get_view("tools") else { assert false; return }
+    assert tools.len() == 2u64
+    let .Some(t0) = tools.at_view(0u64) else { assert false; return }
+    assert pi_ai.json_str(t0, "type") == .Some("custom")
+    assert pi_ai.json_str(t0, "name") == .Some("sql")
+    assert t0.get_view("format") is .Some(f)
+        && pi_ai.json_str(f, "type") == .Some("grammar")
+        && pi_ai.json_str(f, "syntax") == .Some("lark")
+        && pi_ai.json_str(f, "definition") == .Some("start: \"SELECT 1\"")
+    let .Some(t1) = tools.at_view(1u64) else { assert false; return }
+    assert pi_ai.json_str(t1, "type") == .Some("function")
+    assert pi_ai.json_bool(t1, "strict") == .Some(true)
+
+    // Azure deployment routing via build_request_with_azure.
+    let az_model = mk_model(.OpenAIResponses, "azure-openai-responses", "gpt-5", "https://my-res.openai.azure.com")
+    az_model.api_raw = "azure-openai-responses"
+    let az_cfg = pi_ai.api.azure_openai_config.AzureOpenAIConfig {
+        base_url: "https://my-res.openai.azure.com",
+        deployment: "prod-gpt5-dep",
+        api_version: "2025-04-01-preview",
+    }
+    let az_req = pi_ai.openai_responses.build_request_with_azure(
+        az_model,
+        pi_ai.types.ModelContext { messages: [pi_ai.types.text_message(.User, "Hi", 1i64)] },
+        pi_ai.StreamOptions {},
+        std.Redacted.new("az-key"),
+        az_cfg,
+    )
+    assert az_req.url == "https://my-res.openai.azure.com/openai/deployments/prod-gpt5-dep/responses?api-version=2025-04-01-preview"
+    let az_body = std.json.Value.parse(az_req.body_json)?
+    assert pi_ai.json_str(az_body, "model") == .Some("prod-gpt5-dep")
+
+    // Decoder records response_model.
+    let dec = pi_ai.openai_responses.Decoder.new(model, 50i64)
+    dec.feed_sse(
+        pi_ai.sse.Event { event: "response.created", data: "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5-2026-03-01\"}}" },
+        |_d, _u| (),
+    )
+    dec.feed_sse(
+        pi_ai.sse.Event { event: "response.output_text.delta", data: "{\"type\":\"response.output_text.delta\",\"delta\":\"done\"}" },
+        |_d, _u| (),
+    )
+    dec.feed_sse(
+        pi_ai.sse.Event { event: "response.completed", data: "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5-2026-03-01\",\"status\":\"completed\"}}" },
+        |_d, _u| (),
+    )
+    let msg = dec.finish()
+    assert msg.response_id == .Some("resp_1")
+    assert msg.response_model == .Some("gpt-5-2026-03-01")
+}
+
+// --- Anthropic compat, cache_write_1h, response_model ---
+
+test "anthropic enforces tool cache_control, eager streaming, strict tools, max_output_tokens, and captures cache_write_1h + response_model" {
+    let model = mk_model(.AnthropicMessages, "anthropic", "claude-opus-4-6", "https://api.anthropic.com")
+    model.compat.supports_cache_control_on_tools = .Some(false)
+    model.compat.supports_eager_tool_input_streaming = .Some(false)
+    model.compat.supports_strict_tools = .Some(true)
+    model.compat.supports_max_output_tokens = false
+    model.thinking_level_map = .Some(pi_ai.models.ThinkingLevelMap { medium: .Some("max") })
+
+    let ctx = pi_ai.types.ModelContext {
+        system_prompt: "Help",
+        messages: [pi_ai.types.text_message(.User, "Check", 1i64)],
+        tools: [pi_ai.types.ToolSpec {
+            name: "fetch",
+            description: "Fetch data",
+            parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}",
+            constrained_sampling: .Some(.StrictJsonSchema { schema_json: "" }),
+        }],
+    }
+    let req = pi_ai.anthropic.build_request(
+        model,
+        ctx,
+        pi_ai.StreamOptions { thinking: .Medium, max_tokens: .Some(8000u64) },
+        std.Redacted.new("sk-ant"),
+        false,
+    )
+    let body = std.json.Value.parse(req.body_json)?
+    assert body.get_view("max_tokens").is_none()
+    assert body.get_view("output_config") is .Some(oc) && pi_ai.json_str(oc, "effort") == .Some("max")
+    let .Some(tools) = body.get_view("tools") else { assert false; return }
+    let .Some(t0) = tools.at_view(0u64) else { assert false; return }
+    assert t0.get_view("cache_control").is_none()
+    assert t0.get_view("eager_input_streaming").is_none()
+    assert pi_ai.json_bool(t0, "strict") == .Some(true)
+    assert t0.get_view("input_schema") is .Some(s) && pi_ai.json_bool(s, "additionalProperties") == .Some(false)
+
+    // Decoder captures cache_write_1h and response_model.
+    let dec = pi_ai.anthropic.Decoder.new(model, 100i64)
+    dec.feed_sse(
+        pi_ai.sse.Event {
+            event: "message_start",
+            data: "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_01\",\"model\":\"claude-opus-4-6-20260201\",\"usage\":{\"input_tokens\":50,\"cache_creation_input_tokens\":120,\"cache_creation\":{\"ephemeral_1h_input_tokens\":90}}}}",
+        },
+        |_d, _u| (),
+    )
+    dec.feed_sse(
+        pi_ai.sse.Event {
+            event: "message_delta",
+            data: "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15,\"cache_creation\":{\"ephemeral_1h_input_tokens\":95}}}",
+        },
+        |_d, _u| (),
+    )
+    dec.feed_sse(pi_ai.sse.Event { event: "message_stop", data: "{\"type\":\"message_stop\"}" }, |_d, _u| ())
+    let msg = dec.finish()
+    assert msg.response_id == .Some("msg_01")
+    assert msg.response_model == .Some("claude-opus-4-6-20260201")
+    assert msg.raw_stop_reason == .Some("end_turn")
+    if msg.usage is .Some(u) {
+        assert u.cache_write == 120u64
+        assert u.cache_write_1h == 95u64
+        assert u.output == 15u64
+    } else {
+        assert false
+    }
+}
+
+// --- Google, Google Interactions, Bedrock, Pi Messages compat & sanitization ---
+
+test "google, google_interactions, bedrock, and pi_messages enforce temperature, strict VALIDATED, thinking_level_map, and sanitization" {
+    let key = std.Redacted.new("k-test")
+    let ctx = pi_ai.types.ModelContext {
+        system_prompt: "Sys\\uD800prompt",
+        messages: [pi_ai.types.text_message(.User, with_nul("User", "text"), 1i64)],
+        tools: [pi_ai.types.ToolSpec {
+            name: "calc",
+            description: "Calc",
+            parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"}},\"required\":[\"x\"]}",
+            constrained_sampling: .Some(.StrictJsonSchema { schema_json: "" }),
+        }],
+    }
+    let opts = pi_ai.StreamOptions { temperature: .Some(0.6), thinking: .High }
+
+    // Google Generative AI: VALIDATED mode, temperature omitted, thinkingLevel via thinking_level_map, sanitized text.
+    let g_model = mk_model(.GoogleGenerativeAI, "google", "gemini-3-pro", "https://generativelanguage.googleapis.com/v1beta")
+    g_model.compat.supports_temperature = .Some(false)
+    g_model.compat.supports_strict_tools = .Some(true)
+    g_model.compat.google_thinking_config = .Some(.Level)
+    g_model.thinking_level_map = .Some(pi_ai.models.ThinkingLevelMap { high: .Some("xhigh") })
+    let g_body = std.json.Value.parse(pi_ai.google.build_request(g_model, ctx, opts, key).body_json)?
+    assert g_body.get_view("toolConfig") is .Some(tc)
+        && tc.get_view("functionCallingConfig") is .Some(fcc)
+        && pi_ai.json_str(fcc, "mode") == .Some("VALIDATED")
+    let .Some(g_gen) = g_body.get_view("generationConfig") else { assert false; return }
+    assert g_gen.get_view("temperature").is_none()
+    assert g_gen.get_view("thinkingConfig") is .Some(thc) && pi_ai.json_str(thc, "thinkingLevel") == .Some("XHIGH")
+    assert !std.json.encode(g_body).contains("\\uD800")
+
+    // Google Interactions: temperature omitted, thinking_level mapped, sanitized.
+    let gi_model = mk_model(.GoogleInteractions, "google-ai-ultra", "gemini-4-argon", "https://generativelanguage.googleapis.com/v1beta")
+    gi_model.compat.supports_temperature = .Some(false)
+    gi_model.compat.supports_strict_tools = .Some(true)
+    gi_model.thinking_level_map = .Some(pi_ai.models.ThinkingLevelMap { high: .Some("medium") })
+    let gi_body = std.json.Value.parse(pi_ai.google_interactions.build_request(gi_model, ctx, opts, key).body_json)?
+    assert pi_ai.json_str(gi_body, "system_instruction") == .Some("Sysprompt")
+    let .Some(gi_gen) = gi_body.get_view("generation_config") else { assert false; return }
+    assert gi_gen.get_view("temperature").is_none()
+    assert pi_ai.json_str(gi_gen, "thinking_level") == .Some("medium")
+    assert pi_ai.json_str(gi_gen, "function_calling_mode") == .Some("VALIDATED")
+
+    // Bedrock: temperature omitted, thinking_level_map hidden omits thinking.
+    let b_model = mk_model(.BedrockConverseStream, "amazon-bedrock", "anthropic.claude-sonnet-4", "https://bedrock-runtime.us-east-1.amazonaws.com")
+    b_model.compat.supports_temperature = .Some(false)
+    b_model.thinking_level_map = .Some(pi_ai.models.ThinkingLevelMap { hidden_levels: [.High] })
+    let b_body = std.json.Value.parse(pi_ai.bedrock.build_request_body(b_model, ctx, opts))?
+    assert b_body.get_view("inferenceConfig") is .Some(ic) && ic.get_view("temperature").is_none()
+    assert b_body.get_view("additionalModelRequestFields").is_none()
+    assert b_body.get_view("system") is .Some(sys_arr)
+        && sys_arr.at_view(0u64) is .Some(s0)
+        && pi_ai.json_str(s0, "text") == .Some("Sysprompt")
+
+    // Pi Messages: temperature omitted, thinking_level_map overrides reasoning, sanitized systemPrompt.
+    let pm_model = mk_model(.PiMessages, "radius", "claude-sonnet-4-5", "https://api.radius.pi.dev")
+    pm_model.compat.supports_temperature = .Some(false)
+    pm_model.thinking_level_map = .Some(pi_ai.models.ThinkingLevelMap { high: .Some("xhigh") })
+    let pm_body = std.json.Value.parse(pi_ai.pi_messages.build_request(pm_model, ctx, opts, key).body_json)?
+    assert pm_body.get_view("context") is .Some(c) && pi_ai.json_str(c, "systemPrompt") == .Some("Sysprompt")
+    assert pm_body.get_view("options") is .Some(o)
+        && o.get_view("temperature").is_none()
+        && pi_ai.json_str(o, "reasoning") == .Some("xhigh")
+}
+
+// --- Client structured error body, User-Agent, and retry-after handling ---
+
+test "client.format_http_error extracts structured errors while preserving HTTP status prefix" {
+    let oai = pi_ai.client.format_http_error(
+        400u16,
+        "{\"error\":{\"message\":\"Invalid parameter\",\"type\":\"invalid_request_error\",\"code\":\"bad_param\"}}",
+    )
+    assert oai.starts_with("HTTP 400: Invalid parameter")
+    assert oai.contains("bad_param")
+    assert oai.contains("invalid_request_error")
+
+    let google_arr = pi_ai.client.format_http_error(
+        429u16,
+        "[{\"error\":{\"code\":429,\"message\":\"Quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}]",
+    )
+    assert google_arr.starts_with("HTTP 429: Quota exceeded")
+    assert google_arr.contains("RESOURCE_EXHAUSTED")
+
+    let openrouter = pi_ai.client.format_http_error(
+        502u16,
+        "{\"error\":{\"message\":\"Provider returned error\",\"metadata\":{\"raw\":\"upstream overloaded\"}}}",
+    )
+    assert openrouter.starts_with("HTTP 502: Provider returned error: upstream overloaded")
+
+    let empty = pi_ai.client.format_http_error(503u16, "   ")
+    assert empty == "HTTP 503: (no body)"
+}
+
+test "client.stream attaches default User-Agent, honors HTTP-date Retry-After, and skips non-retryable quota 429" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server_task = fork {
+                let captured_reqs: Vec<str> = []
+                // Request 1: 429 with past HTTP-date Retry-After -> retries immediately.
+                // Request 2: 200 SSE success.
+                // Request 3: 429 with insufficient_quota -> non-retryable, no 4th request!
+                // Request 4: custom User-Agent preserved -> 200 SSE success.
+                for step in 0u64..4u64 {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let req_buf = std.bytes.Bytes.new()
+                    let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    captured_reqs.push(pi_ai.bytes_to_str_lossy(move req_buf))
+                    if step == 0u64 {
+                        let r = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"rate limited\"}}"
+                        let _ = std.sys.Net.send(conn, r)?
+                    } else if step == 1u64 {
+                        let r = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        let _ = std.sys.Net.send(conn, r)?
+                    } else if step == 2u64 {
+                        let r = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"You exceeded your current quota\",\"code\":\"insufficient_quota\"}}"
+                        let _ = std.sys.Net.send(conn, r)?
+                    } else {
+                        let r = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"custom-ua\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        let _ = std.sys.Net.send(conn, r)?
+                    }
+                }
+                captured_reqs
+            }
+
+            let model = mk_model(.OpenAICompletions, "openai", "gpt-4o", "http://127.0.0.1:${port}/v1")
+            let ctx = pi_ai.types.ModelContext { messages: [pi_ai.types.text_message(.User, "Ping", 1i64)] }
+
+            provide { http.Client.Reactor(reactor_cfg()) } {
+                // Call 1: hits step 0 (429 with HTTP-date Retry-After) then retries and succeeds at step 1.
+                let opts1 = pi_ai.StreamOptions { api_key: .Some("sk-test"), max_retries: 2u64, retry_base_ms: 5u64 }
+                let msg1 = pi_ai.client.stream(model, ctx, opts1, |_d, _u| true)
+                assert msg1.stop_reason == .Some(.Stop)
+                assert pi_ai.types.message_plain_text(msg1) == "recovered"
+
+                // Call 2: hits step 2 (429 insufficient_quota) -> MUST NOT retry despite max_retries: 2.
+                let msg2 = pi_ai.client.stream(model, ctx, opts1, |_d, _u| true)
+                assert msg2.stop_reason == .Some(.Error)
+                let em2 = msg2.error_message ?? ""
+                assert em2.starts_with("HTTP 429: You exceeded your current quota")
+                assert em2.contains("insufficient_quota")
+
+                // Call 3: custom User-Agent in options.headers is preserved instead of attaching default.
+                let opts3 = pi_ai.StreamOptions {
+                    api_key: .Some("sk-test"),
+                    headers: [("user-agent", "my-custom-agent/2.0")],
+                    max_retries: 0u64,
+                }
+                let msg3 = pi_ai.client.stream(model, ctx, opts3, |_d, _u| true)
+                assert msg3.stop_reason == .Some(.Stop)
+                assert pi_ai.types.message_plain_text(msg3) == "custom-ua"
+            }
+
+            let reqs = server_task.join()?
+            assert reqs.len() == 4u64
+            let expected_ua = pi_ai.utils.identity.format_user_agent(pi_ai.utils.identity.default_ai_identity()).lower()
+            assert reqs[0u64].lower().contains("user-agent: ${expected_ua}")
+            assert reqs[3u64].lower().contains("user-agent: my-custom-agent/2.0")
+            assert !reqs[3u64].lower().contains(expected_ua)
+        }
+    }
+}

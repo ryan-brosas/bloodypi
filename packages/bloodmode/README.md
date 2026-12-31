@@ -1,10 +1,12 @@
 # pi_bloodmode
 
-Native Blood Lua 5.1 codemode execution engine with full `codemode.md` parity, branch-scoped store, `models.*` bridge, worker concurrency gate, CAS mesh, SQLite WAL index, persistent actors, BM25 memory, and detached durable tasks.
+Native Blood Lua 5.1 codemode execution engine with full `codemode.md` parity, typed host/worker runtime protocol, deterministic replay sessions, branch-scoped store, `models.*` bridge, worker concurrency gate, CAS mesh, SQLite WAL index, persistent actors, BM25 memory, and detached durable tasks.
 
 ## Purpose and layer
 
 `pi_bloodmode` sits in the execution and orchestration layer of the 15-package workspace (`workspace.blood`). It depends on `pi_ai`, `pi_jobs`, and `pi_durable` (plus stdlib `lua`, `bsqlite`, `sql`, and `fuzzy`), and is consumed by `pi_coding_agent` for the built-in `bloodmode` tool and `bloodypi bloodmode` CLI.
+
+`packages/bloodmode/src/` is runtime-only. All unit, integration, fuzz, and parity tests live under `packages/bloodmode/scripts/test/` (configured via the `tests` batch in `packages/bloodmode/package.blood`).
 
 ## Dependencies and capability grants
 
@@ -25,12 +27,14 @@ Native Blood Lua 5.1 codemode execution engine with full `codemode.md` parity, b
 
 ## Concept-first module layout
 
-### Codemode execution engine
+### Codemode execution engine and runtime
 
 | File | Concept and key exports |
 | --- | --- |
 | `src/codemode_exec.blood` | Main script execution engine (`CodemodeHostBridge`, `CodemodeExecOptions`, `CodemodeExecResult`, `execute_codemode_script`, `BloodmodeSandbox.execute_codemode`) |
-| `src/source.blood` | Strict line-1-only `-- @options:` and `// @options:` parser (`ScriptOptions`, `ParsedScript`, `parse_script_source`, `DEFAULT_MAX_OUTPUT_TOKENS`) |
+| `src/source.blood` | Strict line-1-only `-- @options:` and `// @options:` parser (`ScriptOptions`, `ParsedScript`, `parse_script_source`, `DEFAULT_MAX_OUTPUT_TOKENS`, `CODEMODE_SOURCE_GRAMMAR`) |
+| `src/runtime/protocol.blood` | Typed host<->worker JSON message protocol mirroring upstream `codemode/src/runtime/protocol.ts` (`WorkerRequest`, `WorkerResponse`, `HostCall`, `encode_request`/`decode_request`, `encode_response`/`decode_response`) |
+| `src/runtime/replay.blood` | Deterministic replay session mirroring upstream `codemode` replay semantics (`DeterministicClock`, seeded `XorShift64`, seq-ordered `ReplayLog`, `ReplaySession`, `deliver`, `fingerprint`, `on_idle`) |
 | `src/prelude.blood` | Embedded Lua 5.1 prelude (`LUA_PRELUDE_SOURCE`) providing `tools.*`, `text`, `image`, `console`, `print`, `exit`, `store`, `load`, `api`, `ALL_TOOLS`, `searchTools`, `describeTool`, `describeNamespace`, `models.*`, `parallel`, and `all_settled` |
 | `src/discovery.blood`, `src/declarations.blood`, `src/names.blood` | Compact TypeScript declarations (`render_declarations`), fuzzy and nested tool/namespace lookup (`DiscoveryCatalog`, `answer_api`, `search_tools`, `describe_tool`, `describe_namespace_json`), and identifier normalization |
 | `src/models_bridge.blood` | `ModelBridge`, `NullModelBridge`, `ModelRunner` (`MAX_CONCURRENT_MODEL_CALLS = 4`), strict validation, and usage/cost rollup |
@@ -50,6 +54,13 @@ Native Blood Lua 5.1 codemode execution engine with full `codemode.md` parity, b
 | `src/tasks.blood` | Detached `TaskRunner` bridging `pi_jobs` and `pi_durable` WAL checkpoints (`tasks_start`, `tasks_status`, `tasks_tail`, `tasks_stop`, `tasks_wait`) |
 | `src/audit.blood`, `src/exec_limits.blood`, `src/shell_subset.blood`, `src/lib.blood` | `AuditLog`, `ResultCache`, execution limits, shell subset parser, and package facade (`new_sandbox`, `parse_script_source`, `new_worker_pool`, `new_memory_store`, `new_task_runner`) |
 
+### Tests (`scripts/test/`)
+
+All tests live under `packages/bloodmode/scripts/test/`:
+- `codemode_parity_tests.blood`, `bloodmode_runtime_tests.blood`, `runtime_replay_tests.blood`, `codemode_exec_tests.blood`, `sandbox_tests.blood`
+- `mesh_cas_tests.blood`, `index_db_tests.blood`, `storage_kernel_tests.blood`
+- `actors_tests.blood`, `audit_tests.blood`, `budget_tests.blood`, `entropy_form_tests.blood`, `exec_limits_tests.blood`, `lib_tests.blood`, `policy_tests.blood`, `recall_lex_tests.blood`, `shell_subset_tests.blood`
+
 ## Check and test
 
 ```bash
@@ -57,5 +68,5 @@ export TMPDIR=/var/tmp
 DB_DIR=$(mktemp -d /var/tmp/blood-XXXX)
 blood --db "$DB_DIR" check packages/bloodmode/src/lib.blood
 blood --db "$DB_DIR" lint packages/bloodmode
-blood --db "$DB_DIR" test packages/bloodmode
+blood --db "$DB_DIR" test packages/bloodmode/scripts/test
 ```

@@ -1,0 +1,363 @@
+// Radius gateway /v1/config parser, model conversion, and gateway origin pinning.
+namespace pi_ai.providers.radius_config
+
+pub const DEFAULT_RADIUS_GATEWAY: str = "https://radius.pi.dev"
+
+pub enum RadiusConfigError {
+    InvalidGateway(str),
+    InvalidJson(str),
+    MissingField(str),
+    OriginMismatch { expected_origin: str, actual_origin: str },
+    HttpFailed { status: u16, message: str },
+}
+
+pub struct RadiusConfig {
+    pub default_model: Option<str> = .None,
+    pub base_url: str = "",
+    pub chat_models: Vec<pi_ai.models.ModelSpec> = [],
+    pub image_models: Vec<pi_ai.images.ImageModelSpec> = [],
+    pub classifier_models: Vec<pi_ai.classifiers.ClassifierModelSpec> = [],
+    pub source_origin: str,
+}
+
+pub fn normalize_radius_gateway_url(value: str) -> str {
+    let trimmed = value.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    let with_scheme = if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed
+    } else {
+        "https://${trimmed}"
+    }
+    strip_trailing_slashes(with_scheme)
+}
+
+pub fn gateway_origin(gateway: str) -> str fails { RadiusConfigError } {
+    let normalized = normalize_radius_gateway_url(gateway)
+    match pi_ai.models_store.normalize_origin(normalized) {
+        .Some(origin) => move origin,
+        .None => fail RadiusConfigError.InvalidGateway("Invalid Radius gateway URL: ${gateway}"),
+    }
+}
+
+/// Rejects a credential issued by another gateway so its tokens are never sent to `target_gateway`.
+/// A credential without a recorded gateway passes because it predates origin recording.
+pub fn assert_radius_credential_gateway(
+    credential_gateway: Option<str>,
+    target_gateway: str,
+) fails { RadiusConfigError } {
+    let expected = gateway_origin(target_gateway)?
+    let .Some(issuer) = credential_gateway else { return () }
+    let trimmed = issuer.trim()
+    if trimmed.is_empty() {
+        return ()
+    }
+    let actual = pi_ai.models_store.normalize_origin(normalize_radius_gateway_url(trimmed))
+        ?? trimmed.clone()
+    if actual != expected {
+        fail RadiusConfigError.OriginMismatch {
+            expected_origin: move expected,
+            actual_origin: move actual,
+        }
+    }
+}
+
+/// Validates that `base_url` matches the exact scheme/host/port origin of `expected_gateway`,
+/// preventing a compromised or misconfigured `/v1/config` payload from hijacking bearer tokens.
+pub fn validate_pinned_base_url(
+    base_url: str,
+    expected_gateway: str,
+) -> (str, str) fails { RadiusConfigError } {
+    let expected_origin = gateway_origin(expected_gateway)?
+    let trimmed = strip_trailing_slashes(base_url.trim())
+    let actual_origin = match pi_ai.models_store.normalize_origin(trimmed) {
+        .Some(o) => move o,
+        .None => fail RadiusConfigError.OriginMismatch {
+            expected_origin: expected_origin,
+            actual_origin: trimmed,
+        },
+    }
+    if actual_origin != expected_origin {
+        fail RadiusConfigError.OriginMismatch {
+            expected_origin: expected_origin,
+            actual_origin: actual_origin,
+        }
+    }
+    (move trimmed, move expected_origin)
+}
+
+pub fn parse_radius_config(
+    raw_json: str,
+    gateway: str,
+    provider_id: str = "radius",
+) -> RadiusConfig fails { RadiusConfigError } {
+    let doc = try { std.json.Value.parse(raw_json.trim())? } catch {
+        std.json.Bad { .. } => fail RadiusConfigError.InvalidJson("Invalid JSON in Radius /v1/config"),
+    }
+    if !(doc is .Object { .. }) {
+        fail RadiusConfigError.InvalidJson("Expected JSON object in Radius /v1/config")
+    }
+    let raw_base_url = pi_ai.json_str(doc, "baseUrl")
+        ?? fail RadiusConfigError.MissingField("baseUrl")
+    if raw_base_url.trim().is_empty() {
+        fail RadiusConfigError.MissingField("baseUrl")
+    }
+    let (pinned_base_url, source_origin) = validate_pinned_base_url(raw_base_url, gateway)?
+
+    let default_model: Option<str> = match pi_ai.json_str(doc, "defaultModel") {
+        .Some(dm) => {
+            let t = dm.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        },
+        .None => .None,
+    }
+
+    let models_arr = match doc.get_view("models") {
+        .Some(arr) if arr.is_array() => arr,
+        _ => fail RadiusConfigError.MissingField("models"),
+    }
+    let chat_models: Vec<pi_ai.models.ModelSpec> = []
+    for i in 0u64..models_arr.len() {
+        if models_arr.at_view(i) is .Some(item) {
+            if parse_radius_chat_model(item, provider_id, pinned_base_url) is .Some(m) {
+                chat_models.push(move m)
+            }
+        }
+    }
+
+    let image_models: Vec<pi_ai.images.ImageModelSpec> = []
+    if doc.get_view("images") is .Some(img_arr) {
+        if img_arr.is_array() {
+            for i in 0u64..img_arr.len() {
+                if img_arr.at_view(i) is .Some(item) {
+                    if parse_radius_image_model(item, provider_id, pinned_base_url) is .Some(im) {
+                        image_models.push(move im)
+                    }
+                }
+            }
+        }
+    }
+
+    let classifier_models: Vec<pi_ai.classifiers.ClassifierModelSpec> = []
+    if doc.get_view("decision") is .Some(cls_arr) {
+        if cls_arr.is_array() {
+            for i in 0u64..cls_arr.len() {
+                if cls_arr.at_view(i) is .Some(item) {
+                    if parse_radius_classifier_model(item, provider_id, pinned_base_url) is .Some(cm) {
+                        classifier_models.push(move cm)
+                    }
+                }
+            }
+        }
+    }
+
+    RadiusConfig {
+        default_model: move default_model,
+        base_url: move pinned_base_url,
+        chat_models: move chat_models,
+        image_models: move image_models,
+        classifier_models: move classifier_models,
+        source_origin: move source_origin,
+    }
+}
+
+const MAX_ERROR_BODY_BYTES: u64 = 512u64
+
+pub fn fetch_radius_config(
+    gateway: str,
+    api_key: Option<std.Redacted<str>>,
+    provider_id: str = "radius",
+) -> RadiusConfig needs { http.Client } fails { RadiusConfigError } {
+    let normalized = normalize_radius_gateway_url(gateway)
+    let _ = gateway_origin(normalized)?
+    let url = "${normalized}/v1/config"
+    let req = try {
+        let r = http.ClientRequest.get(url)
+            .with_header("Accept", "application/json")?
+        if api_key is .Some(sec) {
+            let raw = sec.expose().trim()
+            if !raw.is_empty() {
+                r = r.with_header("Authorization", "Bearer ${raw}")?
+            }
+        }
+        r
+    } catch {
+        _ => fail RadiusConfigError.HttpFailed { status: 0u16, message: "Invalid HTTP header" },
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } => fail RadiusConfigError.HttpFailed {
+            status: 0u16,
+            message: "Radius config HTTP request failed",
+        },
+        http.ClientError.Response { .. } => fail RadiusConfigError.HttpFailed {
+            status: 0u16,
+            message: "Radius config HTTP response failed",
+        },
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(resp.body.view_of())
+    let body = pi_ai.bytes_to_str_lossy(move buf)
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail RadiusConfigError.HttpFailed {
+            status: resp.status,
+            message: truncate_body(body, MAX_ERROR_BODY_BYTES),
+        }
+    }
+    parse_radius_config(body, normalized, provider_id)?
+}
+
+pub fn to_models_store_entry(
+    cfg: RadiusConfig,
+    provider_id: str,
+    fetched_at_ms: i64,
+    etag: Option<str> = .None,
+) -> pi_ai.models_store.ProviderModelsEntry {
+    pi_ai.models_store.ProviderModelsEntry {
+        provider: provider_id.clone(),
+        chat_models: cfg.chat_models.clone(),
+        image_models: cfg.image_models.clone(),
+        classifier_models: cfg.classifier_models.clone(),
+        fetched_at_ms: fetched_at_ms,
+        etag: etag.clone(),
+        source_origin: .Some(cfg.source_origin.clone()),
+    }
+}
+
+priv fn parse_radius_chat_model(
+    v: std.json.Value,
+    provider_id: str,
+    pinned_base_url: str,
+) -> Option<pi_ai.models.ModelSpec> {
+    if !(v is .Object { .. }) { return .None }
+    let id = pi_ai.json_str(v, "id") ?? return .None
+    let name = pi_ai.json_str(v, "name") ?? return .None
+    let input_arr = match v.get_view("input") {
+        .Some(a) if a.is_array() => a,
+        _ => return .None,
+    }
+    let cost_obj = match v.get_view("cost") {
+        .Some(c) if c is .Object { .. } => c,
+        _ => return .None,
+    }
+    let context_window = pi_ai.json_u64(v, "contextWindow") ?? return .None
+    let reasoning = pi_ai.json_bool(v, "reasoning") ?? return .None
+    let max_tokens = pi_ai.json_u64(v, "maxTokens") ?? return .None
+    let supports_images = array_has_modality(input_arr, "image")
+    .Some(pi_ai.models.ModelSpec {
+        id: move id,
+        name: move name,
+        api: .PiMessages,
+        api_raw: "pi-messages",
+        provider: provider_id.clone(),
+        base_url: pinned_base_url.clone(),
+        reasoning: reasoning,
+        supports_images: supports_images,
+        context_window: context_window,
+        max_tokens: max_tokens,
+        cost: parse_cost_obj(cost_obj),
+    })
+}
+
+priv fn parse_radius_image_model(
+    v: std.json.Value,
+    provider_id: str,
+    pinned_base_url: str,
+) -> Option<pi_ai.images.ImageModelSpec> {
+    if !(v is .Object { .. }) { return .None }
+    let id = pi_ai.json_str(v, "id") ?? return .None
+    let name = pi_ai.json_str(v, "name") ?? return .None
+    let input_arr = match v.get_view("input") {
+        .Some(a) if a.is_array() => a,
+        _ => return .None,
+    }
+    let output_arr = match v.get_view("output") {
+        .Some(a) if a.is_array() => a,
+        _ => return .None,
+    }
+    if !array_has_modality(output_arr, "image") {
+        return .None
+    }
+    let cost_obj = match v.get_view("cost") {
+        .Some(c) if c is .Object { .. } => c,
+        _ => return .None,
+    }
+    let supports_images = array_has_modality(input_arr, "image")
+    let output_text = array_has_modality(output_arr, "text")
+    .Some(pi_ai.images.ImageModelSpec {
+        id: move id,
+        name: move name,
+        api: .PiImage,
+        provider: provider_id.clone(),
+        base_url: pinned_base_url.clone(),
+        output_text: output_text,
+        supports_images: supports_images,
+        cost: parse_cost_obj(cost_obj),
+    })
+}
+
+priv fn parse_radius_classifier_model(
+    v: std.json.Value,
+    provider_id: str,
+    pinned_base_url: str,
+) -> Option<pi_ai.classifiers.ClassifierModelSpec> {
+    if !(v is .Object { .. }) { return .None }
+    let id = pi_ai.json_str(v, "id") ?? return .None
+    let name = pi_ai.json_str(v, "name") ?? return .None
+    let input_arr = match v.get_view("input") {
+        .Some(a) if a.is_array() => a,
+        _ => return .None,
+    }
+    let cost_obj = match v.get_view("cost") {
+        .Some(c) if c is .Object { .. } => c,
+        _ => return .None,
+    }
+    let context_window = pi_ai.json_u64(v, "contextWindow") ?? return .None
+    let supports_images = array_has_modality(input_arr, "image")
+    .Some(pi_ai.classifiers.ClassifierModelSpec {
+        id: move id,
+        name: move name,
+        api: .PiDecision,
+        provider: provider_id.clone(),
+        base_url: pinned_base_url.clone(),
+        supports_images: supports_images,
+        context_window: .Some(context_window),
+        cost: parse_cost_obj(cost_obj),
+    })
+}
+
+priv fn parse_cost_obj(v: std.json.Value) -> pi_ai.models.ModelCostRates {
+    pi_ai.models.ModelCostRates {
+        input: match v.get_view("input") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+        output: match v.get_view("output") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+        cache_read: match v.get_view("cacheRead") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+        cache_write: match v.get_view("cacheWrite") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+    }
+}
+
+priv fn array_has_modality(arr: std.json.Value, needle: str) -> bool {
+    for i in 0u64..arr.len() {
+        if arr.at_view(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) && s == needle {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn truncate_body(body: str, max_bytes: u64) -> str {
+    let trimmed = body.trim()
+    if trimmed.len() <= max_bytes {
+        return trimmed
+    }
+    let cut = trimmed.floor_char_boundary(max_bytes)
+    let prefix = trimmed[0u64..cut].clone()
+    "${prefix}..."
+}

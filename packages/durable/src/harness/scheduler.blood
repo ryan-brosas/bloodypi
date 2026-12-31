@@ -1,0 +1,463 @@
+// DurableScheduler driving task lifecycle, timer/signal wakeups, and crash-loop restart_limit protection.
+namespace pi_durable.harness.scheduler
+
+pub const DEFAULT_RESTART_LIMIT: u64 = 3u64
+
+@derive(Copy, Eq, Show)
+pub enum ScheduledTaskState {
+    Pending,
+    Running,
+    Parked,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParkReason {
+    WaitingSignal,
+    WaitingTimer,
+    WaitingSignalOrTimer,
+    WaitingDependency,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SchedulerFailureReason {
+    TaskError,
+    RestartLimit,
+    Interrupted,
+}
+
+pub struct ScheduledTask {
+    pub id: u64,
+    pub kind: str,
+    pub conversation_id: u64,
+    pub state: ScheduledTaskState,
+    pub attempts: u64 = 0u64,
+    pub restart_count: u64 = 0u64,
+    pub park_reason: Option<ParkReason> = .None,
+    pub waiting_signal_kind: Option<str> = .None,
+    pub waiting_signal_key: Option<str> = .None,
+    pub timer_id: Option<str> = .None,
+    pub wake_deadline_ms: Option<i64> = .None,
+    pub result_json: Option<str> = .None,
+    pub error_message: Option<str> = .None,
+    pub failure_reason: Option<SchedulerFailureReason> = .None,
+    pub created_at_ms: i64 = 0i64,
+    pub updated_at_ms: i64 = 0i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SchedulerConfig {
+    pub restart_limit: u64 = DEFAULT_RESTART_LIMIT,
+}
+
+pub struct DurableScheduler {
+    pub config: SchedulerConfig,
+    pub tasks: Map<u64, ScheduledTask>,
+    pub timers: pi_durable.timers.TimerQueue,
+    pub inbox: pi_durable.signals.SignalInbox,
+    pub next_timer_seq: u64,
+}
+
+pub fn clone_scheduled_task(t: ScheduledTask) -> ScheduledTask {
+    let wsk: Option<str> = match t.waiting_signal_kind { .Some(s) => .Some(s.clone()), .None => .None }
+    let wkey: Option<str> = match t.waiting_signal_key { .Some(s) => .Some(s.clone()), .None => .None }
+    let tid: Option<str> = match t.timer_id { .Some(s) => .Some(s.clone()), .None => .None }
+    let res: Option<str> = match t.result_json { .Some(s) => .Some(s.clone()), .None => .None }
+    let err: Option<str> = match t.error_message { .Some(s) => .Some(s.clone()), .None => .None }
+    ScheduledTask {
+        id: t.id,
+        kind: t.kind.clone(),
+        conversation_id: t.conversation_id,
+        state: t.state,
+        attempts: t.attempts,
+        restart_count: t.restart_count,
+        park_reason: t.park_reason,
+        waiting_signal_kind: move wsk,
+        waiting_signal_key: move wkey,
+        timer_id: move tid,
+        wake_deadline_ms: t.wake_deadline_ms,
+        result_json: move res,
+        error_message: move err,
+        failure_reason: t.failure_reason,
+        created_at_ms: t.created_at_ms,
+        updated_at_ms: t.updated_at_ms,
+    }
+}
+
+pub fn DurableScheduler.new(config: SchedulerConfig) -> DurableScheduler {
+    DurableScheduler {
+        config: config,
+        tasks: Map.new(),
+        timers: pi_durable.timers.TimerQueue.new(),
+        inbox: pi_durable.signals.SignalInbox.new(),
+        next_timer_seq: 1u64,
+    }
+}
+
+pub fn DurableScheduler.default() -> DurableScheduler {
+    DurableScheduler.new(SchedulerConfig {})
+}
+
+pub fn DurableScheduler.enqueue(
+    mut s: DurableScheduler,
+    id: u64,
+    kind: str,
+    conversation_id: u64,
+    now_ms: i64,
+) fails { pi_durable.errors.DurableError } {
+    if s.tasks.contains(id) {
+        fail pi_durable.errors.DurableError.StorageRequestError {
+            message: "scheduler task $id already exists",
+        }
+    }
+    s.tasks.insert(id, ScheduledTask {
+        id: id,
+        kind: kind.clone(),
+        conversation_id: conversation_id,
+        state: .Pending,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    })
+}
+
+pub fn DurableScheduler.start(
+    mut s: DurableScheduler,
+    task_id: u64,
+    now_ms: i64,
+) fails { pi_durable.errors.DurableError } {
+    let task = load_task_or_fail(s, task_id)?
+    if task.state != .Pending {
+        fail pi_durable.errors.DurableError.StorageRequestError {
+            message: "task $task_id must be Pending to start",
+        }
+    }
+    task.state = .Running
+    task.attempts += 1u64
+    task.park_reason = .None
+    task.waiting_signal_kind = .None
+    task.waiting_signal_key = .None
+    task.timer_id = .None
+    task.wake_deadline_ms = .None
+    task.updated_at_ms = now_ms
+    s.tasks.insert(task_id, move task)
+}
+
+pub fn DurableScheduler.park_for_signal(
+    mut s: DurableScheduler,
+    task_id: u64,
+    signal_kind: str,
+    signal_key: str,
+    deadline_ms: Option<i64>,
+    now_ms: i64,
+) -> bool fails { pi_durable.errors.DurableError } {
+    let task = load_task_or_fail(s, task_id)?
+    if task.state != .Running {
+        fail pi_durable.errors.DurableError.StorageRequestError {
+            message: "task $task_id must be Running to park for signal",
+        }
+    }
+    if signal_kind.is_empty() || signal_key.is_empty() {
+        fail pi_durable.errors.DurableError.StorageRequestError {
+            message: "signal kind and key must be non-empty",
+        }
+    }
+    // If a matching signal is already buffered in the inbox, consume immediately without parking.
+    if s.inbox.consume(signal_kind, signal_key, now_ms) is .Some(_) {
+        task.updated_at_ms = now_ms
+        s.tasks.insert(task_id, move task)
+        return false
+    }
+    let armed_timer_id: Option<str> = match deadline_ms {
+        .Some(dl) => {
+            let tid = "sched-timer-${s.next_timer_seq}"
+            s.next_timer_seq += 1u64
+            let _ = s.timers.schedule_simple(tid, task_id, dl, "{}", false)
+            .Some(move tid)
+        },
+        .None => .None,
+    }
+    task.state = .Parked
+    task.park_reason = match deadline_ms {
+        .Some(_) => .Some(.WaitingSignalOrTimer),
+        .None => .Some(.WaitingSignal),
+    }
+    task.waiting_signal_kind = .Some(signal_kind.clone())
+    task.waiting_signal_key = .Some(signal_key.clone())
+    task.timer_id = move armed_timer_id
+    task.wake_deadline_ms = deadline_ms
+    task.updated_at_ms = now_ms
+    s.tasks.insert(task_id, move task)
+    true
+}
+
+pub fn DurableScheduler.park_for_timer(
+    mut s: DurableScheduler,
+    task_id: u64,
+    deadline_ms: i64,
+    now_ms: i64,
+) -> str fails { pi_durable.errors.DurableError } {
+    let task = load_task_or_fail(s, task_id)?
+    if task.state != .Running {
+        fail pi_durable.errors.DurableError.StorageRequestError {
+            message: "task $task_id must be Running to park for timer",
+        }
+    }
+    let tid = "sched-timer-${s.next_timer_seq}"
+    s.next_timer_seq += 1u64
+    let _ = s.timers.schedule_simple(tid, task_id, deadline_ms, "{}", false)
+    task.state = .Parked
+    task.park_reason = .Some(.WaitingTimer)
+    task.waiting_signal_kind = .None
+    task.waiting_signal_key = .None
+    task.timer_id = .Some(tid.clone())
+    task.wake_deadline_ms = .Some(deadline_ms)
+    task.updated_at_ms = now_ms
+    s.tasks.insert(task_id, move task)
+    tid
+}
+
+pub fn DurableScheduler.deliver_signal(
+    mut s: DurableScheduler,
+    kind: str,
+    key: str,
+    payload_json: str,
+    now_ms: i64,
+) -> Vec<u64> {
+    let outcome = s.inbox.send(kind, key, payload_json, now_ms)
+    // Only newly delivered signals may wake a waiter; duplicates and invalid payloads are no-ops.
+    if outcome != .Delivered {
+        return []
+    }
+    let woken: Vec<u64> = []
+    let ids = sorted_task_ids(s.tasks)
+    for i in 0u64..ids.len() {
+        let tid = ids[i]
+        if s.tasks.get_view(tid) is .Some(tv) {
+            if tv.state == .Parked {
+                let matches_kind = match tv.waiting_signal_kind {
+                    .Some(wk) => wk == kind,
+                    .None => false,
+                }
+                let matches_key = match tv.waiting_signal_key {
+                    .Some(wkey) => wkey == key,
+                    .None => false,
+                }
+                if matches_kind && matches_key {
+                    if s.inbox.consume(kind, key, now_ms) is .Some(_) {
+                        let updated = clone_scheduled_task(tv)
+                        if updated.timer_id is .Some(timer_id) {
+                            let _ = s.timers.cancel(timer_id)
+                        }
+                        updated.state = .Pending
+                        updated.park_reason = .None
+                        updated.waiting_signal_kind = .None
+                        updated.waiting_signal_key = .None
+                        updated.timer_id = .None
+                        updated.wake_deadline_ms = .None
+                        updated.updated_at_ms = now_ms
+                        s.tasks.insert(tid, move updated)
+                        woken.push(tid)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    woken
+}
+
+pub fn DurableScheduler.tick(mut s: DurableScheduler, now_ms: i64) -> Vec<u64> {
+    let due = s.timers.fire_due(now_ms)
+    let woken: Vec<u64> = []
+    for i in 0u64..due.len() {
+        let owner_id = due[i].owner_id
+        if s.tasks.get_view(owner_id) is .Some(tv) {
+            if tv.state == .Parked {
+                let updated = clone_scheduled_task(tv)
+                updated.state = .Pending
+                updated.park_reason = .None
+                updated.waiting_signal_kind = .None
+                updated.waiting_signal_key = .None
+                updated.timer_id = .None
+                updated.wake_deadline_ms = .None
+                updated.updated_at_ms = now_ms
+                s.tasks.insert(owner_id, move updated)
+                if !woken.contains(owner_id) {
+                    woken.push(owner_id)
+                }
+            }
+        }
+    }
+    woken
+}
+
+pub fn DurableScheduler.record_crash(
+    mut s: DurableScheduler,
+    task_id: u64,
+    cause: str,
+    now_ms: i64,
+) -> ScheduledTaskState fails { pi_durable.errors.DurableError } {
+    let task = load_task_or_fail(s, task_id)?
+    if is_terminal(task.state) {
+        fail pi_durable.errors.DurableError.StorageRequestError {
+            message: "task $task_id is already terminal",
+        }
+    }
+    task.restart_count += 1u64
+    let _ = s.timers.cancel_for_owner(task_id)
+    task.park_reason = .None
+    task.waiting_signal_kind = .None
+    task.waiting_signal_key = .None
+    task.timer_id = .None
+    task.wake_deadline_ms = .None
+    task.updated_at_ms = now_ms
+    if task.restart_count >= s.config.restart_limit {
+        task.state = .Failed
+        task.failure_reason = .Some(.RestartLimit)
+        task.error_message = .Some("restart_limit (${s.config.restart_limit}) exceeded: $cause")
+        s.tasks.insert(task_id, move task)
+        return .Failed
+    }
+    task.state = .Pending
+    task.error_message = .Some(cause.clone())
+    s.tasks.insert(task_id, move task)
+    .Pending
+}
+
+pub fn DurableScheduler.complete(
+    mut s: DurableScheduler,
+    task_id: u64,
+    result_json: str,
+    now_ms: i64,
+) fails { pi_durable.errors.DurableError } {
+    let task = load_task_or_fail(s, task_id)?
+    if task.state != .Running {
+        fail pi_durable.errors.DurableError.StorageRequestError {
+            message: "task $task_id must be Running to complete",
+        }
+    }
+    let _ = s.timers.cancel_for_owner(task_id)
+    task.state = .Completed
+    task.result_json = .Some(result_json.clone())
+    task.park_reason = .None
+    task.waiting_signal_kind = .None
+    task.waiting_signal_key = .None
+    task.timer_id = .None
+    task.wake_deadline_ms = .None
+    task.updated_at_ms = now_ms
+    s.tasks.insert(task_id, move task)
+}
+
+pub fn DurableScheduler.fail(
+    mut s: DurableScheduler,
+    task_id: u64,
+    message: str,
+    now_ms: i64,
+) fails { pi_durable.errors.DurableError } {
+    let task = load_task_or_fail(s, task_id)?
+    if is_terminal(task.state) {
+        fail pi_durable.errors.DurableError.StorageRequestError {
+            message: "task $task_id is already terminal",
+        }
+    }
+    let _ = s.timers.cancel_for_owner(task_id)
+    task.state = .Failed
+    task.error_message = .Some(message.clone())
+    task.failure_reason = .Some(.TaskError)
+    task.park_reason = .None
+    task.waiting_signal_kind = .None
+    task.waiting_signal_key = .None
+    task.timer_id = .None
+    task.wake_deadline_ms = .None
+    task.updated_at_ms = now_ms
+    s.tasks.insert(task_id, move task)
+}
+
+pub fn DurableScheduler.cancel(
+    mut s: DurableScheduler,
+    task_id: u64,
+    reason: str,
+    now_ms: i64,
+) fails { pi_durable.errors.DurableError } {
+    let task = load_task_or_fail(s, task_id)?
+    if is_terminal(task.state) {
+        fail pi_durable.errors.DurableError.StorageRequestError {
+            message: "task $task_id is already terminal",
+        }
+    }
+    let _ = s.timers.cancel_for_owner(task_id)
+    task.state = .Cancelled
+    task.error_message = .Some(reason.clone())
+    task.failure_reason = .Some(.Interrupted)
+    task.park_reason = .None
+    task.waiting_signal_kind = .None
+    task.waiting_signal_key = .None
+    task.timer_id = .None
+    task.wake_deadline_ms = .None
+    task.updated_at_ms = now_ms
+    s.tasks.insert(task_id, move task)
+}
+
+pub fn DurableScheduler.get(s: DurableScheduler, task_id: u64) -> Option<ScheduledTask> {
+    match s.tasks.get_view(task_id) {
+        .Some(t) => .Some(clone_scheduled_task(t)),
+        .None => .None,
+    }
+}
+
+pub fn DurableScheduler.runnable_tasks(s: DurableScheduler) -> Vec<u64> {
+    let ids = sorted_task_ids(s.tasks)
+    let out: Vec<u64> = []
+    for i in 0u64..ids.len() {
+        if s.tasks.get_view(ids[i]) is .Some(t) {
+            if t.state == .Pending {
+                out.push(ids[i])
+            }
+        }
+    }
+    out
+}
+
+pub fn DurableScheduler.parked_tasks(s: DurableScheduler) -> Vec<ScheduledTask> {
+    let ids = sorted_task_ids(s.tasks)
+    let out: Vec<ScheduledTask> = []
+    for i in 0u64..ids.len() {
+        if s.tasks.get_view(ids[i]) is .Some(t) {
+            if t.state == .Parked {
+                out.push(clone_scheduled_task(t))
+            }
+        }
+    }
+    out
+}
+
+pub fn DurableScheduler.next_wakeup_ms(s: DurableScheduler) -> Option<i64> {
+    s.timers.next_deadline_ms()
+}
+
+priv fn is_terminal(st: ScheduledTaskState) -> bool {
+    st == .Completed || st == .Failed || st == .Cancelled
+}
+
+priv fn load_task_or_fail(
+    s: DurableScheduler,
+    task_id: u64,
+) -> ScheduledTask fails { pi_durable.errors.DurableError } {
+    match s.tasks.get_view(task_id) {
+        .Some(t) => clone_scheduled_task(t),
+        .None => fail pi_durable.errors.DurableError.StorageRequestError {
+            message: "scheduler task $task_id not found",
+        },
+    }
+}
+
+priv fn sorted_task_ids(tasks: Map<u64, ScheduledTask>) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for k in tasks.keys_view() {
+        ids.push(k)
+    }
+    ids.sort()
+    ids
+}

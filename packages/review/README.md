@@ -14,3 +14,21 @@ Native Blood 0.0.26 structural review, verified runtime policy gating, and multi
 - `pi_review.render`: Token-bounded Markdown/text renderer (`render_report`) and JSON serializer (`render_json`).
 - `pi_review.storage`: Disposable temporary storage with bounded retention and pruning.
 - `pi_review.hook`: Optional SHA-256 signed pre-commit checkpoint hook installer/uninstaller.
+
+## Tests
+
+Runtime sources under `src/` contain no tests. All tests live in the leaf `tests` batch under `packages/review/scripts/test/`:
+
+- `scripts/test/review_tests.blood` — unit and integration tests for policy truth tables, structural metrics, model assembly, diffusion exposure, bounded rendering, and end-to-end `ReviewEngine`.
+- `scripts/test/review_parity_tests.blood` — parity test suite covering verified policy truth tables, multi-language metrics, clones, complexity/cycles/coupling, LRU cache, temporary storage, background observer, pre-commit hooks, and rendering.
+
+## Check, lint, and test
+
+```bash
+export TMPDIR=/var/tmp
+DB=$(mktemp -d /var/tmp/blood-review-XXXX)
+blood --db "$DB" check
+blood --db "$DB" lint packages/review
+blood --db "$DB" test packages/review/scripts/test
+blood --db "$DB" test --release packages/review/scripts/test
+```

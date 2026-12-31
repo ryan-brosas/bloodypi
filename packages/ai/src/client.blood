@@ -188,6 +188,13 @@ fn new_error_message(
     }
 }
 
+fn attach_default_user_agent(mut headers: Vec<(str, str)>) {
+    if pi_ai.utils.headers.get_header_ci(headers.view_of(), "user-agent").is_none() {
+        let ua = pi_ai.utils.identity.format_user_agent(pi_ai.utils.identity.default_ai_identity())
+        headers.push(("User-Agent", move ua))
+    }
+}
+
 fn build_http_request(spec: pi_ai.HttpRequestSpec) -> http.ClientRequest fails { http.InvalidHeader } {
     let req = http.ClientRequest.post(spec.url)
         .with_json_body(spec.body_json)
@@ -198,22 +205,46 @@ fn build_http_request(spec: pi_ai.HttpRequestSpec) -> http.ClientRequest fails {
     req
 }
 
-fn is_retryable_status(status: u16) -> bool {
-    status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+fn extract_retry_headers(headers: http.ClientHeaders) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if headers.get("x-should-retry") is .Some(v) {
+        out.push(("x-should-retry", move v))
+    }
+    if headers.get("retry-after-ms") is .Some(v) {
+        out.push(("retry-after-ms", move v))
+    }
+    if headers.get("retry-after") is .Some(v) {
+        out.push(("retry-after", move v))
+    }
+    out
 }
 
-fn parse_retry_after_ns(headers: http.ClientHeaders) -> Option<u64> {
-    let val = headers.get("retry-after") ?? return .None
-    let trimmed = val.trim()
-    let at = 0u64
-    let raw: [u8] = trimmed
-    let secs = try { std.bytes.parse_u64(raw, 10, mut at)? } catch {
-        std.Malformed { .. } => return .None,
-        std.Overflow {} => return .None,
+/// Formats a non-2xx HTTP error response using structured provider error extraction
+/// while preserving the `HTTP <status>:` prefix expected by callers.
+pub fn format_http_error(status: u16, raw_body: str) -> str {
+    let trimmed = raw_body.trim()
+    if trimmed.is_empty() {
+        return "HTTP ${status}: (no body)"
     }
-    if at != raw.len { return .None }
-    let capped = if secs > 60u64 { 60u64 } else { secs }
-    .Some(capped * 1_000_000_000u64)
+    let parsed = pi_ai.utils.error_body.extract_error_body(status, trimmed)
+    let out = if parsed.message.starts_with("HTTP ${status}:") {
+        parsed.message.clone()
+    } else if parsed.message.starts_with("HTTP ${status} ") {
+        let rest = parsed.message["HTTP ${status} ".len()..parsed.message.len()].clone()
+        "HTTP ${status}: ${rest}"
+    } else {
+        "HTTP ${status}: ${parsed.message}"
+    }
+    if parsed.code is .Some(code) && !out.contains(code) {
+        out.push(" [code=${code}]")
+    }
+    if parsed.error_type is .Some(et) && !out.contains(et) {
+        out.push(" [type=${et}]")
+    }
+    if parsed.request_id is .Some(rid) && !out.contains(rid) {
+        out.push(" [request_id=${rid}]")
+    }
+    out
 }
 
 fn dispatch_batch(
@@ -228,15 +259,15 @@ fn dispatch_batch(
     true
 }
 
-fn retry_delay_ns(base_ms: u64, attempt: u64, retry_after: Option<u64>) -> u64 {
-    let shift = std.num.min(attempt, 10u64)
-    let raw_ns = base_ms * 1_000_000u64 * (1u64 << shift)
-    let cap_ns = 30_000_000_000u64
-    let base_ns = if raw_ns > cap_ns { cap_ns } else { raw_ns }
-    match retry_after {
-        .Some(ra) => if ra > base_ns { ra } else { base_ns },
-        .None => base_ns,
-    }
+fn retry_delay_ns(base_ms: u64, attempt: u64, retry_after_ms: Option<u64>) -> u64 {
+    let delay_ms = pi_ai.utils.retry.compute_retry_delay_ms(
+        attempt + 1u64,
+        base_ms,
+        pi_ai.utils.retry.DEFAULT_MAX_RETRY_DELAY_MS,
+        retry_after_ms,
+        0.0,
+    )
+    delay_ms * 1_000_000u64
 }
 
 fn read_and_parse_chunk(
@@ -386,16 +417,39 @@ pub fn stream_cancellable(
         tools: ctx.tools.clone(),
     }
 
+    if pi_ai.api.constrained_sampling.validate_constrained_sampling_for_model(
+        model,
+        transformed_ctx.tools.view_of(),
+    ) is .Err(validation_err) {
+        let err = new_error_message(model, now_ms, .Error, move validation_err)
+        let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
+        return err
+    }
+
     let spec = match model.api {
         .AnthropicMessages => pi_ai.anthropic.build_request(model, transformed_ctx, options, api_key_secret, is_oauth),
         .OpenAICompletions => pi_ai.openai_completions.build_request(model, transformed_ctx, options, api_key_secret),
-        .OpenAIResponses => pi_ai.openai_responses.build_request(model, transformed_ctx, options, api_key_secret),
+        .OpenAIResponses => {
+            if model.api_raw == "azure-openai-responses" {
+                let azure_cfg = pi_ai.api.azure_openai_config.resolve_config_from_env(model)
+                pi_ai.openai_responses.build_request_with_azure(
+                    model,
+                    transformed_ctx,
+                    options,
+                    api_key_secret,
+                    azure_cfg,
+                )
+            } else {
+                pi_ai.openai_responses.build_request(model, transformed_ctx, options, api_key_secret)
+            }
+        },
         .GoogleGenerativeAI => pi_ai.google.build_request(model, transformed_ctx, options, api_key_secret),
         .PiMessages => pi_ai.pi_messages.build_request(model, transformed_ctx, options, api_key_secret),
         .GoogleInteractions => pi_ai.google_interactions.build_request(model, transformed_ctx, options, api_key_secret),
         .MistralConversations => pi_ai.mistral.build_request(model, transformed_ctx, options, api_key_secret),
         .BedrockConverseStream => pi_ai.bedrock.build_request(model, transformed_ctx, options, api_key_secret),
     }
+    attach_default_user_agent(mut spec.headers)
 
     let attempt = 0u64
 
@@ -426,8 +480,8 @@ pub fn stream_cancellable(
 
         match move open_res {
             .Err(cerr) => {
-                let retryable = cerr.is_retryable()
                 let desc = cerr.describe()
+                let retryable = cerr.is_retryable() || pi_ai.utils.provider_retry.is_retryable_error_text(desc)
                 if retryable && attempt < options.max_retries {
                     let delay_ns = retry_delay_ns(options.retry_base_ms, attempt, .None)
                     attempt = attempt + 1u64
@@ -444,21 +498,28 @@ pub fn stream_cancellable(
             },
             .Ok(opened) => {
                 let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
-                if is_retryable_status(status) && attempt < options.max_retries {
-                    let retry_after = parse_retry_after_ns(headers)
-                    http.Client.close_body_quiet(move body)
-                    let delay_ns = retry_delay_ns(options.retry_base_ms, attempt, retry_after)
-                    attempt = attempt + 1u64
-                    if cancel.wait_timeout(delay_ns) {
-                        let aborted = new_error_message(model, now_ms, .Aborted, "Request cancelled")
-                        let _ = on_event(.Error { reason: .Aborted, error: aborted.clone() }, pi_ai.types.Usage {})
-                        return aborted
-                    }
-                    continue
-                }
                 if status < 200u16 || status >= 300u16 {
-                    let snippet = read_error_snippet(move body)
-                    let msg = "HTTP ${status}: ${snippet}"
+                    let retry_hdrs = extract_retry_headers(headers)
+                    let raw_body = read_error_snippet(move body)
+                    let check_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                    let is_overflow = pi_ai.utils.overflow.is_overflow_error_message(raw_body)
+                    let decision = pi_ai.utils.provider_retry.classify_http_retry(
+                        status,
+                        retry_hdrs.view_of(),
+                        raw_body,
+                        check_ms,
+                    )
+                    if !is_overflow && decision.retryable && attempt < options.max_retries {
+                        let delay_ns = retry_delay_ns(options.retry_base_ms, attempt, decision.retry_after_ms)
+                        attempt = attempt + 1u64
+                        if cancel.wait_timeout(delay_ns) {
+                            let aborted = new_error_message(model, now_ms, .Aborted, "Request cancelled")
+                            let _ = on_event(.Error { reason: .Aborted, error: aborted.clone() }, pi_ai.types.Usage {})
+                            return aborted
+                        }
+                        continue
+                    }
+                    let msg = format_http_error(status, raw_body)
                     let err = new_error_message(model, now_ms, .Error, move msg)
                     let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
                     return err

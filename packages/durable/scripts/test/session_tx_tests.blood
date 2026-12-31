@@ -1,0 +1,208 @@
+// Transactional DurableSession and SessionTx tests: commit, rollback, rewind, fork, and CommitWatch.
+namespace pi_durable.tests.session_tx
+
+test "session tx atomic commit stages entries docs and tasks with monotonic seq and watch records" {
+    let sess = pi_durable.session.DurableSession.new("sess-1")
+    let watch_id = sess.add_watch("ui-observer")
+
+    let tx1 = sess.begin_tx()
+    tx1.create_conversation(1u64, "Root", 100i64)
+    let umsg = pi_ai.types.text_message(.User, "hello", 101i64)
+    tx1.append_entry(pi_durable.entries.user_entry(10u64, 0u64, 1u64, move umsg, 101i64))
+    tx1.save_doc_snapshot(pi_durable.documents.DocSnapshot {
+        doc_id: 5u64,
+        address: pi_durable.documents.DocAddress {
+            kind: "bloodypi.agent",
+            scope: .Conversation,
+            owner_id: 1u64,
+            key: .None,
+        },
+        version: 1u64,
+        seq: 0u64,
+        state_json: "{\"step\":1}",
+    })
+    let t1 = pi_durable.tasks.new_task(100u64, "gen", 1u64, "{}", 102i64)
+    tx1.upsert_task(move t1)
+    assert tx1.staged_count() == 4u64
+
+    // Before commit, nothing is visible in session state.
+    assert !sess.has_conversation(1u64)
+    assert sess.entries(1u64).is_empty()
+    assert sess.task(100u64) is .None
+    assert sess.current_commit_seq() == 0u64
+
+    let r1 = tx1.commit(mut sess, 105i64)?
+    assert r1.commit_seq == 1u64
+    assert r1.change_count == 4u64
+    assert sess.current_commit_seq() == 1u64
+    assert sess.has_conversation(1u64)
+    assert sess.entries(1u64).len() == 1u64
+    assert sess.task(100u64) is .Some(_)
+
+    // Commit 2 applies a delta and appends an assistant reply.
+    let tx2 = sess.begin_tx()
+    let amsg = pi_ai.types.text_message(.Assistant, "world", 110i64)
+    tx2.append_entry(pi_durable.entries.assistant_entry(11u64, 0u64, 1u64, move amsg, 110i64))
+    tx2.save_doc_delta(pi_durable.documents.DocDelta {
+        doc_id: 5u64,
+        seq: 0u64,
+        ops: [.SetField { key: "step", value_json: "2" }],
+    })
+    let r2 = tx2.commit(mut sess, 115i64)?
+    assert r2.commit_seq == 2u64
+    assert r2.storage_seq > r1.storage_seq
+
+    let state_opt = sess.doc_state(5u64)?
+    assert state_opt is .Some(_)
+    if state_opt is .Some(st) {
+        assert st.contains("\"step\":2")
+    }
+
+    // Observer received both commit records in order and drain clears pending.
+    let seen = sess.watch_records(watch_id)
+    assert seen.len() == 2u64
+    assert seen[0].commit_seq == 1u64
+    assert seen[0].changes.len() == 4u64
+    assert seen[1].commit_seq == 2u64
+    assert seen[1].changes.len() == 2u64
+
+    let drained = sess.drain_watch(watch_id)
+    assert drained.len() == 2u64
+    assert sess.watch_records(watch_id).is_empty()
+}
+
+test "session tx rollback and invalid commit leave session state untouched" {
+    let sess = pi_durable.session.DurableSession.new("sess-rb")
+
+    let tx_rb = sess.begin_tx()
+    tx_rb.create_conversation(1u64, "Ephemeral", 10i64)
+    let m1 = pi_ai.types.text_message(.User, "never committed", 11i64)
+    tx_rb.append_entry(pi_durable.entries.user_entry(1u64, 0u64, 1u64, move m1, 11i64))
+    tx_rb.rollback()
+    assert tx_rb.rolled_back
+    assert tx_rb.staged_count() == 0u64
+    assert !sess.has_conversation(1u64)
+
+    // Committing a rolled-back transaction fails.
+    let rb_commit_failed = try {
+        let _ = tx_rb.commit(mut sess, 12i64)?
+        false
+    } catch {
+        pi_durable.errors.DurableError.StorageRequestError { .. } => true,
+        _ => ?,
+    }
+    assert rb_commit_failed
+
+    // Staging valid entry + invalid doc JSON fails atomically with zero partial mutations.
+    let tx_bad = sess.begin_tx()
+    tx_bad.create_conversation(2u64, "ShouldNotExist", 20i64)
+    tx_bad.save_doc_delta(pi_durable.documents.DocDelta {
+        doc_id: 9u64,
+        seq: 0u64,
+        ops: [.SetField { key: "broken", value_json: "{invalid" }],
+    })
+    let bad_failed = try {
+        let _ = tx_bad.commit(mut sess, 21i64)?
+        false
+    } catch {
+        pi_durable.errors.DurableError.StorageRequestError { .. } => true,
+        _ => ?,
+    }
+    assert bad_failed
+    assert !sess.has_conversation(2u64)
+    assert sess.current_commit_seq() == 0u64
+
+    // Read-only session rejects commit.
+    let ro = pi_durable.session.DurableSession.new_read_only("sess-ro")
+    let tx_ro = ro.begin_tx()
+    tx_ro.create_conversation(3u64, "Blocked", 30i64)
+    let ro_rejected = try {
+        let _ = tx_ro.commit(mut ro, 31i64)?
+        false
+    } catch {
+        pi_durable.errors.DurableError.ReadOnlySession { .. } => true,
+        _ => ?,
+    }
+    assert ro_rejected
+}
+
+test "session rewind_to restores prior state and fork isolates branches" {
+    let sess = pi_durable.session.DurableSession.new("sess-main")
+
+    // Commit 1: conversation + entry 1 + doc v1 + task pending.
+    let tx1 = sess.begin_tx()
+    tx1.create_conversation(1u64, "Main", 100i64)
+    tx1.append_entry(pi_durable.entries.user_entry(1u64, 0u64, 1u64, pi_ai.types.text_message(.User, "turn 1", 100i64), 100i64))
+    tx1.save_doc_snapshot(pi_durable.documents.DocSnapshot {
+        doc_id: 1u64,
+        address: pi_durable.documents.DocAddress { kind: "notes", scope: .Conversation, owner_id: 1u64, key: .None },
+        version: 1u64,
+        seq: 0u64,
+        state_json: "{\"v\":1}",
+    })
+    tx1.upsert_task(pi_durable.tasks.new_task(7u64, "work", 1u64, "{}", 100i64))
+    let _ = tx1.commit(mut sess, 100i64)?
+
+    // Commit 2: entry 2 + doc delta v2 + task running.
+    let tx2 = sess.begin_tx()
+    tx2.append_entry(pi_durable.entries.assistant_entry(2u64, 0u64, 1u64, pi_ai.types.text_message(.Assistant, "reply 1", 200i64), 200i64))
+    tx2.save_doc_delta(pi_durable.documents.DocDelta {
+        doc_id: 1u64,
+        seq: 0u64,
+        ops: [.SetField { key: "v", value_json: "2" }],
+    })
+    let running_task = pi_durable.tasks.new_task(7u64, "work", 1u64, "{}", 100i64)
+    pi_durable.tasks.start_task(mut running_task, 200i64)?
+    tx2.upsert_task(move running_task)
+    let _ = tx2.commit(mut sess, 200i64)?
+
+    assert sess.entries(1u64).len() == 2u64
+    assert sess.current_commit_seq() == 2u64
+
+    // Fork at commit 2 before rewinding main.
+    let branch = sess.fork("sess-fork")
+    assert branch.parent_commit_seq == .Some(2u64)
+    assert branch.current_commit_seq() == 2u64
+    assert branch.entries(1u64).len() == 2u64
+
+    // Mutate branch independently (commit 3 on branch).
+    let btx = branch.begin_tx()
+    btx.append_entry(pi_durable.entries.user_entry(3u64, 0u64, 1u64, pi_ai.types.text_message(.User, "forked turn", 300i64), 300i64))
+    let br = btx.commit(mut branch, 300i64)?
+    assert br.commit_seq == 3u64
+    assert branch.entries(1u64).len() == 3u64
+    assert sess.entries(1u64).len() == 2u64
+
+    // Rewind main back to commit 1.
+    sess.rewind_to(1u64)?
+    assert sess.current_commit_seq() == 1u64
+    assert sess.entries(1u64).len() == 1u64
+    if sess.doc_state(1u64)? is .Some(st) {
+        assert st.contains("\"v\":1")
+    } else {
+        assert false
+    }
+    if sess.task(7u64) is .Some(t) {
+        assert t.status == .Pending
+    } else {
+        assert false
+    }
+
+    // Branch remains completely unaffected by parent rewind.
+    assert branch.entries(1u64).len() == 3u64
+    if branch.doc_state(1u64)? is .Some(bst) {
+        assert bst.contains("\"v\":2")
+    } else {
+        assert false
+    }
+
+    // Rewind past current seq fails cleanly.
+    let past_err = try {
+        sess.rewind_to(99u64)?
+        false
+    } catch {
+        pi_durable.errors.DurableError.StorageRequestError { .. } => true,
+        _ => ?,
+    }
+    assert past_err
+}

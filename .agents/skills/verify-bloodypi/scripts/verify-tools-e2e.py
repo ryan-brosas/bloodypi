@@ -195,6 +195,7 @@ def _run_bloodypi(
         cmd,
         cwd=cwd,
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout,

@@ -1,0 +1,779 @@
+// Persistent provider-keyed models-store.json storage with TTL freshness, ETag tracking, and source origin pinning.
+namespace pi_ai.models_store
+
+pub const DEFAULT_TTL_MS: i64 = 14_400_000i64
+
+pub enum ModelsStoreError {
+    Io(std.sys.IoError),
+    Parse(str),
+}
+
+pub struct ProviderModelsEntry {
+    pub provider: str,
+    pub chat_models: Vec<pi_ai.models.ModelSpec> = [],
+    pub image_models: Vec<pi_ai.images.ImageModelSpec> = [],
+    pub classifier_models: Vec<pi_ai.classifiers.ClassifierModelSpec> = [],
+    pub models_json: Vec<std.json.Value> = [],
+    pub fetched_at_ms: i64 = 0i64,
+    pub last_modified_ms: Option<i64> = .None,
+    pub etag: Option<str> = .None,
+    pub source_origin: Option<str> = .None,
+}
+
+pub struct ModelsStore {
+    pub path: str,
+    pub entries: Vec<ProviderModelsEntry> = [],
+    priv raw_doc: std.json.Value = empty_json_object(),
+}
+
+pub fn ModelsStore.new(path: str) -> ModelsStore {
+    ModelsStore {
+        path: path.clone(),
+        entries: [],
+        raw_doc: empty_json_object(),
+    }
+}
+
+pub fn ModelsStore.load(path: str) -> ModelsStore needs { std.sys.Fs } fails { ModelsStoreError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        io_err => fail ModelsStoreError.Io(io_err),
+    }
+    if !exists {
+        return ModelsStore.new(path)
+    }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail ModelsStoreError.Parse("Invalid UTF-8 in models-store.json"),
+        io_err => fail ModelsStoreError.Io(io_err),
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ModelsStore.new(path)
+    }
+    let doc = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { .. } => fail ModelsStoreError.Parse("Invalid JSON in models-store.json"),
+    }
+    if !(doc is .Object { .. }) {
+        fail ModelsStoreError.Parse("Expected top-level JSON object in models-store.json")
+    }
+    let entries: Vec<ProviderModelsEntry> = []
+    if doc is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() && i < values.len() {
+            if decode_provider_entry(keys[i], values[i]) is .Some(entry) {
+                entries.push(move entry)
+            }
+            i = i + 1u64
+        }
+    }
+    ModelsStore {
+        path: path.clone(),
+        entries: move entries,
+        raw_doc: move doc,
+    }
+}
+
+pub fn ModelsStore.save_atomic(store: ModelsStore) needs { std.sys.Fs } fails { ModelsStoreError } {
+    let doc = store.raw_doc.clone()
+    for entry in store.entries {
+        let existing = match doc.get_view(entry.provider) {
+            .Some(v) => Option<std.json.Value>.Some(v.to_owned()),
+            .None => Option<std.json.Value>.None,
+        }
+        let encoded_entry = encode_provider_entry(entry, existing)
+        doc = set_object_field(doc, entry.provider, move encoded_entry)
+    }
+    let parent = std.path.parent(store.path) catch {
+        std.NotFound { .. } => ".",
+    }
+    if parent != "." && !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            io_err => fail ModelsStoreError.Io(io_err),
+        }
+    }
+    let encoded = std.json.encode_pretty(doc)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(encoded)
+    buf.push_byte(10u8)
+    try { std.sys.Fs.write_atomic(store.path, buf.view_of())? } catch {
+        io_err => fail ModelsStoreError.Io(io_err),
+    }
+}
+
+pub fn ModelsStore.upsert_provider(
+    mut store: ModelsStore,
+    provider: str,
+    entry: ProviderModelsEntry,
+) {
+    let normalized_source: Option<str> = match entry.source_origin {
+        .Some(src) => match normalize_origin(src) {
+            .Some(o) => .Some(move o),
+            .None => non_empty_trimmed(src),
+        },
+        .None => .None,
+    }
+    let normalized = ProviderModelsEntry {
+        provider: provider.clone(),
+        chat_models: entry.chat_models.clone(),
+        image_models: entry.image_models.clone(),
+        classifier_models: entry.classifier_models.clone(),
+        models_json: entry.models_json.clone(),
+        fetched_at_ms: entry.fetched_at_ms,
+        last_modified_ms: entry.last_modified_ms,
+        etag: entry.etag.clone(),
+        source_origin: move normalized_source,
+    }
+    let existing_raw = match store.raw_doc.get_view(provider) {
+        .Some(v) => Option<std.json.Value>.Some(v.to_owned()),
+        .None => Option<std.json.Value>.None,
+    }
+    let encoded = encode_provider_entry(normalized, existing_raw)
+    store.raw_doc = set_object_field(store.raw_doc, provider, move encoded)
+
+    let replaced = false
+    let i = 0u64
+    while i < store.entries.len() {
+        if store.entries[i].provider == provider {
+            store.entries[i] = normalized.clone()
+            replaced = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !replaced {
+        store.entries.push(move normalized)
+    }
+}
+
+pub fn ModelsStore.remove_provider(mut store: ModelsStore, provider: str) {
+    let kept: Vec<ProviderModelsEntry> = []
+    for entry in store.entries {
+        if entry.provider != provider {
+            kept.push(entry.clone())
+        }
+    }
+    store.entries = move kept
+    store.raw_doc = remove_object_field(store.raw_doc, provider)
+}
+
+pub fn ModelsStore.get_provider_entry(
+    store: ModelsStore,
+    provider: str,
+) -> Option<ProviderModelsEntry> {
+    for entry in store.entries {
+        if entry.provider == provider {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+// Rejects cached catalogs fetched from a different gateway origin so bearer tokens never follow a stale baseUrl.
+pub fn ModelsStore.get_provider_entry_for_origin(
+    store: ModelsStore,
+    provider: str,
+    expected_gateway_or_origin: str,
+) -> Option<ProviderModelsEntry> {
+    let expected = normalize_origin(expected_gateway_or_origin) ?? return .None
+    let entry = store.get_provider_entry(provider) ?? return .None
+    let stored_src = entry.source_origin ?? return .None
+    let stored_origin = normalize_origin(stored_src) ?? return .None
+    if stored_origin != expected {
+        return .None
+    }
+    .Some(move entry)
+}
+
+pub fn ModelsStore.is_fresh(
+    store: ModelsStore,
+    provider: str,
+    now_ms: i64,
+    ttl_ms: i64 = DEFAULT_TTL_MS,
+) -> bool {
+    let entry = store.get_provider_entry(provider) ?? return false
+    is_entry_fresh(entry, now_ms, ttl_ms)
+}
+
+pub fn ModelsStore.is_fresh_for_origin(
+    store: ModelsStore,
+    provider: str,
+    expected_gateway_or_origin: str,
+    now_ms: i64,
+    ttl_ms: i64 = DEFAULT_TTL_MS,
+) -> bool {
+    let entry = store.get_provider_entry_for_origin(provider, expected_gateway_or_origin) ?? return false
+    is_entry_fresh(entry, now_ms, ttl_ms)
+}
+
+pub fn ModelsStore.touch_checked_at(
+    mut store: ModelsStore,
+    provider: str,
+    now_ms: i64,
+    etag: Option<str> = .None,
+) -> bool {
+    let existing = store.get_provider_entry(provider) ?? return false
+    let next_etag: Option<str> = match etag {
+        .Some(et) if !et.is_empty() => .Some(et.clone()),
+        _ => existing.etag.clone(),
+    }
+    let updated = ProviderModelsEntry {
+        provider: existing.provider.clone(),
+        chat_models: existing.chat_models.clone(),
+        image_models: existing.image_models.clone(),
+        classifier_models: existing.classifier_models.clone(),
+        models_json: existing.models_json.clone(),
+        fetched_at_ms: now_ms,
+        last_modified_ms: existing.last_modified_ms,
+        etag: move next_etag,
+        source_origin: existing.source_origin.clone(),
+    }
+    store.upsert_provider(provider, updated)
+    true
+}
+
+pub fn ProviderModelsEntry.total_model_count(entry: ProviderModelsEntry) -> u64 {
+    let typed = entry.chat_models.len() + entry.image_models.len() + entry.classifier_models.len()
+    if typed > 0u64 { typed } else { entry.models_json.len() }
+}
+
+/// Extracts canonical `http(s)://host[:port]` origin, rejecting userinfo, backslashes, or invalid ports.
+pub fn normalize_origin(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let scheme_pos = trimmed.find("://") catch { std.NotFound { .. } => return .None }
+    let scheme = std.text.ascii_lower_str(trimmed[0u64..scheme_pos].clone())
+    if scheme != "http" && scheme != "https" {
+        return .None
+    }
+    let after_scheme = trimmed[(scheme_pos + 3u64)..trimmed.len()].clone()
+    let authority_end = after_scheme.len()
+    let i = 0u64
+    while i < after_scheme.len() {
+        let b = after_scheme.byte(i)
+        // Reject backslash or control/whitespace characters inside authority to prevent URL parser confusion.
+        if b == 92u8 || b <= 32u8 || b == 127u8 {
+            return .None
+        }
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            authority_end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let authority = after_scheme[0u64..authority_end].clone()
+    if authority.is_empty() || authority.contains("@") {
+        return .None
+    }
+
+    let host = ""
+    let port_str = ""
+    if authority.starts_with("[") {
+        let close_bracket = authority.find("]") catch { std.NotFound { .. } => return .None }
+        if close_bracket <= 1u64 {
+            return .None
+        }
+        host = std.text.ascii_lower_str(authority[0u64..(close_bracket + 1u64)].clone())
+        let rest = authority[(close_bracket + 1u64)..authority.len()].clone()
+        if !rest.is_empty() {
+            if !rest.starts_with(":") {
+                return .None
+            }
+            port_str = rest[1u64..rest.len()].clone()
+            if port_str.is_empty() {
+                return .None
+            }
+        }
+    } else {
+        let colon_opt = try { Option<u64>.Some(authority.find(":")?) } catch {
+            std.NotFound { .. } => Option<u64>.None,
+        }
+        match colon_opt {
+            .Some(cpos) => {
+                host = std.text.ascii_lower_str(authority[0u64..cpos].clone())
+                port_str = authority[(cpos + 1u64)..authority.len()].clone()
+                if port_str.is_empty() || port_str.contains(":") {
+                    return .None
+                }
+            },
+            .None => {
+                host = std.text.ascii_lower_str(authority)
+            },
+        }
+    }
+
+    if host.is_empty() || host.contains(" ") {
+        return .None
+    }
+
+    if port_str.is_empty() {
+        return .Some("${scheme}://${host}")
+    }
+    let port_u64 = try { std.num.parse_u64(port_str)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        return .None
+    }
+    let is_default_port = (scheme == "https" && port_u64 == 443u64)
+        || (scheme == "http" && port_u64 == 80u64)
+    if is_default_port {
+        return .Some("${scheme}://${host}")
+    }
+    .Some("${scheme}://${host}:${port_u64}")
+}
+
+priv fn is_entry_fresh(entry: ProviderModelsEntry, now_ms: i64, ttl_ms: i64) -> bool {
+    if ttl_ms <= 0i64 {
+        return false
+    }
+    if entry.total_model_count() == 0u64 {
+        return false
+    }
+    if entry.fetched_at_ms <= 0i64 || now_ms < entry.fetched_at_ms {
+        return false
+    }
+    (now_ms - entry.fetched_at_ms) < ttl_ms
+}
+
+priv fn decode_provider_entry(provider: str, v: std.json.Value) -> Option<ProviderModelsEntry> {
+    if !(v is .Object { .. }) {
+        return .None
+    }
+    let chat_models: Vec<pi_ai.models.ModelSpec> = []
+    let image_models: Vec<pi_ai.images.ImageModelSpec> = []
+    let classifier_models: Vec<pi_ai.classifiers.ClassifierModelSpec> = []
+    let models_json: Vec<std.json.Value> = []
+
+    if v.get_view("models") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(item) {
+                    models_json.push(item.to_owned())
+                    let mtype = pi_ai.json_str(item, "type") ?? "chat"
+                    if mtype == "image" {
+                        if decode_image_model(item, provider) is .Some(im) {
+                            image_models.push(move im)
+                        }
+                    } else if mtype == "classifier" {
+                        if decode_classifier_model(item, provider) is .Some(cm) {
+                            classifier_models.push(move cm)
+                        }
+                    } else if mtype == "chat" || mtype.is_empty() {
+                        if decode_chat_model(item, provider) is .Some(m) {
+                            chat_models.push(move m)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let fetched_at_ms = read_i64_field(v, "checkedAt")
+        ?? (read_i64_field(v, "fetchedAt")
+        ?? (read_i64_field(v, "fetched_at_ms") ?? 0i64))
+    let last_modified_ms = read_i64_field(v, "lastModified")
+    let etag = non_empty_opt(pi_ai.json_str(v, "etag"))
+    let raw_source = first_non_empty3(
+        pi_ai.json_str(v, "source"),
+        pi_ai.json_str(v, "sourceOrigin"),
+        pi_ai.json_str(v, "source_origin"),
+    )
+    let source_origin: Option<str> = match raw_source {
+        .Some(src) => match normalize_origin(src) {
+            .Some(o) => .Some(move o),
+            .None => .Some(move src),
+        },
+        .None => .None,
+    }
+
+    .Some(ProviderModelsEntry {
+        provider: provider.clone(),
+        chat_models: move chat_models,
+        image_models: move image_models,
+        classifier_models: move classifier_models,
+        models_json: move models_json,
+        fetched_at_ms: fetched_at_ms,
+        last_modified_ms: last_modified_ms,
+        etag: move etag,
+        source_origin: move source_origin,
+    })
+}
+
+priv fn encode_provider_entry(
+    entry: ProviderModelsEntry,
+    existing: Option<std.json.Value>,
+) -> std.json.Value {
+    let model_items: Vec<std.json.Value> = []
+    let has_typed = !entry.chat_models.is_empty()
+        || !entry.image_models.is_empty()
+        || !entry.classifier_models.is_empty()
+    if has_typed {
+        for m in entry.chat_models {
+            model_items.push(encode_chat_model(m))
+        }
+        for im in entry.image_models {
+            model_items.push(encode_image_model(im))
+        }
+        for cm in entry.classifier_models {
+            model_items.push(encode_classifier_model(cm))
+        }
+    } else {
+        for raw_m in entry.models_json {
+            model_items.push(raw_m.clone())
+        }
+    }
+
+    let keys: Vec<str> = ["models"]
+    let vals: Vec<std.json.Value> = [std.json.Value.List { items: model_items.items }]
+    if entry.fetched_at_ms > 0i64 {
+        keys.push("checkedAt")
+        vals.push(json_i64_val(entry.fetched_at_ms))
+    }
+    if entry.last_modified_ms is .Some(lm) {
+        keys.push("lastModified")
+        vals.push(json_i64_val(lm))
+    }
+    if entry.etag is .Some(et) {
+        if !et.is_empty() {
+            keys.push("etag")
+            vals.push(std.json.Value.Str { value: et.clone() })
+        }
+    }
+    if entry.source_origin is .Some(src) {
+        if !src.is_empty() {
+            keys.push("source")
+            vals.push(std.json.Value.Str { value: src.clone() })
+        }
+    }
+
+    if existing is .Some(prev) {
+        if prev is .Object { keys: prev_keys, values: prev_vals } {
+            let i = 0u64
+            while i < prev_keys.len() && i < prev_vals.len() {
+                if !is_managed_store_field(prev_keys[i]) {
+                    keys.push(prev_keys[i].clone())
+                    vals.push(prev_vals[i].clone())
+                }
+                i = i + 1u64
+            }
+        }
+    }
+
+    std.json.Value.Object { keys: keys.items, values: vals.items }
+}
+
+priv fn decode_chat_model(v: std.json.Value, default_provider: str) -> Option<pi_ai.models.ModelSpec> {
+    let id = pi_ai.json_str(v, "id") ?? return .None
+    let name = pi_ai.json_str(v, "name") ?? id.clone()
+    let provider = pi_ai.json_str(v, "provider") ?? default_provider.clone()
+    let api_raw = pi_ai.json_str(v, "api") ?? "openai-completions"
+    let api = pi_ai.models.parse_api_kind(api_raw) ?? .OpenAICompletions
+    let base_url = pi_ai.json_str(v, "baseUrl") ?? pi_ai.models.default_base_url(provider, api)
+    let reasoning = pi_ai.json_bool(v, "reasoning") ?? false
+    let supports_images = json_array_contains_str(v.get_view("input"), "image", true)
+    let context_window = pi_ai.json_u64(v, "contextWindow") ?? 128000u64
+    let max_tokens = pi_ai.json_u64(v, "maxTokens") ?? 16384u64
+    let cost = match v.get_view("cost") {
+        .Some(c) => parse_cost_rates(c),
+        .None => pi_ai.models.ModelCostRates {},
+    }
+    .Some(pi_ai.models.ModelSpec {
+        id: move id,
+        name: move name,
+        api: api,
+        api_raw: move api_raw,
+        provider: move provider,
+        base_url: move base_url,
+        reasoning: reasoning,
+        supports_images: supports_images,
+        context_window: context_window,
+        max_tokens: max_tokens,
+        cost: cost,
+    })
+}
+
+priv fn decode_image_model(
+    v: std.json.Value,
+    default_provider: str,
+) -> Option<pi_ai.images.ImageModelSpec> {
+    let id = pi_ai.json_str(v, "id") ?? return .None
+    let name = pi_ai.json_str(v, "name") ?? id.clone()
+    let provider = pi_ai.json_str(v, "provider") ?? default_provider.clone()
+    let api_raw = pi_ai.json_str(v, "api") ?? "pi-image"
+    let api = pi_ai.images.parse_image_api_kind(api_raw) ?? .PiImage
+    let base_url = pi_ai.json_str(v, "baseUrl")
+        ?? (pi_ai.models.default_base_url_for_provider(provider) ?? "")
+    let supports_images = json_array_contains_str(v.get_view("input"), "image", true)
+    let output_text = json_array_contains_str(v.get_view("output"), "text", false)
+    let context_window = pi_ai.json_u64(v, "contextWindow")
+    let cost = match v.get_view("cost") {
+        .Some(c) => parse_cost_rates(c),
+        .None => pi_ai.models.ModelCostRates {},
+    }
+    .Some(pi_ai.images.ImageModelSpec {
+        id: move id,
+        name: move name,
+        api: api,
+        provider: move provider,
+        base_url: move base_url,
+        output_text: output_text,
+        supports_images: supports_images,
+        context_window: context_window,
+        cost: cost,
+    })
+}
+
+priv fn decode_classifier_model(
+    v: std.json.Value,
+    default_provider: str,
+) -> Option<pi_ai.classifiers.ClassifierModelSpec> {
+    let id = pi_ai.json_str(v, "id") ?? return .None
+    let name = pi_ai.json_str(v, "name") ?? id.clone()
+    let provider = pi_ai.json_str(v, "provider") ?? default_provider.clone()
+    let api_raw = pi_ai.json_str(v, "api") ?? "pi-decision"
+    let api = pi_ai.classifiers.parse_classifier_api_kind(api_raw) ?? .PiDecision
+    let base_url = pi_ai.json_str(v, "baseUrl")
+        ?? (pi_ai.models.default_base_url_for_provider(provider) ?? "")
+    let supports_images = json_array_contains_str(v.get_view("input"), "image", false)
+    let context_window = pi_ai.json_u64(v, "contextWindow")
+    let cost = match v.get_view("cost") {
+        .Some(c) => parse_cost_rates(c),
+        .None => pi_ai.models.ModelCostRates {},
+    }
+    .Some(pi_ai.classifiers.ClassifierModelSpec {
+        id: move id,
+        name: move name,
+        api: api,
+        provider: move provider,
+        base_url: move base_url,
+        supports_images: supports_images,
+        context_window: context_window,
+        cost: cost,
+    })
+}
+
+priv fn encode_chat_model(m: pi_ai.models.ModelSpec) -> std.json.Value {
+    let input_items: Vec<std.json.Value> = [std.json.Value.Str { value: "text" }]
+    if m.supports_images {
+        input_items.push(std.json.Value.Str { value: "image" })
+    }
+    let keys: Vec<str> = [
+        "type", "id", "name", "api", "provider", "baseUrl",
+        "reasoning", "input", "contextWindow", "maxTokens", "cost",
+    ]
+    let vals: Vec<std.json.Value> = [
+        std.json.Value.Str { value: "chat" },
+        std.json.Value.Str { value: m.id.clone() },
+        std.json.Value.Str { value: m.name.clone() },
+        std.json.Value.Str { value: m.api_raw.clone() },
+        std.json.Value.Str { value: m.provider.clone() },
+        std.json.Value.Str { value: m.base_url.clone() },
+        std.json.Value.Bool { value: m.reasoning },
+        std.json.Value.List { items: input_items.items },
+        json_u64_val(m.context_window),
+        json_u64_val(m.max_tokens),
+        encode_cost_rates(m.cost),
+    ]
+    std.json.Value.Object { keys: keys.items, values: vals.items }
+}
+
+priv fn encode_image_model(m: pi_ai.images.ImageModelSpec) -> std.json.Value {
+    let input_items: Vec<std.json.Value> = [std.json.Value.Str { value: "text" }]
+    if m.supports_images {
+        input_items.push(std.json.Value.Str { value: "image" })
+    }
+    let output_items: Vec<std.json.Value> = [std.json.Value.Str { value: "image" }]
+    if m.output_text {
+        output_items.push(std.json.Value.Str { value: "text" })
+    }
+    let keys: Vec<str> = [
+        "type", "id", "name", "api", "provider", "baseUrl", "input", "output", "cost",
+    ]
+    let vals: Vec<std.json.Value> = [
+        std.json.Value.Str { value: "image" },
+        std.json.Value.Str { value: m.id.clone() },
+        std.json.Value.Str { value: m.name.clone() },
+        std.json.Value.Str { value: pi_ai.images.image_api_to_str(m.api) },
+        std.json.Value.Str { value: m.provider.clone() },
+        std.json.Value.Str { value: m.base_url.clone() },
+        std.json.Value.List { items: input_items.items },
+        std.json.Value.List { items: output_items.items },
+        encode_cost_rates(m.cost),
+    ]
+    if m.context_window is .Some(cw) {
+        keys.push("contextWindow")
+        vals.push(json_u64_val(cw))
+    }
+    std.json.Value.Object { keys: keys.items, values: vals.items }
+}
+
+priv fn encode_classifier_model(m: pi_ai.classifiers.ClassifierModelSpec) -> std.json.Value {
+    let input_items: Vec<std.json.Value> = [std.json.Value.Str { value: "text" }]
+    if m.supports_images {
+        input_items.push(std.json.Value.Str { value: "image" })
+    }
+    let keys: Vec<str> = [
+        "type", "id", "name", "api", "provider", "baseUrl", "input", "cost",
+    ]
+    let vals: Vec<std.json.Value> = [
+        std.json.Value.Str { value: "classifier" },
+        std.json.Value.Str { value: m.id.clone() },
+        std.json.Value.Str { value: m.name.clone() },
+        std.json.Value.Str { value: pi_ai.classifiers.classifier_api_to_str(m.api) },
+        std.json.Value.Str { value: m.provider.clone() },
+        std.json.Value.Str { value: m.base_url.clone() },
+        std.json.Value.List { items: input_items.items },
+        encode_cost_rates(m.cost),
+    ]
+    if m.context_window is .Some(cw) {
+        keys.push("contextWindow")
+        vals.push(json_u64_val(cw))
+    }
+    std.json.Value.Object { keys: keys.items, values: vals.items }
+}
+
+priv fn parse_cost_rates(v: std.json.Value) -> pi_ai.models.ModelCostRates {
+    pi_ai.models.ModelCostRates {
+        input: match v.get_view("input") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+        output: match v.get_view("output") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+        cache_read: match v.get_view("cacheRead") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+        cache_write: match v.get_view("cacheWrite") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+    }
+}
+
+priv fn encode_cost_rates(c: pi_ai.models.ModelCostRates) -> std.json.Value {
+    let keys: Vec<str> = ["input", "output", "cacheRead", "cacheWrite"]
+    let vals: Vec<std.json.Value> = [
+        json_f64_val(c.input),
+        json_f64_val(c.output),
+        json_f64_val(c.cache_read),
+        json_f64_val(c.cache_write),
+    ]
+    std.json.Value.Object { keys: keys.items, values: vals.items }
+}
+
+priv fn json_array_contains_str(
+    arr_opt: Option<view std.json.Value>,
+    needle: str,
+    default_if_missing: bool,
+) -> bool {
+    let .Some(arr) = arr_opt else { return default_if_missing }
+    if !arr.is_array() {
+        return default_if_missing
+    }
+    for i in 0u64..arr.len() {
+        if arr.at_view(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) && s == needle {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_managed_store_field(key: str) -> bool {
+    key == "models"
+        || key == "checkedAt"
+        || key == "fetchedAt"
+        || key == "fetched_at_ms"
+        || key == "lastModified"
+        || key == "etag"
+        || key == "source"
+        || key == "sourceOrigin"
+        || key == "source_origin"
+}
+
+priv fn empty_json_object() -> std.json.Value {
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    std.json.Value.Object { keys: keys.items, values: vals.items }
+}
+
+priv fn set_object_field(
+    obj: std.json.Value,
+    key: str,
+    move val: std.json.Value,
+) -> std.json.Value {
+    let new_keys: Vec<str> = []
+    let new_vals: Vec<std.json.Value> = []
+    let replaced = false
+    if obj is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() && i < values.len() {
+            if keys[i] == key {
+                new_keys.push(keys[i].clone())
+                new_vals.push(val.clone())
+                replaced = true
+            } else {
+                new_keys.push(keys[i].clone())
+                new_vals.push(values[i].clone())
+            }
+            i = i + 1u64
+        }
+    }
+    if !replaced {
+        new_keys.push(key.clone())
+        new_vals.push(move val)
+    }
+    std.json.Value.Object { keys: new_keys.items, values: new_vals.items }
+}
+
+priv fn remove_object_field(obj: std.json.Value, key: str) -> std.json.Value {
+    let new_keys: Vec<str> = []
+    let new_vals: Vec<std.json.Value> = []
+    if obj is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() && i < values.len() {
+            if keys[i] != key {
+                new_keys.push(keys[i].clone())
+                new_vals.push(values[i].clone())
+            }
+            i = i + 1u64
+        }
+    }
+    std.json.Value.Object { keys: new_keys.items, values: new_vals.items }
+}
+
+priv fn read_i64_field(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_i64(),
+        .None => .None,
+    }
+}
+
+priv fn json_i64_val(n: i64) -> std.json.Value {
+    std.json.Value.parse("${n}") catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+priv fn json_u64_val(n: u64) -> std.json.Value {
+    std.json.Value.parse("${n}") catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+priv fn json_f64_val(n: f64) -> std.json.Value {
+    std.json.Value.parse(std.text.show(n)) catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+priv fn non_empty_trimmed(s: str) -> Option<str> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+}
+
+priv fn non_empty_opt(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => non_empty_trimmed(s),
+        .None => .None,
+    }
+}
+
+priv fn first_non_empty3(a: Option<str>, b: Option<str>, c: Option<str>) -> Option<str> {
+    if non_empty_opt(a) is .Some(v) { return .Some(move v) }
+    if non_empty_opt(b) is .Some(v) { return .Some(move v) }
+    non_empty_opt(c)
+}

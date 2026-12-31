@@ -1,0 +1,254 @@
+// Tests interactive runner OSC 7577 (--session, real PID, wall-clock time), OSC 7501/9;4 writes, visible dialog handling, and --no-extensions reload.
+namespace pi_coding_agent.modes.interactive.runner
+
+priv layer SplitTestClock(mono_ns: u64, wall_ns: i64): std.sys.Clock {
+    fn now() -> u64 { mono_ns }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn test_model() -> pi_ai.models.ModelSpec {
+    pi_ai.models.ModelSpec {
+        id: "claude-sonnet-4-20250514",
+        name: "Claude Sonnet 4",
+        api: .AnthropicMessages,
+        api_raw: "anthropic-messages",
+        provider: "anthropic",
+        base_url: "https://api.anthropic.com",
+        reasoning: true,
+        context_window: 200000u64,
+        max_tokens: 8192u64,
+    }
+}
+
+priv fn extract_osc_sequences(raw: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos = 0u64
+    while pos < raw.len() {
+        let found: Option<u64> = try {
+            .Some(raw.find_from(prefix, pos)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(start) = found else { break }
+        let end_opt: Option<u64> = try {
+            .Some(raw.find_from("\x1b\\", start + prefix.len())?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(end_pos) = end_opt else { break }
+        out.push(raw[start..(end_pos + 2u64)].clone())
+        pos = end_pos + 2u64
+    }
+    out
+}
+
+test "init_program_reporter and clear_program_reporter emit --session, real PID, wall epoch seconds, and OSC 7501/9;4" {
+    provide { std.sys.Host } {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-runner-osc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let agent_dir = std.path.join(tmp.path(), "agent")
+        let cwd = std.path.join(tmp.path(), "proj")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        std.sys.Fs.make_dir_all(cwd)?
+
+        let rt = pi_coding_agent.core.runtime.create_session_runtime(
+            pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                    cwd: cwd.clone(),
+                    agent_dir: .Some(agent_dir.clone()),
+                    trust_override: .StorePolicy,
+                    mcp_startup: .Disabled,
+                },
+                explicit_model: .Some(test_model()),
+                persist_session: true,
+            },
+        )
+        defer rt.shutdown()
+        assert rt.services.trust_decision == .Prompt
+        let .Some(session_file) = rt.session.file_path.clone() else {
+            assert false
+            return
+        }
+
+        let sync_slot = pi_coding_agent.modes.interactive.actor.UiSyncSlot.new()
+        defer sync_slot.close()
+
+        let expected_wall_secs = 1_760_000_123u64
+        let expected_mono_ns = 42_000_000_000u64
+        let expected_pid = std.os.current_pid().to_u64()
+        assert expected_pid > 0u64
+
+        let token = "runner-test-osc7577-token"
+        let captured = provide {
+            std.sys.Env.Test,
+            SplitTestClock(expected_mono_ns, (expected_wall_secs * 1_000_000_000u64).to_i64()),
+            std.sys.Stdio = std.sys.Stdio.Capture,
+            std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture,
+        } {
+            std.sys.Env.Test.set(pi_tui.program_resume.PROGRAM_RESUME_TOKEN_ENV, token)
+            init_program_reporter(sync_slot, rt)
+            // Untrusted .Prompt workspace must NEVER open an invisible host dialog at startup.
+            assert !sync_slot.is_dialog_open()
+            clear_program_reporter(sync_slot)
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+
+        assert captured.contains("\x1b]7501;state=idle:app=bloodypi\x1b\\")
+        assert captured.contains("\x1b]9;4;0\x07")
+
+        let osc7577 = extract_osc_sequences(captured, "\x1b]7577;")
+        assert osc7577.len() == 2u64
+
+        let .Some(report_parsed) = pi_tui.program_resume.parse_program_resume(osc7577[0u64]) else {
+            assert false
+            return
+        }
+        assert report_parsed.pid == expected_pid
+        assert report_parsed.time == expected_wall_secs
+        assert report_parsed.payload == .Command {
+            command: pi_tui.program_resume.ProgramResumeCommand {
+                argv: ["bloodypi", "--session", session_file.clone()],
+                cwd: .Some(cwd.clone()),
+            },
+        }
+        assert pi_tui.program_resume.verify_program_resume_mac(report_parsed, std.Redacted.new(token.clone()))
+
+        let .Some(clear_parsed) = pi_tui.program_resume.parse_program_resume(osc7577[1u64]) else {
+            assert false
+            return
+        }
+        assert clear_parsed.pid == expected_pid
+        assert clear_parsed.time == expected_wall_secs
+        assert clear_parsed.payload == .Clear
+        assert pi_tui.program_resume.verify_program_resume_mac(clear_parsed, std.Redacted.new(token))
+    }
+    }
+}
+
+test "runner flushes OSC 7501/9;4 on prompts, actor events, and visible dialogs without swallowing prompts" {
+    provide { std.sys.Host } {
+    provide {
+        http.Client.Host,
+        pi_coding_agent.core.runtime.auth_service.MemoryCredentialService([]),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-runner-flow-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let agent_dir = std.path.join(tmp.path(), "agent")
+        let cwd = std.path.join(tmp.path(), "proj")
+        let ext_dir = std.path.join(std.path.join(agent_dir, "extensions"), "demo")
+        std.sys.Fs.make_dir_all(ext_dir)?
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.write_text(
+            std.path.join(ext_dir, "extension.json"),
+            "{\"id\":\"demo\",\"name\":\"Demo\",\"commands\":[{\"name\":\"/demo\",\"template\":\"EXPANDED $1\"}]}",
+        )?
+
+        let rt = pi_coding_agent.core.runtime.create_session_runtime(
+            pi_coding_agent.core.runtime.session_runtime.SessionRuntimeConfig {
+                init: pi_coding_agent.core.runtime.services.RuntimeInitRequest {
+                    cwd: cwd.clone(),
+                    agent_dir: .Some(agent_dir.clone()),
+                    trust_override: .StorePolicy,
+                    mcp_startup: .Disabled,
+                    include_extensions: false,
+                },
+                explicit_model: .Some(test_model()),
+                persist_session: false,
+            },
+        )
+        defer rt.shutdown()
+        assert rt.services.trust_decision == .Prompt
+
+        let host = UiHostState.from_runtime(
+            rt,
+            TuiRunOptions { no_extensions: true },
+            rt.services.full_chat_models.view_of(),
+        )
+        assert !host.include_extensions
+        assert host.extensions.manifests.is_empty()
+
+        let ts = pi_tui.state.TuiState.new(cwd, "dark")
+        let sync_slot = pi_coding_agent.modes.interactive.actor.UiSyncSlot.new()
+        defer sync_slot.close()
+        let req_ch = std.sync.Channel.new<pi_coding_agent.modes.interactive.actor.AgentReq>(16u64)
+        defer std.sync.Channel.close_drain(move req_ch, |move r| pi_coding_agent.modes.interactive.actor.close_agent_req(move r))
+        let req_sink = req_ch.sink()
+        defer std.sync.Sink.release(move req_sink)
+        let active_cancel: Option<std.tasks.CancelSource> = .None
+        defer match move active_cancel {
+            .Some(cs) => { cs.cancel(); std.tasks.CancelSource.close(move cs) },
+            .None => (),
+        }
+
+        let captured = provide {
+            std.sys.Stdio = std.sys.Stdio.Capture,
+            std.sys.Stdio.CaptureControl = std.sys.Stdio.Capture,
+        } {
+            init_program_reporter(sync_slot, rt)
+            assert !sync_slot.is_dialog_open()
+
+            // /reload must keep extensions disabled when include_extensions == false.
+            dispatch_ui_command(mut ts, .ReloadResources, mut host, sync_slot, mut active_cancel, req_sink)
+            assert host.extensions.manifests.is_empty()
+            let r1 = req_ch.recv() catch { std.sync.ChannelClosed { .. } => .Shutdown }
+            assert r1 is .Command { cmd: .ReloadResources, .. }
+            pi_coding_agent.modes.interactive.actor.close_agent_req(move r1)
+
+            // Normal prompt in a .Prompt workspace is NOT swallowed and emits working OSC 7501/9;4.
+            dispatch_ui_command(mut ts, .SubmitPrompt { text: "/demo hi" }, mut host, sync_slot, mut active_cancel, req_sink)
+            let r2 = req_ch.recv() catch { std.sync.ChannelClosed { .. } => .Shutdown }
+            assert r2 is .Prompt { text, .. } && text == "/demo hi"
+            pi_coding_agent.modes.interactive.actor.close_agent_req(move r2)
+
+            // Actor events queued in UiSyncSlot flush OSC 7501/9;4 via SlotUiSync.sync.
+            sync_slot.record_agent_event(.AgentSettled { aborted: false }, 5_000u64)
+            provide { SlotUiSync(sync_slot) } {
+                let _ = pi_tui.runtime.handle_msg_with_sync(mut ts, .Tick)
+            }
+
+            // Explicitly opened extension dialog renders visibly in TuiState and emits blocked/unblocked OSC.
+            open_dialog_in_tui(
+                mut ts,
+                sync_slot,
+                pi_coding_agent.core.extensions.types.ExtensionUiDialogRequest {
+                    id: "confirm-op",
+                    kind: .Confirm,
+                    title: "Approve operation?",
+                },
+                6_000u64,
+            )
+            assert sync_slot.is_dialog_open()
+            assert ts.footer.status_message == .Some("Dialog: Approve operation?")
+            let saw_dialog_notice = for blk in ts.blocks {
+                if blk.kind is .SystemNotice { text, .. } && text.contains("Approve operation?") {
+                    break true
+                }
+            } else { false }
+            assert saw_dialog_notice
+
+            dispatch_ui_command(mut ts, .SubmitPrompt { text: "y" }, mut host, sync_slot, mut active_cancel, req_sink)
+            assert !sync_slot.is_dialog_open()
+            assert ts.footer.status_message == .None
+            let saw_confirmed = for blk in ts.blocks {
+                if blk.kind is .SystemNotice { text, .. } && text == "Dialog confirmed." {
+                    break true
+                }
+            } else { false }
+            assert saw_confirmed
+
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+
+        assert captured.contains("\x1b]7501;state=working:app=bloodypi\x1b\\")
+        assert captured.contains("\x1b]9;4;3\x07")
+        assert captured.contains("\x1b]7501;state=done:app=bloodypi\x1b\\")
+        assert captured.contains("\x1b]7501;state=blocked:app=bloodypi:kind=permission:")
+        assert captured.contains("\x1b]9;4;4\x07")
+    }
+    }
+}

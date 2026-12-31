@@ -1,9 +1,9 @@
-// Direct subprocess execution via `std.sys.Process`.
+// Direct subprocess execution with timeouts, environment overrides, and cooperative cancellation.
 namespace pi_env.process
 
-/// Options for `run_command`.
+/// Legacy single-struct options for `run_command`.
 @derive(std.Eq, std.Show)
-pub struct ProcessOptions {
+pub struct CommandOptions {
     pub program: str,
     pub args: Vec<str> = [],
     pub cwd: str = "",
@@ -11,7 +11,15 @@ pub struct ProcessOptions {
     pub timeout_ns: u64 = 0,
 }
 
-/// Captured result of `run_command`.
+/// Execution options for `run_command_with_options` and `ExecutionEnv.exec`.
+@derive(std.Eq, std.Show)
+pub struct ProcessOptions {
+    pub cwd: Option<str> = .None,
+    pub env: Vec<(str, str)> = [],
+    pub timeout_ms: Option<u64> = .None,
+}
+
+/// Captured result of `run_command` and `run_command_with_options`.
 @derive(std.Eq, std.Show)
 pub struct ProcessOutput {
     pub exit_code: i32,
@@ -22,7 +30,7 @@ pub struct ProcessOutput {
 }
 
 /// Run `opts.program` directly without a shell and return its captured output and exit code.
-pub fn run_command(opts: ProcessOptions) -> ProcessOutput needs { std.sys.Process } fails { std.sys.IoError } {
+pub fn run_command(opts: CommandOptions) -> ProcessOutput needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.Command {
         program: opts.program.clone(),
         args: opts.args.clone(),
@@ -41,14 +49,187 @@ pub fn run_command(opts: ProcessOptions) -> ProcessOutput needs { std.sys.Proces
     to_process_output(move raw)
 }
 
-fn to_process_output(move raw: std.sys.Output) -> ProcessOutput {
-    let exit_code: i32 = match raw.status {
+/// Run `cmd` with `args`, `opts`, and optional cooperative cancellation token `cancel`.
+///
+/// Kills the child process group and fails with `EnvError.Cancelled` if `cancel` is triggered
+/// before or during execution, or `EnvError.Timeout` if `opts.timeout_ms` expires.
+pub fn run_command_with_options(
+    cmd: str,
+    args: Vec<str>,
+    opts: ProcessOptions,
+    cancel: Option<std.tasks.CancelToken>,
+) -> ProcessOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { pi_env.errors.EnvError } {
+    run_command_loop(cmd, args, opts, || {
+        match cancel {
+            .Some(tok) => tok.is_cancelled() || std.tasks.scope_cancelled(),
+            .None => false,
+        }
+    })?
+}
+
+/// Run `cmd` with `args` and `opts` without requiring `std.tasks.Tasks` (used by `LocalExecutionEnv.exec`).
+pub fn run_command_exec(
+    cmd: str,
+    args: Vec<str>,
+    opts: ProcessOptions,
+) -> ProcessOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi_env.errors.EnvError } {
+    run_command_loop(cmd, args, opts, || false)?
+}
+
+const POLL_SLICE_NS: u64 = 10_000_000u64
+
+fn run_command_loop(
+    cmd: str,
+    args: Vec<str>,
+    opts: ProcessOptions,
+    is_cancelled: || -> bool,
+) -> ProcessOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi_env.errors.EnvError } {
+    if is_cancelled() {
+        fail pi_env.errors.EnvError.Cancelled { message: "command cancelled before launch: ${cmd}" }
+    }
+
+    let env_entries = merge_process_env(opts.env.view_of())
+    let cwd = match opts.cwd {
+        .Some(dir) => dir.clone(),
+        .None => "",
+    }
+    let command = std.sys.Command {
+        program: cmd.clone(),
+        args: args.clone(),
+        cwd: move cwd,
+        env: move env_entries,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let child = try {
+        std.sys.spawn_io(command, spawn_opts)?
+    } catch {
+        err => fail pi_env.errors.EnvError.from_io(err)
+    }
+
+    let timer = std.time.Timer.start()
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let stdout_eof = false
+
+    loop {
+        if is_cancelled() {
+            child.abort()
+            fail pi_env.errors.EnvError.Cancelled { message: "command cancelled: ${cmd}" }
+        }
+        if opts.timeout_ms is .Some(limit_ms) {
+            if timer.elapsed_ms() >= limit_ms {
+                child.abort()
+                fail pi_env.errors.EnvError.Timeout { message: "command timed out after ${limit_ms}ms: ${cmd}" }
+            }
+        }
+
+        // Compute bounded poll slice so timeouts and cancellations trigger promptly.
+        let wait_ns = match opts.timeout_ms {
+            .Some(limit_ms) => {
+                let elapsed_ns = timer.elapsed_ns()
+                let limit_ns = limit_ms * 1_000_000u64
+                if elapsed_ns >= limit_ns {
+                    1_000_000u64
+                } else {
+                    let rem = limit_ns - elapsed_ns
+                    if rem < POLL_SLICE_NS { rem } else { POLL_SLICE_NS }
+                }
+            }
+            .None => POLL_SLICE_NS,
+        }
+
+        if !stdout_eof {
+            let n = try {
+                child.read_stdout_within(mut out_buf, wait_ns)?
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 1u64
+                std.sys.IoError { .. } => 0u64
+            }
+            if n == 0u64 {
+                stdout_eof = true
+            }
+        }
+
+        // Non-blocking stderr drain avoids pipe-buffer deadlock when stderr is noisy.
+        let _ = try {
+            child.read_stderr_within(mut err_buf, if stdout_eof { wait_ns } else { 0u64 })?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+
+        let exited = try {
+            child.try_wait()?
+        } catch {
+            err => {
+                child.abort()
+                fail pi_env.errors.EnvError.from_io(err)
+            }
+        }
+        if exited.is_some() {
+            let final_out = try {
+                child.close()?
+            } catch {
+                err => fail pi_env.errors.EnvError.from_io(err)
+            }
+            if !final_out.stdout.is_empty() {
+                out_buf.push_str(final_out.stdout)
+            }
+            if !final_out.stderr.is_empty() {
+                err_buf.push_str(final_out.stderr)
+            }
+            let exit_code = decode_exit_code(final_out.status)
+            return ProcessOutput {
+                exit_code: exit_code,
+                stdout: out_buf.into_str_lossy(),
+                stderr: err_buf.into_str_lossy(),
+                timed_out: false,
+                elapsed_ms: timer.elapsed_ms(),
+            }
+        }
+    }
+}
+
+fn merge_process_env(overrides: [(str, str)]) -> Option<Vec<str>> needs { std.sys.Env } {
+    if overrides.len() == 0 {
+        return .None
+    }
+    let merged: Map<str, str> = Map.new()
+    for entry in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_slice(entry.key.view_of()) catch { std.Malformed { .. } => continue }
+        let val = std.text.from_utf8_slice(entry.value.view_of()) catch { std.Malformed { .. } => continue }
+        merged.insert(move key, move val)
+    }
+    for i in 0..overrides.len() {
+        let (k, v) = overrides[i]
+        merged.insert(k.clone(), v.clone())
+    }
+    let env_list: Vec<str> = Vec.with_capacity(merged.len())
+    merged.for_each(|k, v| {
+        env_list.push("${k}=${v}")
+    })
+    .Some(move env_list)
+}
+
+fn decode_exit_code(status: std.sys.Exit) -> i32 {
+    match status {
         .Code { code } => code.to_i32(),
         .Signal { number } => 128 + number.to_i32(),
         .Unknown => -1,
     }
+}
+
+fn to_process_output(move raw: std.sys.Output) -> ProcessOutput {
     ProcessOutput {
-        exit_code: exit_code,
+        exit_code: decode_exit_code(raw.status),
         stdout: raw.stdout,
         stderr: raw.stderr,
         timed_out: raw.timed_out,
