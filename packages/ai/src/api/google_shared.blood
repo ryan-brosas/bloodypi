@@ -1,0 +1,651 @@
+// Shared Google Generative AI and Vertex AI message/tool conversion, strict mode, thought signatures, and SSE decoder.
+namespace pi_ai.api.google_shared
+
+@derive(Copy, Eq, Show)
+pub enum GoogleFunctionCallingMode {
+    Auto,
+    None,
+    Any,
+    Validated,
+}
+
+pub fn google_function_calling_mode_to_str(mode: GoogleFunctionCallingMode) -> str {
+    match mode {
+        .Auto => "AUTO",
+        .None => "NONE",
+        .Any => "ANY",
+        .Validated => "VALIDATED",
+    }
+}
+
+pub fn parse_google_tool_choice(choice: str) -> GoogleFunctionCallingMode {
+    let low = std.text.ascii_lower_str(choice.trim())
+    if low == "none" { return .None }
+    if low == "any" { return .Any }
+    if low == "validated" { return .Validated }
+    .Auto
+}
+
+/// Returns whether this model uses discrete `thinkingLevel` instead of numeric `thinkingBudget`.
+pub fn uses_google_thinking_level(model: pi_ai.models.ModelSpec) -> bool {
+    match model.compat.google_thinking_config {
+        .Some(.Level) => true,
+        .Some(.Budget) => false,
+        .None => pi_ai.api.google_model_id.uses_thinking_level_by_id(model.id),
+    }
+}
+
+/// Returns whether function calls and responses must carry the tool call ID.
+pub fn requires_tool_call_id(model: pi_ai.models.ModelSpec) -> bool {
+    match model.compat.requires_tool_call_id {
+        .Some(v) => v,
+        .None => model.id.starts_with("claude-")
+            || model.id.starts_with("gpt-oss-")
+            || pi_ai.api.google_model_id.is_gemini3_or_later_by_id(model.id),
+    }
+}
+
+/// Returns whether this model supports strict validated tool-calling mode.
+pub fn supports_google_strict_tool_sampling(model: pi_ai.models.ModelSpec) -> bool {
+    if model.compat.supports_strict_mode is .Some(v) {
+        return v
+    }
+    if model.compat.supports_strict_tools is .Some(v) {
+        return v
+    }
+    pi_ai.api.google_model_id.is_gemini3_or_later_by_id(model.id)
+}
+
+/// Resolves the Gemini `functionCallingConfig.mode` (`VALIDATED` for strict tools unless `none`/`any` overrides).
+pub fn resolve_google_function_calling_mode(
+    tools: [pi_ai.types.ToolSpec],
+    tool_choice: Option<str>,
+    supports_strict_mode: bool,
+) -> Option<GoogleFunctionCallingMode> {
+    if tools.is_empty() {
+        return .None
+    }
+    if tool_choice is .Some(raw_choice) {
+        let low = std.text.ascii_lower_str(raw_choice.trim())
+        if low == "none" { return .Some(.None) }
+        if low == "any" { return .Some(.Any) }
+    }
+    let has_strict_tool = for t in tools {
+        if t.constrained_sampling is .Some(.StrictJsonSchema { .. }) { break true }
+    } else {
+        false
+    }
+    if supports_strict_mode && has_strict_tool {
+        return .Some(.Validated)
+    }
+    match tool_choice {
+        .Some(c) if !c.trim().is_empty() => .Some(parse_google_tool_choice(c)),
+        _ => .None,
+    }
+}
+
+/// Retains the latest non-empty `thoughtSignature` across streamed deltas within the same part/block.
+pub fn retain_thought_signature(existing: Option<str>, incoming: Option<str>) -> Option<str> {
+    match incoming {
+        .Some(sig) if !sig.is_empty() => .Some(sig.clone()),
+        _ => existing.clone(),
+    }
+}
+
+/// Validates that a thought signature is valid standard or URL-safe base64 (`TYPE_BYTES` in proto3 JSON).
+pub fn is_valid_thought_signature(signature: Option<str>) -> bool {
+    let .Some(sig) = signature else { return false }
+    let n = sig.len()
+    if n == 0u64 || (n % 4u64) != 0u64 {
+        return false
+    }
+    let pad_seen = 0u64
+    for i in 0u64..n {
+        let b = sig.byte(i)
+        if b == 61u8 {
+            pad_seen = pad_seen + 1u64
+            if pad_seen > 2u64 {
+                return false
+            }
+            continue
+        }
+        if pad_seen > 0u64 {
+            return false
+        }
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 43u8
+            || b == 47u8
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Keeps a thought signature only when replaying to the same provider/model and the signature is valid base64.
+pub fn resolve_thought_signature(
+    is_same_provider_and_model: bool,
+    signature: Option<str>,
+) -> Option<str> {
+    if is_same_provider_and_model && is_valid_thought_signature(signature) {
+        return signature.clone()
+    }
+    .None
+}
+
+pub fn to_google_thinking_level_upper(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "minimal" { return "MINIMAL" }
+    if low == "low" { return "LOW" }
+    if low == "medium" { return "MEDIUM" }
+    if low == "high" { return "HIGH" }
+    if low == "xhigh" || low == "max" { return "XHIGH" }
+    "HIGH"
+}
+
+pub fn get_google_budget(model: pi_ai.models.ModelSpec, lvl: pi_ai.types.ThinkingLevel) -> u64 {
+    let id = std.text.ascii_lower_str(model.id)
+    if id.contains("2.5-pro") {
+        return match lvl {
+            .Minimal => 128u64,
+            .Low => 2048u64,
+            .Medium => 8192u64,
+            .High | .XHigh | .Max => 32768u64,
+            .Off => 0u64,
+        }
+    }
+    if id.contains("2.5-flash-lite") {
+        return match lvl {
+            .Minimal => 512u64,
+            .Low => 2048u64,
+            .Medium => 8192u64,
+            .High | .XHigh | .Max => 24576u64,
+            .Off => 0u64,
+        }
+    }
+    if id.contains("2.5-flash") {
+        return match lvl {
+            .Minimal => 128u64,
+            .Low => 2048u64,
+            .Medium => 8192u64,
+            .High | .XHigh | .Max => 24576u64,
+            .Off => 0u64,
+        }
+    }
+    pi_ai.thinking_budget_for_level(lvl)
+}
+
+pub fn map_google_finish_reason(raw: str, tool_count: u64) -> pi_ai.types.StopReason {
+    // A continuation token ends this request. A partial tool call cannot override its length limit.
+    if raw == "CONTINUATION" || raw == "MAX_TOKENS" { return .Length }
+    if raw != "STOP" { return .Error }
+    if tool_count > 0u64 { .ToolUse } else { .Stop }
+}
+
+/// Encodes the shared Gemini/Vertex JSON request payload (systemInstruction, contents, tools, toolConfig, generationConfig).
+pub fn encode_google_request_body(
+    model: pi_ai.models.ModelSpec,
+    ctx: pi_ai.types.ModelContext,
+    options: pi_ai.StreamOptions,
+    tool_choice: Option<str> = .None,
+) -> str {
+    let max_tokens = pi_ai.simple_options.max_tokens(model, ctx, options)
+    let include_tool_id = requires_tool_call_id(model)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let first_top = true
+
+    if !ctx.system_prompt.trim().is_empty() {
+        first_top = false
+        out.push_str("\"systemInstruction\":{\"parts\":[{\"text\":")
+        pi_ai.types.push_json_str(mut out, pi_ai.utils.sanitize_unicode.sanitize_text(ctx.system_prompt))
+        out.push_str("}]}")
+    }
+
+    if !first_top { out.push_str(",") }
+    first_top = false
+    out.push_str("\"contents\":[")
+    let first_m = true
+    for m in ctx.messages {
+        if m.role == .System { continue }
+        if !first_m { out.push_str(",") }
+        first_m = false
+        if m.role == .ToolResult {
+            out.push_str("{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":")
+            pi_ai.types.push_json_str(mut out, m.tool_name ?? "")
+            if include_tool_id {
+                if m.tool_call_id is .Some(tcid) && !tcid.is_empty() {
+                    out.push_str(",\"id\":")
+                    pi_ai.types.push_json_str(mut out, tcid)
+                }
+            }
+            out.push_str(",\"response\":{\"result\":")
+            let clean_res = pi_ai.utils.sanitize_unicode.sanitize_text(pi_ai.types.message_plain_text(m))
+            pi_ai.types.push_json_str(mut out, clean_res)
+            out.push_str("}}}]}")
+            continue
+        }
+        let role_str = if m.role == .Assistant { "model" } else { "user" }
+        let is_same_model = m.role != .Assistant
+            || ((m.provider is .None || m.provider == .Some(model.provider.clone()))
+                && (m.model is .None || m.model == .Some(model.id.clone())))
+        out.push_str("{\"role\":")
+        pi_ai.types.push_json_str(mut out, role_str)
+        out.push_str(",\"parts\":[")
+        let first_p = true
+        for b in m.content {
+            match b {
+                .Text { text, text_signature } => {
+                    if !first_p { out.push_str(",") }
+                    first_p = false
+                    out.push_str("{\"text\":")
+                    pi_ai.types.push_json_str(mut out, pi_ai.utils.sanitize_unicode.sanitize_text(text))
+                    if text_signature is .Some(sig) && is_same_model {
+                        out.push_str(",\"thoughtSignature\":")
+                        pi_ai.types.push_json_str(mut out, sig)
+                    }
+                    out.push_str("}")
+                },
+                .Thinking { thinking, thinking_signature, .. } => {
+                    if !first_p { out.push_str(",") }
+                    first_p = false
+                    out.push_str("{\"thought\":true,\"text\":")
+                    pi_ai.types.push_json_str(mut out, pi_ai.utils.sanitize_unicode.sanitize_text(thinking))
+                    if thinking_signature is .Some(sig) && is_same_model {
+                        out.push_str(",\"thoughtSignature\":")
+                        pi_ai.types.push_json_str(mut out, sig)
+                    }
+                    out.push_str("}")
+                },
+                .Image { data, mime_type } => {
+                    if !first_p { out.push_str(",") }
+                    first_p = false
+                    out.push_str("{\"inlineData\":{\"mimeType\":")
+                    pi_ai.types.push_json_str(mut out, mime_type)
+                    out.push_str(",\"data\":")
+                    pi_ai.types.push_json_str(mut out, data)
+                    out.push_str("}}")
+                },
+                .ToolCall { id, name, arguments_json, thought_signature, .. } => {
+                    if !first_p { out.push_str(",") }
+                    first_p = false
+                    out.push_str("{\"functionCall\":{\"name\":")
+                    pi_ai.types.push_json_str(mut out, name)
+                    if include_tool_id && !id.is_empty() {
+                        out.push_str(",\"id\":")
+                        pi_ai.types.push_json_str(mut out, id)
+                    }
+                    out.push_str(",\"args\":")
+                    out.push_str(encode_google_args_json(arguments_json))
+                    out.push_str("}")
+                    if thought_signature is .Some(sig) && is_same_model {
+                        out.push_str(",\"thoughtSignature\":")
+                        pi_ai.types.push_json_str(mut out, sig)
+                    }
+                    out.push_str("}")
+                },
+            }
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]")
+
+    if !ctx.tools.is_empty() {
+        let explicit_strict = model.compat.supports_strict_tools == .Some(true)
+            || model.compat.supports_strict_mode == .Some(true)
+        let supports_strict = supports_google_strict_tool_sampling(model)
+            || pi_ai.api.constrained_sampling.supports_strict_tool_schema(model)
+        let fc_mode = match resolve_google_function_calling_mode(
+            ctx.tools.view_of(),
+            tool_choice,
+            supports_strict,
+        ) {
+            .Some(mode) => Option<GoogleFunctionCallingMode>.Some(mode),
+            .None => if explicit_strict {
+                Option<GoogleFunctionCallingMode>.Some(.Validated)
+            } else {
+                Option<GoogleFunctionCallingMode>.None
+            },
+        }
+        let strict_schemas_enabled = fc_mode == .Some(.Validated) || explicit_strict
+
+        out.push_str(",\"tools\":[{\"functionDeclarations\":[")
+        let first_t = true
+        for t in ctx.tools {
+            if !first_t { out.push_str(",") }
+            first_t = false
+            let use_strict_schema = strict_schemas_enabled && (t.constrained_sampling is .Some(.StrictJsonSchema { .. }))
+            let schema = pi_ai.api.constrained_sampling.effective_tool_schema_json(t, use_strict_schema)
+            out.push_str("{\"name\":")
+            pi_ai.types.push_json_str(mut out, t.name)
+            out.push_str(",\"description\":")
+            pi_ai.types.push_json_str(mut out, pi_ai.utils.sanitize_unicode.sanitize_text(t.description))
+            out.push_str(",\"parameters\":")
+            out.push_str(schema)
+            out.push_str("}")
+        }
+        out.push_str("]}]")
+        if fc_mode is .Some(mode) {
+            out.push_str(",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":")
+            pi_ai.types.push_json_str(mut out, google_function_calling_mode_to_str(mode))
+            out.push_str("}}")
+        }
+    }
+
+    out.push_str(",\"generationConfig\":{\"maxOutputTokens\":")
+    out.push_u64(max_tokens)
+    let allow_temp = model.compat.supports_temperature ?? true
+    if allow_temp && options.temperature is .Some(temp) {
+        out.push_str(",\"temperature\":")
+        out.push_str(std.text.show(temp))
+    }
+    if options.thinking != .Off && model.reasoning {
+        let is_hidden = match model.thinking_level_map {
+            .Some(tlm) => tlm.is_hidden(options.thinking),
+            .None => false,
+        }
+        if !is_hidden {
+            let mapped_opt: Option<str> = match model.thinking_level_map {
+                .Some(tlm) => tlm.resolve(options.thinking),
+                .None => .None,
+            }
+            if uses_google_thinking_level(model) {
+                let raw_lvl = mapped_opt ?? pi_ai.types.thinking_level_to_str(options.thinking)
+                let google_lvl = to_google_thinking_level_upper(raw_lvl)
+                out.push_str(",\"thinkingConfig\":{\"includeThoughts\":true,\"thinkingLevel\":")
+                pi_ai.types.push_json_str(mut out, google_lvl)
+                out.push_str("}")
+            } else {
+                let eff_lvl = match mapped_opt {
+                    .Some(ms) => pi_ai.types.parse_thinking_level(ms) ?? options.thinking,
+                    .None => options.thinking,
+                }
+                let budget = options.thinking_budget_tokens ?? get_google_budget(model, eff_lvl)
+                out.push_str(",\"thinkingConfig\":{\"includeThoughts\":true,\"thinkingBudget\":")
+                out.push_u64(budget)
+                out.push_str("}")
+            }
+        }
+    }
+    out.push_str("}}")
+    pi_ai.bytes_to_str_lossy(move out)
+}
+
+pub struct GoogleStreamDecoder {
+    pub msg: pi_ai.types.Message,
+    pub usage: pi_ai.types.Usage,
+    pub cost_rates: pi_ai.models.ModelCostRates = pi_ai.models.ModelCostRates {},
+    pub text_idx: Option<u64> = .None,
+    pub thinking_idx: Option<u64> = .None,
+    pub tool_counter: u64 = 0u64,
+    pub started: bool = false,
+    pub finished: bool = false,
+    priv prompt_block_error: Option<str> = .None,
+}
+
+pub fn GoogleStreamDecoder.new(model: pi_ai.models.ModelSpec, timestamp: i64) -> GoogleStreamDecoder {
+    GoogleStreamDecoder {
+        msg: pi_ai.types.Message {
+            role: .Assistant,
+            content: [],
+            timestamp: timestamp,
+            provider: .Some(model.provider.clone()),
+            model: .Some(model.id.clone()),
+            api: .Some(model.api_raw.clone()),
+        },
+        usage: pi_ai.types.Usage {},
+        cost_rates: model.cost,
+    }
+}
+
+pub fn GoogleStreamDecoder.feed_sse(
+    mut d: GoogleStreamDecoder,
+    ev: pi_ai.sse.Event,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) {
+    if d.finished { return }
+    let doc = match pi_ai.parse_json_obj(ev.data) {
+        .Some(v) => v,
+        .None => return,
+    }
+    if !d.started {
+        d.started = true
+        on_delta(.Start, d.usage)
+    }
+    if d.msg.response_id is .None {
+        if pi_ai.json_str(doc, "responseId") is .Some(rid) && !rid.trim().is_empty() {
+            d.msg.response_id = .Some(move rid)
+        }
+    }
+    if pi_ai.json_str(doc, "modelVersion") is .Some(mv) && !mv.trim().is_empty() {
+        d.msg.response_model = .Some(move mv)
+    }
+    if d.prompt_block_error is .None {
+        if doc.get_view("promptFeedback") is .Some(pf) {
+            if pi_ai.json_str(pf, "blockReason") is .Some(br) && !br.is_empty() {
+                let detail = "Google prompt blocked: ${br}"
+                if pi_ai.json_str(pf, "blockReasonMessage") is .Some(bmsg) && !bmsg.is_empty() {
+                    detail.push(". ")
+                    detail.push(bmsg)
+                }
+                d.prompt_block_error = .Some(move detail)
+            }
+        }
+    }
+
+    if doc.get_view("error") is .Some(err_obj) {
+        d.finished = true
+        let msg = pi_ai.json_str(err_obj, "message") ?? "Google Gemini API error"
+        d.msg.stop_reason = .Some(.Error)
+        d.msg.error_message = .Some(move msg)
+        d.msg.usage = .Some(d.usage)
+        on_delta(.Error { reason: .Error, error: d.msg.clone() }, d.usage)
+        return
+    }
+
+    if doc.get_view("usageMetadata") is .Some(u) {
+        let prompt = pi_ai.json_u64(u, "promptTokenCount") ?? 0u64
+        let cached = pi_ai.json_u64(u, "cachedContentTokenCount") ?? 0u64
+        let cand = pi_ai.json_u64(u, "candidatesTokenCount") ?? 0u64
+        let thoughts = pi_ai.json_u64(u, "thoughtsTokenCount") ?? 0u64
+        d.usage.cache_read = cached
+        d.usage.input = if prompt > cached { prompt - cached } else { 0u64 }
+        d.usage.output = cand + thoughts
+        if thoughts > 0u64 {
+            d.usage.reasoning = .Some(thoughts)
+        }
+        d.usage.total_tokens = pi_ai.json_u64(u, "totalTokenCount") ?? (prompt + cand + thoughts)
+        d.usage.cost = pi_ai.compute_usage_cost(d.usage, d.cost_rates)
+    }
+
+    let candidates = match doc.get_view("candidates") {
+        .Some(c) => c,
+        .None => return,
+    }
+    if !candidates.is_array() || candidates.len() == 0u64 { return }
+    let cand = match candidates.at_view(0u64) {
+        .Some(c) => c,
+        .None => return,
+    }
+
+    if cand.get_view("content") is .Some(content) {
+        if content.get_view("parts") is .Some(parts) {
+            if parts.is_array() {
+                for i in 0u64..parts.len() {
+                    if parts.at_view(i) is .Some(part) {
+                        let is_thought = pi_ai.json_bool(part, "thought") ?? false
+                        let sig = pi_ai.json_str(part, "thoughtSignature")
+                        if pi_ai.json_str(part, "text") is .Some(txt) {
+                            if is_thought {
+                                if !txt.is_empty() || sig.is_some() {
+                                    let idx = match d.thinking_idx {
+                                        .Some(x) => x,
+                                        .None => {
+                                            let x = d.msg.content.len()
+                                            d.msg.content.push(.Thinking { thinking: "", thinking_signature: sig.clone() })
+                                            d.thinking_idx = .Some(x)
+                                            on_delta(.ThinkingStart { content_index: x }, d.usage)
+                                            x
+                                        },
+                                    }
+                                    update_thinking_signature(mut d.msg.content, idx, sig.clone())
+                                    if !txt.is_empty() {
+                                        pi_ai.append_thinking_at(mut d.msg.content, idx, txt)
+                                        on_delta(.ThinkingDelta { content_index: idx, delta: move txt }, d.usage)
+                                    }
+                                }
+                            } else if !txt.is_empty() || sig.is_some() {
+                                if d.thinking_idx is .Some(tidx) {
+                                    if d.msg.content[tidx] is .Thinking { thinking, .. } {
+                                        on_delta(.ThinkingEnd { content_index: tidx, content: thinking.clone() }, d.usage)
+                                    }
+                                    d.thinking_idx = .None
+                                }
+                                let idx = match d.text_idx {
+                                    .Some(x) => x,
+                                    .None => {
+                                        let x = d.msg.content.len()
+                                        d.msg.content.push(.Text { text: "", text_signature: sig.clone() })
+                                        d.text_idx = .Some(x)
+                                        on_delta(.TextStart { content_index: x }, d.usage)
+                                        x
+                                    },
+                                }
+                                update_text_signature(mut d.msg.content, idx, sig.clone())
+                                if !txt.is_empty() {
+                                    pi_ai.append_text_at(mut d.msg.content, idx, txt)
+                                    on_delta(.TextDelta { content_index: idx, delta: move txt }, d.usage)
+                                }
+                            }
+                        }
+                        if part.get_view("functionCall") is .Some(fc) {
+                            close_open_blocks(mut d, on_delta)
+                            let name = pi_ai.json_str(fc, "name") ?? ""
+                            d.tool_counter = d.tool_counter + 1u64
+                            let id = pi_ai.json_str(fc, "id") ?? "${name}_${d.tool_counter}"
+                            let args_json = match fc.get_view("args") {
+                                .Some(a) => a.encode(),
+                                .None => "{}",
+                            }
+                            let cidx = d.msg.content.len()
+                            let tc = pi_ai.types.ContentBlock.ToolCall {
+                                id: id.clone(),
+                                name: name.clone(),
+                                arguments_json: args_json.clone(),
+                                thought_signature: sig.clone(),
+                            }
+                            d.msg.content.push(tc.clone())
+                            on_delta(.ToolCallStart { content_index: cidx, id: move id, tool_name: move name }, d.usage)
+                            on_delta(.ToolCallDelta { content_index: cidx, delta: move args_json }, d.usage)
+                            on_delta(.ToolCallEnd { content_index: cidx, tool_call: move tc }, d.usage)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if pi_ai.json_str(cand, "finishReason") is .Some(fr) {
+        if !fr.is_empty() {
+            close_open_blocks(mut d, on_delta)
+            let reason = map_google_finish_reason(fr, d.tool_counter)
+            d.finished = true
+            d.msg.stop_reason = .Some(reason)
+            d.msg.raw_stop_reason = .Some(fr.clone())
+            d.msg.usage = .Some(d.usage)
+            if reason == .Error {
+                d.msg.error_message = .Some("Provider stopped with: $fr")
+                on_delta(.Error { reason: .Error, error: d.msg.clone() }, d.usage)
+            } else {
+                on_delta(.Done { reason: reason, message: d.msg.clone() }, d.usage)
+            }
+        }
+    }
+}
+
+pub fn GoogleStreamDecoder.finish(move d: GoogleStreamDecoder) -> pi_ai.types.Message {
+    let rates = d.cost_rates
+    let block_err = move d.prompt_block_error
+    let out = move d.msg
+    let u = d.usage
+    u.cost = pi_ai.compute_usage_cost(u, rates)
+    out.usage = .Some(u)
+    if out.stop_reason is .None {
+        if block_err is .Some(err_msg) {
+            out.stop_reason = .Some(.Error)
+            out.error_message = .Some(move err_msg)
+        } else {
+            out.stop_reason = .Some(.Stop)
+        }
+    }
+    out
+}
+
+priv fn encode_google_args_json(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    if (try std.json.Value.parse(trimmed)) is .Ok(_) {
+        return trimmed
+    }
+    std.json.encode(pi_ai.utils.streaming_json.parse_streaming_json(trimmed))
+}
+
+priv fn close_open_blocks(
+    mut d: GoogleStreamDecoder,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) {
+    if d.thinking_idx is .Some(idx) {
+        if d.msg.content[idx] is .Thinking { thinking, .. } {
+            on_delta(.ThinkingEnd { content_index: idx, content: thinking.clone() }, d.usage)
+        }
+        d.thinking_idx = .None
+    }
+    if d.text_idx is .Some(idx) {
+        if d.msg.content[idx] is .Text { text, .. } {
+            on_delta(.TextEnd { content_index: idx, content: text.clone() }, d.usage)
+        }
+        d.text_idx = .None
+    }
+}
+
+priv fn update_text_signature(
+    mut blocks: Vec<pi_ai.types.ContentBlock>,
+    idx: u64,
+    incoming: Option<str>,
+) {
+    if idx >= blocks.len() || incoming is .None { return }
+    let cur = std.mem.replace(mut blocks[idx], pi_ai.types.ContentBlock.Text { text: "" })
+    match move cur {
+        .Text { text, text_signature } => {
+            let retained = retain_thought_signature(text_signature, incoming)
+            blocks[idx] = .Text { text: move text, text_signature: move retained }
+        },
+        other => { blocks[idx] = move other },
+    }
+}
+
+priv fn update_thinking_signature(
+    mut blocks: Vec<pi_ai.types.ContentBlock>,
+    idx: u64,
+    incoming: Option<str>,
+) {
+    if idx >= blocks.len() || incoming is .None { return }
+    let cur = std.mem.replace(mut blocks[idx], pi_ai.types.ContentBlock.Text { text: "" })
+    match move cur {
+        .Thinking { thinking, thinking_signature, redacted } => {
+            let retained = retain_thought_signature(thinking_signature, incoming)
+            blocks[idx] = .Thinking {
+                thinking: move thinking,
+                thinking_signature: move retained,
+                redacted: redacted,
+            }
+        },
+        other => { blocks[idx] = move other },
+    }
+}

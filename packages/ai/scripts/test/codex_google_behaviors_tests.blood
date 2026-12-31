@@ -1,0 +1,953 @@
+// Regression tests for OpenAI prompt cache clamping, Copilot headers, Codex WS/zstd/fallback, Google split/Vertex ADC, split codecs, and provider behaviors.
+namespace pi_ai.codex_google_behaviors_tests
+
+priv fn reactor_cfg() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+}
+
+priv fn approx_eq(a: f64, b: f64) -> bool {
+    let d = a - b
+    d > -0.000001 && d < 0.000001
+}
+
+priv fn find_crlfcrlf(bytes: [u8]) -> Option<u64> {
+    if bytes.len < 4u64 {
+        return .None
+    }
+    let limit = bytes.len - 3u64
+    for i in 0u64..limit {
+        if bytes[i] == 13u8
+            && bytes[i + 1u64] == 10u8
+            && bytes[i + 2u64] == 13u8
+            && bytes[i + 3u64] == 10u8
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_http_request(conn: std.os.Fd) -> (str, Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    let header_end: Option<u64> = .None
+    let content_len = 0u64
+
+    loop {
+        let n = std.sys.Net.recv(conn, mut raw)?
+        if n == 0u64 { break }
+        if header_end is .None {
+            let bytes = raw.view_of()
+            if find_crlfcrlf(bytes) is .Some(pos) {
+                header_end = .Some(pos + 4u64)
+                let head_str = pi_ai.bytes_to_str_lossy(std.bytes.Bytes.from_vec(bytes[0u64..pos].to_vec()))
+                for line in head_str.lines() {
+                    let low = std.text.ascii_lower_str(line.trim())
+                    if low.starts_with("content-length:") {
+                        let val_str = low[15u64..low.len()].trim()
+                        let parsed: Option<u64> = try std.num.parse_u64(val_str)
+                        if parsed is .Some(cl) {
+                            content_len = cl
+                        }
+                    }
+                }
+            }
+        }
+        if header_end is .Some(he) {
+            if raw.len() >= he + content_len {
+                break
+            }
+        }
+    }
+
+    let bytes = raw.view_of()
+    match header_end {
+        .Some(he) => {
+            let head_bytes = std.bytes.Bytes.from_vec(bytes[0u64..he].to_vec())
+            let body_end = std.num.min(he + content_len, bytes.len)
+            let body_vec = bytes[he..body_end].to_vec()
+            (pi_ai.bytes_to_str_lossy(move head_bytes), move body_vec)
+        },
+        .None => (pi_ai.bytes_to_str_lossy(move raw), []),
+    }
+}
+
+priv fn find_header_in_raw_http(head: str, target_lower: str) -> Option<str> {
+    for line in head.lines() {
+        let colon: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+        if colon is .Some(pos) {
+            let name = std.text.ascii_lower_str(line[0u64..pos].trim())
+            if name == target_lower {
+                return .Some(line[(pos + 1u64)..line.len()].trim())
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_one_ws_client_text(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv(conn, mut rx)?
+        if n == 0u64 { return "" }
+        match http.ws_decode_frame(rx.view_of(), 1_048_576u64) {
+            .Frame { frame, .. } => {
+                let b = std.bytes.Bytes.from_vec(frame.payload)
+                return pi_ai.bytes_to_str_lossy(move b)
+            },
+            .Incomplete => continue,
+            _ => return "",
+        }
+    }
+    ""
+}
+
+// --- 1. openai_prompt_cache ---
+
+test "openai_prompt_cache clamps at 64 Unicode chars without splitting multibyte UTF-8" {
+    assert pi_ai.api.openai_prompt_cache.clamp_openai_prompt_cache_key(.None) is .None
+    let short = "session-123"
+    assert pi_ai.api.openai_prompt_cache.clamp_openai_prompt_cache_key(.Some(short)) == .Some("session-123")
+
+    // Exactly 64 ASCII chars stays unchanged.
+    let exact64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert exact64.len() == 64u64
+    assert pi_ai.api.openai_prompt_cache.clamp_openai_prompt_cache_key_str(exact64) == exact64
+
+    // 70 ASCII chars clamps to first 64.
+    let long_ascii = "${exact64}EXTRA!"
+    assert pi_ai.api.openai_prompt_cache.clamp_openai_prompt_cache_key_str(long_ascii) == exact64
+
+    // 64 multibyte Unicode chars (>64 bytes) stays untouched; 70 clamps to 64 Unicode chars (256 bytes for 4-byte scalars).
+    let u64_chars = ""
+    for _ in 0u64..64u64 {
+        u64_chars.push("漢")
+    }
+    assert u64_chars.len() == 192u64
+    assert pi_ai.api.openai_prompt_cache.clamp_openai_prompt_cache_key_str(u64_chars) == u64_chars
+
+    let u70_chars = u64_chars.clone()
+    u70_chars.push("語語語語語語")
+    let clamped = pi_ai.api.openai_prompt_cache.clamp_openai_prompt_cache_key_str(u70_chars)
+    assert clamped == u64_chars
+    assert clamped.len() == 192u64
+}
+
+// --- 2. github_copilot_headers ---
+
+test "github_copilot_headers infers initiator, detects vision inputs, and builds dynamic headers" {
+    assert pi_ai.api.github_copilot_headers.infer_copilot_initiator([]) == "user"
+
+    let user_msg = pi_ai.types.text_message(.User, "hi", 1i64)
+    let asst_msg = pi_ai.types.text_message(.Assistant, "hello", 2i64)
+    let tool_res_img = pi_ai.types.Message {
+        role: .ToolResult,
+        content: [.Image { data: "AAAA", mime_type: "image/png" }],
+        timestamp: 3i64,
+        tool_call_id: .Some("tc_1"),
+    }
+    let asst_img = pi_ai.types.Message {
+        role: .Assistant,
+        content: [.Image { data: "BBBB", mime_type: "image/png" }],
+        timestamp: 4i64,
+    }
+
+    assert pi_ai.api.github_copilot_headers.infer_copilot_initiator([user_msg.clone()]) == "user"
+    assert pi_ai.api.github_copilot_headers.infer_copilot_initiator([user_msg.clone(), asst_msg.clone()]) == "agent"
+    assert pi_ai.api.github_copilot_headers.infer_copilot_initiator([user_msg.clone(), tool_res_img.clone()]) == "agent"
+
+    assert !pi_ai.api.github_copilot_headers.has_copilot_vision_input([user_msg.clone(), asst_img])
+    assert pi_ai.api.github_copilot_headers.has_copilot_vision_input([user_msg.clone(), tool_res_img.clone()])
+
+    let hdrs_no_img = pi_ai.api.github_copilot_headers.build_copilot_dynamic_headers([user_msg.clone()], false)
+    assert pi_ai.utils.headers.get_header_ci(hdrs_no_img.view_of(), "X-Initiator") == .Some("user")
+    assert pi_ai.utils.headers.get_header_ci(hdrs_no_img.view_of(), "Openai-Intent") == .Some("conversation-edits")
+    assert pi_ai.utils.headers.get_header_ci(hdrs_no_img.view_of(), "Copilot-Vision-Request") is .None
+
+    let hdrs_img = pi_ai.api.github_copilot_headers.build_copilot_dynamic_headers([user_msg, tool_res_img], true)
+    assert pi_ai.utils.headers.get_header_ci(hdrs_img.view_of(), "X-Initiator") == .Some("agent")
+    assert pi_ai.utils.headers.get_header_ci(hdrs_img.view_of(), "Copilot-Vision-Request") == .Some("true")
+}
+
+// --- 3. OpenAI Responses shared TextSignatureV1 + ChatGPT workspace limit hints ---
+
+test "openai_responses_shared TextSignatureV1 round-trip and ChatGPT workspace-limit hints" {
+    let encoded = pi_ai.api.openai_responses_shared.encode_text_signature_v1("msg_abc", .Some(.FinalAnswer))
+    let parsed = pi_ai.api.openai_responses_shared.parse_text_signature(.Some(encoded))
+    assert parsed is .Some(sig) && sig.v == 1u64 && sig.id == "msg_abc" && sig.phase == .Some(.FinalAnswer)
+
+    let legacy = pi_ai.api.openai_responses_shared.parse_text_signature(.Some("msg_legacy"))
+    assert legacy is .Some(lsig) && lsig.id == "msg_legacy" && lsig.phase is .None
+
+    let personal_hint = pi_ai.openai_responses.format_openai_responses_error(
+        "HTTP 429: subscription_sharing_usage_limit_exceeded",
+    )
+    assert personal_hint.contains("https://chatgpt.com/settings/usage")
+
+    let workspace_hint = pi_ai.openai_responses.format_openai_responses_error(
+        "HTTP 429: subscription_sharing_workplace_individual_usage_limit_exceeded",
+    )
+    assert workspace_hint.contains("admin.openai.com")
+    assert workspace_hint.contains("workspace")
+}
+
+// --- 4. Codex zstd request encoding + live loopback WS + WS close 1009 / limit / prev_not_found fallback ---
+
+test "openai_codex_responses compresses SSE request body with zstd and round-trips over loopback HTTP" {
+    let model = pi_ai.models.ModelSpec {
+        id: "gpt-6.2-sol",
+        name: "GPT-6.2 Sol",
+        api: .OpenAIResponses,
+        api_raw: "openai-codex-responses",
+        provider: "openai-codex",
+        base_url: "https://chatgpt.com/backend-api",
+        reasoning: true,
+    }
+    let ctx = pi_ai.types.ModelContext {
+        system_prompt: "System prompt",
+        messages: [pi_ai.types.text_message(.User, "Compress me!", 1i64)],
+    }
+    let long_session = "sess-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-extra"
+    let zreq = pi_ai.api.openai_codex_responses.build_sse_request_zstd(
+        model,
+        ctx,
+        pi_ai.StreamOptions {},
+        std.Redacted.new("codex-tok"),
+        .Some(long_session),
+    )
+    assert zreq.compressed
+    assert pi_ai.utils.headers.get_header_ci(zreq.headers.view_of(), "Content-Encoding") == .Some("zstd")
+    let decompressed = std.compress.zstd.decompress(zreq.body_bytes.view_of(), 1_048_576u64)?
+    let decompressed_str = std.text.from_utf8(decompressed)?
+    let parsed_body = std.json.Value.parse(decompressed_str)?
+    assert pi_ai.json_str(parsed_body, "model") == .Some("gpt-6.2-sol")
+    if pi_ai.json_str(parsed_body, "prompt_cache_key") is .Some(pck) {
+        assert pck.len() == 64u64
+    } else {
+        assert false
+    }
+
+    // Live loopback HTTP check via client.stream verifying wire Content-Encoding: zstd and decompressable body.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server_task = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let (head, body) = read_http_request(conn)?
+                let sse = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Zstd OK\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n${sse}"
+                let _ = std.sys.Net.send(conn, resp)?
+                (move head, move body)
+            }
+
+            let loop_model = model.clone()
+            loop_model.base_url = "http://127.0.0.1:${port}/backend-api"
+            provide { http.Client.Reactor(reactor_cfg()) } {
+                let msg = pi_ai.client.stream(
+                    loop_model,
+                    ctx,
+                    pi_ai.StreamOptions { api_key: .Some("codex-tok"), max_retries: 0u64 },
+                    |_d, _u| true,
+                )
+                assert msg.stop_reason == .Some(.Stop)
+                assert pi_ai.types.message_plain_text(msg) == "Zstd OK"
+            }
+
+            let (head, body) = server_task.join()?
+            assert find_header_in_raw_http(head, "content-encoding") == .Some("zstd")
+            let unpacked = std.compress.zstd.decompress(body.view_of(), 1_048_576u64)?
+            let unpacked_str = std.text.from_utf8(unpacked)?
+            assert unpacked_str.contains("Compress me!")
+        }
+    }
+}
+
+test "openai_codex_responses WebSocket transport, session resource cleanup, close 1009 SSE fallback, and previous_response_not_found retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server_task = fork {
+                // Connection 1: WS close 1009 (Message Too Big) -> triggers SSE fallback!
+                let (beta1, ws_req1) = {
+                    let c1 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move c1)
+                    let (h1, _b1) = read_http_request(c1)?
+                    let key1 = find_header_in_raw_http(h1, "sec-websocket-key") ?? ""
+                    let b1 = find_header_in_raw_http(h1, "openai-beta") ?? ""
+                    let accept1 = http.websocket_accept_key(key1)
+                    let upg1 = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept1}\r\n\r\n"
+                    let _ = std.sys.Net.send(c1, upg1)?
+                    let r1 = read_one_ws_client_text(c1)?
+                    let close_payload = std.bytes.Bytes.new()
+                    close_payload.push_u16_be(1009u16)
+                    close_payload.push_str("payload too large")
+                    let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, close_payload.view_of(), .None)
+                    let _ = std.sys.Net.send(c1, close_frame.view_of())?
+                    (move b1, move r1)
+                }
+
+                // Connection 2: SSE fallback request (zstd compressed!).
+                let (h2, b2) = {
+                    let c2 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move c2)
+                    let (hh2, bb2) = read_http_request(c2)?
+                    let sse2 = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Fallback SSE\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                    let _ = std.sys.Net.send(c2, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n${sse2}")?
+                    (move hh2, move bb2)
+                }
+
+                // Connection 3: WS previous_response_not_found -> triggers WS retry without previous_response_id.
+                let ws_req3 = {
+                    let c3 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move c3)
+                    let (h3, _b3) = read_http_request(c3)?
+                    let accept3 = http.websocket_accept_key(find_header_in_raw_http(h3, "sec-websocket-key") ?? "")
+                    let _ = std.sys.Net.send(c3, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept3}\r\n\r\n")?
+                    let r3 = read_one_ws_client_text(c3)?
+                    let err_f = http.ws_encode_frame(
+                        true,
+                        http.WS_OPCODE_TEXT,
+                        std.bytes.of_str("{\"type\":\"error\",\"code\":\"previous_response_not_found\",\"message\":\"expired\"}").view_of(),
+                        .None,
+                    )
+                    let _ = std.sys.Net.send(c3, err_f.view_of())?
+                    move r3
+                }
+
+                // Connection 4: WS retry succeeds without previous_response_id!
+                let ws_req4 = {
+                    let c4 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move c4)
+                    let (h4, _b4) = read_http_request(c4)?
+                    let accept4 = http.websocket_accept_key(find_header_in_raw_http(h4, "sec-websocket-key") ?? "")
+                    let _ = std.sys.Net.send(c4, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept4}\r\n\r\n")?
+                    let r4 = read_one_ws_client_text(c4)?
+                    let evs = [
+                        "{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\"}}",
+                        "{\"type\":\"response.output_text.delta\",\"delta\":\"WS Recovered\"}",
+                        "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}",
+                        "{\"type\":\"response.done\",\"response\":{\"id\":\"resp_ws_ok\",\"status\":\"completed\"}}",
+                    ]
+                    for e in evs {
+                        let tf = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(e).view_of(), .None)
+                        let _ = std.sys.Net.send(c4, tf.view_of())?
+                    }
+                    let ok_close = std.bytes.Bytes.new()
+                    ok_close.push_u16_be(1000u16)
+                    let cf4 = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, ok_close.view_of(), .None)
+                    let _ = std.sys.Net.send(c4, cf4.view_of())?
+                    move r4
+                }
+
+                (move beta1, move ws_req1, move h2, move b2, move ws_req3, move ws_req4)
+            }
+
+            let model = pi_ai.models.ModelSpec {
+                id: "gpt-6.2-sol",
+                name: "GPT-6.2 Sol",
+                api: .OpenAIResponses,
+                api_raw: "openai-codex-responses",
+                provider: "openai-codex",
+                base_url: "http://127.0.0.1:${port}/backend-api",
+                reasoning: true,
+            }
+            let ctx = pi_ai.types.ModelContext {
+                messages: [pi_ai.types.text_message(.User, "hello ws", 1i64)],
+            }
+            let reg = pi_ai.session_resources.SessionResourceRegistry.new()
+            defer reg.close()
+
+            provide { http.Client.Reactor(reactor_cfg()) } {
+                let tok = std.tasks.scope_token()
+
+                // Case A: WS 1009 -> automatic zstd SSE fallback + session resource cleaned up.
+                let opts_a = pi_ai.api.openai_codex_responses.CodexStreamOptions {
+                    base: pi_ai.StreamOptions { api_key: .Some("codex-ws-tok"), max_retries: 0u64 },
+                    session_id: .Some("ws-sess-1"),
+                    transport: .Auto,
+                    compress_sse_zstd: true,
+                    allow_insecure_ws: true,
+                    allow_private_ips: true,
+                }
+                let res_a = pi_ai.api.openai_codex_responses.stream_codex_cancellable(
+                    model,
+                    ctx,
+                    opts_a,
+                    move Option<pi_ai.session_resources.SessionResourceRegistry>.Some(reg.share()),
+                    tok,
+                    |_d, _u| true,
+                )
+                assert res_a.used_transport == .Sse
+                assert res_a.fell_back_to_sse
+                assert res_a.ws_failure_reason is .Some(r) && r.contains("1009")
+                assert res_a.message.stop_reason == .Some(.Stop)
+                assert pi_ai.types.message_plain_text(res_a.message) == "Fallback SSE"
+                assert reg.list_for_session("ws-sess-1").is_empty()
+
+                // Case B: previous_response_not_found retries WS without previous_response_id and succeeds.
+                let opts_b = pi_ai.api.openai_codex_responses.CodexStreamOptions {
+                    base: pi_ai.StreamOptions { api_key: .Some("codex-ws-tok"), max_retries: 0u64 },
+                    session_id: .Some("ws-sess-2"),
+                    transport: .Auto,
+                    allow_insecure_ws: true,
+                    allow_private_ips: true,
+                    previous_response_id: .Some("resp_stale_prev"),
+                }
+                let res_b = pi_ai.api.openai_codex_responses.stream_codex_cancellable(
+                    model,
+                    ctx,
+                    opts_b,
+                    move Option<pi_ai.session_resources.SessionResourceRegistry>.Some(reg.share()),
+                    tok,
+                    |_d, _u| true,
+                )
+                assert res_b.used_transport == .WebSocket
+                assert !res_b.fell_back_to_sse
+                assert res_b.ws_retries == 1u64
+                assert res_b.message.stop_reason == .Some(.Stop)
+                assert res_b.message.response_id == .Some("resp_ws_ok")
+                assert pi_ai.types.message_plain_text(res_b.message) == "WS Recovered"
+                assert reg.list_for_session("ws-sess-2").is_empty()
+            }
+
+            let (beta1, ws_req1, h2, b2, ws_req3, ws_req4) = server_task.join()?
+            assert beta1 == "responses_websockets=2026-02-06"
+            assert ws_req1.contains("\"type\":\"response.create\"")
+            assert find_header_in_raw_http(h2, "content-encoding") == .Some("zstd")
+            let unpacked2 = std.compress.zstd.decompress(b2.view_of(), 1_048_576u64)?
+            assert std.text.from_utf8(unpacked2)?.contains("hello ws")
+            assert ws_req3.contains("\"previous_response_id\":\"resp_stale_prev\"")
+            assert !ws_req4.contains("\"previous_response_id\"")
+        }
+    }
+
+    // Verify websocket_connection_limit_reached classification triggers SSE fallback when no events emitted.
+    let limit_doc = std.json.Value.parse("{\"type\":\"error\",\"code\":\"websocket_connection_limit_reached\",\"message\":\"limit\"}")?
+    let classified = pi_ai.api.openai_codex_responses.classify_ws_event_error(limit_doc)
+    assert classified is .Some(.ConnectionLimitReached { .. })
+    if classified is .Some(kind) {
+        assert pi_ai.api.openai_codex_responses.should_fallback_to_sse(kind, false)
+        assert !pi_ai.api.openai_codex_responses.should_fallback_to_sse(kind, true)
+    }
+}
+
+// --- 5. Google split: google_model_id, google_shared, google_generative_ai, google_vertex ADC ---
+
+test "google_model_id version parsing and google_shared VALIDATED/ANY strict mode + thoughtSignature retention" {
+    assert pi_ai.api.google_model_id.get_gemini_major_version("gemini-2.5-flash") == .Some(2u64)
+    assert pi_ai.api.google_model_id.get_gemini_major_version("gemini-3.1-pro-preview") == .Some(3u64)
+    assert pi_ai.api.google_model_id.get_gemini_major_version("randomprefix-gemini-4-argon") == .Some(4u64)
+    assert pi_ai.api.google_model_id.get_gemini_major_version("gemini-live-3-flash") == .Some(3u64)
+    assert pi_ai.api.google_model_id.get_gemini_major_version("gemini-helium") is .None
+
+    assert !pi_ai.api.google_model_id.is_gemini3_or_later_by_id("gemini-2.5-pro")
+    assert pi_ai.api.google_model_id.is_gemini3_or_later_by_id("gemini-3-flash")
+    assert pi_ai.api.google_model_id.is_gemini3_or_later_by_id("vendor-gemini-4-argon")
+
+    assert !pi_ai.api.google_model_id.uses_thinking_level_by_id("gemini-2.5-flash")
+    assert pi_ai.api.google_model_id.uses_thinking_level_by_id("gemini-3-pro-preview")
+    assert pi_ai.api.google_model_id.uses_thinking_level_by_id("gemini-3.8-flash")
+    assert pi_ai.api.google_model_id.uses_thinking_level_by_id("gemini-4-argon")
+    assert pi_ai.api.google_model_id.uses_thinking_level_by_id("gemini-flash-latest")
+    assert pi_ai.api.google_model_id.uses_thinking_level_by_id("gemma-4-27b")
+    assert pi_ai.api.google_model_id.uses_thinking_level_by_id("gemma4-9b")
+
+    let strict_tool = pi_ai.types.ToolSpec {
+        name: "lookup",
+        description: "Lookup",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+        constrained_sampling: .Some(.StrictJsonSchema { schema_json: "" }),
+    }
+    assert pi_ai.api.google_shared.resolve_google_function_calling_mode([strict_tool.clone()], .None, true) == .Some(.Validated)
+    assert pi_ai.api.google_shared.resolve_google_function_calling_mode([strict_tool.clone()], .Some("any"), true) == .Some(.Any)
+    assert pi_ai.api.google_shared.resolve_google_function_calling_mode([strict_tool.clone()], .Some("none"), true) == .Some(.None)
+
+    // Thought signature retention across streamed deltas where later chunks omit thoughtSignature.
+    let model = pi_ai.models.ModelSpec {
+        id: "gemini-3-pro",
+        name: "Gemini 3 Pro",
+        api: .GoogleGenerativeAI,
+        api_raw: "google-generative-ai",
+        provider: "google",
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        reasoning: true,
+    }
+    let req = pi_ai.api.google_generative_ai.build_request(
+        model,
+        pi_ai.types.ModelContext {
+            messages: [pi_ai.types.text_message(.User, "hi", 1i64)],
+            tools: [move strict_tool],
+        },
+        pi_ai.StreamOptions { thinking: .Medium },
+        std.Redacted.new("gem-key"),
+    )
+    assert req.body_json.contains("\"thinkingLevel\":\"MEDIUM\"")
+    assert req.body_json.contains("\"mode\":\"VALIDATED\"")
+
+    let dec = pi_ai.api.google_generative_ai.new_decoder(model, 10i64)
+    dec.feed_sse(
+        pi_ai.sse.Event {
+            data: "{\"responseId\":\"g_resp_1\",\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"step 1\",\"thoughtSignature\":\"U0lHMTAwMDA=\"}]}}]}",
+        },
+        |_d, _u| (),
+    )
+    dec.feed_sse(
+        pi_ai.sse.Event {
+            data: "{\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\" step 2\"}]}}]}",
+        },
+        |_d, _u| (),
+    )
+    dec.feed_sse(
+        pi_ai.sse.Event {
+            data: "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Final\",\"thoughtSignature\":\"VEVYVFNJRw==\"}]},\"finishReason\":\"STOP\"}]}",
+        },
+        |_d, _u| (),
+    )
+    let msg = dec.finish()
+    assert msg.response_id == .Some("g_resp_1")
+    assert msg.content.len() == 2u64
+    assert msg.content[0u64] is .Thinking { thinking: "step 1 step 2", thinking_signature: .Some("U0lHMTAwMDA="), .. }
+    assert msg.content[1u64] is .Text { text: "Final", text_signature: .Some("VEVYVFNJRw==") }
+}
+
+test "google_vertex exchanges ADC authorized_user refresh token over loopback HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("vertex-adc-")?
+        defer tmp.close_quiet()
+        let adc_path = std.path.join(tmp.path(), "application_default_credentials.json")
+        std.sys.write_text(
+            adc_path,
+            "{\"type\":\"authorized_user\",\"client_id\":\"cid-123\",\"client_secret\":\"csec-xyz\",\"refresh_token\":\"rtok-abc\",\"quota_project_id\":\"proj-quota-1\"}",
+        )?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server_task = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let (head, body) = read_http_request(conn)?
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"access_token\":\"ya29.loopback-token\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"
+                let _ = std.sys.Net.send(conn, resp)?
+                (move head, pi_ai.bytes_to_str_lossy(std.bytes.Bytes.from_vec(move body)))
+            }
+
+            let tok_res: Result<pi_ai.api.google_vertex.VertexAccessToken, pi_ai.api.google_vertex.VertexAdcError> = provide { http.Client.Reactor(reactor_cfg()) } {
+                try {
+                    .Ok(pi_ai.api.google_vertex.resolve_vertex_adc_access_token(
+                        .None,
+                        "http://127.0.0.1:${port}/token",
+                        [("GOOGLE_APPLICATION_CREDENTIALS", adc_path.clone())],
+                    )?)
+                } catch {
+                    e => .Err(move e),
+                }
+            }
+            let (head, form_body) = server_task.join()?
+            let tok = match move tok_res {
+                .Ok(t) => move t,
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            assert find_header_in_raw_http(head, "content-type") == .Some("application/x-www-form-urlencoded")
+            assert form_body.contains("grant_type=refresh_token")
+            assert form_body.contains("client_id=cid-123")
+            assert form_body.contains("client_secret=csec-xyz")
+            assert form_body.contains("refresh_token=rtok-abc")
+            assert tok.access_token.expose() == "ya29.loopback-token"
+            assert tok.expires_in_secs == 3600u64
+            assert tok.quota_project_id == .Some("proj-quota-1")
+
+            let vmodel = pi_ai.models.ModelSpec {
+                id: "gemini-3-pro",
+                name: "Gemini 3 Vertex",
+                api: .GoogleGenerativeAI,
+                api_raw: "google-vertex",
+                provider: "google-vertex",
+                base_url: "https://us-central1-aiplatform.googleapis.com/v1",
+                reasoning: true,
+            }
+            let vreq = pi_ai.api.google_vertex.build_request(
+                vmodel,
+                pi_ai.types.ModelContext { messages: [pi_ai.types.text_message(.User, "hi", 1i64)] },
+                pi_ai.StreamOptions {},
+                tok.access_token,
+                .None,
+                tok.quota_project_id,
+            )
+            assert pi_ai.utils.headers.get_header_ci(vreq.headers.view_of(), "authorization") == .Some("Bearer ya29.loopback-token")
+            assert pi_ai.utils.headers.get_header_ci(vreq.headers.view_of(), "x-goog-user-project") == .Some("proj-quota-1")
+        }
+    }
+}
+
+// --- 6. Split image & classifier wire codecs ---
+
+test "split image and classifier wire codecs match top-level dispatchers" {
+    let pi_img_model = pi_ai.images.ImageModelSpec {
+        id: "gpt-image-1",
+        name: "Pi Image",
+        api: .PiImage,
+        provider: "radius",
+        base_url: "https://api.radius.pi.dev",
+    }
+    let img_ctx = pi_ai.images.ImagesContext {
+        input: [.Text { text: "A mountain" }],
+    }
+    let r1 = pi_ai.api.pi_image.build_request(pi_img_model, img_ctx, pi_ai.images.ImagesOptions {}, "k1")
+    let r2 = pi_ai.images.build_pi_image_request(pi_img_model, img_ctx, pi_ai.images.ImagesOptions {}, "k1")
+    assert r1.url == "https://api.radius.pi.dev/image"
+    assert r1.body_json == r2.body_json
+
+    let or_img_model = pi_ai.images.ImageModelSpec {
+        id: "openai/gpt-image-1",
+        name: "OR Image",
+        api: .OpenRouterImages,
+        provider: "openrouter",
+        base_url: "https://openrouter.ai/api/v1",
+    }
+    assert pi_ai.api.openrouter_images.build_request(or_img_model, img_ctx, pi_ai.images.ImagesOptions {}, "k2").url
+        == "https://openrouter.ai/api/v1/images"
+
+    let or_chat_model = pi_ai.images.ImageModelSpec {
+        id: "google/gemini-2.5-flash-image",
+        name: "OR Chat Image",
+        api: .OpenRouterChatImages,
+        provider: "openrouter",
+        base_url: "https://openrouter.ai/api/v1",
+    }
+    assert pi_ai.api.openrouter_chat_images.build_request(or_chat_model, img_ctx, pi_ai.images.ImagesOptions {}, "k2").url
+        == "https://openrouter.ai/api/v1/chat/completions"
+
+    let cls_ctx = pi_ai.classifiers.ClassifierContext {
+        state_json: "{\"x\":1}",
+        questions: [("ok", .Bool { instructions: "ok?" })],
+    }
+    let pi_dec_model = pi_ai.classifiers.ClassifierModelSpec {
+        id: "jev",
+        name: "Jev",
+        api: .PiDecision,
+        provider: "radius",
+        base_url: "https://api.radius.pi.dev",
+    }
+    assert pi_ai.api.pi_decision.build_request(pi_dec_model, cls_ctx, pi_ai.classifiers.ClassifierOptions {}, "k3").url
+        == "https://api.radius.pi.dev/decision"
+
+    let llama_model = pi_ai.classifiers.ClassifierModelSpec {
+        id: "default",
+        name: "Llama",
+        api: .LlamaCppClassify,
+        provider: "llama-cpp",
+        base_url: "http://127.0.0.1:8080/v1/",
+    }
+    assert pi_ai.api.llama_cpp_classify.build_request(llama_model, "prompt", 64u64, pi_ai.classifiers.ClassifierOptions {}, "").url
+        == "http://127.0.0.1:8080/completion"
+}
+
+// --- 7. Provider runtime behaviors: filtering, Copilot classifier /v1 rewrite, generation-checked refresh, transform_headers ---
+
+test "behaviors filter_models and filter_all_models enforce Copilot OAuth allowlists and OpenAI OAuth classifier exclusion" {
+    let auth_doc = std.json.Value.parse("""
+{
+  "github-copilot": {
+    "type": "oauth",
+    "access": "gh-tok",
+    "expires": 9999999999999,
+    "availableModelIds": ["gpt-5"],
+    "availableClassifierModelIds": ["cls-allowed"]
+  },
+  "openai": {
+    "type": "oauth",
+    "access": "chatgpt-tok",
+    "expires": 9999999999999
+  }
+}
+""")?
+
+    let copilot_ctx = pi_ai.providers.behaviors.filter_context_from_auth_doc(auth_doc, "github-copilot")
+    let copilot_chat: Vec<pi_ai.models.ModelSpec> = [
+        pi_ai.models.ModelSpec { id: "gpt-5", name: "GPT-5", api: .OpenAIResponses, api_raw: "openai-responses", provider: "github-copilot", base_url: "https://api.githubcopilot.com" },
+        pi_ai.models.ModelSpec { id: "claude-blocked", name: "Blocked", api: .AnthropicMessages, api_raw: "anthropic-messages", provider: "github-copilot", base_url: "https://api.githubcopilot.com" },
+    ]
+    let copilot_cls: Vec<pi_ai.classifiers.ClassifierModelSpec> = [
+        pi_ai.classifiers.ClassifierModelSpec { id: "cls-allowed", name: "Allowed", api: .TypeSafeSystemOne, provider: "github-copilot", base_url: "https://api.githubcopilot.com" },
+        pi_ai.classifiers.ClassifierModelSpec { id: "cls-hidden", name: "Hidden", api: .OpenAIDecisions, provider: "github-copilot", base_url: "https://api.githubcopilot.com" },
+    ]
+
+    let only_chat = pi_ai.providers.behaviors.filter_models("github-copilot", copilot_chat.view_of(), copilot_ctx)
+    assert only_chat.len() == 1u64 && only_chat[0u64].id == "gpt-5"
+
+    let all_copilot = pi_ai.providers.behaviors.filter_all_models(
+        "github-copilot",
+        copilot_chat.view_of(),
+        [],
+        copilot_cls.view_of(),
+        copilot_ctx,
+    )
+    assert all_copilot.chat_models.len() == 1u64 && all_copilot.chat_models[0u64].id == "gpt-5"
+    assert all_copilot.classifier_models.len() == 1u64 && all_copilot.classifier_models[0u64].id == "cls-allowed"
+
+    // API key auth leaves Copilot unfiltered.
+    let copilot_apikey = pi_ai.providers.behaviors.ProviderFilterContext { credential_kind: .Some(.ApiKey) }
+    assert pi_ai.providers.behaviors.filter_models("github-copilot", copilot_chat.view_of(), copilot_apikey).len() == 2u64
+
+    // OpenAI ChatGPT OAuth excludes openai-decisions classifiers; OpenAI API key keeps them.
+    let oai_oauth = pi_ai.providers.behaviors.filter_context_from_auth_doc(auth_doc, "openai")
+    let oai_chat: Vec<pi_ai.models.ModelSpec> = [
+        pi_ai.models.ModelSpec { id: "gpt-5", name: "GPT-5", api: .OpenAIResponses, api_raw: "openai-responses", provider: "openai", base_url: "https://api.openai.com/v1" },
+    ]
+    let oai_cls: Vec<pi_ai.classifiers.ClassifierModelSpec> = [
+        pi_ai.classifiers.ClassifierModelSpec { id: "gpt-4.1-mini", name: "Decisions", api: .OpenAIDecisions, provider: "openai", base_url: "https://api.openai.com/v1" },
+    ]
+    let oai_filtered = pi_ai.providers.behaviors.filter_all_models("openai", oai_chat.view_of(), [], oai_cls.view_of(), oai_oauth)
+    assert oai_filtered.chat_models.len() == 1u64
+    assert oai_filtered.classifier_models.is_empty()
+
+    let oai_apikey = pi_ai.providers.behaviors.ProviderFilterContext { credential_kind: .Some(.ApiKey) }
+    let oai_key_filtered = pi_ai.providers.behaviors.filter_all_models("openai", oai_chat.view_of(), [], oai_cls.view_of(), oai_apikey)
+    assert oai_key_filtered.classifier_models.len() == 1u64
+}
+
+test "GitHub Copilot classifier URL rewriting adds /v1 for systemone and decisions over loopback HTTP" {
+    assert pi_ai.providers.behaviors.rewrite_classifier_base_url("github-copilot", .TypeSafeSystemOne, "https://api.individual.githubcopilot.com/")
+        == "https://api.individual.githubcopilot.com/v1"
+    assert pi_ai.providers.behaviors.rewrite_classifier_base_url("github-copilot", .OpenAIDecisions, "https://api.individual.githubcopilot.com")
+        == "https://api.individual.githubcopilot.com/v1"
+    assert pi_ai.providers.behaviors.rewrite_classifier_base_url("github-copilot", .OpenAIDecisions, "https://api.individual.githubcopilot.com/v1")
+        == "https://api.individual.githubcopilot.com/v1"
+    assert pi_ai.providers.behaviors.rewrite_classifier_base_url("openai", .OpenAIDecisions, "https://api.openai.com")
+        == "https://api.openai.com"
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server_task = fork {
+                // Request 1: /v1/decisions
+                let h1 = {
+                    let c1 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move c1)
+                    let (hh1, _) = read_http_request(c1)?
+                    let r1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"answers\":[{\"name\":\"ok\",\"type\":\"predicate\",\"probability\":0.9}]}"
+                    let _ = std.sys.Net.send(c1, r1)?
+                    move hh1
+                }
+
+                // Request 2: /v1/systemone
+                let h2 = {
+                    let c2 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move c2)
+                    let (hh2, _) = read_http_request(c2)?
+                    let r2 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"answers\":{\"ok\":{\"type\":\"noul\",\"noul\":0.8}}}"
+                    let _ = std.sys.Net.send(c2, r2)?
+                    move hh2
+                }
+
+                (move h1, move h2)
+            }
+
+            let ctx = pi_ai.classifiers.ClassifierContext {
+                state_json: "{\"a\":1}",
+                questions: [("ok", .Bool { instructions: "ok?" })],
+            }
+            provide { http.Client.Reactor(reactor_cfg()) } {
+                let dec_model = pi_ai.classifiers.ClassifierModelSpec {
+                    id: "gpt-4.1-mini",
+                    name: "Copilot Decisions",
+                    api: .OpenAIDecisions,
+                    provider: "github-copilot",
+                    base_url: "http://127.0.0.1:${port}",
+                }
+                let res1 = pi_ai.classifiers.classify(dec_model, ctx, pi_ai.classifiers.ClassifierOptions { api_key: .Some("gh-tok") })
+                assert res1.stop_reason == .Stop
+
+                let sys1_model = pi_ai.classifiers.ClassifierModelSpec {
+                    id: "typesafe/jev",
+                    name: "Copilot SystemOne",
+                    api: .TypeSafeSystemOne,
+                    provider: "github-copilot",
+                    base_url: "http://127.0.0.1:${port}",
+                }
+                let res2 = pi_ai.classifiers.classify(sys1_model, ctx, pi_ai.classifiers.ClassifierOptions { api_key: .Some("gh-tok") })
+                assert res2.stop_reason == .Stop
+            }
+
+            let (h1, h2) = server_task.join()?
+            assert h1.starts_with("POST /v1/decisions ")
+            assert h2.starts_with("POST /v1/systemone ")
+        }
+    }
+}
+
+test "Models.refresh_models generation-checked publication (Radius origin-pinned + OpenRouter personalization) and transform_headers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_origin = "http://127.0.0.1:${port}"
+
+        scope {
+            let server_task = fork {
+                // Request 1: Radius /v1/config
+                let h1 = {
+                    let c1 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move c1)
+                    let (hh1, _) = read_http_request(c1)?
+                    let radius_json = "{\"defaultModel\":\"rad-chat-1\",\"baseUrl\":\"${base_origin}/api\",\"models\":[{\"id\":\"rad-chat-1\",\"name\":\"Radius Chat 1\",\"input\":[\"text\"],\"cost\":{\"input\":1.0,\"output\":2.0,\"cacheRead\":0.1,\"cacheWrite\":0.2},\"contextWindow\":128000,\"reasoning\":true,\"maxTokens\":8192}],\"images\":[],\"decision\":[]}"
+                    let _ = std.sys.Net.send(c1, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${radius_json}")?
+                    move hh1
+                }
+
+                // Request 2: OpenRouter /models/user
+                let h2 = {
+                    let c2 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move c2)
+                    let (hh2, _) = read_http_request(c2)?
+                    let or_json = "{\"data\":[{\"id\":\"or-kept\",\"context_length\":200000,\"top_provider\":{\"context_length\":256000,\"max_completion_tokens\":32000},\"pricing\":{\"prompt\":\"0.000002\",\"completion\":\"0.000008\"}}]}"
+                    let _ = std.sys.Net.send(c2, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${or_json}")?
+                    move hh2
+                }
+
+                (move h1, move h2)
+            }
+
+            let models = pi_ai.model_catalog.Models.from_builtin()
+            let store = pi_ai.models_store.ModelsStore.new("/tmp/in-memory-models-store.json")
+
+            // Seed OpenRouter with two chat models + one image model so we verify personalization filters chat and preserves image.
+            if models.get_provider("openrouter") is .Some(or_entry) {
+                or_entry.chat_models = [
+                    pi_ai.models.ModelSpec { id: "or-kept", name: "Kept", api: .OpenAICompletions, api_raw: "openai-completions", provider: "openrouter", base_url: "https://openrouter.ai/api/v1", context_window: 64000u64, max_tokens: 4096u64 },
+                    pi_ai.models.ModelSpec { id: "or-dropped", name: "Dropped", api: .OpenAICompletions, api_raw: "openai-completions", provider: "openrouter", base_url: "https://openrouter.ai/api/v1", context_window: 64000u64, max_tokens: 4096u64 },
+                ]
+                or_entry.image_models = [
+                    pi_ai.images.ImageModelSpec { id: "or-img-1", name: "OR Img", api: .OpenRouterImages, provider: "openrouter", base_url: "https://openrouter.ai/api/v1" },
+                ]
+                models.register_provider(or_entry)
+            }
+
+            provide { http.Client.Reactor(reactor_cfg()) } {
+                // 1. Radius live refresh replaces catalog and sets default_model_id + ModelsStore source_origin.
+                let rad_res = models.refresh_models(
+                    mut store,
+                    pi_ai.providers.behaviors.RefreshModelsOptions {
+                        provider_id: "radius",
+                        allow_network: true,
+                        force: true,
+                        api_key: .Some(std.Redacted.new("rad-tok")),
+                        base_url: .Some(base_origin.clone()),
+                        now_ms: 1_700_000_000_000i64,
+                    },
+                )
+                assert rad_res.refreshed_from_network && rad_res.published && rad_res.error is .None
+                assert models.get_default_model_id("radius") == .Some("rad-chat-1")
+                assert models.filter_by_provider("radius").len() == 1u64
+                assert store.get_provider_entry_for_origin("radius", base_origin) is .Some(se)
+                    && se.chat_models.len() == 1u64
+                // Origin mismatch in ModelsStore is rejected.
+                assert store.get_provider_entry_for_origin("radius", "https://other.gateway.test") is .None
+
+                // 2. Stale generation publication is rejected without mutating Models or ModelsStore.
+                let stale_gen = models.refresh_generation("radius")
+                let newer_gen = models.supersede_provider_refresh("radius")
+                assert newer_gen > stale_gen
+                let stale_pub_res: Result<bool, pi_ai.models_store.ModelsStoreError> = try {
+                    .Ok(models.publish_refresh(
+                        "radius",
+                        stale_gen,
+                        pi_ai.model_catalog.RefreshPublication {
+                            chat_models: [],
+                            default_model_id: .Some("stale-model"),
+                            delete_persisted: true,
+                        },
+                        mut store,
+                        false,
+                    )?)
+                } catch {
+                    e => .Err(move e),
+                }
+                assert stale_pub_res is .Ok(false)
+                assert models.get_default_model_id("radius") == .Some("rad-chat-1")
+                assert store.get_provider_entry("radius") is .Some(_)
+
+                // 3. OpenRouter /models/user personalization updates kept model and preserves image model.
+                let or_res = models.refresh_models(
+                    mut store,
+                    pi_ai.providers.behaviors.RefreshModelsOptions {
+                        provider_id: "openrouter",
+                        allow_network: true,
+                        force: true,
+                        api_key: .Some(std.Redacted.new("or-tok")),
+                        base_url: .Some(base_origin.clone()),
+                        now_ms: 1_700_000_000_000i64,
+                    },
+                )
+                assert or_res.refreshed_from_network && or_res.published && or_res.error is .None
+                let or_chat = models.filter_by_provider("openrouter")
+                assert or_chat.len() == 1u64 && or_chat[0u64].id == "or-kept"
+                assert or_chat[0u64].context_window == 256000u64
+                assert or_chat[0u64].max_tokens == 32000u64
+                assert approx_eq(or_chat[0u64].cost.input, 2.0)
+                assert approx_eq(or_chat[0u64].cost.output, 8.0)
+                assert models.get_image_model("openrouter", "or-img-1") is .Some(_)
+            }
+
+            // 4. Models.transform_headers composes provider defaults, extra_headers, model headers, request headers, and caller transform hook.
+            let sample = pi_ai.models.ModelSpec {
+                id: "oc-1",
+                name: "OpenCode Model",
+                api: .OpenAIResponses,
+                api_raw: "openai-responses",
+                provider: "opencode",
+                base_url: "https://opencode.ai/zen/v1",
+                headers: [("X-Model", "m1")],
+            }
+            let transformed = models.transform_headers(
+                sample,
+                [("X-Req", "r1")],
+                .Some("sess-hdr"),
+            ) { hdrs =>
+                let out = pi_ai.utils.headers.merge_headers_ci(hdrs, [("X-Transformed", "yes")])
+                out
+            }
+            assert pi_ai.utils.headers.get_header_ci(transformed.view_of(), "x-opencode-client") == .Some("pi")
+            assert pi_ai.utils.headers.get_header_ci(transformed.view_of(), "x-opencode-session") == .Some("sess-hdr")
+            assert pi_ai.utils.headers.get_header_ci(transformed.view_of(), "X-Model") == .Some("m1")
+            assert pi_ai.utils.headers.get_header_ci(transformed.view_of(), "X-Req") == .Some("r1")
+            assert pi_ai.utils.headers.get_header_ci(transformed.view_of(), "X-Transformed") == .Some("yes")
+
+            let (h1, h2) = server_task.join()?
+            assert h1.starts_with("GET /v1/config ")
+            assert h2.starts_with("GET /models/user ")
+        }
+    }
+}

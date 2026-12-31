@@ -1,10 +1,35 @@
-// AWS Bedrock Converse request builder, SigV4 SHA-256 HMAC signer, and event-stream JSON decoder.
+// AWS Bedrock Converse request builder, SigV4 SHA-256 HMAC signer, default credential chain, and binary/SSE stream decoder.
 namespace pi_ai.bedrock
 
 pub struct AwsCredentials {
     pub access_key_id: str,
     pub secret_access_key: std.Redacted<str>,
     pub session_token: Option<std.Redacted<str>> = .None,
+}
+
+pub enum AwsCredentialResolution {
+    BearerToken {
+        token: std.Redacted<str>,
+        source: str,
+    },
+    StaticSigV4 {
+        creds: AwsCredentials,
+        aws_region: Option<str> = .None,
+        source: str,
+    },
+    WebIdentity {
+        token_file: str,
+        role_arn: Option<str> = .None,
+        aws_region: Option<str> = .None,
+        source: str,
+    },
+    EcsMetadata {
+        relative_uri: Option<str> = .None,
+        full_uri: Option<str> = .None,
+        auth_token: Option<std.Redacted<str>> = .None,
+        aws_region: Option<str> = .None,
+        source: str,
+    },
 }
 
 pub struct SigV4Params {
@@ -244,6 +269,285 @@ pub fn parse_aws_credentials(raw_key: str) -> Option<AwsCredentials> {
         secret_access_key: std.Redacted.new(move secret),
         session_token: move sess,
     })
+}
+
+/// Parses an AWS shared credentials INI file (`~/.aws/credentials`) for `profile`.
+pub fn parse_aws_credentials_ini(ini_text: str, profile: str) -> Option<AwsCredentials> {
+    let target = profile.trim()
+    if target.is_empty() {
+        return .None
+    }
+    let in_section = false
+    let akid = ""
+    let secret = ""
+    let token: Option<str> = .None
+
+    for raw_line in ini_text.lines() {
+        let line = strip_ini_comment(raw_line).trim()
+        if line.is_empty() { continue }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
+            let section = line[1u64..(line.len() - 1u64)].trim()
+            let normalized = if section.starts_with("profile ") {
+                section[8u64..section.len()].trim()
+            } else {
+                section
+            }
+            in_section = normalized == target
+            continue
+        }
+        if !in_section { continue }
+        let eq_opt: Option<u64> = try { .Some(line.find("=")?) } catch { std.NotFound { .. } => .None }
+        let .Some(eq_pos) = eq_opt else { continue }
+        let key = to_ascii_lower(line[0u64..eq_pos].trim())
+        let val = line[(eq_pos + 1u64)..line.len()].trim()
+        if key == "aws_access_key_id" {
+            akid = move val
+        } else if key == "aws_secret_access_key" {
+            secret = move val
+        } else if key == "aws_session_token" && !val.is_empty() {
+            token = .Some(move val)
+        }
+    }
+
+    if akid.is_empty() || secret.is_empty() {
+        return .None
+    }
+    let sess = match move token {
+        .Some(t) => Option<std.Redacted<str>>.Some(std.Redacted.new(move t)),
+        .None => Option<std.Redacted<str>>.None,
+    }
+    .Some(AwsCredentials {
+        access_key_id: move akid,
+        secret_access_key: std.Redacted.new(move secret),
+        session_token: move sess,
+    })
+}
+
+/// Parses the AWS region configured for `profile` in an `~/.aws/config` INI file.
+pub fn parse_aws_config_region(ini_text: str, profile: str) -> Option<str> {
+    let target = profile.trim()
+    if target.is_empty() {
+        return .None
+    }
+    let in_section = false
+    for raw_line in ini_text.lines() {
+        let line = strip_ini_comment(raw_line).trim()
+        if line.is_empty() { continue }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
+            let section = line[1u64..(line.len() - 1u64)].trim()
+            let normalized = if section.starts_with("profile ") {
+                section[8u64..section.len()].trim()
+            } else {
+                section
+            }
+            in_section = normalized == target
+            continue
+        }
+        if !in_section { continue }
+        let eq_opt: Option<u64> = try { .Some(line.find("=")?) } catch { std.NotFound { .. } => .None }
+        let .Some(eq_pos) = eq_opt else { continue }
+        let key = to_ascii_lower(line[0u64..eq_pos].trim())
+        let val = line[(eq_pos + 1u64)..line.len()].trim()
+        if key == "region" && !val.is_empty() {
+            return .Some(move val)
+        }
+    }
+    .None
+}
+
+/// Resolves AWS Bedrock credentials following the standard chain:
+/// explicit key -> `AWS_BEARER_TOKEN_BEDROCK` -> explicit `AWS_PROFILE` in shared credentials ->
+/// `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` -> `[default]` shared credentials ->
+/// ECS container metadata env -> `AWS_WEB_IDENTITY_TOKEN_FILE`.
+pub fn resolve_default_aws_credentials(
+    explicit_key: Option<std.Redacted<str>>,
+    env_overrides: [(str, str)] = [],
+) -> Option<AwsCredentialResolution> needs { std.sys.Env, std.sys.Fs } {
+    let env_region = match lookup_aws_env(env_overrides, "AWS_REGION") {
+        .Some(r) => Option<str>.Some(move r),
+        .None => lookup_aws_env(env_overrides, "AWS_DEFAULT_REGION"),
+    }
+
+    if explicit_key is .Some(sec) {
+        let raw = sec.expose().trim()
+        if !raw.is_empty() {
+            if parse_aws_credentials(raw) is .Some(creds) {
+                return .Some(.StaticSigV4 {
+                    creds: move creds,
+                    aws_region: env_region,
+                    source: "explicit",
+                })
+            }
+            return .Some(.BearerToken {
+                token: std.Redacted.new(move raw),
+                source: "explicit",
+            })
+        }
+    }
+
+    if lookup_aws_env(env_overrides, "AWS_BEARER_TOKEN_BEDROCK") is .Some(bearer) {
+        return .Some(.BearerToken {
+            token: std.Redacted.new(move bearer),
+            source: "AWS_BEARER_TOKEN_BEDROCK",
+        })
+    }
+
+    let explicit_profile = lookup_aws_env(env_overrides, "AWS_PROFILE")
+    if explicit_profile is .Some(prof) {
+        if load_profile_credentials(prof, env_overrides) is .Some(creds) {
+            let prof_region = match env_region {
+                .Some(r) => Option<str>.Some(r.clone()),
+                .None => load_profile_region(prof, env_overrides),
+            }
+            return .Some(.StaticSigV4 {
+                creds: move creds,
+                aws_region: move prof_region,
+                source: "AWS_PROFILE",
+            })
+        }
+    }
+
+    let env_akid = lookup_aws_env(env_overrides, "AWS_ACCESS_KEY_ID")
+    let env_secret = lookup_aws_env(env_overrides, "AWS_SECRET_ACCESS_KEY")
+    if env_akid is .Some(akid) && env_secret is .Some(secret) {
+        let sess = match lookup_aws_env(env_overrides, "AWS_SESSION_TOKEN") {
+            .Some(t) => Option<std.Redacted<str>>.Some(std.Redacted.new(move t)),
+            .None => Option<std.Redacted<str>>.None,
+        }
+        return .Some(.StaticSigV4 {
+            creds: AwsCredentials {
+                access_key_id: move akid,
+                secret_access_key: std.Redacted.new(move secret),
+                session_token: move sess,
+            },
+            aws_region: env_region,
+            source: "AWS access keys",
+        })
+    }
+
+    if explicit_profile is .None {
+        if load_profile_credentials("default", env_overrides) is .Some(creds) {
+            let prof_region = match env_region {
+                .Some(r) => Option<str>.Some(r.clone()),
+                .None => load_profile_region("default", env_overrides),
+            }
+            return .Some(.StaticSigV4 {
+                creds: move creds,
+                aws_region: move prof_region,
+                source: "shared credentials (default)",
+            })
+        }
+    }
+
+    let rel_uri = lookup_aws_env(env_overrides, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+    let full_uri = lookup_aws_env(env_overrides, "AWS_CONTAINER_CREDENTIALS_FULL_URI")
+    if rel_uri.is_some() || full_uri.is_some() {
+        let auth_tok = match lookup_aws_env(env_overrides, "AWS_CONTAINER_AUTHORIZATION_TOKEN") {
+            .Some(t) => Option<std.Redacted<str>>.Some(std.Redacted.new(move t)),
+            .None => Option<std.Redacted<str>>.None,
+        }
+        return .Some(.EcsMetadata {
+            relative_uri: move rel_uri,
+            full_uri: move full_uri,
+            auth_token: move auth_tok,
+            aws_region: env_region,
+            source: "ECS task role",
+        })
+    }
+
+    if lookup_aws_env(env_overrides, "AWS_WEB_IDENTITY_TOKEN_FILE") is .Some(tok_file) {
+        return .Some(.WebIdentity {
+            token_file: move tok_file,
+            role_arn: lookup_aws_env(env_overrides, "AWS_ROLE_ARN"),
+            aws_region: env_region,
+            source: "web identity token",
+        })
+    }
+
+    .None
+}
+
+/// Formats a UTC Unix timestamp in seconds as SigV4 `YYYYMMDDTHHMMSSZ`.
+pub fn format_amz_date(unix_secs: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns: unix_secs * 1_000_000_000i64 })
+    let iso = std.time.format_datetime_utc(dt)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let raw: [u8] = iso
+    for b in raw {
+        if b == 46u8 { break }
+        if b != 45u8 && b != 58u8 {
+            out.push_byte(b)
+        }
+    }
+    let formatted = pi_ai.bytes_to_str_lossy(move out)
+    if formatted.ends_with("Z") {
+        formatted
+    } else {
+        "${formatted}Z"
+    }
+}
+
+priv fn strip_ini_comment(line: str) -> str {
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == 35u8 || b == 59u8 {
+            return line[0u64..i].clone()
+        }
+    }
+    line.clone()
+}
+
+priv fn lookup_aws_env(overrides: [(str, str)], name: str) -> Option<str> needs { std.sys.Env } {
+    let found: Option<str> = .None
+    for pair in overrides {
+        if pair.0 == name {
+            let trimmed = pair.1.trim()
+            found = if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+        }
+    }
+    if found.is_some() {
+        return found
+    }
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn expand_aws_path(path: str, overrides: [(str, str)]) -> str needs { std.sys.Env } {
+    if path.starts_with("~/") {
+        if lookup_aws_env(overrides, "HOME") is .Some(home) {
+            return std.path.join(home, path[2u64..path.len()].clone())
+        }
+    }
+    path.clone()
+}
+
+priv fn load_profile_credentials(
+    profile: str,
+    overrides: [(str, str)],
+) -> Option<AwsCredentials> needs { std.sys.Env, std.sys.Fs } {
+    let raw_path = lookup_aws_env(overrides, "AWS_SHARED_CREDENTIALS_FILE") ?? "~/.aws/credentials"
+    let path = expand_aws_path(raw_path, overrides)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    parse_aws_credentials_ini(text, profile)
+}
+
+priv fn load_profile_region(
+    profile: str,
+    overrides: [(str, str)],
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw_path = lookup_aws_env(overrides, "AWS_CONFIG_FILE") ?? "~/.aws/config"
+    let path = expand_aws_path(raw_path, overrides)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    parse_aws_config_region(text, profile)
 }
 
 pub fn extract_region(model_id: str, base_url: str) -> str {
@@ -516,6 +820,16 @@ pub fn build_request(
     options: pi_ai.StreamOptions,
     api_key: std.Redacted<str>,
 ) -> pi_ai.HttpRequestSpec {
+    build_request_with_timestamp(model, ctx, options, api_key, "20250101T000000Z")
+}
+
+pub fn build_request_with_timestamp(
+    model: pi_ai.models.ModelSpec,
+    ctx: pi_ai.types.ModelContext,
+    options: pi_ai.StreamOptions,
+    api_key: std.Redacted<str>,
+    amz_date: str,
+) -> pi_ai.HttpRequestSpec {
     let raw_key = ""
     raw_key.push(api_key.expose())
     let encoded_id = encode_model_id_path(model.id)
@@ -523,7 +837,7 @@ pub fn build_request(
     let body_json = build_request_body(model, ctx, options)
 
     let base_headers: Vec<(str, str)> = []
-    base_headers.push(("accept", "application/json"))
+    base_headers.push(("accept", pi_ai.api.bedrock_eventstream.CONTENT_TYPE_EVENTSTREAM))
     base_headers.push(("content-type", "application/json"))
     for h in model.headers {
         base_headers.push((h.0.clone(), h.1.clone()))
@@ -541,7 +855,7 @@ pub fn build_request(
                     url: url.clone(),
                     aws_region: aws_region,
                     service: "bedrock",
-                    amz_date: "20250101T000000Z",
+                    amz_date: amz_date.clone(),
                     headers: base_headers,
                     payload: body_json.clone(),
                 },
@@ -560,6 +874,72 @@ pub fn build_request(
         url: url,
         headers: headers,
         body_json: body_json,
+    }
+}
+
+/// Builds a Bedrock ConverseStream request resolving ambient AWS credentials when `api_key` is empty.
+pub fn build_request_from_env(
+    model: pi_ai.models.ModelSpec,
+    ctx: pi_ai.types.ModelContext,
+    options: pi_ai.StreamOptions,
+    api_key: std.Redacted<str>,
+    amz_date: str,
+) -> pi_ai.HttpRequestSpec needs { std.sys.Env, std.sys.Fs } {
+    let raw_key = api_key.expose().trim()
+    let explicit: Option<std.Redacted<str>> = if raw_key.is_empty() {
+        .None
+    } else {
+        .Some(std.Redacted.new(move raw_key))
+    }
+    let resolved = resolve_default_aws_credentials(explicit)
+    let encoded_id = encode_model_id_path(model.id)
+    let url = pi_ai.join_url(model.base_url, "/model/${encoded_id}/converse-stream")
+    let body_json = build_request_body(model, ctx, options)
+
+    let base_headers: Vec<(str, str)> = []
+    base_headers.push(("accept", pi_ai.api.bedrock_eventstream.CONTENT_TYPE_EVENTSTREAM))
+    base_headers.push(("content-type", "application/json"))
+    for h in model.headers {
+        base_headers.push((h.0.clone(), h.1.clone()))
+    }
+    for h in options.headers {
+        base_headers.push((h.0.clone(), h.1.clone()))
+    }
+
+    let headers = match move resolved {
+        .Some(.StaticSigV4 { creds, aws_region: resolved_region, .. }) => {
+            let aws_region = if model.id.starts_with("arn:aws") {
+                extract_region(model.id, model.base_url)
+            } else {
+                resolved_region ?? extract_region(model.id, model.base_url)
+            }
+            sign_request_sigv4(
+                SigV4Params {
+                    method: "POST",
+                    url: url.clone(),
+                    aws_region: move aws_region,
+                    service: "bedrock",
+                    amz_date: amz_date.clone(),
+                    headers: base_headers,
+                    payload: body_json.clone(),
+                },
+                creds,
+            )
+        },
+        .Some(.BearerToken { token, .. }) => {
+            let tok = token.expose()
+            if !tok.is_empty() {
+                base_headers.push(("authorization", "Bearer ${tok}"))
+            }
+            base_headers
+        },
+        _ => base_headers,
+    }
+
+    pi_ai.HttpRequestSpec {
+        url: move url,
+        headers: move headers,
+        body_json: move body_json,
     }
 }
 
@@ -767,6 +1147,7 @@ pub fn Decoder.feed_sse(
     }
     if doc.get_view("messageStop") is .Some(v) {
         let reason_str = pi_ai.json_str(v, "stopReason") ?? "end_turn"
+        dec.msg.raw_stop_reason = .Some(reason_str.clone())
         dec.msg.stop_reason = .Some(map_stop_reason(reason_str))
         return
     }
@@ -780,16 +1161,114 @@ pub fn Decoder.feed_sse(
         return
     }
 
-    if ev.event == "contentBlockStart" {
-        handle_block_start(mut dec, doc, on_delta)
-    } else if ev.event == "contentBlockDelta" {
-        handle_block_delta(mut dec, doc, on_delta)
-    } else if ev.event == "contentBlockStop" {
-        handle_block_stop(mut dec, doc, on_delta)
-    } else if ev.event == "messageStop" {
-        let reason_str = pi_ai.json_str(doc, "stopReason") ?? "end_turn"
+    dispatch_named_event(mut dec, ev.event, doc, on_delta)
+}
+
+/// Decodes one verified binary AWS EventStream frame from a Bedrock ConverseStream response.
+pub fn Decoder.feed_eventstream_frame(
+    mut dec: Decoder,
+    frame: pi_ai.api.bedrock_eventstream.EventStreamFrame,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) {
+    if dec.finished { return }
+    let msg_type = frame.message_type() ?? "event"
+    let payload_res: Result<str, pi_ai.api.bedrock_eventstream.EventStreamError> = try {
+        .Ok(frame.payload_text()?)
+    } catch {
+        err => .Err(move err),
+    }
+    let payload_text = match move payload_res {
+        .Ok(text) => move text,
+        .Err(err) => {
+            dec.msg.stop_reason = .Some(.Error)
+            dec.msg.error_message = .Some(err.describe())
+            dec.msg.usage = .Some(dec.usage)
+            dec.finished = true
+            on_delta(.Error { reason: .Error, error: dec.msg.clone() }, dec.usage)
+            return
+        },
+    }
+
+    if msg_type == "exception" || msg_type == "error" {
+        let exc_type = frame.exception_type() ?? (frame.error_code() ?? "BedrockStreamException")
+        let detail = frame.error_message() ?? ""
+        if detail.is_empty() {
+            if pi_ai.parse_json_obj(payload_text) is .Some(err_doc) {
+                detail = pi_ai.json_str(err_doc, "message")
+                    ?? (pi_ai.json_str(err_doc, "Message") ?? payload_text.trim())
+            } else {
+                detail = payload_text.trim()
+            }
+        }
+        let msg = if detail.is_empty() {
+            "Bedrock stream ${msg_type}: ${exc_type}"
+        } else {
+            "${exc_type}: ${detail}"
+        }
+        dec.msg.stop_reason = .Some(.Error)
+        dec.msg.raw_stop_reason = .Some(move exc_type)
+        dec.msg.error_message = .Some(move msg)
+        dec.msg.usage = .Some(dec.usage)
+        dec.finished = true
+        on_delta(.Error { reason: .Error, error: dec.msg.clone() }, dec.usage)
+        return
+    }
+
+    let event_type = frame.event_type() ?? ""
+    if event_type == "messageStart" {
+        ensure_started(mut dec, on_delta)
+        return
+    }
+
+    let doc = match pi_ai.parse_json_obj(payload_text) {
+        .Some(v) => v,
+        .None => return,
+    }
+    ensure_started(mut dec, on_delta)
+
+    if !event_type.is_empty() {
+        dispatch_named_event(mut dec, event_type, doc, on_delta)
+        return
+    }
+    if doc.get_view("contentBlockStart") is .Some(v) {
+        handle_block_start(mut dec, v, on_delta)
+    } else if doc.get_view("contentBlockDelta") is .Some(v) {
+        handle_block_delta(mut dec, v, on_delta)
+    } else if doc.get_view("contentBlockStop") is .Some(v) {
+        handle_block_stop(mut dec, v, on_delta)
+    } else if doc.get_view("messageStop") is .Some(v) {
+        let reason_str = pi_ai.json_str(v, "stopReason") ?? "end_turn"
+        dec.msg.raw_stop_reason = .Some(reason_str.clone())
         dec.msg.stop_reason = .Some(map_stop_reason(reason_str))
-    } else if ev.event == "metadata" {
+    } else if doc.get_view("metadata") is .Some(v) {
+        handle_metadata(mut dec, v)
+        dec.msg.usage = .Some(dec.usage)
+        let reason = dec.msg.stop_reason ?? .Stop
+        dec.msg.stop_reason = .Some(reason)
+        dec.finished = true
+        on_delta(.Done { reason: reason, message: dec.msg.clone() }, dec.usage)
+    }
+}
+
+priv fn dispatch_named_event(
+    mut dec: Decoder,
+    event_name: str,
+    doc: std.json.Value,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) {
+    if event_name == "messageStart" {
+        ensure_started(mut dec, on_delta)
+    } else if event_name == "contentBlockStart" {
+        handle_block_start(mut dec, doc, on_delta)
+    } else if event_name == "contentBlockDelta" {
+        handle_block_delta(mut dec, doc, on_delta)
+    } else if event_name == "contentBlockStop" {
+        handle_block_stop(mut dec, doc, on_delta)
+    } else if event_name == "messageStop" {
+        let reason_str = pi_ai.json_str(doc, "stopReason") ?? "end_turn"
+        dec.msg.raw_stop_reason = .Some(reason_str.clone())
+        dec.msg.stop_reason = .Some(map_stop_reason(reason_str))
+    } else if event_name == "metadata" {
         handle_metadata(mut dec, doc)
         dec.msg.usage = .Some(dec.usage)
         let reason = dec.msg.stop_reason ?? .Stop

@@ -1,0 +1,1094 @@
+// Shared OpenAI Responses message/tool conversion, TextSignatureV1 codec, grammar helpers, and SSE/WS stream decoder.
+namespace pi_ai.api.openai_responses_shared
+
+pub const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum TextPhase {
+    Commentary,
+    FinalAnswer,
+}
+
+pub fn text_phase_to_str(phase: TextPhase) -> str {
+    match phase {
+        .Commentary => "commentary",
+        .FinalAnswer => "final_answer",
+    }
+}
+
+pub fn parse_text_phase(raw: str) -> Option<TextPhase> {
+    if raw == "commentary" { return .Some(.Commentary) }
+    if raw == "final_answer" { return .Some(.FinalAnswer) }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct TextSignatureV1 {
+    pub v: u64 = 1u64,
+    pub id: str,
+    pub phase: Option<TextPhase> = .None,
+}
+
+/// Encodes a versioned OpenAI Responses text message signature (`{"v":1,"id":...,"phase"?:...}`).
+pub fn encode_text_signature_v1(id: str, phase: Option<TextPhase>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"v\":1,\"id\":")
+    pi_ai.types.push_json_str(mut out, id)
+    if phase is .Some(p) {
+        out.push_str(",\"phase\":")
+        pi_ai.types.push_json_str(mut out, text_phase_to_str(p))
+    }
+    out.push_str("}")
+    pi_ai.bytes_to_str_lossy(move out)
+}
+
+/// Parses a `TextSignatureV1` JSON payload or falls back to a legacy plain-string item ID.
+pub fn parse_text_signature(signature: Option<str>) -> Option<TextSignatureV1> {
+    let .Some(sig) = signature else { return .None }
+    if sig.is_empty() {
+        return .None
+    }
+    if sig.starts_with("{") {
+        if pi_ai.parse_json_obj(sig) is .Some(doc) {
+            if pi_ai.json_u64(doc, "v") == .Some(1u64) {
+                if pi_ai.json_str(doc, "id") is .Some(id) {
+                    let phase: Option<TextPhase> = match pi_ai.json_str(doc, "phase") {
+                        .Some(p) => parse_text_phase(p),
+                        .None => .None,
+                    }
+                    return .Some(TextSignatureV1 { v: 1u64, id: move id, phase: phase })
+                }
+            }
+        }
+    }
+    .Some(TextSignatureV1 { v: 1u64, id: sig.clone(), phase: .None })
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsesPromptOptions {
+    pub include_leading_developer_system: bool = false,
+    pub supports_strict_mode: bool = false,
+    pub supports_strict_tools: bool = false,
+    pub supports_openai_grammar_tools: bool = false,
+    pub emit_explicit_strict_false: bool = false,
+}
+
+pub struct PreparedResponsesPrompt {
+    pub input_json: str,
+    pub tools_json: Option<str> = .None,
+    pub grammar_tool_input_properties: Map<str, str>,
+}
+
+/// Appends session-affinity headers for OpenAI Responses according to `model.compat`.
+pub fn apply_session_affinity_headers(
+    model: pi_ai.models.ModelSpec,
+    session_id: str,
+    mut headers: Vec<(str, str)>,
+) {
+    let sid = session_id.trim()
+    if sid.is_empty() {
+        return
+    }
+    let send = model.compat.send_session_affinity_headers ?? true
+    if !send {
+        return
+    }
+    let is_openrouter = pi_ai.utils.openrouter_cost.is_openrouter_model(model.provider, model.base_url)
+    let fmt = model.compat.session_affinity_format ?? (
+        if is_openrouter {
+            pi_ai.models.SessionAffinityFormat.OpenRouter
+        } else {
+            pi_ai.models.SessionAffinityFormat.OpenAI
+        }
+    )
+    match fmt {
+        .OpenRouter => {
+            headers.push(("x-session-id", sid.clone()))
+        },
+        .OpenAI => {
+            headers.push(("session-id", sid.clone()))
+            headers.push(("x-client-request-id", sid.clone()))
+        },
+        .OpenAINoSession => {
+            headers.push(("x-client-request-id", sid.clone()))
+        },
+    }
+}
+
+pub fn service_tier_cost_multiplier(model_id: str, service_tier: Option<str>) -> f64 {
+    let .Some(tier) = service_tier else { return 1.0 }
+    if tier == "flex" { return 0.5 }
+    if tier == "priority" || tier == "fast" {
+        return if model_id == "gpt-5.5" { 2.5 } else { 2.0 }
+    }
+    1.0
+}
+
+pub fn apply_service_tier_pricing(
+    mut usage: pi_ai.types.Usage,
+    service_tier: Option<str>,
+    model_id: str,
+) {
+    let mult = service_tier_cost_multiplier(model_id, service_tier)
+    if mult == 1.0 { return }
+    usage.cost.input = usage.cost.input * mult
+    usage.cost.output = usage.cost.output * mult
+    usage.cost.cache_read = usage.cost.cache_read * mult
+    usage.cost.cache_write = usage.cost.cache_write * mult
+    usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cache_read + usage.cost.cache_write
+}
+
+/// Builds a map of grammar-constrained tool names to their inferred single required string input property.
+pub fn build_grammar_tool_input_properties(
+    allow_grammar: bool,
+    tools: [pi_ai.types.ToolSpec],
+) -> Map<str, str> {
+    let props: Map<str, str> = Map.new()
+    if !allow_grammar {
+        return props
+    }
+    for t in tools {
+        if t.constrained_sampling is .Some(.Grammar { .. }) {
+            if pi_ai.api.constrained_sampling.infer_grammar_input_property(t.parameters_schema_json) is .Ok(prop) {
+                props.insert(t.name.clone(), move prop)
+            }
+        }
+    }
+    props
+}
+
+/// Extracts the raw grammar tool string input from its wrapped JSON arguments object.
+pub fn extract_grammar_tool_input(arguments_json: str, input_prop: str) -> str {
+    if pi_ai.parse_json_obj(arguments_json) is .Some(doc) {
+        if pi_ai.json_str(doc, input_prop) is .Some(val) {
+            return move val
+        }
+        if doc.is_object() {
+            return ""
+        }
+    }
+    arguments_json.clone()
+}
+
+/// Returns the JSON-escaped inner bytes of a string (without surrounding quotes).
+pub fn json_string_inner(s: str) -> str {
+    let encoded = std.json.encode(s)
+    if encoded.len() >= 2u64 {
+        return encoded[1u64..(encoded.len() - 1u64)].clone()
+    }
+    ""
+}
+
+/// Returns the opening JSON prefix `{"<input_prop>":"` for incremental custom tool streaming.
+pub fn custom_input_json_prefix(input_prop: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pi_ai.types.push_json_str(mut out, input_prop)
+    out.push_str(":\"")
+    pi_ai.bytes_to_str_lossy(move out)
+}
+
+/// Wraps raw custom tool text into `{"<input_prop>":"<escaped_raw_input>"}`.
+pub fn wrap_custom_input_json(input_prop: str, raw_input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pi_ai.types.push_json_str(mut out, input_prop)
+    out.push_str(":")
+    pi_ai.types.push_json_str(mut out, raw_input)
+    out.push_str("}")
+    pi_ai.bytes_to_str_lossy(move out)
+}
+
+/// Encodes `ctx.tools` into an OpenAI Responses `tools` JSON array string, or `.None` if empty.
+pub fn convert_responses_tools_json(
+    tools: [pi_ai.types.ToolSpec],
+    options: ResponsesPromptOptions,
+) -> Option<str> {
+    if tools.is_empty() {
+        return .None
+    }
+    let allow_strict = options.supports_strict_mode || options.supports_strict_tools
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first_t = true
+    for t in tools {
+        if !first_t { out.push_str(",") }
+        first_t = false
+        if options.supports_openai_grammar_tools && t.constrained_sampling is .Some(.Grammar { definition, syntax }) {
+            pi_ai.api.constrained_sampling.encode_openai_grammar_tool_into(mut out, t, definition, syntax)
+            continue
+        }
+        let is_strict = allow_strict && (t.constrained_sampling is .Some(.StrictJsonSchema { .. }))
+        let schema = pi_ai.api.constrained_sampling.effective_tool_schema_json(t, is_strict)
+        out.push_str("{\"type\":\"function\",\"name\":")
+        pi_ai.types.push_json_str(mut out, t.name)
+        out.push_str(",\"description\":")
+        pi_ai.types.push_json_str(mut out, pi_ai.utils.sanitize_unicode.sanitize_text(t.description))
+        out.push_str(",\"parameters\":")
+        out.push_str(schema)
+        if is_strict {
+            out.push_str(",\"strict\":true")
+        } else if options.emit_explicit_strict_false {
+            out.push_str(",\"strict\":false")
+        }
+        out.push_str("}")
+    }
+    out.push_str("]")
+    .Some(pi_ai.bytes_to_str_lossy(move out))
+}
+
+/// Converts transcript messages into the OpenAI Responses `input` JSON array string.
+pub fn convert_responses_messages(
+    model: pi_ai.models.ModelSpec,
+    ctx: pi_ai.types.ModelContext,
+    options: ResponsesPromptOptions,
+    grammar_props: Map<str, str>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first_m = true
+    let custom_call_ids: Set<str> = Set.new()
+
+    if options.include_leading_developer_system && !ctx.system_prompt.trim().is_empty() {
+        first_m = false
+        let inst_role = if model.reasoning && (model.compat.supports_developer_role ?? true) {
+            "developer"
+        } else {
+            "system"
+        }
+        out.push_str("{\"role\":")
+        pi_ai.types.push_json_str(mut out, inst_role)
+        out.push_str(",\"content\":[{\"type\":\"input_text\",\"text\":")
+        pi_ai.types.push_json_str(mut out, pi_ai.utils.sanitize_unicode.sanitize_text(ctx.system_prompt))
+        out.push_str("}]}")
+    }
+
+    for m in ctx.messages {
+        if m.role == .System { continue }
+        if m.role == .ToolResult {
+            if !first_m { out.push_str(",") }
+            first_m = false
+            let call_id = split_call_id(m.tool_call_id ?? "")
+            let is_custom_output = match m.tool_name {
+                .Some(tn) if grammar_props.contains(tn) => true,
+                _ => custom_call_ids.contains(call_id),
+            }
+            if is_custom_output {
+                out.push_str("{\"type\":\"custom_tool_call_output\",\"call_id\":")
+            } else {
+                out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+            }
+            pi_ai.types.push_json_str(mut out, call_id)
+            out.push_str(",\"output\":")
+            let clean_out = pi_ai.utils.sanitize_unicode.sanitize_text(pi_ai.types.message_plain_text(m))
+            pi_ai.types.push_json_str(mut out, clean_out)
+            out.push_str("}")
+            continue
+        }
+        if m.role == .Assistant {
+            let is_same_model = m.provider == .Some(model.provider.clone())
+                && m.api == .Some(model.api_raw.clone())
+                && m.model == .Some(model.id.clone())
+            for b in m.content {
+                if b is .Thinking { thinking_signature: .Some(sig), .. } {
+                    let trimmed_sig = sig.trim()
+                    if trimmed_sig.starts_with("{") && (try std.json.Value.parse(trimmed_sig)) is .Ok(_) {
+                        if !first_m { out.push_str(",") }
+                        first_m = false
+                        out.push_str(trimmed_sig)
+                    }
+                }
+            }
+            let text_buf = ""
+            let first_text_sig: Option<TextSignatureV1> = .None
+            for b in m.content {
+                if b is .Text { text, text_signature } {
+                    if first_text_sig is .None {
+                        first_text_sig = parse_text_signature(text_signature)
+                    }
+                    text_buf.push(pi_ai.utils.sanitize_unicode.sanitize_text(text))
+                }
+            }
+            if !text_buf.is_empty() {
+                if !first_m { out.push_str(",") }
+                first_m = false
+                out.push_str("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
+                pi_ai.types.push_json_str(mut out, text_buf)
+                out.push_str("}]")
+                if first_text_sig is .Some(tsig) {
+                    let msg_id = if tsig.id.len() > 64u64 {
+                        "msg_${pi_ai.utils.hash.short_hash(tsig.id)}"
+                    } else {
+                        tsig.id.clone()
+                    }
+                    out.push_str(",\"id\":")
+                    pi_ai.types.push_json_str(mut out, msg_id)
+                    if tsig.phase is .Some(ph) {
+                        out.push_str(",\"phase\":")
+                        pi_ai.types.push_json_str(mut out, text_phase_to_str(ph))
+                    }
+                }
+                out.push_str("}")
+            }
+            for b in m.content {
+                if b is .ToolCall { id, name, arguments_json, ns, .. } {
+                    if !first_m { out.push_str(",") }
+                    first_m = false
+                    let call_id = split_call_id(id)
+                    if grammar_props.lookup(name) is .Some(input_prop) {
+                        let _ = custom_call_ids.insert(call_id.clone())
+                        out.push_str("{\"type\":\"custom_tool_call\",\"call_id\":")
+                        pi_ai.types.push_json_str(mut out, call_id)
+                        out.push_str(",\"name\":")
+                        pi_ai.types.push_json_str(mut out, name)
+                        if is_same_model && ns is .Some(ns_val) {
+                            out.push_str(",\"namespace\":")
+                            pi_ai.types.push_json_str(mut out, ns_val)
+                        }
+                        out.push_str(",\"input\":")
+                        let raw_in = pi_ai.utils.sanitize_unicode.sanitize_text(
+                            extract_grammar_tool_input(arguments_json, input_prop),
+                        )
+                        pi_ai.types.push_json_str(mut out, raw_in)
+                        out.push_str("}")
+                    } else {
+                        out.push_str("{\"type\":\"function_call\",\"call_id\":")
+                        pi_ai.types.push_json_str(mut out, call_id)
+                        out.push_str(",\"name\":")
+                        pi_ai.types.push_json_str(mut out, name)
+                        if is_same_model && ns is .Some(ns_val) {
+                            out.push_str(",\"namespace\":")
+                            pi_ai.types.push_json_str(mut out, ns_val)
+                        }
+                        out.push_str(",\"arguments\":")
+                        let args = if arguments_json.trim().is_empty() { "{}" } else { arguments_json }
+                        pi_ai.types.push_json_str(mut out, args)
+                        out.push_str("}")
+                    }
+                }
+            }
+            continue
+        }
+        if !first_m { out.push_str(",") }
+        first_m = false
+        out.push_str("{\"role\":\"user\",\"content\":[")
+        let first_b = true
+        for b in m.content {
+            if b is .Text { text, .. } {
+                if !first_b { out.push_str(",") }
+                first_b = false
+                out.push_str("{\"type\":\"input_text\",\"text\":")
+                pi_ai.types.push_json_str(mut out, pi_ai.utils.sanitize_unicode.sanitize_text(text))
+                out.push_str("}")
+            } else if b is .Image { data, mime_type } {
+                if !first_b { out.push_str(",") }
+                first_b = false
+                out.push_str("{\"type\":\"input_image\",\"image_url\":")
+                let url = "data:$mime_type;base64,$data"
+                pi_ai.types.push_json_str(mut out, url)
+                out.push_str("}")
+            }
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]")
+    pi_ai.bytes_to_str_lossy(move out)
+}
+
+/// Prepares the OpenAI Responses `input` items, `tools` array, and grammar tool property map together.
+pub fn prepare_responses_prompt(
+    model: pi_ai.models.ModelSpec,
+    ctx: pi_ai.types.ModelContext,
+    options: ResponsesPromptOptions,
+) -> PreparedResponsesPrompt {
+    let grammar_props = build_grammar_tool_input_properties(
+        options.supports_openai_grammar_tools,
+        ctx.tools.view_of(),
+    )
+    let tools_json = convert_responses_tools_json(ctx.tools.view_of(), options)
+    let input_json = convert_responses_messages(model, ctx, options, grammar_props)
+    PreparedResponsesPrompt {
+        input_json: move input_json,
+        tools_json: move tools_json,
+        grammar_tool_input_properties: move grammar_props,
+    }
+}
+
+priv struct PendingCall {
+    output_index: Option<u64>,
+    item_id: str,
+    is_custom: bool = false,
+    custom_input_property: str = "",
+    custom_raw_input: str = "",
+    custom_started: bool = false,
+    custom_closed: bool = false,
+    custom_unsent: str = "",
+}
+
+pub struct ResponsesStreamDecoder {
+    pub msg: pi_ai.types.Message,
+    pub usage: pi_ai.types.Usage,
+    pub cost_rates: pi_ai.models.ModelCostRates = pi_ai.models.ModelCostRates {},
+    pub active_text_idx: Option<u64> = .None,
+    pub active_thinking_idx: Option<u64> = .None,
+    priv pending_calls: Map<u64, PendingCall>,
+    priv grammar_tool_input_properties: Map<str, str>,
+    priv reasoning_indices_by_id: Map<str, u64>,
+    pub started: bool = false,
+    pub finished: bool = false,
+}
+
+pub fn ResponsesStreamDecoder.new(model: pi_ai.models.ModelSpec, timestamp: i64) -> ResponsesStreamDecoder {
+    ResponsesStreamDecoder.new_with_tools(model, timestamp, [])
+}
+
+pub fn ResponsesStreamDecoder.new_with_tools(
+    model: pi_ai.models.ModelSpec,
+    timestamp: i64,
+    tools: [pi_ai.types.ToolSpec],
+) -> ResponsesStreamDecoder {
+    let allow_grammar = pi_ai.api.constrained_sampling.supports_openai_grammar_tools(model)
+    ResponsesStreamDecoder {
+        msg: pi_ai.types.Message {
+            role: .Assistant,
+            stop_reason: .Some(.Pending),
+            content: [],
+            timestamp: timestamp,
+            provider: .Some(model.provider.clone()),
+            model: .Some(model.id.clone()),
+            api: .Some(model.api_raw.clone()),
+        },
+        usage: pi_ai.types.Usage {},
+        cost_rates: model.cost,
+        pending_calls: Map.new(),
+        grammar_tool_input_properties: build_grammar_tool_input_properties(allow_grammar, tools),
+        reasoning_indices_by_id: Map.new(),
+    }
+}
+
+pub fn ResponsesStreamDecoder.feed_sse(
+    mut d: ResponsesStreamDecoder,
+    ev: pi_ai.sse.Event,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) {
+    if d.finished { return }
+    let doc = match pi_ai.parse_json_obj(ev.data) {
+        .Some(v) => v,
+        .None => return,
+    }
+    d.feed_json(doc, ev.event, on_delta)
+}
+
+/// Feeds one parsed OpenAI Responses stream event JSON object (shared by SSE and WebSocket transports).
+pub fn ResponsesStreamDecoder.feed_json(
+    mut d: ResponsesStreamDecoder,
+    doc: std.json.Value,
+    event_fallback: str,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) {
+    if d.finished { return }
+    let kind = pi_ai.json_str(doc, "type") ?? event_fallback.clone()
+    if !d.started {
+        d.started = true
+        on_delta(.Start, d.usage)
+    }
+
+    if kind == "response.created" {
+        if doc.get_view("response") is .Some(response) {
+            d.msg.response_id = pi_ai.json_str(response, "id")
+            if pi_ai.json_str(response, "model") is .Some(rm) && !rm.trim().is_empty() {
+                d.msg.response_model = .Some(move rm)
+            }
+        }
+        return
+    }
+
+    if kind == "response.output_item.added" {
+        if doc.get_view("item") is .Some(item) {
+            let itype = pi_ai.json_str(item, "type") ?? ""
+            if itype == "message" {
+                if pi_ai.json_str(item, "phase") == .Some("final_answer") {
+                    d.msg.stop_reason = .Some(.Stop)
+                }
+                let _ = ensure_text_block(mut d, on_delta)
+            } else if itype == "reasoning" {
+                let idx = ensure_thinking_block(mut d, on_delta)
+                if pi_ai.json_str(item, "id") is .Some(rid) && !rid.is_empty() {
+                    d.reasoning_indices_by_id.insert(move rid, idx)
+                }
+            } else if itype == "function_call" {
+                let call_id = pi_ai.json_str(item, "call_id") ?? (pi_ai.json_str(item, "id") ?? "")
+                let name = pi_ai.json_str(item, "name") ?? ""
+                let idx = d.msg.content.len()
+                let args = pi_ai.json_str(item, "arguments") ?? ""
+                d.msg.content.push(.ToolCall {
+                    id: call_id.clone(),
+                    name: name.clone(),
+                    arguments_json: move args,
+                    ns: pi_ai.json_str(item, "namespace"),
+                })
+                d.pending_calls.insert(idx, PendingCall {
+                    output_index: pi_ai.json_u64(doc, "output_index"),
+                    item_id: pi_ai.json_str(item, "id") ?? "",
+                })
+                on_delta(.ToolCallStart { content_index: idx, id: move call_id, tool_name: move name }, d.usage)
+            } else if itype == "custom_tool_call" {
+                let call_id = pi_ai.json_str(item, "call_id") ?? (pi_ai.json_str(item, "id") ?? "")
+                let name = pi_ai.json_str(item, "name") ?? ""
+                let input_prop = d.grammar_tool_input_properties.lookup(name) ?? "input"
+                let initial_input = pi_ai.json_str(item, "input") ?? ""
+                let initial_args = wrap_custom_input_json(input_prop, initial_input)
+                let idx = d.msg.content.len()
+                d.msg.content.push(.ToolCall {
+                    id: call_id.clone(),
+                    name: name.clone(),
+                    arguments_json: move initial_args,
+                    ns: pi_ai.json_str(item, "namespace"),
+                })
+                let (started, unsent) = if initial_input.is_empty() {
+                    (false, "")
+                } else {
+                    (true, "${custom_input_json_prefix(input_prop)}${json_string_inner(initial_input)}")
+                }
+                d.pending_calls.insert(idx, PendingCall {
+                    output_index: pi_ai.json_u64(doc, "output_index"),
+                    item_id: pi_ai.json_str(item, "id") ?? "",
+                    is_custom: true,
+                    custom_input_property: move input_prop,
+                    custom_raw_input: move initial_input,
+                    custom_started: started,
+                    custom_unsent: move unsent,
+                })
+                on_delta(.ToolCallStart { content_index: idx, id: move call_id, tool_name: move name }, d.usage)
+            }
+        }
+        return
+    }
+
+    if kind == "response.output_text.delta" || kind == "response.refusal.delta" {
+        let delta = pi_ai.json_str(doc, "delta") ?? ""
+        if !delta.is_empty() {
+            let idx = ensure_text_block(mut d, on_delta)
+            pi_ai.append_text_at(mut d.msg.content, idx, delta)
+            on_delta(.TextDelta { content_index: idx, delta: move delta }, d.usage)
+        }
+        return
+    }
+
+    if kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta" {
+        let delta = pi_ai.json_str(doc, "delta") ?? ""
+        if !delta.is_empty() {
+            let idx = ensure_thinking_block(mut d, on_delta)
+            pi_ai.append_thinking_at(mut d.msg.content, idx, delta)
+            on_delta(.ThinkingDelta { content_index: idx, delta: move delta }, d.usage)
+        }
+        return
+    }
+
+    if kind == "response.reasoning_summary_part.done" {
+        if d.active_thinking_idx is .Some(idx) {
+            pi_ai.append_thinking_at(mut d.msg.content, idx, "\n\n")
+            on_delta(.ThinkingDelta { content_index: idx, delta: "\n\n" }, d.usage)
+        }
+        return
+    }
+
+    if kind == "response.function_call_arguments.done" {
+        if pending_call(d, doc) is .Some(idx) {
+            if d.pending_calls.get_view(idx) is .Some(call) && !call.is_custom {
+                replace_arguments(mut d, idx, doc)
+            }
+        }
+        return
+    }
+
+    if kind == "response.function_call_arguments.delta" {
+        let delta = pi_ai.json_str(doc, "delta") ?? ""
+        if !delta.is_empty() {
+            if pending_call(d, doc) is .Some(idx) {
+                if d.pending_calls.get_view(idx) is .Some(call) && !call.is_custom {
+                    pi_ai.append_tool_call_at(mut d.msg.content, idx, "", "", delta)
+                    on_delta(.ToolCallDelta { content_index: idx, delta: move delta }, d.usage)
+                }
+            }
+        }
+        return
+    }
+
+    if kind == "response.custom_tool_call_input.delta" {
+        let delta = pi_ai.json_str(doc, "delta") ?? ""
+        if !delta.is_empty() {
+            if pending_call(d, doc) is .Some(idx) {
+                append_custom_input(mut d, idx, delta, on_delta)
+            }
+        }
+        return
+    }
+
+    if kind == "response.custom_tool_call_input.done" {
+        if pending_call(d, doc) is .Some(idx) {
+            close_custom_input(mut d, idx, pi_ai.json_str(doc, "input"), on_delta)
+        }
+        return
+    }
+
+    if kind == "response.output_item.done" {
+        if doc.get_view("item") is .Some(item) {
+            let itype = pi_ai.json_str(item, "type") ?? ""
+            if itype == "message" {
+                let phase: Option<TextPhase> = match pi_ai.json_str(item, "phase") {
+                    .Some(p) => parse_text_phase(p),
+                    .None => .None,
+                }
+                if phase == .Some(.FinalAnswer) {
+                    d.msg.stop_reason = .Some(.Stop)
+                }
+                if d.active_text_idx is .Some(idx) {
+                    if pi_ai.json_str(item, "id") is .Some(item_id) && !item_id.is_empty() {
+                        set_text_signature(mut d, idx, encode_text_signature_v1(item_id, phase))
+                    }
+                    if d.msg.content[idx] is .Text { text, .. } {
+                        on_delta(.TextEnd { content_index: idx, content: text.clone() }, d.usage)
+                    }
+                    d.active_text_idx = .None
+                }
+            } else if itype == "reasoning" {
+                if d.active_thinking_idx is .Some(idx) {
+                    if pi_ai.json_str(item, "id") is .Some(rid) && !rid.is_empty() {
+                        d.reasoning_indices_by_id.insert(move rid, idx)
+                    }
+                    if item.get_view("encrypted_content").is_some() {
+                        set_thinking_signature(mut d, idx, item.encode())
+                    }
+                    if d.msg.content[idx] is .Thinking { thinking, .. } {
+                        on_delta(.ThinkingEnd { content_index: idx, content: thinking.clone() }, d.usage)
+                    }
+                    d.active_thinking_idx = .None
+                }
+            } else if itype == "function_call" {
+                if pending_call(d, doc) is .Some(idx) {
+                    finish_call(mut d, idx, item, on_delta)
+                }
+            } else if itype == "custom_tool_call" {
+                if pending_call(d, doc) is .Some(idx) {
+                    finish_custom_call(mut d, idx, item, on_delta)
+                }
+            }
+        }
+        return
+    }
+
+    if kind == "response.completed" || kind == "response.done" || kind == "response.incomplete" || kind == "response.failed" {
+        let effective_kind = if kind == "response.done" { "response.completed" } else { kind.clone() }
+        let response = doc.get_view("response") ?? doc
+        finish_response(mut d, effective_kind, response)
+    } else if kind == "error" {
+        let detail = pi_ai.json_str(doc, "message") ?? "OpenAI Responses API error"
+        let raw_err = match pi_ai.json_str(doc, "code") {
+            .Some(code) => "Error Code $code: $detail",
+            .None => move detail,
+        }
+        d.msg.error_message = .Some(move raw_err)
+        d.msg.stop_reason = .Some(.Error)
+    } else {
+        return
+    }
+
+    d.finished = true
+    d.msg.usage = .Some(d.usage)
+    let reason = d.msg.stop_reason ?? .Error
+    if reason == .Error {
+        on_delta(.Error { reason: reason, error: d.msg.clone() }, d.usage)
+    } else {
+        on_delta(.Done { reason: reason, message: d.msg.clone() }, d.usage)
+    }
+}
+
+pub fn ResponsesStreamDecoder.finish(move d: ResponsesStreamDecoder) -> pi_ai.types.Message {
+    let msg = move d.msg
+    if !d.finished {
+        msg.stop_reason = .Some(.Error)
+        msg.error_message = .Some("OpenAI Responses stream ended before a terminal response event")
+        msg.usage = .Some(d.usage)
+    }
+    msg
+}
+
+/// Drives a slice of SSE events through `ResponsesStreamDecoder` and returns the finalized message.
+pub fn process_responses_stream(
+    move dec: ResponsesStreamDecoder,
+    events: [pi_ai.sse.Event],
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) -> pi_ai.types.Message {
+    for ev in events {
+        if dec.finished { break }
+        dec.feed_sse(ev, on_delta)
+    }
+    dec.finish()
+}
+
+priv fn split_call_id(id: str) -> str {
+    let bar_opt: Option<u64> = try { .Some(id.find("|")?) } catch { std.NotFound { .. } => .None }
+    match bar_opt {
+        .Some(pos) => id[0u64..pos].clone(),
+        .None => id.clone(),
+    }
+}
+
+priv fn ensure_text_block(
+    mut d: ResponsesStreamDecoder,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) -> u64 {
+    match d.active_text_idx {
+        .Some(idx) => idx,
+        .None => {
+            let idx = d.msg.content.len()
+            d.msg.content.push(.Text { text: "" })
+            d.active_text_idx = .Some(idx)
+            on_delta(.TextStart { content_index: idx }, d.usage)
+            idx
+        },
+    }
+}
+
+priv fn ensure_thinking_block(
+    mut d: ResponsesStreamDecoder,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) -> u64 {
+    match d.active_thinking_idx {
+        .Some(idx) => idx,
+        .None => {
+            let idx = d.msg.content.len()
+            d.msg.content.push(.Thinking { thinking: "" })
+            d.active_thinking_idx = .Some(idx)
+            on_delta(.ThinkingStart { content_index: idx }, d.usage)
+            idx
+        },
+    }
+}
+
+priv fn set_text_signature(mut d: ResponsesStreamDecoder, idx: u64, move sig: str) {
+    if idx >= d.msg.content.len() { return }
+    let cur = std.mem.replace(mut d.msg.content[idx], pi_ai.types.ContentBlock.Text { text: "" })
+    match move cur {
+        .Text { text, .. } => {
+            d.msg.content[idx] = .Text { text: move text, text_signature: .Some(move sig) }
+        },
+        other => { d.msg.content[idx] = move other },
+    }
+}
+
+priv fn set_thinking_signature(mut d: ResponsesStreamDecoder, idx: u64, move sig: str) {
+    if idx >= d.msg.content.len() { return }
+    let cur = std.mem.replace(mut d.msg.content[idx], pi_ai.types.ContentBlock.Text { text: "" })
+    match move cur {
+        .Thinking { thinking, redacted, .. } => {
+            d.msg.content[idx] = .Thinking {
+                thinking: move thinking,
+                thinking_signature: .Some(move sig),
+                redacted: redacted,
+            }
+        },
+        other => { d.msg.content[idx] = move other },
+    }
+}
+
+// A missing output index is unambiguous only for one outstanding call.
+// Keep every overlapping call pending so a malformed stream cannot authorize execution.
+priv fn pending_call(d: ResponsesStreamDecoder, doc: std.json.Value) -> Option<u64> {
+    let output_index = pi_ai.json_u64(doc, "output_index")
+    let found: Option<u64> = .None
+    for idx in d.pending_calls.keys_view() {
+        if d.pending_calls.get_view(idx) is .Some(call) {
+            if call.output_index == output_index {
+                if found.is_some() { return .None }
+                found = .Some(idx)
+            }
+        }
+    }
+    found
+}
+
+// A final argument snapshot supersedes individual deltas, but only output_item.done closes a call.
+priv fn replace_arguments(mut d: ResponsesStreamDecoder, idx: u64, item: std.json.Value) {
+    let .Some(args) = pi_ai.json_str(item, "arguments") else { return }
+    if args.is_empty() { return }
+    set_tool_call_arguments(mut d, idx, move args)
+}
+
+priv fn finish_call(
+    mut d: ResponsesStreamDecoder,
+    idx: u64,
+    item: std.json.Value,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) {
+    let .ToolCall { id, name, .. } = d.msg.content[idx] else { return }
+    if id.is_empty() || name.is_empty() { return }
+    if (pi_ai.json_str(item, "call_id") ?? id) != id { return }
+    if (pi_ai.json_str(item, "name") ?? name) != name { return }
+    if d.pending_calls.get_view(idx) is .Some(call) {
+        if call.is_custom { return }
+        if !call.item_id.is_empty() && (pi_ai.json_str(item, "id") ?? call.item_id) != call.item_id { return }
+    }
+    replace_arguments(mut d, idx, item)
+    let _ = d.pending_calls.remove(idx)
+    on_delta(.ToolCallEnd { content_index: idx, tool_call: d.msg.content[idx].clone() }, d.usage)
+}
+
+priv fn finish_custom_call(
+    mut d: ResponsesStreamDecoder,
+    idx: u64,
+    item: std.json.Value,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) {
+    let .ToolCall { id, name, .. } = d.msg.content[idx] else { return }
+    if id.is_empty() || name.is_empty() { return }
+    if (pi_ai.json_str(item, "call_id") ?? id) != id { return }
+    if (pi_ai.json_str(item, "name") ?? name) != name { return }
+    if d.pending_calls.get_view(idx) is .Some(call) {
+        if !call.is_custom { return }
+        if !call.item_id.is_empty() && (pi_ai.json_str(item, "id") ?? call.item_id) != call.item_id { return }
+    }
+    close_custom_input(mut d, idx, pi_ai.json_str(item, "input"), on_delta)
+    if pi_ai.json_str(item, "namespace") is .Some(ns) {
+        let cur = std.mem.replace(mut d.msg.content[idx], pi_ai.types.ContentBlock.Text { text: "" })
+        match move cur {
+            .ToolCall { id: tid, name: tname, arguments_json, thought_signature, .. } => {
+                d.msg.content[idx] = .ToolCall {
+                    id: move tid,
+                    name: move tname,
+                    arguments_json: move arguments_json,
+                    thought_signature: move thought_signature,
+                    ns: .Some(move ns),
+                }
+            },
+            other => { d.msg.content[idx] = move other },
+        }
+    }
+    let _ = d.pending_calls.remove(idx)
+    on_delta(.ToolCallEnd { content_index: idx, tool_call: d.msg.content[idx].clone() }, d.usage)
+}
+
+priv fn set_tool_call_arguments(mut d: ResponsesStreamDecoder, idx: u64, move args_json: str) {
+    if idx >= d.msg.content.len() { return }
+    let cur = std.mem.replace(mut d.msg.content[idx], pi_ai.types.ContentBlock.Text { text: "" })
+    match move cur {
+        .ToolCall { id, name, thought_signature, ns, .. } => {
+            d.msg.content[idx] = .ToolCall {
+                id: move id,
+                name: move name,
+                arguments_json: move args_json,
+                thought_signature: move thought_signature,
+                ns: move ns,
+            }
+        },
+        other => { d.msg.content[idx] = move other },
+    }
+}
+
+priv fn append_custom_input(
+    mut d: ResponsesStreamDecoder,
+    idx: u64,
+    delta: str,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) {
+    let .Some(call) = d.pending_calls.remove(idx) else { return }
+    if !call.is_custom || call.custom_closed {
+        d.pending_calls.insert(idx, move call)
+        return
+    }
+    let piece = ""
+    if !call.custom_unsent.is_empty() {
+        piece.push(call.custom_unsent)
+        call.custom_unsent = ""
+    }
+    if !call.custom_started {
+        call.custom_started = true
+        piece.push(custom_input_json_prefix(call.custom_input_property))
+    }
+    piece.push(json_string_inner(delta))
+    call.custom_raw_input.push(delta)
+    let wrapped = wrap_custom_input_json(call.custom_input_property, call.custom_raw_input)
+    d.pending_calls.insert(idx, move call)
+    set_tool_call_arguments(mut d, idx, move wrapped)
+    if !piece.is_empty() {
+        on_delta(.ToolCallDelta { content_index: idx, delta: move piece }, d.usage)
+    }
+}
+
+priv fn close_custom_input(
+    mut d: ResponsesStreamDecoder,
+    idx: u64,
+    final_input: Option<str>,
+    on_delta: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage|,
+) {
+    let .Some(call) = d.pending_calls.remove(idx) else { return }
+    if !call.is_custom {
+        d.pending_calls.insert(idx, move call)
+        return
+    }
+    if call.custom_closed {
+        if final_input is .Some(fi) && fi != call.custom_raw_input {
+            call.custom_raw_input = fi.clone()
+            let wrapped = wrap_custom_input_json(call.custom_input_property, call.custom_raw_input)
+            d.pending_calls.insert(idx, move call)
+            set_tool_call_arguments(mut d, idx, move wrapped)
+            return
+        }
+        d.pending_calls.insert(idx, move call)
+        return
+    }
+
+    let emitted = ""
+    if !call.custom_unsent.is_empty() {
+        emitted.push(call.custom_unsent)
+        call.custom_unsent = ""
+    }
+    match final_input {
+        .Some(fi) => {
+            if fi.starts_with(call.custom_raw_input) {
+                let rest = fi[call.custom_raw_input.len()..fi.len()].clone()
+                call.custom_raw_input = fi.clone()
+                if !call.custom_started {
+                    call.custom_started = true
+                    emitted.push(custom_input_json_prefix(call.custom_input_property))
+                }
+                emitted.push(json_string_inner(rest))
+                emitted.push("\"}")
+            } else {
+                call.custom_raw_input = fi.clone()
+                if !call.custom_started {
+                    call.custom_started = true
+                    emitted = wrap_custom_input_json(call.custom_input_property, call.custom_raw_input)
+                } else {
+                    emitted = ""
+                }
+            }
+        },
+        .None => {
+            if !call.custom_started {
+                call.custom_started = true
+                emitted.push(custom_input_json_prefix(call.custom_input_property))
+            }
+            emitted.push("\"}")
+        },
+    }
+    call.custom_closed = true
+    let wrapped = wrap_custom_input_json(call.custom_input_property, call.custom_raw_input)
+    d.pending_calls.insert(idx, move call)
+    set_tool_call_arguments(mut d, idx, move wrapped)
+    if !emitted.is_empty() {
+        on_delta(.ToolCallDelta { content_index: idx, delta: move emitted }, d.usage)
+    }
+}
+
+priv fn backfill_reasoning_signatures(mut d: ResponsesStreamDecoder, response: std.json.Value) {
+    let .Some(output) = response.get_view("output") else { return }
+    if !output.is_array() { return }
+    for i in 0u64..output.len() {
+        let .Some(item) = output.at_view(i) else { continue }
+        if pi_ai.json_str(item, "type") != .Some("reasoning") { continue }
+        if item.get_view("encrypted_content").is_none() { continue }
+        let .Some(rid) = pi_ai.json_str(item, "id") else { continue }
+        if d.reasoning_indices_by_id.lookup(rid) is .Some(idx) {
+            if idx < d.msg.content.len() {
+                if d.msg.content[idx] is .Thinking { thinking_signature: .None, .. } {
+                    set_thinking_signature(mut d, idx, item.encode())
+                }
+            }
+        }
+    }
+}
+
+priv fn finish_response(mut d: ResponsesStreamDecoder, kind: str, response: std.json.Value) {
+    backfill_reasoning_signatures(mut d, response)
+    if pi_ai.json_str(response, "id") is .Some(id) {
+        d.msg.response_id = .Some(move id)
+    }
+    if pi_ai.json_str(response, "model") is .Some(rm) && !rm.trim().is_empty() {
+        d.msg.response_model = .Some(move rm)
+    }
+    if response.get_view("usage") is .Some(usage) {
+        d.usage = response_usage(usage, d.cost_rates)
+    }
+    let status = pi_ai.json_str(response, "status") ?? kind["response.".len()..kind.len()].clone()
+    d.msg.raw_stop_reason = .Some(status.clone())
+    d.msg.stop_reason = .Some(.Error)
+    let detail = match response.get_view("incomplete_details") {
+        .Some(details) => pi_ai.json_str(details, "reason") ?? "",
+        .None => "",
+    }
+
+    if kind == "response.failed" || status == "failed" {
+        if response.get_view("error") is .Some(err) {
+            let code = pi_ai.json_str(err, "code") ?? "unknown"
+            let message = pi_ai.json_str(err, "message") ?? "no message"
+            d.msg.error_message = .Some("$code: $message")
+        } else if !detail.is_empty() {
+            d.msg.error_message = .Some("incomplete: $detail")
+        } else {
+            d.msg.error_message = .Some(pi_ai.json_str(response, "message") ?? "Unknown error (no error details in response)")
+        }
+        return
+    }
+
+    if kind == "response.incomplete" || status == "incomplete" {
+        if detail.is_empty() {
+            d.msg.error_message = .Some("Response incomplete without a provider reason")
+            return
+        }
+        d.msg.raw_stop_reason = .Some("incomplete.$detail")
+        if detail == "max_output_tokens" {
+            d.msg.stop_reason = .Some(.Length)
+        } else {
+            d.msg.error_message = .Some("Response incomplete: $detail")
+        }
+        return
+    }
+
+    if status != "completed" {
+        d.msg.error_message = .Some("Unexpected response status: $status")
+        return
+    }
+    for idx in d.pending_calls.keys_view() {
+        if d.msg.content[idx] is .ToolCall { id, name, .. } {
+            let display_id = id.clone()
+            if d.pending_calls.get_view(idx) is .Some(call) {
+                if !call.item_id.is_empty() && call.item_id != id {
+                    display_id.push("|${call.item_id}")
+                }
+            }
+            d.msg.error_message = .Some("OpenAI Responses stream completed with an unfinished tool call: $name ($display_id)")
+            return
+        }
+    }
+    d.msg.stop_reason = .Some(.Stop)
+    for b in d.msg.content {
+        if b is .ToolCall { .. } {
+            d.msg.stop_reason = .Some(.ToolUse)
+            return
+        }
+    }
+}
+
+priv fn response_usage(u: std.json.Value, rates: pi_ai.models.ModelCostRates) -> pi_ai.types.Usage {
+    let input = pi_ai.json_u64(u, "input_tokens") ?? 0u64
+    let output = pi_ai.json_u64(u, "output_tokens") ?? 0u64
+    let usage = pi_ai.types.Usage {
+        input: input,
+        output: output,
+        total_tokens: pi_ai.json_u64(u, "total_tokens") ?? (input + output),
+    }
+    if u.get_view("input_tokens_details") is .Some(details) {
+        usage.cache_read = pi_ai.json_u64(details, "cached_tokens") ?? 0u64
+        usage.cache_write = pi_ai.json_u64(details, "cache_write_tokens") ?? 0u64
+        // Both cache counts are already included in OpenAI's input token count.
+        usage.input -= std.num.min(usage.input, usage.cache_read)
+        usage.input -= std.num.min(usage.input, usage.cache_write)
+    }
+    if u.get_view("output_tokens_details") is .Some(details) {
+        usage.reasoning = pi_ai.json_u64(details, "reasoning_tokens")
+    }
+    usage.cost = pi_ai.compute_usage_cost(usage, rates)
+    usage
+}
