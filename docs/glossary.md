@@ -13,11 +13,11 @@ This reference defines the canonical naming map for rebranding BloodyPi to Kiva.
 | TUI visual motif | BloodyPi | Bloody Rose | Logo, help banner, and default theme branding |
 | User config directory | `~/.bloodypi/` | `~/.kivat/` | Agent files live under `~/.kivat/agent/` |
 | Project config directory | `.bloodypi/` | `.kivat/` | Project MCP config, trust, skills, and runtime state |
-| Environment variable prefix | `PI_*` | `KIVAT_*` | Clean cutover with no `PI_*` fallback after rename |
+| Environment variable prefixes | `BLOODYPI_*`, `PI_*` | `KIVAT_*` | Clean cutover with no `BLOODYPI_*` or `PI_*` fallback after rename |
 
 ## Workspace packages and directories
 
-Every workspace package directory matches its Blood package name 1:1. The bottom-up dependency order does not change:
+Every workspace package directory matches its Blood package name 1:1 (except `packages/kivat/examples` -> `kivat_examples`). The bottom-up dependency order does not change:
 
 ```text
 kiva_schema, kiva_telemetry, kiva_env
@@ -52,7 +52,7 @@ kiva_schema, kiva_telemetry, kiva_env
 Run this command from the repository root to list every declared `package.blood` name:
 
 ```bash
-find . -maxdepth 4 -name package.blood -not -path './upstream-*' -exec grep -H "name:" {} +
+find . -maxdepth 4 -name package.blood -not -path './upstream-*' -exec grep -H '^[[:space:]]*name:' {} +
 ```
 
 ## Kiva lore vocabulary
@@ -85,15 +85,21 @@ File and search tools stay plain so models and scripts keep standard names. The 
 | Skills and prompts dirs | `skills/`, `prompts/` | Unchanged |
 
 Internal struct naming follows two rules:
-- Rename `Bloodmode*` symbols in `packages/tatsulot` to `Tatsulot*` (`TatsulotSandbox`, `TatsulotHostBridge`, `run_tatsulot`).
-- Keep plain domain types inside `packages/ixa`, `packages/dogga`, `packages/garulu`, `packages/doran`, and `packages/bloody_rose` (`ReviewEngine`, `JobState`, `FactGraph`, `WalStorage`, `ChordHost`).
+- Rename `Bloodmode*` symbols to `Tatsulot*`: `BloodmodeSandbox` in `packages/tatsulot`, plus `BloodmodeHostContext`, `BloodmodeAction`, `BloodmodeCommonOpts`, `BloodmodeDispatchMode`, `BloodmodeSessionRequest`, `ParsedBloodmodeCall`, and `run_bloodmode` in `packages/kivat`. Keep `CodemodeHostBridge` in `packages/tatsulot`.
+- Keep plain domain types inside `packages/ixa`, `packages/dogga`, `packages/garulu`, `packages/doran`, and `packages/bloody_rose` (`ReviewEngine`, `JobState`, `Graph`, `SnapshotFacts`, `WalStorage`, `ChordHost`).
 
 ## Environment variables, paths, and internal tags
 
-Cut over all runtime environment variables from `PI_*` to `KIVAT_*` with no fallback.
+Cut over all runtime environment variables from `BLOODYPI_*` and `PI_*` to `KIVAT_*` with no fallback.
 
 | Current env var | Target env var |
 |---|---|
+| `BLOODYPI_AGENT_DIR` | `KIVAT_AGENT_DIR` |
+| `BLOODYPI_CODING_AGENT_DIR` | `KIVAT_CODING_AGENT_DIR` |
+| `BLOODYPI_SESSION_DIR` | `KIVAT_SESSION_DIR` |
+| `BLOODYPI_CODING_AGENT_SESSION_DIR` | `KIVAT_CODING_AGENT_SESSION_DIR` |
+| `BLOODYPI_CODEMODE_MAX_WORKERS` | `KIVAT_TATSULOT_MAX_WORKERS` |
+| `BLOODYPI_BIN` | `KIVAT_BIN` |
 | `PI_MODEL` | `KIVAT_MODEL` |
 | `PI_PROVIDER` | `KIVAT_PROVIDER` |
 | `PI_REASONING_LEVEL` | `KIVAT_REASONING_LEVEL` |
@@ -104,11 +110,14 @@ Cut over all runtime environment variables from `PI_*` to `KIVAT_*` with no fall
 | `PI_REPOMAP_TURN_SYNC` | `KIVAT_GARULU_TURN_SYNC` |
 | `PI_CODING_AGENT` | `KIVAT_AGENT` |
 | `PI_FABRIC_*` | `KIVAT_FABRIC_*` |
+| `PI_IMAGE_PROTOCOL` | `KIVAT_IMAGE_PROTOCOL` |
+| `PI_TRUE_COLOR` | `KIVAT_TRUE_COLOR` |
+| `PI_HYPERLINKS` | `KIVAT_HYPERLINKS` |
 
-Run this command to regenerate the live `PI_*` env var inventory across Blood source files:
+Run this command to regenerate the live `BLOODYPI_*` and `PI_*` env var inventory across Blood source files:
 
 ```bash
-grep -rho --include='*.blood' '\bPI_[A-Z0-9_]*\b' packages/ | sort -u
+grep -rhoE --include='*.blood' '\b(BLOODYPI|PI)_[A-Z0-9_]*\b' packages/ | sort -u
 ```
 
 Paths, internal format tags, and repo-local skills change as follows:
@@ -116,11 +125,14 @@ Paths, internal format tags, and repo-local skills change as follows:
 | Item | Current | Target |
 |---|---|---|
 | Agent home directory | `~/.bloodypi/agent` | `~/.kivat/agent` |
+| XDG user directories | `~/.{config,local/share,local/state,cache}/bloodypi` (`packages/env/src/paths.blood`) | `~/.{config,local/share,local/state,cache}/kivat` |
 | Project config directory | `.bloodypi/` | `.kivat/` |
 | Legacy `.pi/` directory fallback | Read and ignored in `trust.blood`, `resources/lib.blood`, `build.blood`, `snapshot.blood` | Removed |
 | Background job runtime store | `.bloodypi/runtime/jobs/` | `.kivat/runtime/dogga/` |
 | Virtual model internal API tag | `"pi-virtual"` in `virtual_models.blood` | `"kiva-virtual"` |
 | Review facts format tag | `"pi-review-facts-v1"` in `storage.blood` | `"ixa-facts-v1"` |
+| Audit execution format tag | `"pi-fabric.execution"` in `packages/bloodmode/src/audit.blood` | `"kiva-fabric.execution"` |
+| Durable entry and harness kinds | `"bloodypi.*"` in `packages/durable/src/{entries,harness}.blood` | `"kivat.*"` |
 | Verification skill | `.agents/skills/verify-bloodypi/` | `.agents/skills/verify-kivat/` |
 | Layout skill | `.agents/skills/coding-agent-layout/` | `.agents/skills/kivat-layout/` |
 

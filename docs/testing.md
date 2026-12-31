@@ -167,7 +167,7 @@ python3 ./.agents/skills/verify-bloodypi/scripts/benchmark-tools.py --bin ./bloo
 python3 ./.agents/skills/verify-bloodypi/scripts/benchmark-tools.py --bin ./bloodypi --tool grep --tool bash --json
 ```
 
-Each scenario starts a fresh agent and verifies one tool call. Elapsed and CPU time include agent startup and loopback overhead; CPU also includes child processes reaped by the agent. Sampled agent peak resident set size (RSS) uses Linux `/proc` and may miss a final peak; it excludes child processes. The JSON report also includes `wait4` peak RSS, which may include the launcher's pre-exec memory high-water mark and is not aggregate process-tree memory. Detached jobs and the mock server are excluded. These are scenario measurements, not exact resource attribution to tool code. The `jobs` case only lists jobs; this is not a benchmark of detached workloads. Linux `pidfd_open` is required.
+Each scenario starts a fresh agent and verifies one tool call. Elapsed and CPU time include agent startup and loopback overhead; CPU also includes child processes reaped by the agent. Sampled agent peak resident set size (RSS) uses Linux `/proc` and may miss a final peak; it excludes child processes. The JSON report also includes `wait4` peak RSS, which may include inherited pre-exec memory from the runner process and is not aggregate process-tree memory. Detached jobs and the mock server are excluded. These are scenario measurements, not exact resource attribution to tool code. The `jobs` case only lists jobs; this is not a benchmark of detached workloads. Linux `pidfd_open` is required.
 
 ## Test file layout map
 

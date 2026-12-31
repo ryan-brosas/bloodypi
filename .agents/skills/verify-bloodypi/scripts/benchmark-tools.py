@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import select
@@ -16,6 +17,9 @@ import tempfile
 import time
 
 # The existing verifier owns the loopback protocol and synthetic credentials.
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 spec = importlib.util.spec_from_file_location("verify_tools_e2e", Path(__file__).with_name("verify-tools-e2e.py"))
 assert spec and spec.loader
 verify = importlib.util.module_from_spec(spec)
@@ -32,8 +36,37 @@ CASES = {
     "bloodmode": ({"script": 'return "benchmark_bloodmode"'}, "benchmark_bloodmode"),
     "jobs": ({"action": "list"}, None),
     "map": ({"mode": "sketch"}, "sample.blood"),
-    "review": ({"target": "staged"}, None),
+    "review": ({"target": "staged"}, "Delta SLOC"),
 }
+
+
+def _kill_process_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _validate_tool_output(name: str, output: str, expected: str | None) -> list[str]:
+    errors: list[str] = []
+    try:
+        verify._assert_no_tool_error(output, name)
+    except AssertionError as exc:
+        errors.append(str(exc))
+    if name == "jobs":
+        try:
+            payload = json.loads(output)
+        except json.JSONDecodeError as exc:
+            errors.append(f"jobs output is not valid JSON ({exc}): {output!r}")
+        else:
+            if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
+                errors.append(f"jobs output missing 'jobs' list: {output!r}")
+    elif name == "review":
+        if "Review · staged" not in output or "Delta SLOC" not in output:
+            errors.append(f"review output missing expected staged summary: {output!r}")
+    elif expected is not None and expected not in output:
+        errors.append(f"tool output missing {expected!r}: {output!r}")
+    return errors
 
 
 def measured_process(command: list[str], cwd: str, env: dict[str, str], timeout: float) -> dict:
@@ -41,17 +74,20 @@ def measured_process(command: list[str], cwd: str, env: dict[str, str], timeout:
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         start = time.monotonic()
         # A separate process permits wait4 accounting without changing the live agent.
-        actions = [(os.POSIX_SPAWN_DUP2, out.fileno(), 1), (os.POSIX_SPAWN_DUP2, err.fileno(), 2)]
+        actions = [
+            (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+            (os.POSIX_SPAWN_DUP2, out.fileno(), 1),
+            (os.POSIX_SPAWN_DUP2, err.fileno(), 2),
+        ]
         launcher = ["/bin/sh", "-c", 'cd "$1" || exit 1; shift; exec "$@"', "benchmark", cwd, *command]
         pid = os.posix_spawn(launcher[0], launcher, env, file_actions=actions, setsid=True)
+        pidfd: int | None = None
+        reaped = False
         try:
             pidfd = os.pidfd_open(pid)
-        except OSError:
-            os.killpg(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            raise
-        sampled_peak = None
-        try:
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            sampled_peak = None
             deadline = start + timeout
             while True:
                 try:
@@ -65,16 +101,25 @@ def measured_process(command: list[str], cwd: str, env: dict[str, str], timeout:
                 except OSError:
                     pass
                 remaining = deadline - time.monotonic()
-                ready, _, _ = select.select([pidfd], [], [], max(0, min(0.001, remaining)))
+                timeout_ms = max(0.0, min(1.0, remaining * 1000.0))
+                ready = poller.poll(timeout_ms)
                 if ready or remaining <= 0:
                     timed_out = not ready
                     break
             if timed_out:
-                os.killpg(pid, signal.SIGKILL)
+                _kill_process_group(pid)
             _, status, usage = os.wait4(pid, 0)
+            reaped = True
             returncode = os.waitstatus_to_exitcode(status)
         finally:
-            os.close(pidfd)
+            if pidfd is not None:
+                os.close(pidfd)
+            if not reaped:
+                _kill_process_group(pid)
+                try:
+                    os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
         elapsed = time.monotonic() - start
         out.seek(0)
         err.seek(0)
@@ -108,19 +153,16 @@ def run_case(binary: str, name: str, timeout: float) -> dict:
         outputs = verify._extract_tool_outputs(server.requests[-1]) if len(server.requests) == 2 else {}
         output = outputs.get("bench")
         errors = []
-        if result["timed_out"] or result["exit_code"] != 0:
-            errors.append(f"process failed: {stderr.strip()}")
+        if result["timed_out"]:
+            errors.append(f"process timed out after {timeout}s (exit_code={result['exit_code']}): {stderr.strip()}")
+        elif result["exit_code"] != 0:
+            errors.append(f"process exited with code {result['exit_code']}: {stderr.strip()}")
         if "BENCHMARK_DONE" not in stdout:
             errors.append("missing final response")
         if output is None:
             errors.append("missing tool output")
         else:
-            try:
-                verify._assert_no_tool_error(output, name)
-            except AssertionError as exc:
-                errors.append(str(exc))
-            if expected is not None and expected not in output:
-                errors.append(f"tool output missing {expected!r}: {output!r}")
+            errors.extend(_validate_tool_output(name, output, expected))
         if name == "write" and not (Path(ws, "created.txt").is_file() and Path(ws, "created.txt").read_text() == "created"):
             errors.append("write did not create expected file")
         if name == "edit" and Path(ws, "fixture.txt").read_text() != "changed\n":
@@ -137,8 +179,8 @@ def main() -> int:
     opts = parser.parse_args()
     if not sys.platform.startswith("linux") or not hasattr(os, "pidfd_open"):
         parser.error("Linux with pidfd_open is required")
-    if opts.timeout <= 0:
-        parser.error("--timeout must be positive")
+    if not math.isfinite(opts.timeout) or opts.timeout <= 0:
+        parser.error("--timeout must be a finite positive number")
     binary = os.path.abspath(opts.bin)
     if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
         parser.error(f"binary not found or not executable: {binary}")
@@ -157,6 +199,8 @@ def main() -> int:
             if "elapsed_ms" in r:
                 rss = r['sampled_agent_peak_rss_kib']
                 print(f"{'PASS' if r['ok'] else 'FAIL'} {r['tool']:<10} {r['elapsed_ms']:>9.3f} ms  CPU {r['user_cpu_ms'] + r['system_cpu_ms']:>9.3f} ms  sampled agent peak RSS {str(rss) if rss is not None else 'unavailable'} KiB")
+            else:
+                print(f"FAIL {r['tool']:<10} error before process completion")
             for error in r["errors"]:
                 print(f"  {r['tool']}: {error}", file=sys.stderr)
     return 0 if all(r["ok"] for r in results) else 1
