@@ -59,7 +59,7 @@ BloodyPi is organized as a 15-package bottom-up workspace (`workspace.blood`):
 | `packages/schema` | `pi_schema` | JSON Schema validation without eval | [README](packages/schema/README.md) |
 | `packages/telemetry` | `pi_telemetry` | Vendor-neutral telemetry contracts and typed schemas | [README](packages/telemetry/README.md) |
 | `packages/env` | `pi_env` | Local execution environment, file listing, and search | [README](packages/env/README.md) |
-| `packages/ai` | `pi_ai` | Unified multi-provider LLM API (44 providers), context-aware output limits, SSE decoders with provider stop reasons, all 10 OAuth PKCE/device-code providers, and multi-type (`chat`, `image`, `classifier`) catalog | [README](packages/ai/README.md) |
+| `packages/ai` | `pi_ai` | Unified multi-provider LLM API (44 providers), output limits based on the current context after compaction, SSE decoders with provider stop reasons, all 10 OAuth PKCE/device-code providers, and multi-type (`chat`, `image`, `classifier`) catalog | [README](packages/ai/README.md) |
 | `packages/mcp` | `pi_mcp` | Model Context Protocol client with paginated tool, resource and template discovery over persistent stdio and HTTP, version negotiation and redacted credentials | [Source map](packages/mcp/README.md#source-map) |
 | `packages/agent` | `pi_agent` | Multi-turn execution, steering, cancellation, ordered tool results and usage accounting | [Source map](packages/agent/README.md#source-map) |
 | `packages/tui` | `pi_tui` | Terminal UI with configurable shortcuts, dictionary word navigation, live slash arguments, undoable paste markers, queues, Unicode scrollback, Kitty images and rich tool cards | [Source map](packages/tui/README.md#source-map) · [Tests](packages/tui/README.md#regression-tests) |

@@ -139,7 +139,7 @@ Explicit history keys take priority over model cycling in the editor, even when 
 | `shellCommandPrefix` | string | unset | Command prefix prepended to `bash` tool invocations. |
 | `externalEditor` | string | unset | Override external editor command for `Ctrl+G`. |
 | `sessionDir` | string | unset | Override session storage directory. |
-| `defaultTools` | string[] | unset | Omit for standard built-ins. An empty array selects none. Reload enables additions and keeps currently active tools. CLI filters still apply. |
+| `defaultTools` | string[] | unset | Omit for standard built-ins. An empty array selects none. A trusted project with `["+grep"]` on top of global `[]` enables only `grep` and leaves automatic tool search off. Reload enables additions and keeps currently active tools. CLI filters still apply. |
 | `enabledModels` | string[] | `[]` | Ordered model patterns for `Ctrl+P` and RPC `cycle_model`. The CLI `--models` option takes precedence. |
 | `packages` | string[] | `[]` | Installed package sources managed by `install` and `remove`. |
 

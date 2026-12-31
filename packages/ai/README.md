@@ -49,7 +49,7 @@ The [upstream package](https://github.com/earendil-works/pi/tree/6549fef836a13f6
 - `src/client.blood`: Streaming HTTP client `stream_cancellable` and `stream`.
 - `src/providers/model_schema.blood` builds the shared model and provider schemas.
 - `src/providers/faux.blood` serves local HTTP responses and records requests for clients of `pi_ai`.
-- `src/utils/estimate.blood` uses the last applicable assistant usage plus subsequent messages. It counts prompt text and tools separately when usage is unavailable.
+- `src/utils/estimate.blood` uses the last applicable assistant usage plus subsequent messages. It counts prompt text and tools separately when usage is unavailable. Retained replies marked `Message.usage_before_compaction` keep their original usage for reporting. The estimator ignores those measurements because the prefix has changed.
 - `src/api/simple_options.blood` limits output using the context window and Pi's fixed and proportional safety margins.
 
 ### Wire protocols and credentials

@@ -125,7 +125,7 @@ Type `/` at the start of the editor to trigger autocomplete, or submit a command
 | `/compact [instructions]` | Request context compaction with optional instructions. |
 | `/settings` | Open the interactive settings menu. |
 | `/tree` | Open the session tree navigation overlay. |
-| `/scoped-models [pattern]` | Open the `Ctrl+P` model cycling picker or update scoped patterns. |
+| `/scoped-models [pattern]` | Open the model scope picker or replace the scope for `Ctrl+P` and `/model` suggestions. The picker still lists all available models. |
 | `/export [path]` | Export the current session to HTML (or JSONL if ending in `.jsonl`). |
 | `/import <path>` | Import an external JSONL session into the current session directory. |
 | `/share` | Upload a temporary HTML export as a GitHub gist via `gh gist create`. |

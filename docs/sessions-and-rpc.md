@@ -64,7 +64,7 @@ Context compaction lives under `packages/coding-agent/src/core/compaction/` (`en
 1. `find_cut_point` walks backward from the latest message until `keepRecentTokens` (default `20000`) is reached, stepping back further if needed so an assistant tool-call message is never separated from its following `ToolResult`.
 2. `serialize_conversation` formats older messages before the cut point, truncating individual tool results at `2,000` characters (`TOOL_RESULT_MAX_CHARS`).
 3. `extract_file_ops_from_entries` collects cumulative `read_files` and `modified_files` across the compacted span and prior chained compactions, deduplicating modified paths out of the read-only list and appending `<read-files>` and `<modified-files>` blocks plus `details` JSON.
-4. A complete summary is appended as a `compaction` entry, keeping the recent suffix verbatim. A summary cut off at the generation token limit leaves the existing history intact.
+4. A complete summary is appended as a `compaction` entry, keeping the recent suffix verbatim. Retained usage still counts toward billing. Context estimates use the summarized history until the next response supplies fresh usage. A summary cut off at the generation token limit leaves the existing history intact.
 
 A length stop at the context limit triggers compaction before the next prompt. HTTP 413 and decoded-body size errors trigger overflow recovery on the current prompt. A length stop below the model’s output limit also allows one compact-and-retry attempt. The transcript keeps the partial response and a context edit hides it from the summary and retry. A second truncation ends recovery with an `errorMessage` on `auto_compaction_end`.
 
