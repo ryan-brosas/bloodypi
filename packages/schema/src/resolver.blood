@@ -1,35 +1,68 @@
-// Owns `$defs`/`definitions`, `$id`/`$anchor` URI reference resolution, and raw JSON Schema document parsing.
+// Owns `$defs`/`definitions`, `$id`/`$anchor`/`$dynamicAnchor` URI reference resolution, external schema registries, and raw JSON Schema parsing.
 namespace pi_schema.resolver
 
 /// Default base URI for a root schema without an explicit `$id`.
 pub const DEFAULT_BASE: str = "https://json-schema.invalid/root.json"
 
-/// Maximum nesting depth permitted when parsing raw JSON Schema documents.
+/// Maximum nesting depth permitted when parsing or indexing raw JSON Schema documents.
 const MAX_PARSE_DEPTH: u64 = 128u64
 
-/// Indexed reference resolution context for one root schema document.
+/// Indexed reference resolution context for one root schema document and any registered external schemas.
 pub struct Resolver {
     pub root: pi_schema.types.Schema,
     pub root_base: str,
+    pub draft: pi_schema.types.SchemaDraft = .Draft202012,
+    pub unresolved_policy: pi_schema.types.UnresolvedRefPolicy = .Fail,
     pub resources: Vec<(str, pi_schema.types.Schema)>,
     pub anchors: Vec<(str, pi_schema.types.Schema)>,
     pub anchor_bases: Vec<(str, str)>,
+    pub dynamic_anchors: Vec<(str, pi_schema.types.Schema)> = [],
+    pub dynamic_anchor_bases: Vec<(str, str)> = [],
+    pub external_schemas: Map<str, pi_schema.types.Schema> = Map.new<str, pi_schema.types.Schema>(),
+    pub unresolved_uris: Set<str> = Set.new<str>(),
 }
 
-/// Builds a Resolver by walking `root` and indexing `$id` resources and `$anchor` targets.
+/// Builds a Resolver by walking `root` and indexing `$id` resources, `$anchor`, and `$dynamicAnchor` targets.
 pub fn Resolver.from_schema(root: pi_schema.types.Schema) -> Resolver {
-    let root_base = compute_base(root, DEFAULT_BASE)
+    Resolver.from_schema_with_options(
+        root,
+        root.draft,
+        Map.new<str, pi_schema.types.Schema>(),
+        .Fail,
+    )
+}
+
+/// Builds a Resolver with explicit draft dialect, external schema map, and unresolved reference policy.
+pub fn Resolver.from_schema_with_options(
+    root: pi_schema.types.Schema,
+    draft: pi_schema.types.SchemaDraft,
+    external_schemas: Map<str, pi_schema.types.Schema>,
+    unresolved_policy: pi_schema.types.UnresolvedRefPolicy,
+) -> Resolver {
+    let normalized_ext = Map.new<str, pi_schema.types.Schema>()
+    let ext_keys = external_schemas.keys_view()
+    for i in 0u64..ext_keys.len() {
+        let raw_uri = ext_keys[i]
+        if external_schemas.lookup(raw_uri) is .Some(ext_s) {
+            let norm_doc = document_of(resolve_uri(raw_uri, DEFAULT_BASE))
+            normalized_ext.insert(move norm_doc, move ext_s)
+        }
+    }
     let r = Resolver {
         root: root.clone(),
-        root_base: root_base.clone(),
+        root_base: DEFAULT_BASE,
+        draft: draft,
+        unresolved_policy: unresolved_policy,
         resources: [],
         anchors: [],
         anchor_bases: [],
+        dynamic_anchors: [],
+        dynamic_anchor_bases: [],
+        external_schemas: move normalized_ext,
+        unresolved_uris: Set.new<str>(),
     }
-    if root_base == DEFAULT_BASE {
-        r.resources.push((DEFAULT_BASE, root.clone()))
-    }
-    index_schema(root, DEFAULT_BASE, mut r, 0u64)
+    r.resources.push((DEFAULT_BASE, root.clone()))
+    index_schema(root, DEFAULT_BASE, draft, mut r, 0u64)
     move r
 }
 
@@ -39,62 +72,125 @@ pub fn Resolver.base_for(
     schema: pi_schema.types.Schema,
     current_base: str,
 ) -> str {
-    let _ = r
-    compute_base(schema, current_base)
-}
-
-priv fn compute_base(schema: pi_schema.types.Schema, parent_base: str) -> str {
     let .Some(id_str) = schema.id else {
-        return parent_base.clone()
+        return current_base.clone()
     }
-    if schema.draft == .Draft7 && (schema.kind is .Ref { .. } || id_str.starts_with("#")) {
-        return parent_base.clone()
+    let effective_draft = r.draft
+    if effective_draft == .Draft7 && (schema.kind is .Ref { .. } || id_str.starts_with("#")) {
+        return current_base.clone()
     }
-    document_of(resolve_uri(id_str, parent_base))
+    document_of(resolve_uri(id_str, current_base))
 }
 
-/// Resolves a `$ref` `target` from `current_base`, returning `(resolved_schema, target_active_base)`.
+/// Returns whether `(target, current_base)` was recorded as an unresolved reference under `.Reject`.
+pub fn Resolver.is_unresolved(r: Resolver, target: str, current_base: str) -> bool {
+    let uri = resolve_uri(target, current_base)
+    r.unresolved_uris.contains(uri)
+}
+
+/// Resolves a `$ref` `target` from `current_base` without mutating `r`, returning `(resolved_schema, target_base)`.
 pub fn Resolver.resolve(
     r: Resolver,
     target: str,
     current_base: str,
 ) -> Result<(pi_schema.types.Schema, str), str> {
+    match find_ref(r, target, current_base) {
+        .Ok(found) => .Ok(move found),
+        .Err(msg) => {
+            if r.unresolved_policy == .Reject {
+                return .Ok((pi_schema.builders.boolean_schema(false), current_base.clone()))
+            }
+            .Err(move msg)
+        },
+    }
+}
+
+/// Resolves a `$ref` `target` from `current_base`, lazily loading and indexing registered external documents into `r`.
+pub fn Resolver.resolve_mut(
+    mut r: Resolver,
+    target: str,
+    current_base: str,
+) -> Result<(pi_schema.types.Schema, str), str> {
     let resolved_uri = resolve_uri(target, current_base)
     let doc = document_of(resolved_uri)
+    ensure_document_loaded(mut r, doc)
+    match find_ref(r, target, current_base) {
+        .Ok(found) => .Ok(move found),
+        .Err(msg) => {
+            if r.unresolved_policy == .Reject {
+                let _ = r.unresolved_uris.insert(resolved_uri)
+                return .Ok((pi_schema.builders.boolean_schema(false), current_base.clone()))
+            }
+            .Err(move msg)
+        },
+    }
+}
+
+/// Resolves a Draft 2020-12 `$dynamicRef` against `current_base` and the active `dynamic_scope` stack.
+pub fn Resolver.resolve_dynamic(
+    r: Resolver,
+    target: str,
+    current_base: str,
+    dynamic_scope: [str],
+) -> Result<(pi_schema.types.Schema, str), str> {
+    let (initial_schema, initial_base) = r.resolve(target, current_base)?
+    if r.draft == .Draft7 {
+        return .Ok((move initial_schema, move initial_base))
+    }
+    let resolved_uri = resolve_uri(target, current_base)
     let raw_frag = fragment_of(resolved_uri)
     let frag = percent_decode(raw_frag)
-
-    let .Some((doc_root, doc_base)) = find_resource(r, doc) else {
-        if !target.starts_with("#") {
-            return .Err("unsupported or unresolved reference '$target'")
-        }
-        return .Err("unresolved reference '$target'")
-    }
-
-    if frag.is_empty() {
-        return .Ok((move doc_root, move doc_base))
-    }
-
-    if frag.starts_with("/") {
-        let .Some((found, found_base)) = resolve_pointer(r, doc_root, doc_base, frag) else {
-            return .Err("unresolved reference '$target'")
-        }
-        return .Ok((move found, move found_base))
-    }
-
-    // Anchor lookup (`#anchor_name`).
-    let anchor_key = "${doc}#${frag}"
-    for i in 0u64..r.anchors.len() {
-        if r.anchors[i].0 == anchor_key {
-            let base = if i < r.anchor_bases.len() {
-                r.anchor_bases[i].1.clone()
-            } else {
-                doc.clone()
+    if !frag.is_empty() && !frag.starts_with("/") {
+        if initial_schema.dynamic_anchor == .Some(frag.clone()) {
+            for i in 0u64..dynamic_scope.len() {
+                if lookup_dynamic_anchor(r, dynamic_scope[i], frag) is .Some(found) {
+                    return .Ok(move found)
+                }
             }
-            return .Ok((r.anchors[i].1.clone(), move base))
         }
     }
-    .Err("unresolved reference '$target'")
+    .Ok((move initial_schema, move initial_base))
+}
+
+/// Eagerly loads the initial target of a `$dynamicRef` into `r` during compile-time reachability checking.
+pub fn Resolver.resolve_dynamic_initial_mut(
+    mut r: Resolver,
+    target: str,
+    current_base: str,
+) -> Result<(pi_schema.types.Schema, str, Option<str>), str> {
+    let (initial_schema, initial_base) = r.resolve_mut(target, current_base)?
+    let resolved_uri = resolve_uri(target, current_base)
+    let raw_frag = fragment_of(resolved_uri)
+    let frag = percent_decode(raw_frag)
+    let bookended: Option<str> = if r.draft != .Draft7
+        && !frag.is_empty()
+        && !frag.starts_with("/")
+        && initial_schema.dynamic_anchor == .Some(frag.clone()) {
+        .Some(move frag)
+    } else {
+        .None
+    }
+    .Ok((move initial_schema, move initial_base, move bookended))
+}
+
+/// Looks up a `$dynamicAnchor` named `anchor_name` registered under resource base URI `scope_base`.
+pub fn lookup_dynamic_anchor(
+    r: Resolver,
+    scope_base: str,
+    anchor_name: str,
+) -> Option<(pi_schema.types.Schema, str)> {
+    let key = "${scope_base}#${anchor_name}"
+    for i in 0u64..r.dynamic_anchors.len() {
+        if r.dynamic_anchors[i].0 == key {
+            let base = if i < r.dynamic_anchor_bases.len() {
+                r.dynamic_anchor_bases[i].1.clone()
+            } else {
+                scope_base.clone()
+            }
+            return .Some((r.dynamic_anchors[i].1.clone(), move base))
+        }
+    }
+    .None
 }
 
 /// Parses a raw JSON Schema document string (Draft 2020-12 or Draft-7) into a `Schema` AST.
@@ -107,9 +203,30 @@ pub fn parse_raw_schema(schema_json: str) -> Result<pi_schema.types.Schema, str>
     parse_raw_schema_value(val)
 }
 
+/// Parses a raw JSON Schema document string with an explicit fallback or forced `draft`.
+pub fn parse_raw_schema_with_draft(
+    schema_json: str,
+    draft: pi_schema.types.SchemaDraft,
+) -> Result<pi_schema.types.Schema, str> {
+    let val = std.json.Value.parse(schema_json) catch {
+        std.json.Bad { .. } => {
+            return .Err("invalid JSON schema input")
+        },
+    }
+    parse_raw_schema_value_with_draft(val, draft)
+}
+
 /// Parses a parsed JSON value representing a Draft 2020-12 or Draft-7 schema into a `Schema` AST.
 pub fn parse_raw_schema_value(val: std.json.Value) -> Result<pi_schema.types.Schema, str> {
-    parse_node(val, .Draft202012, 0u64)
+    parse_node(val, .Draft202012, false, 0u64)
+}
+
+/// Parses a parsed JSON value with an explicit forced `draft` dialect (ignoring `$schema` auto-detection).
+pub fn parse_raw_schema_value_with_draft(
+    val: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+) -> Result<pi_schema.types.Schema, str> {
+    parse_node(val, draft, true, 0u64)
 }
 
 /// Resolves relative or absolute `reference` against `base` URI.
@@ -139,12 +256,99 @@ pub fn document_of(uri: str) -> str {
 }
 
 // -----------------------------------------------------------------------------
+// Lookup and lazy external document loading
+// -----------------------------------------------------------------------------
+
+priv fn ensure_document_loaded(mut r: Resolver, doc: str) {
+    if has_resource(r, doc) {
+        return
+    }
+    if r.external_schemas.lookup(doc) is .Some(ext_schema) {
+        register_resource(mut r, doc, ext_schema.clone())
+        index_schema(ext_schema, doc, r.draft, mut r, 0u64)
+    }
+}
+
+priv fn has_resource(r: Resolver, doc: str) -> bool {
+    for i in 0u64..r.resources.len() {
+        if r.resources[i].0 == doc {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_ref(
+    r: Resolver,
+    target: str,
+    current_base: str,
+) -> Result<(pi_schema.types.Schema, str), str> {
+    let resolved_uri = resolve_uri(target, current_base)
+    let doc = document_of(resolved_uri)
+    let raw_frag = fragment_of(resolved_uri)
+    let frag = percent_decode(raw_frag)
+
+    let doc_root_opt = find_resource(r, doc)
+    let .Some(doc_root) = doc_root_opt else {
+        if !target.starts_with("#") {
+            return .Err("unsupported or unresolved reference '$target'")
+        }
+        return .Err("unresolved reference '$target'")
+    }
+
+    if frag.is_empty() {
+        return .Ok((move doc_root, move doc))
+    }
+
+    if frag.starts_with("/") {
+        if resolve_pointer(r, doc_root, doc, frag) is .Some((found, found_base)) {
+            return .Ok((move found, move found_base))
+        }
+        if doc_root.raw_json is .Some(raw_val) {
+            if resolve_raw_pointer(r, raw_val, doc, frag) is .Some((found, found_base)) {
+                return .Ok((move found, move found_base))
+            }
+        }
+        return .Err("unresolved reference '$target'")
+    }
+
+    let anchor_key = "${doc}#${frag}"
+    for i in 0u64..r.anchors.len() {
+        if r.anchors[i].0 == anchor_key {
+            let base = if i < r.anchor_bases.len() {
+                r.anchor_bases[i].1.clone()
+            } else {
+                doc.clone()
+            }
+            return .Ok((r.anchors[i].1.clone(), move base))
+        }
+    }
+    .Err("unresolved reference '$target'")
+}
+
+priv fn find_resource(r: Resolver, doc: str) -> Option<pi_schema.types.Schema> {
+    for i in 0u64..r.resources.len() {
+        if r.resources[i].0 == doc {
+            return .Some(r.resources[i].1.clone())
+        }
+    }
+    if r.external_schemas.lookup(doc) is .Some(ext_s) {
+        return .Some(move ext_s)
+    }
+    if doc == r.root_base || doc == DEFAULT_BASE {
+        return .Some(r.root.clone())
+    }
+    .None
+}
+
+// -----------------------------------------------------------------------------
 // Indexing helpers
 // -----------------------------------------------------------------------------
 
 priv fn index_schema(
     schema: pi_schema.types.Schema,
     base: str,
+    draft: pi_schema.types.SchemaDraft,
     mut r: Resolver,
     depth: u64,
 ) {
@@ -152,10 +356,10 @@ priv fn index_schema(
         return
     }
     let b = base.clone()
-    let ref_only = schema.draft == .Draft7 && schema.kind is .Ref { .. }
+    let ref_only = draft == .Draft7 && schema.kind is .Ref { .. }
     if !ref_only {
         if schema.id is .Some(id_str) {
-            if schema.draft == .Draft7 && id_str.starts_with("#") {
+            if draft == .Draft7 && id_str.starts_with("#") {
                 let key = "${document_of(b)}${id_str}"
                 register_anchor(mut r, move key, schema.clone(), document_of(b))
             } else {
@@ -172,36 +376,43 @@ priv fn index_schema(
     if ref_only {
         return
     }
-    if schema.draft != .Draft7 {
+    if draft != .Draft7 {
         if schema.anchor is .Some(anc) {
             register_anchor(mut r, "${b}#${anc}", schema.clone(), b.clone())
         }
+        if schema.dynamic_anchor is .Some(danc) {
+            register_anchor(mut r, "${b}#${danc}", schema.clone(), b.clone())
+            register_dynamic_anchor(mut r, "${b}#${danc}", schema.clone(), b.clone())
+        }
     }
     for i in 0u64..schema.defs.len() {
-        index_schema(schema.defs[i].schema, b, mut r, depth + 1u64)
+        index_schema(schema.defs[i].schema, b, draft, mut r, depth + 1u64)
     }
     for i in 0u64..schema.legacy_defs.len() {
-        index_schema(schema.legacy_defs[i].schema, b, mut r, depth + 1u64)
+        index_schema(schema.legacy_defs[i].schema, b, draft, mut r, depth + 1u64)
+    }
+    for i in 0u64..schema.aux_schemas.len() {
+        index_schema(schema.aux_schemas[i], b, draft, mut r, depth + 1u64)
     }
     if schema.unevaluated_properties is .Some(up) {
-        index_schema(up.view(), b, mut r, depth + 1u64)
+        index_schema(up.view(), b, draft, mut r, depth + 1u64)
     }
     if schema.unevaluated_items is .Some(ui) {
-        index_schema(ui.view(), b, mut r, depth + 1u64)
+        index_schema(ui.view(), b, draft, mut r, depth + 1u64)
     }
     match schema.kind {
         .Array { items, prefix_items, contains, unevaluated_items, .. } => {
             if items is .Some(it) {
-                index_schema(it.view(), b, mut r, depth + 1u64)
+                index_schema(it.view(), b, draft, mut r, depth + 1u64)
             }
             for i in 0u64..prefix_items.len() {
-                index_schema(prefix_items[i], b, mut r, depth + 1u64)
+                index_schema(prefix_items[i], b, draft, mut r, depth + 1u64)
             }
             if contains is .Some(c) {
-                index_schema(c.view(), b, mut r, depth + 1u64)
+                index_schema(c.view(), b, draft, mut r, depth + 1u64)
             }
             if unevaluated_items is .Some(ui) {
-                index_schema(ui.view(), b, mut r, depth + 1u64)
+                index_schema(ui.view(), b, draft, mut r, depth + 1u64)
             }
         },
         .Object {
@@ -214,49 +425,49 @@ priv fn index_schema(
             ..
         } => {
             for i in 0u64..properties.len() {
-                index_schema(properties[i].schema, b, mut r, depth + 1u64)
+                index_schema(properties[i].schema, b, draft, mut r, depth + 1u64)
             }
             for i in 0u64..pattern_properties.len() {
-                index_schema(pattern_properties[i].schema, b, mut r, depth + 1u64)
+                index_schema(pattern_properties[i].schema, b, draft, mut r, depth + 1u64)
             }
             if additional_properties is .Schema { schema: extra } {
-                index_schema(extra.view(), b, mut r, depth + 1u64)
+                index_schema(extra.view(), b, draft, mut r, depth + 1u64)
             }
             if property_names is .Some(pn) {
-                index_schema(pn.view(), b, mut r, depth + 1u64)
+                index_schema(pn.view(), b, draft, mut r, depth + 1u64)
             }
             for i in 0u64..dependent_schemas.len() {
-                index_schema(dependent_schemas[i].1, b, mut r, depth + 1u64)
+                index_schema(dependent_schemas[i].1, b, draft, mut r, depth + 1u64)
             }
             if unevaluated_properties is .Some(up) {
-                index_schema(up.view(), b, mut r, depth + 1u64)
+                index_schema(up.view(), b, draft, mut r, depth + 1u64)
             }
         },
         .OneOf { schemas } => {
             for i in 0u64..schemas.len() {
-                index_schema(schemas[i], b, mut r, depth + 1u64)
+                index_schema(schemas[i], b, draft, mut r, depth + 1u64)
             }
         },
         .AnyOf { schemas } => {
             for i in 0u64..schemas.len() {
-                index_schema(schemas[i], b, mut r, depth + 1u64)
+                index_schema(schemas[i], b, draft, mut r, depth + 1u64)
             }
         },
         .AllOf { schemas, .. } => {
             for i in 0u64..schemas.len() {
-                index_schema(schemas[i], b, mut r, depth + 1u64)
+                index_schema(schemas[i], b, draft, mut r, depth + 1u64)
             }
         },
         .Not { schema: inner } => {
-            index_schema(inner.view(), b, mut r, depth + 1u64)
+            index_schema(inner.view(), b, draft, mut r, depth + 1u64)
         },
         .Conditional { cond, then_schema, else_schema } => {
-            index_schema(cond.view(), b, mut r, depth + 1u64)
+            index_schema(cond.view(), b, draft, mut r, depth + 1u64)
             if then_schema is .Some(ts) {
-                index_schema(ts.view(), b, mut r, depth + 1u64)
+                index_schema(ts.view(), b, draft, mut r, depth + 1u64)
             }
             if else_schema is .Some(es) {
-                index_schema(es.view(), b, mut r, depth + 1u64)
+                index_schema(es.view(), b, draft, mut r, depth + 1u64)
             }
         },
         _ => {},
@@ -290,26 +501,31 @@ priv fn register_anchor(
     r.anchor_bases.push((move key, move base))
 }
 
-priv fn find_resource(r: Resolver, doc: str) -> Option<(pi_schema.types.Schema, str)> {
-    for i in 0u64..r.resources.len() {
-        if r.resources[i].0 == doc {
-            return .Some((r.resources[i].1.clone(), doc.clone()))
+priv fn register_dynamic_anchor(
+    mut r: Resolver,
+    move key: str,
+    move schema: pi_schema.types.Schema,
+    move base: str,
+) {
+    for i in 0u64..r.dynamic_anchors.len() {
+        if r.dynamic_anchors[i].0 == key {
+            r.dynamic_anchors[i] = (key.clone(), move schema)
+            r.dynamic_anchor_bases[i] = (move key, move base)
+            return
         }
     }
-    if doc == r.root_base || doc == DEFAULT_BASE {
-        return .Some((r.root.clone(), r.root_base.clone()))
-    }
-    .None
+    r.dynamic_anchors.push((key.clone(), move schema))
+    r.dynamic_anchor_bases.push((move key, move base))
 }
 
 // -----------------------------------------------------------------------------
-// JSON Pointer traversal over Schema AST
+// JSON Pointer traversal over Schema AST and raw JSON fallback
 // -----------------------------------------------------------------------------
 
 priv fn resolve_pointer(
     r: Resolver,
     root: pi_schema.types.Schema,
-    active_base: str,
+    base: str,
     fragment: str,
 ) -> Option<(pi_schema.types.Schema, str)> {
     let trimmed_frag = fragment[1u64..fragment.len()].clone()
@@ -319,8 +535,7 @@ priv fn resolve_pointer(
         segments.push(unescape_pointer_segment(raw_parts[i]))
     }
     let cur = root.clone()
-    // `active_base` already incorporates `root`'s `$id`; only apply `base_for` on child steps.
-    let cur_base = active_base.clone()
+    let cur_base = base.clone()
     let idx = 0u64
     while idx < segments.len() {
         let seg = segments[idx]
@@ -352,6 +567,54 @@ priv fn resolve_pointer(
         idx += consumed
     }
     .Some((move cur, move cur_base))
+}
+
+priv fn resolve_raw_pointer(
+    r: Resolver,
+    root_val: std.json.Value,
+    base: str,
+    fragment: str,
+) -> Option<(pi_schema.types.Schema, str)> {
+    let trimmed_frag = fragment[1u64..fragment.len()].clone()
+    let raw_parts = trimmed_frag.split("/")
+    let cur = root_val.clone()
+    let cur_base = base.clone()
+    for i in 0u64..raw_parts.len() {
+        let seg = unescape_pointer_segment(raw_parts[i])
+        match cur {
+            .Object { .. } => {
+                let .Some(next_v) = cur.get_view(seg) else {
+                    return .None
+                }
+                cur = next_v.to_owned()
+            },
+            .List { items } => {
+                let .Some(idx) = parse_index(seg) else {
+                    return .None
+                }
+                if idx >= items.len() {
+                    return .None
+                }
+                cur = items[idx].clone()
+            },
+            _ => {
+                return .None
+            },
+        }
+        // Apply `$id` when stepping onto an intermediate or target schema object.
+        if cur.is_object() {
+            if opt_str(cur, "$$id") is .Some(id_str) {
+                let ref_only = r.draft == .Draft7 && opt_str(cur, "$$ref").is_some()
+                if !ref_only && !(r.draft == .Draft7 && id_str.starts_with("#")) {
+                    cur_base = document_of(resolve_uri(id_str, cur_base))
+                }
+            }
+        }
+    }
+    match parse_node(cur, r.draft, true, 0u64) {
+        .Ok(parsed) => .Some((move parsed, move cur_base)),
+        .Err(_) => .None,
+    }
 }
 
 priv fn step_schema_pointer(
@@ -399,8 +662,10 @@ priv fn step_schema_pointer(
                 }
             }
             if seg == "additionalProperties" {
-                if additional_properties is .Schema { schema: extra } {
-                    return .Some((extra.view().to_owned(), 1u64))
+                match additional_properties {
+                    .Schema { schema: extra } => return .Some((extra.view().to_owned(), 1u64)),
+                    .Deny => return .Some((pi_schema.builders.boolean_schema(false), 1u64)),
+                    .Allow => return .Some((pi_schema.builders.boolean_schema(true), 1u64)),
                 }
             }
             if seg == "propertyNames" {
@@ -415,17 +680,23 @@ priv fn step_schema_pointer(
             }
             .None
         },
-        .Array { items, prefix_items, contains, unevaluated_items, .. } => {
-            if seg == "items" {
+        .Array { items, prefix_items, contains, unevaluated_items, is_draft7_tuple, .. } => {
+            if seg == "additionalItems" && is_draft7_tuple {
                 if items is .Some(it) {
                     return .Some((it.view().to_owned(), 1u64))
                 }
-                if idx + 1u64 < segments.len() {
-                    if parse_index(segments[idx + 1u64]) is .Some(pi) {
-                        if pi < prefix_items.len() {
-                            return .Some((prefix_items[pi].clone(), 2u64))
+            }
+            if seg == "items" {
+                if is_draft7_tuple {
+                    if idx + 1u64 < segments.len() {
+                        if parse_index(segments[idx + 1u64]) is .Some(pi) {
+                            if pi < prefix_items.len() {
+                                return .Some((prefix_items[pi].clone(), 2u64))
+                            }
                         }
                     }
+                } else if items is .Some(it) {
+                    return .Some((it.view().to_owned(), 1u64))
                 }
             }
             if seg == "prefixItems" && idx + 1u64 < segments.len() {
@@ -455,7 +726,6 @@ priv fn step_schema_pointer(
                     }
                 }
             }
-            // Transparently descend into combined keyword schemas from multi-keyword raw JSON objects.
             if synthetic {
                 for i in 0u64..schemas.len() {
                     if step_schema_pointer(schemas[i], segments, idx) is .Some(hit) {
@@ -559,6 +829,7 @@ priv fn percent_decode(s: str) -> str {
 priv fn parse_node(
     val: std.json.Value,
     parent_draft: pi_schema.types.SchemaDraft,
+    force_draft: bool,
     depth: u64,
 ) -> Result<pi_schema.types.Schema, str> {
     if depth > MAX_PARSE_DEPTH {
@@ -577,11 +848,12 @@ priv fn parse_node(
         },
     }
 
-    let draft = detect_draft(val, parent_draft)
+    let draft = if force_draft { parent_draft } else { detect_draft(val, parent_draft) }
     let title = opt_str(val, "title")
     let description = opt_str(val, "description")
     let id = opt_str(val, "$$id")
     let anchor = opt_str(val, "$$anchor")
+    let dynamic_anchor: Option<str> = if draft != .Draft7 { opt_str(val, "$$dynamicAnchor") } else { .None }
     let default_value = opt_val(val, "default")
     let examples = parse_examples(val)
     let deprecated = match val.get_view("deprecated") {
@@ -590,8 +862,9 @@ priv fn parse_node(
     }
     let enum_values = parse_enum(val)
     let const_value = opt_val(val, "const")
-    let defs = parse_prop_map(val, "$$defs", draft, depth + 1u64)?
-    let legacy_defs = parse_prop_map(val, "definitions", draft, depth + 1u64)?
+    let defs = parse_prop_map(val, "$$defs", draft, force_draft, depth + 1u64)?
+    let legacy_defs = parse_prop_map(val, "definitions", draft, force_draft, depth + 1u64)?
+    let raw_opt: Option<std.json.Value> = if depth == 0u64 || id.is_some() { .Some(val.clone()) } else { .None }
 
     // Draft-7: `$ref` overrides all sibling keywords.
     if draft == .Draft7 {
@@ -604,13 +877,14 @@ priv fn parse_node(
                 legacy_defs: move legacy_defs,
                 id: move id,
                 draft: draft,
+                raw_json: move raw_opt,
             })
         }
     }
 
     let uneval_props: Option<Box<pi_schema.types.Schema>> = if draft != .Draft7 {
         match val.get_view("unevaluatedProperties") {
-            .Some(uv) => .Some(Box.new(parse_node(uv.to_owned(), draft, depth + 1u64)?)),
+            .Some(uv) => .Some(Box.new(parse_node(uv.to_owned(), draft, force_draft, depth + 1u64)?)),
             .None => .None,
         }
     } else {
@@ -618,7 +892,7 @@ priv fn parse_node(
     }
     let uneval_items: Option<Box<pi_schema.types.Schema>> = if draft != .Draft7 {
         match val.get_view("unevaluatedItems") {
-            .Some(uv) => .Some(Box.new(parse_node(uv.to_owned(), draft, depth + 1u64)?)),
+            .Some(uv) => .Some(Box.new(parse_node(uv.to_owned(), draft, force_draft, depth + 1u64)?)),
             .None => .None,
         }
     } else {
@@ -677,10 +951,10 @@ priv fn parse_node(
         } else if tname == "null" {
             parts.push(pi_schema.types.Schema { kind: .Null, draft: draft })
         } else if tname == "array" {
-            parts.push(parse_array_schema(val, true, draft, depth + 1u64)?)
+            parts.push(parse_array_schema(val, true, draft, force_draft, depth + 1u64)?)
             handled_array = true
         } else if tname == "object" {
-            parts.push(parse_object_schema(val, true, draft, depth + 1u64)?)
+            parts.push(parse_object_schema(val, true, draft, force_draft, depth + 1u64)?)
             handled_object = true
         } else {
             return .Err("unknown JSON Schema type '$tname'")
@@ -694,10 +968,10 @@ priv fn parse_node(
         parts.push(parse_number_schema(val, false, draft))
     }
     if !handled_array && has_array_keywords(val) {
-        parts.push(parse_array_schema(val, false, draft, depth + 1u64)?)
+        parts.push(parse_array_schema(val, false, draft, force_draft, depth + 1u64)?)
     }
     if !handled_object && has_object_keywords(val) {
-        parts.push(parse_object_schema(val, false, draft, depth + 1u64)?)
+        parts.push(parse_object_schema(val, false, draft, force_draft, depth + 1u64)?)
     }
 
     // Applicator & reference keywords.
@@ -707,42 +981,51 @@ priv fn parse_node(
             draft: draft,
         })
     }
+    if draft != .Draft7 {
+        if opt_str(val, "$$dynamicRef") is .Some(dtarget) {
+            parts.push(pi_schema.types.Schema {
+                kind: .DynamicRef { target: move dtarget },
+                draft: draft,
+            })
+        }
+    }
     if val.get_view("allOf") is .Some(.List { items }) {
-        let list = parse_schema_array(std.buf.view_of(items), draft, depth + 1u64)?
+        let list = parse_schema_array(std.buf.view_of(items), draft, force_draft, depth + 1u64)?
         parts.push(pi_schema.types.Schema {
-            kind: .AllOf { schemas: move list },
+            kind: .AllOf { schemas: move list, synthetic: false },
             draft: draft,
         })
     }
     if val.get_view("anyOf") is .Some(.List { items }) {
-        let list = parse_schema_array(std.buf.view_of(items), draft, depth + 1u64)?
+        let list = parse_schema_array(std.buf.view_of(items), draft, force_draft, depth + 1u64)?
         parts.push(pi_schema.types.Schema {
             kind: .AnyOf { schemas: move list },
             draft: draft,
         })
     }
     if val.get_view("oneOf") is .Some(.List { items }) {
-        let list = parse_schema_array(std.buf.view_of(items), draft, depth + 1u64)?
+        let list = parse_schema_array(std.buf.view_of(items), draft, force_draft, depth + 1u64)?
         parts.push(pi_schema.types.Schema {
             kind: .OneOf { schemas: move list },
             draft: draft,
         })
     }
     if val.get_view("not") is .Some(nv) {
-        let inner = parse_node(nv.to_owned(), draft, depth + 1u64)?
+        let inner = parse_node(nv.to_owned(), draft, force_draft, depth + 1u64)?
         parts.push(pi_schema.types.Schema {
             kind: .Not { schema: Box.new(move inner) },
             draft: draft,
         })
     }
+    let aux_schemas: Vec<pi_schema.types.Schema> = []
     if val.get_view("if") is .Some(iv) {
-        let cond = parse_node(iv.to_owned(), draft, depth + 1u64)?
+        let cond = parse_node(iv.to_owned(), draft, force_draft, depth + 1u64)?
         let then_s: Option<Box<pi_schema.types.Schema>> = match val.get_view("then") {
-            .Some(tv) => .Some(Box.new(parse_node(tv.to_owned(), draft, depth + 1u64)?)),
+            .Some(tv) => .Some(Box.new(parse_node(tv.to_owned(), draft, force_draft, depth + 1u64)?)),
             .None => .None,
         }
         let else_s: Option<Box<pi_schema.types.Schema>> = match val.get_view("else") {
-            .Some(ev) => .Some(Box.new(parse_node(ev.to_owned(), draft, depth + 1u64)?)),
+            .Some(ev) => .Some(Box.new(parse_node(ev.to_owned(), draft, force_draft, depth + 1u64)?)),
             .None => .None,
         }
         parts.push(pi_schema.types.Schema {
@@ -753,6 +1036,19 @@ priv fn parse_node(
             },
             draft: draft,
         })
+    } else {
+        // Standalone `then` / `else` without `if` are inert for validation,
+        // but remain schema resources whose `$id`/`$anchor` must still be indexed.
+        if val.get_view("then") is .Some(tv) {
+            if tv.is_object() || tv.is_bool() {
+                aux_schemas.push(parse_node(tv.to_owned(), draft, force_draft, depth + 1u64)?)
+            }
+        }
+        if val.get_view("else") is .Some(ev) {
+            if ev.is_object() || ev.is_bool() {
+                aux_schemas.push(parse_node(ev.to_owned(), draft, force_draft, depth + 1u64)?)
+            }
+        }
     }
 
     let kind: pi_schema.types.SchemaKind = if parts.is_empty() {
@@ -776,9 +1072,12 @@ priv fn parse_node(
         legacy_defs: move legacy_defs,
         id: move id,
         anchor: move anchor,
+        dynamic_anchor: move dynamic_anchor,
         unevaluated_properties: move uneval_props,
         unevaluated_items: move uneval_items,
         draft: draft,
+        raw_json: move raw_opt,
+        aux_schemas: move aux_schemas,
     })
 }
 
@@ -906,38 +1205,41 @@ priv fn parse_array_schema(
     val: std.json.Value,
     strict_type: bool,
     draft: pi_schema.types.SchemaDraft,
+    force_draft: bool,
     depth: u64,
 ) -> Result<pi_schema.types.Schema, str> {
     let prefix_items: Vec<pi_schema.types.Schema> = []
     let items: Option<Box<pi_schema.types.Schema>> = .None
+    let is_draft7_tuple = false
 
     match val.get_view("items") {
         .Some(.List { items: tuple_elems }) => {
             // Draft-7 tuple syntax: `items` array + optional `additionalItems`.
-            prefix_items = parse_schema_array(std.buf.view_of(tuple_elems), draft, depth)?
+            is_draft7_tuple = true
+            prefix_items = parse_schema_array(std.buf.view_of(tuple_elems), draft, force_draft, depth)?
             if val.get_view("additionalItems") is .Some(av) {
-                items = .Some(Box.new(parse_node(av.to_owned(), draft, depth)?))
+                items = .Some(Box.new(parse_node(av.to_owned(), draft, force_draft, depth)?))
             }
         },
         .Some(iv) => {
             if draft != .Draft7 {
                 if val.get_view("prefixItems") is .Some(.List { items: p_elems }) {
-                    prefix_items = parse_schema_array(std.buf.view_of(p_elems), draft, depth)?
+                    prefix_items = parse_schema_array(std.buf.view_of(p_elems), draft, force_draft, depth)?
                 }
             }
-            items = .Some(Box.new(parse_node(iv.to_owned(), draft, depth)?))
+            items = .Some(Box.new(parse_node(iv.to_owned(), draft, force_draft, depth)?))
         },
         .None => {
             if draft != .Draft7 {
                 if val.get_view("prefixItems") is .Some(.List { items: p_elems }) {
-                    prefix_items = parse_schema_array(std.buf.view_of(p_elems), draft, depth)?
+                    prefix_items = parse_schema_array(std.buf.view_of(p_elems), draft, force_draft, depth)?
                 }
             }
         },
     }
 
     let contains: Option<Box<pi_schema.types.Schema>> = match val.get_view("contains") {
-        .Some(cv) => .Some(Box.new(parse_node(cv.to_owned(), draft, depth)?)),
+        .Some(cv) => .Some(Box.new(parse_node(cv.to_owned(), draft, force_draft, depth)?)),
         .None => .None,
     }
     let min_contains: Option<u64> = if draft != .Draft7 {
@@ -966,6 +1268,7 @@ priv fn parse_array_schema(
             min_contains: min_contains,
             max_contains: max_contains,
             strict_type: strict_type,
+            is_draft7_tuple: is_draft7_tuple,
         },
         draft: draft,
     })
@@ -975,10 +1278,11 @@ priv fn parse_object_schema(
     val: std.json.Value,
     strict_type: bool,
     draft: pi_schema.types.SchemaDraft,
+    force_draft: bool,
     depth: u64,
 ) -> Result<pi_schema.types.Schema, str> {
-    let properties = parse_prop_map(val, "properties", draft, depth)?
-    let pattern_properties = parse_prop_map(val, "patternProperties", draft, depth)?
+    let properties = parse_prop_map(val, "properties", draft, force_draft, depth)?
+    let pattern_properties = parse_prop_map(val, "patternProperties", draft, force_draft, depth)?
     let required: Vec<str> = []
     if val.get_view("required") is .Some(.List { items }) {
         for i in 0u64..items.len() {
@@ -996,7 +1300,7 @@ priv fn parse_object_schema(
                 .Some(true) => .Allow,
                 .Some(false) => .Deny,
                 .None => .Schema {
-                    schema: Box.new(parse_node(av.to_owned(), draft, depth)?),
+                    schema: Box.new(parse_node(av.to_owned(), draft, force_draft, depth)?),
                 },
             }
         },
@@ -1004,7 +1308,7 @@ priv fn parse_object_schema(
     }
 
     let property_names: Option<Box<pi_schema.types.Schema>> = match val.get_view("propertyNames") {
-        .Some(pn) => .Some(Box.new(parse_node(pn.to_owned(), draft, depth)?)),
+        .Some(pn) => .Some(Box.new(parse_node(pn.to_owned(), draft, force_draft, depth)?)),
         .None => .None,
     }
 
@@ -1027,13 +1331,14 @@ priv fn parse_object_schema(
         }
         if val.get_view("dependentSchemas") is .Some(.Object { keys, values }) {
             for i in 0u64..keys.len() {
-                let dep_s = parse_node(values[i], draft, depth)?
+                let dep_s = parse_node(values[i], draft, force_draft, depth)?
                 dependent_schemas.push((keys[i].clone(), move dep_s))
             }
         }
     }
 
-    // Draft-7 `dependencies`: array value -> dependentRequired; object/bool value -> dependentSchemas.
+    // Draft-7 `dependencies` (also supported in Draft 2020-12 compatibility mode):
+    // array value -> dependentRequired; object/boolean value -> dependentSchemas.
     if val.get_view("dependencies") is .Some(.Object { keys, values }) {
         for i in 0u64..keys.len() {
             match values[i] {
@@ -1047,7 +1352,7 @@ priv fn parse_object_schema(
                     dependent_required.push((keys[i].clone(), move req_list))
                 },
                 _ => {
-                    let dep_s = parse_node(values[i], draft, depth)?
+                    let dep_s = parse_node(values[i], draft, force_draft, depth)?
                     dependent_schemas.push((keys[i].clone(), move dep_s))
                 },
             }
@@ -1076,6 +1381,7 @@ priv fn parse_prop_map(
     val: std.json.Value,
     field: str,
     draft: pi_schema.types.SchemaDraft,
+    force_draft: bool,
     depth: u64,
 ) -> Result<Vec<pi_schema.types.Property>, str> {
     let out: Vec<pi_schema.types.Property> = []
@@ -1083,7 +1389,7 @@ priv fn parse_prop_map(
         return .Ok(move out)
     }
     for i in 0u64..keys.len() {
-        let child = parse_node(values[i], draft, depth)?
+        let child = parse_node(values[i], draft, force_draft, depth)?
         out.push(pi_schema.types.Property {
             name: keys[i].clone(),
             schema: move child,
@@ -1095,11 +1401,12 @@ priv fn parse_prop_map(
 priv fn parse_schema_array(
     items: [std.json.Value],
     draft: pi_schema.types.SchemaDraft,
+    force_draft: bool,
     depth: u64,
 ) -> Result<Vec<pi_schema.types.Schema>, str> {
     let out: Vec<pi_schema.types.Schema> = []
     for i in 0u64..items.len() {
-        out.push(parse_node(items[i], draft, depth)?)
+        out.push(parse_node(items[i], draft, force_draft, depth)?)
     }
     .Ok(move out)
 }
@@ -1142,10 +1449,16 @@ priv fn opt_str(val: std.json.Value, key: str) -> Option<str> {
 }
 
 priv fn opt_u64(val: std.json.Value, key: str) -> Option<u64> {
-    match val.get_view(key) {
-        .Some(v) => v.as_u64(),
-        .None => .None,
+    let .Some(v) = val.get_view(key) else {
+        return .None
     }
+    if v.as_u64() is .Some(u) {
+        return .Some(u)
+    }
+    if pi_schema.checks.extract_i64(v.to_owned()) is .Some(i) && i >= 0i64 {
+        return .Some(i.to_u64())
+    }
+    .None
 }
 
 priv fn opt_f64(val: std.json.Value, key: str) -> Option<f64> {
@@ -1159,16 +1472,5 @@ priv fn opt_exact_i64(val: std.json.Value, key: str) -> Option<i64> {
     let .Some(v) = val.get_view(key) else {
         return .None
     }
-    if v.as_i64() is .Some(n) {
-        return .Some(n)
-    }
-    if v.as_f64() is .Some(f) {
-        if f >= -9223372036854775808.0 && f <= 9223372036854774784.0 {
-            let truncated = f.to_i64()
-            if truncated.to_f64() == f {
-                return .Some(truncated)
-            }
-        }
-    }
-    .None
+    pi_schema.checks.extract_i64(v.to_owned())
 }
