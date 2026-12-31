@@ -1,10 +1,19 @@
 # Development Rules
 
+## Project direction
+
+BloodyPi is a rewrite of Pi’s coding agent and its supporting packages in native Blood 0.0.26.
+
+1. **Match Pi first.** Use the corresponding upstream Pi package as the reference for behavior and layout. Implement the behavior in Blood and port its regression tests to the package’s `scripts/test/` directory.
+2. **Build on that behavior.** Once tests cover the relevant Pi behavior, extend BloodyPi where it adds value. Future priorities include Codex plugin support and improved OpenAI integration. Document and test any intentional differences from Pi.
+
 ## Start here
 
-BloodyPi ports Pi's coding agent to native Blood 0.0.26. **Invoke [`$blood`](.agents/skills/blood/SKILL.md) first for development.** Read its language and testing guidance before editing Blood code or manifests. Keep runtime behavior and regression tests in Blood.
+**Invoke [`$blood`](.agents/skills/blood/SKILL.md) first for development.** Read its language and testing guidance before editing Blood code or manifests. Keep runtime behavior and regression tests in Blood.
 
-Use Codex Cloud's `$poteto-mode` (Poteto Mode) when explicitly requested or working on an active engineering goal. Read `.codex/skills/engineering/poteto-mode/SKILL.md` or its user-installed equivalent, then follow the matching playbook. Keep the private workflow outside Git. If it is unavailable, say so and continue with the project skills.
+**Use `$poteto-mode` (Poteto Mode) in every BloodyPi session.** This standing request applies to the main agent and every sub-agent, including documentation and review tasks. Read the skill at the path in the workspace instructions or at `~/.codex/skills/engineering/poteto-mode/SKILL.md`. Choose one playbook for your assigned task.
+
+Use only the skills and permissions available to the current agent. Keep manual skills manual and the private workflow outside Git. If Poteto Mode is unavailable, say so and continue with the project skills.
 
 For Pi comparisons, start with `packages/coding-agent/scripts/parity-ledger.json`. Match Pi’s seven source entry files and supported subdirectories using the [source map](packages/coding-agent/README.md#source-root). Put all coding-agent tests, helpers and fixtures in `packages/coding-agent/scripts/test/`. Keep `packages/coding-agent/src/` runtime-only, including when a test needs access to private functions. Use [coding-agent-layout](.agents/skills/coding-agent-layout/SKILL.md) for placement and [verify-bloodypi](.agents/skills/verify-bloodypi/SKILL.md) for verification.
 
