@@ -33,6 +33,7 @@ pub struct SummarizerResponse {
 }
 
 pub struct CompactRequest {
+    pub retry: pi_agent.retry.Policy = pi_agent.retry.Policy {},
     pub model: pi_ai.models.ModelSpec,
     pub api_key: Option<std.Redacted<str>> = .None,
     pub auth_path: Option<str> = .None,
@@ -106,7 +107,7 @@ pub fn estimate_context_tokens(msgs: [pi_ai.types.Message]) -> u64 {
     while i > 0u64 {
         i -= 1
         let m = msgs[i]
-        if m.role == .Assistant
+        if m.role == .Assistant && !m.usage_before_compaction
             && m.stop_reason != .Some(.Aborted)
             && m.stop_reason != .Some(.Error)
         {
@@ -140,6 +141,41 @@ pub fn estimate_context_tokens(msgs: [pi_ai.types.Message]) -> u64 {
     }
 }
 
+// Only the last assistant response can be retried. A completed tool exchange must never be replayed.
+pub fn recovery_error(
+    result: pi_agent.loop.LoopResult,
+    model: pi_ai.models.ModelSpec,
+) -> Option<str> {
+    if !result.overflow_detected {
+        if result.new_messages.is_empty() { return .None }
+        let last = result.new_messages[result.new_messages.len() - 1]
+        if last.role != .Assistant || last.stop_reason != .Some(.Length) { return .None }
+        let usage = last.usage ?? pi_ai.types.Usage {}
+        let window = model.context_window
+        let overflow = window > 0 && usage.output == 0 && usage.input + usage.cache_read >= window - window / 100
+        if !overflow {
+            if usage.output >= model.max_tokens { return .None }
+            return .Some("Truncated response recovery failed after one compact-and-retry attempt.")
+        }
+    }
+    .Some("Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.")
+}
+
+pub fn pre_prompt_reason(
+    messages: [pi_ai.types.Message],
+    context_window: u64,
+    settings: pi_coding_agent.core.settings.defaults.CompactionSettings,
+) -> Option<CompactionReason> {
+    if !settings.enabled || context_window == 0 || messages.len == 0 { return .None }
+    let last = messages[messages.len - 1]
+    // A length stop at the context boundary already exhausted the window, even at zero reserve.
+    if last.role == .Assistant && !last.usage_before_compaction && last.stop_reason == .Some(.Length) && last.usage is .Some(usage) {
+        if calculate_context_tokens(usage) >= context_window { return .Some(.Overflow) }
+    }
+    if should_compact(estimate_context_tokens(messages), context_window, settings) { return .Some(.Threshold) }
+    .None
+}
+
 pub fn should_compact(
     context_tokens: u64,
     context_window: u64,
@@ -163,15 +199,25 @@ pub fn find_cut_point(
         return .None
     }
 
+    // A recovery omission closes the current input. Count only visible tokens,
+    // then allow that input to be summarized even when the partial reply was empty.
+    let end = n
+    if n >= 3 && entries[n - 1].kind is .ContextEdit { target_id, replacement_content_json }
+        && replacement_content_json is .None && target_id == entries[n - 2].id
+        && entries[n - 2].kind is .Message { message } && message.role == .Assistant
+        && message.stop_reason == .Some(.Length) {
+        end = n - 2
+    }
     let acc = 0u64
-    let candidate = n - 1u64
+    let candidate = end - 1u64
     let reached_budget = false
-    let i = n
+    let i = end
     while i > 0u64 {
         i -= 1
         acc += estimate_entry_tokens(entries[i])
         candidate = i
         if acc >= keep_recent_tokens {
+            if end < n && candidate + 1 == end { return .Some(end) }
             reached_budget = true
             break
         }
@@ -299,13 +345,9 @@ pub fn compact_session_with(
     on_event: pi_agent.events.AgentEvent -> (),
     summarize: (SummarizerRequest, std.tasks.CancelToken) -> SummarizerResponse from { summarize },
 ) -> Result<CompactionOutcome, CompactionError> needs { std.sys.Clock, std.sys.Fs } {
-    on_event(.AutoCompactionStart { reason: req.reason.as_str() })
-    let plan = match prepare_compaction(session, req) {
+    let plan = match start_compaction(session, req, on_event) {
         .Ok(p) => p,
-        .Err(err) => {
-            on_event(.AutoCompactionEnd { summary: .None, aborted: false, will_retry: false })
-            return .Err(move err)
-        },
+        .Err(err) => return .Err(move err),
     }
     let resp = summarize(plan.request, cancel)
     finish_compaction(mut session, move plan, move resp, on_event)
@@ -317,7 +359,50 @@ pub fn compact_session(
     cancel: std.tasks.CancelToken,
     on_event: pi_agent.events.AgentEvent -> (),
 ) -> Result<CompactionOutcome, CompactionError> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    compact_session_with(mut session, req, cancel, on_event, { sreq, ctok => summarize_with_pi_ai(sreq, ctok) })
+    let plan = match start_compaction(session, req, on_event) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(move err),
+    }
+    let resp = summarize_with_retry(plan.request, req.retry, cancel, on_event)
+    finish_compaction(mut session, move plan, move resp, on_event)
+}
+
+priv fn start_compaction(
+    session: pi_coding_agent.core.session.SessionManager,
+    req: CompactRequest,
+    on_event: pi_agent.events.AgentEvent -> (),
+) -> Result<CompactionPlan, CompactionError> {
+    on_event(.AutoCompactionStart { reason: req.reason.as_str() })
+    let plan = prepare_compaction(session, req)
+    if plan is .Err(_) {
+        on_event(.AutoCompactionEnd { summary: .None, aborted: false, will_retry: false })
+    }
+    move plan
+}
+
+priv fn summarize_with_retry(
+    req: SummarizerRequest,
+    policy: pi_agent.retry.Policy,
+    cancel: std.tasks.CancelToken,
+    on_event: pi_agent.events.AgentEvent -> (),
+) -> SummarizerResponse needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let attempt = 0u64
+    let result = loop {
+        if cancel.is_cancelled() { break SummarizerResponse { text: "", stop_reason: .Aborted } }
+        let response = summarize_with_pi_ai(req, cancel)
+        if response.stop_reason != .Error { break move response }
+        let .Some(detail) = response.error_message else { break move response }
+        let .Some(delay) = policy.next_delay_ms(attempt, detail) else { break move response }
+        attempt += 1
+        on_event(.SummarizationRetryScheduled {
+            attempt: attempt, max_attempts: policy.max_retries, delay_ms: delay, error_message: detail.clone(),
+        })
+        if cancel.wait_timeout(delay * 1_000_000) {
+            break SummarizerResponse { text: "", stop_reason: .Aborted }
+        }
+    }
+    if attempt > 0 { on_event(.SummarizationRetryFinished) }
+    move result
 }
 
 pub fn clone_opt_redacted(opt: Option<std.Redacted<str>>) -> Option<std.Redacted<str>> {
@@ -397,6 +482,10 @@ priv fn finish_compaction(
         on_event(.AutoCompactionEnd { summary: .None, aborted: true, will_retry: false })
         return .Err(.Aborted)
     }
+    if resp.stop_reason == .Length {
+        on_event(.AutoCompactionEnd { summary: .None, aborted: false, will_retry: false })
+        return .Err(.ModelError { message: "Compaction summary generation hit the token cap" })
+    }
     if resp.stop_reason == .Error {
         let msg = resp.error_message ?? "summarization failed"
         on_event(.AutoCompactionEnd { summary: .None, aborted: false, will_retry: false })
@@ -421,18 +510,18 @@ priv fn finish_compaction(
     let wall_ns = std.time.wall_ns()
     let ts_ms = wall_ns / 1_000_000i64
     let ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: wall_ns })
+    let before = session.checkpoint()
     let entry_id = session.append_compaction(data.clone(), ts_str, ts_ms.to_u64())
-    let _saved = try {
-        session.save()?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+    if !session.persist_appends(move before) {
+        let message = "Failed to save session compaction"
+        on_event(.AutoCompactionEnd { summary: .None, aborted: false, will_retry: false, error_message: .Some(message.clone()) })
+        return .Err(.ModelError { message: move message })
     }
 
     on_event(.AutoCompactionEnd {
         summary: .Some(move final_summary),
         aborted: false,
-        will_retry: false,
+        will_retry: plan.reason == .Overflow,
     })
 
     .Ok(CompactionOutcome {

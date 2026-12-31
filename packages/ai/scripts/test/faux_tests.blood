@@ -1,0 +1,187 @@
+// Check the scripted provider and request recorder across streaming protocols.
+namespace pi_ai.ai_tests
+
+fn faux_ctx(prompt: str) -> pi_ai.types.ModelContext {
+    pi_ai.types.ModelContext {
+        system_prompt: "Faux sys",
+        messages: [pi_ai.types.text_message(.User, prompt.clone(), 1i64)],
+        tools: [pi_ai.types.ToolSpec {
+            name: "ls",
+            description: "List files",
+            parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"string\"}}}",
+        }],
+    }
+}
+
+fn faux_stream(
+    model: pi_ai.models.ModelSpec,
+    prompt: str,
+    max_retries: u64,
+    mut deltas: Vec<str>,
+) -> pi_ai.types.Message needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let options = pi_ai.StreamOptions { max_retries: max_retries, retry_base_ms: 1u64, thinking: .Low }
+    pi_ai.client.stream(model, faux_ctx(prompt), options, |delta, _usage| {
+        match delta {
+            .TextDelta { delta: d, .. } => deltas.push("text:${d}"),
+            .ThinkingDelta { delta: d, .. } => deltas.push("think:${d}"),
+            .ToolCallEnd { .. } => deltas.push("tool_end"),
+            _ => (),
+        }
+        true
+    })
+}
+
+fn faux_reactor_cfg() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+}
+
+fn faux_tool_reply() -> pi_ai.faux.FauxStep {
+    .Reply { response: pi_ai.faux.FauxResponse {
+        text: "Listing now",
+        thinking: "need to look around",
+        tool_calls: [pi_ai.faux.FauxToolCall { id: "call_1", name: "ls", arguments_json: "{\"p\":\".\"}" }],
+        input_tokens: 90u64,
+        output_tokens: 11u64,
+        cache_read_tokens: 10u64,
+    } }
+}
+
+test "faux server streams text, thinking, and tool calls over responses and completions" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+    let server = pi_ai.faux.FauxServer.start()?
+    server.set_responses([faux_tool_reply(), faux_tool_reply()])
+    assert server.pending_count() == 2u64
+
+    let deltas: Vec<str> = []
+    let msg = faux_stream(server.model("faux-1"), "list files", 0u64, mut deltas)
+    assert msg.stop_reason == .Some(.ToolUse)
+    assert pi_ai.types.message_plain_text(msg) == "Listing now"
+    assert msg.content.len() == 3u64
+    if msg.content[2u64] is .ToolCall { id, name, arguments_json, .. } {
+        assert id == "call_1"
+        assert name == "ls"
+        assert arguments_json == "{\"p\":\".\"}"
+    } else {
+        assert false
+    }
+    assert msg.provider == .Some("faux")
+    assert deltas.contains("think:need ")
+    assert deltas.contains("text:Listi")
+    assert deltas.contains("tool_end")
+    if msg.usage is .Some(u) {
+        assert u.input == 90u64
+        assert u.cache_read == 10u64
+        assert u.output == 11u64
+    } else {
+        assert false
+    }
+    assert server.pending_count() == 1u64
+
+    let c_deltas: Vec<str> = []
+    let c_msg = faux_stream(server.completions_model("faux-1"), "list files", 0u64, mut c_deltas)
+    assert c_msg.stop_reason == .Some(.ToolUse)
+    assert pi_ai.types.message_plain_text(c_msg) == "Listing now"
+    assert c_msg.content.len() == 3u64
+    assert c_deltas.contains("tool_end")
+    if c_msg.usage is .Some(u) {
+        assert u.input == 90u64
+        assert u.cache_read == 10u64
+    } else {
+        assert false
+    }
+    assert server.pending_count() == 0u64
+    server.shutdown()
+    }
+}
+
+test "faux server retries 429 with Retry-After then replays the scripted reply" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+    let server = pi_ai.faux.FauxServer.start()?
+    server.set_responses([
+        .HttpError { status: 429u16, body: "{\"error\":{\"message\":\"slow down\"}}", retry_after_secs: .Some(0u64) },
+        .Reply { response: pi_ai.faux.FauxResponse { text: "recovered" } },
+    ])
+    let deltas: Vec<str> = []
+    let msg = faux_stream(server.model("faux-1"), "hi", 2u64, mut deltas)
+    assert msg.stop_reason == .Some(.Stop)
+    assert pi_ai.types.message_plain_text(msg) == "recovered"
+    assert server.recorded_requests().len() == 2u64
+    assert server.pending_count() == 0u64
+
+    server.set_responses([.HttpError { status: 401u16, body: "{\"error\":{\"message\":\"bad key\"}}", retry_after_secs: .None }])
+    let e_msg = faux_stream(server.model("faux-1"), "hi", 2u64, mut deltas)
+    assert e_msg.stop_reason == .Some(.Error)
+    let e_text = e_msg.error_message ?? ""
+    assert e_text.contains("HTTP 401")
+    assert e_text.contains("bad key")
+    assert server.recorded_requests().len() == 3u64
+    server.shutdown()
+    }
+}
+
+test "faux server context overflow surfaces a classifiable error" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+    let server = pi_ai.faux.FauxServer.start()?
+    server.set_responses([.ContextOverflow { message: "prompt is too long: 300000 tokens" }])
+    let deltas: Vec<str> = []
+    let msg = faux_stream(server.model("faux-1"), "hi", 2u64, mut deltas)
+    assert msg.stop_reason == .Some(.Error)
+    let text = msg.error_message ?? ""
+    assert text.contains("prompt is too long")
+    assert text.contains("context_length_exceeded")
+    assert server.recorded_requests().len() == 1u64
+    server.shutdown()
+    }
+}
+
+test "faux server records requests and serves custom sse and empty-queue errors" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+    let server = pi_ai.faux.FauxServer.start()?
+    assert server.base_url().starts_with("http://127.0.0.1:")
+    assert server.pending_count() == 0u64
+    let deltas: Vec<str> = []
+
+    let empty = faux_stream(server.model("faux-1"), "first", 0u64, mut deltas)
+    assert empty.stop_reason == .Some(.Error)
+    assert (empty.error_message ?? "").contains("no scripted response")
+
+    server.clear_requests()
+    server.append_responses([.CustomSse { chunks: [
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"raw\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+    ] }])
+    server.append_responses([.Reply { response: pi_ai.faux.FauxResponse { text: "second" } }])
+    assert server.pending_count() == 2u64
+    let msg = faux_stream(server.model("faux-1"), "capture me", 0u64, mut deltas)
+    assert pi_ai.types.message_plain_text(msg) == "raw"
+    let reqs = server.recorded_requests()
+    assert reqs.len() == 1u64
+    assert reqs[0u64].method == "POST"
+    assert reqs[0u64].path == "/v1/responses"
+    assert reqs[0u64].body.contains("capture me")
+    assert reqs[0u64].body.contains("\"tools\"")
+    assert reqs[0u64].body.contains("\"name\":\"ls\"")
+    assert reqs[0u64].body.contains("Faux sys")
+    assert server.pending_count() == 1u64
+
+    let second = faux_stream(server.completions_model("faux-1"), "again", 0u64, mut deltas)
+    assert pi_ai.types.message_plain_text(second) == "second"
+    assert server.recorded_requests()[1u64].path == "/v1/chat/completions"
+    assert server.recorded_requests()[1u64].body.contains("\"messages\"")
+    server.clear_requests()
+    assert server.recorded_requests().is_empty()
+    server.shutdown()
+    }
+}
+
+test "faux server shutdown wakes an idle accept loop" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+    let server = pi_ai.faux.FauxServer.start()?
+    server.shutdown()
+    let again = pi_ai.faux.FauxServer.start()?
+    again.shutdown()
+    }
+}

@@ -45,6 +45,8 @@ class TerminalEmulator:
         self.r = 0
         self.c = 0
         self.saved_pos: tuple[int, int] = (0, 0)
+        self.scroll_top = 0
+        self.scroll_end = rows
         self.fg: Optional[str] = None
         self.bg: Optional[str] = None
         self.attrs: int = 0
@@ -62,16 +64,24 @@ class TerminalEmulator:
         self.c = max(0, min(self.cols - 1, self.c))
 
     def _scroll_up(self, n: int = 1) -> None:
-        n = max(1, min(self.rows, n))
-        self.grid = self.grid[n:] + [
-            [Cell() for _ in range(self.cols)] for _ in range(n)
+        top, end = self.scroll_top, self.scroll_end
+        n = max(1, min(end - top, n))
+        self.grid[top:end] = self.grid[top + n:end] + [
+            [self._blank() for _ in range(self.cols)] for _ in range(n)
         ]
 
     def _scroll_down(self, n: int = 1) -> None:
-        n = max(1, min(self.rows, n))
-        self.grid = [
-            [Cell() for _ in range(self.cols)] for _ in range(n)
-        ] + self.grid[:-n]
+        top, end = self.scroll_top, self.scroll_end
+        n = max(1, min(end - top, n))
+        self.grid[top:end] = [
+            [self._blank() for _ in range(self.cols)] for _ in range(n)
+        ] + self.grid[top:end - n]
+
+    def _line_feed(self) -> None:
+        if self.r == self.scroll_end - 1:
+            self._scroll_up()
+        else:
+            self.r = min(self.rows - 1, self.r + 1)
 
     def feed(self, data: bytes) -> None:
         if not data:
@@ -89,10 +99,7 @@ class TerminalEmulator:
             elif ch == "\r":
                 self.c = 0
             elif ch == "\n":
-                if self.r == self.rows - 1:
-                    self._scroll_up(1)
-                else:
-                    self.r += 1
+                self._line_feed()
             elif ch == "\b":
                 if self.c > 0:
                     self.c -= 1
@@ -103,10 +110,7 @@ class TerminalEmulator:
             else:
                 if self.c >= self.cols:
                     self.c = 0
-                    if self.r == self.rows - 1:
-                        self._scroll_up(1)
-                    else:
-                        self.r += 1
+                    self._line_feed()
                 self.grid[self.r][self.c] = Cell(ch, self.fg, self.bg, self.attrs)
                 self._last_ch = ch
                 self.c += 1
@@ -128,10 +132,10 @@ class TerminalEmulator:
                 self._clamp_cursor()
                 self._state = "GROUND"
             elif ch == "M":
-                if self.r == 0:
-                    self._scroll_down(1)
+                if self.r == self.scroll_top:
+                    self._scroll_down()
                 else:
-                    self.r -= 1
+                    self.r = max(0, self.r - 1)
                 self._state = "GROUND"
             elif ch in ("(", ")", "*", "+"):
                 self._state = "CHARSET"
@@ -239,6 +243,14 @@ class TerminalEmulator:
             n = max(1, self._parse_params(raw, 1)[0])
             for cc in range(self.c, min(self.cols, self.c + n)):
                 self.grid[self.r][cc] = self._blank()
+        elif final == "r" and not is_priv:
+            # DECSTBM limits the renderer’s scroll to a band, leaving the footer in place.
+            params = self._parse_params(raw, 0)
+            top = (params[0] or 1) - 1
+            end = (params[1] if len(params) > 1 else 0) or self.rows
+            if 0 <= top < end - 1 < self.rows:
+                self.scroll_top, self.scroll_end = top, end
+                self.r = self.c = 0
         elif final == "S":
             n = max(1, self._parse_params(raw, 1)[0])
             self._scroll_up(n)
@@ -251,10 +263,7 @@ class TerminalEmulator:
             for _ in range(n):
                 if self.c >= self.cols:
                     self.c = 0
-                    if self.r == self.rows - 1:
-                        self._scroll_up(1)
-                    else:
-                        self.r += 1
+                    self._line_feed()
                 self.grid[self.r][self.c] = Cell(self._last_ch, self.fg, self.bg, self.attrs)
                 self.c += 1
         elif final == "s" and not is_priv:
@@ -643,6 +652,81 @@ def check_editor_shortcuts(bin_path: str, repo_root: str) -> tuple[bool, str, di
         sess.close()
 
 
+def check_configured_shortcuts(bin_path: str, repo_root: str) -> tuple[bool, str, dict]:
+    def editor(term: TerminalEmulator) -> str:
+        lines = term.lines()
+        borders = find_editor_borders(lines)
+        return "\n".join(lines[borders[-2] + 1 : borders[-1]]).strip() if len(borders) >= 2 else ""
+
+    def model(term: TerminalEmulator) -> str:
+        match = re.search(r"(\S+/\S+) •", term.lines()[-1])
+        return match.group(1) if match else ""
+
+    with tempfile.TemporaryDirectory(prefix="bloodypi-pty-keys-") as agent_dir:
+        with open(os.path.join(agent_dir, "auth.json"), "w", encoding="utf-8") as fh:
+            json.dump({"anthropic": {"type": "api_key", "key": "synthetic-verify-key"}}, fh)
+        path = os.path.join(agent_dir, "keybindings.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"app.model.select": ["ctrl+e", "ctrl+l"], "app.model.cycleForward": []}, fh)
+
+        sess = PtySession(
+            [bin_path, "--offline", "--no-session"],
+            cwd=repo_root,
+            env_extra={"BLOODYPI_AGENT_DIR": agent_dir},
+        )
+        try:
+            if not wait_for_ready(sess) or not sess.read_until(lambda t: bool(model(t))):
+                return False, "TUI failed to show the model footer", {}
+            errors: list[str] = []
+            for name, key in (("Ctrl+E", b"\x05"), ("Ctrl+L", b"\x0c")):
+                sess.send(key)
+                if not sess.read_until(lambda t: "Select Model" in t.text(), timeout=2):
+                    errors.append(f"{name} did not open the configured model picker")
+                    continue
+                sess.send(b"\x1b")
+                if not sess.read_until(lambda t: "Select Model" not in t.text(), timeout=2):
+                    return False, "Esc failed to close the model picker", {}
+
+            # The typed draft confirms that the preceding unbound key was processed.
+            before = model(sess.term)
+            sess.send(b"\x10draft")
+            if not sess.read_until(lambda t: editor(t) == "draft"):
+                return False, "Could not enter a draft after Ctrl+P", {}
+            sess.drain()
+            if model(sess.term) != before:
+                errors.append("Ctrl+P cycled models despite an empty cycleForward binding")
+
+            # The lower editor rule and footer must survive a multiline paste and undo.
+            sess.send(b"\x1b[200~\r\nsecond\tline\x1b[201~")
+            if not sess.read_until(lambda t: editor(t).splitlines() == ["draft", " second    line"] and model(t) == before):
+                return False, "Multiline paste damaged the editor or footer", {}
+            sess.send(b"\x1f")
+            if not sess.read_until(lambda t: editor(t) == "draft" and model(t) == before):
+                return False, "Could not undo multiline paste", {}
+
+            # /reload supplies a local history entry and restores the default Ctrl+P conflict.
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"tui.editor.historyPrevious": "ctrl+p", "tui.editor.historyNext": "ctrl+n"}, fh)
+            sess.send(b"\x15/reload\r")
+            if not sess.read_until(lambda t: "Reloaded keybindings" in t.text()):
+                return False, "Could not reload keybindings", {}
+            sess.send_text("unsent")
+            if not sess.read_until(lambda t: editor(t) == "unsent"):
+                return False, "Could not enter a draft after reload", {}
+            before = model(sess.term)
+            sess.send(b"\x10")
+            if not sess.read_until(lambda t: editor(t) == "/reload", timeout=2):
+                errors.append("Ctrl+P did not recall the previous prompt after reload")
+            sess.send(b"\x0e")
+            if not sess.read_until(lambda t: editor(t) == "unsent", timeout=2):
+                errors.append("Ctrl+N did not restore the draft")
+            if not before or model(sess.term) != before:
+                errors.append("Model cycling took precedence over prompt history")
+            return not errors, "; ".join(errors) or "alternate keys, unbinding and live history reload verified", {}
+        finally:
+            sess.close()
+
+
 def check_bash_and_scroll(bin_path: str, repo_root: str) -> tuple[bool, str, dict]:
     sess = PtySession(
         [bin_path, "--no-session"],
@@ -797,7 +881,7 @@ def check_overlays_and_eggs(bin_path: str, repo_root: str) -> tuple[bool, str, d
             sess.drain(0.2)
 
         def open_slash(cmd: str, marker: str) -> bool:
-            sess.send_text(cmd + " \r")
+            sess.send_text(cmd + "\r")
             return sess.read_until(
                 lambda t: marker.lower() in t.text().lower(), timeout=2.5
             )
@@ -1149,6 +1233,7 @@ def check_fabric_tool_cards(bin_path: str, repo_root: str) -> tuple[bool, str, d
 CHECKS: list[tuple[str, Callable[[str, str], tuple[bool, str, dict]]]] = [
     ("startup", check_startup),
     ("editor_shortcuts", check_editor_shortcuts),
+    ("configured_shortcuts", check_configured_shortcuts),
     ("bash_and_scroll", check_bash_and_scroll),
     ("collapsed_cards_and_scrollbar_drag", check_collapsed_cards_and_scrollbar_drag),
     ("overlays_and_eggs", check_overlays_and_eggs),

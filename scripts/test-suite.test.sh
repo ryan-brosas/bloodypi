@@ -21,6 +21,14 @@ for suite in all coding-agent durable chord other; do
     echo "$suite $count"
 done
 
+# Every AI, agent, MCP and TUI test must also be runnable through its test-only batch.
+for package in ai agent mcp tui; do
+    blood test "packages/$package/scripts/test" --list > "$tmp/$package.out"
+    sed -n 's/ (depth 0, Direct)$//p' "$tmp/$package.out" | sort > "$tmp/$package"
+    grep "^pi_${package}\." "$tmp/all" > "$tmp/$package-workspace"
+    diff -u "$tmp/$package-workspace" "$tmp/$package"
+done
+
 # Keep duplicates in the combined list so the diff also catches overlapping suites.
 sort "$tmp"/{coding-agent,durable,chord,other} > "$tmp/groups"
 diff -u "$tmp/all" "$tmp/groups"

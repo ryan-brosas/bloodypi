@@ -3,6 +3,7 @@ namespace pi_coding_agent.modes.rpc.live
 
 struct LiveState {
     cancel: Option<std.tasks.CancelSource> = .None,
+    bash_running: bool = false,
     streaming: bool = false,
     turn_queues: Option<pi_agent.loop.LiveQueues> = .None,
     templates: Vec<pi_coding_agent.core.resources.PromptTemplate> = [],
@@ -16,7 +17,10 @@ pub struct PendingQueues {
     pub follow_up: Vec<pi_agent.loop.QueuedInput>,
 }
 
-enum PromptRoute { Start, Queued { disposition: str }, Rejected }
+@derive(Copy)
+enum PromptRoute { Start, Queued, Rejected }
+@derive(Copy)
+enum AbortTarget { Active, Bash, Retry }
 
 pub struct RpcLive {
     priv state: std.sync.Shared<std.sync.Mutex<LiveState>>,
@@ -52,14 +56,23 @@ pub fn RpcLive.write(live: RpcLive, line: str) -> bool needs { std.sys.Stdio } {
 }
 
 /// Publishes `cancel` as the abort target for the next command, replacing it first if an earlier abort left it cancelled.
-pub fn RpcLive.arm(live: RpcLive, mut cancel: std.tasks.CancelSource) {
+pub fn RpcLive.arm(live: RpcLive, mut cancel: std.tasks.CancelSource, command: pi_coding_agent.modes.rpc.protocol.RpcCommand) {
     if cancel.is_cancelled() {
         let old = std.mem.replace(mut cancel, std.tasks.CancelSource.new())
         old.close()
     }
     let handle = cancel.share()
     std.sync.Shared.with_mutex(live.state) { mut s =>
+        s.bash_running = command is .Bash { .. }
         let prev = std.mem.replace(mut s.cancel, .Some(move handle))
+        close_cancel(move prev)
+    }
+}
+
+pub fn RpcLive.disarm(live: RpcLive) {
+    std.sync.Shared.with_mutex(live.state) { mut s =>
+        s.bash_running = false
+        let prev = std.mem.replace(mut s.cancel, .None)
         close_cancel(move prev)
     }
 }
@@ -70,14 +83,18 @@ const QUEUED: str = "{\"disposition\":\"queued\"}"
 pub fn RpcLive.intercept(live: RpcLive, req: pi_coding_agent.modes.rpc.protocol.RpcRequest) -> Option<str> {
     let id = req.id.clone()
     match req.command {
-        .Abort => { live.cancel_active(); .Some(reply(id, "abort", .None)) },
-        .AbortBash => { live.cancel_active(); .Some(reply(id, "abort_bash", .None)) },
-        .AbortRetry => { live.cancel_active(); .Some(reply(id, "abort_retry", .None)) },
+        .Abort => { live.cancel_active(.Active); .Some(reply(id, "abort", .None)) },
+        .AbortBash => { live.cancel_active(.Bash); .Some(reply(id, "abort_bash", .None)) },
+        .AbortRetry => { live.cancel_active(.Retry); .Some(reply(id, "abort_retry", .None)) },
+        .ClearQueue => match live.take_if_streaming() {
+            .Some(items) => .Some(pi_coding_agent.modes.rpc.protocol.encode_clear_queue(id, items.steer.view_of(), items.follow_up.view_of())),
+            .None => .None,
+        },
         .Steer { message, images } => if live.queue_if_streaming(.Steer, message, images.view_of()) { .Some(reply(id, "steer", .Some(QUEUED))) } else { .None },
         .FollowUp { message, images } => if live.queue_if_streaming(.FollowUp, message, images.view_of()) { .Some(reply(id, "follow_up", .Some(QUEUED))) } else { .None },
         .Prompt { message, images, streaming_behavior } => match live.route_prompt(message, images.view_of(), streaming_behavior) {
             .Start => .None,
-            .Queued { disposition } => .Some(reply(id, "prompt", .Some(disposition))),
+            .Queued => .Some(reply(id, "prompt", .Some(QUEUED))),
             .Rejected => .Some(pi_coding_agent.modes.rpc.protocol.encode_response_err(id, "prompt", "Agent is already streaming; specify streamingBehavior ('steer' or 'followUp')")),
         },
         _ => .None,
@@ -117,9 +134,29 @@ pub fn RpcLive.end_turn(live: RpcLive) -> PendingQueues {
     }
 }
 
-priv fn RpcLive.cancel_active(live: RpcLive) {
+priv fn RpcLive.cancel_active(live: RpcLive, target: AbortTarget) {
     std.sync.Shared.with_mutex(live.state) { mut s =>
-        if s.cancel is .Some(cs) { cs.cancel() }
+        if s.cancel is .Some(cs) {
+            match target {
+                .Active => cs.cancel(),
+                .Bash => if s.bash_running { cs.cancel() },
+                .Retry => if s.turn_queues is .Some(q) { q.abort_retry(cs) },
+            }
+        }
+    }
+}
+
+priv fn RpcLive.take_if_streaming(live: RpcLive) -> Option<PendingQueues> {
+    std.sync.Shared.with_mutex(live.state) { mut s =>
+        if !s.streaming {
+            Option<PendingQueues>.None
+        } else if s.turn_queues is .Some(q) {
+            let (steer, follow_up) = q.take_pending()
+            .Some(PendingQueues { steer: move steer, follow_up: move follow_up })
+        } else {
+            // The reader can receive a clear before the worker has attached its queues.
+            .Some(PendingQueues { steer: std.mem.take(mut s.steer), follow_up: std.mem.take(mut s.follow_up) })
+        }
     }
 }
 
@@ -149,7 +186,7 @@ priv fn RpcLive.route_prompt(
             match behavior {
                 .Some(b) => {
                     push_pending(mut s, b, message, images)
-                    PromptRoute.Queued { disposition: if b == .Steer { "{\"disposition\":\"steered\"}" } else { QUEUED } }
+                    PromptRoute.Queued
                 },
                 .None => PromptRoute.Rejected,
             }

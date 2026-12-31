@@ -38,3 +38,7 @@ The [Blood skill](.agents/skills/blood/SKILL.md) and its references come from [B
 
 - **Repository:** https://github.com/anomalyco/blood
 - **Role:** Compiler, `std` library, and workspace packages (`http`, `lua`, and related toolchain dependencies) used to build and run BloodyPi.
+
+## ICU word dictionaries
+
+The TUI embeds the Chinese/Japanese, Thai, Lao, Khmer and Burmese word dictionaries from [ICU 76.1](https://github.com/unicode-org/icu/tree/release-76-1/icu4c/source/data/brkitr/dictionaries). The [Unicode license and dictionary notices](packages/tui/ICU-LICENSE.txt) apply to these data files and their embedded copies.

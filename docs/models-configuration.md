@@ -27,6 +27,7 @@ Each key under `providers` is a provider ID. Fields set on the provider act as d
 | `apiKey` | string |  | Literal key, $VAR, bare environment variable name, or !command. |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `compat` | [object](#compatibility) |  | Compatibility settings for custom providers and models. |
+| `modelOverrides` | object |  | Overrides keyed by chat model ID. Each entry may set compat, contextWindow and maxTokens. |
 | `models` | [`object[]`](#models) |  | Models this provider adds. An entry replaces a built-in model of the same id. |
 
 ## Models
@@ -107,6 +108,10 @@ Compatibility overrides for custom providers and models.
 | `supportsDeveloperRole` | boolean |  | Whether the provider supports the developer role instead of system. |
 | `supportsReasoningEffort` | boolean |  | Whether the provider supports reasoning_effort. |
 | `supportsUsageInStreaming` | boolean |  | Whether the provider supports stream_options.include_usage. |
+| `supportsMaxOutputTokens` | boolean |  | Whether the Responses model accepts max_output_tokens. |
+| `supportsFinishReason` | boolean |  | Whether streamed completions include finish_reason. Disable to infer the stop reason at the end of the stream. |
+| `forceAdaptiveThinking` | boolean |  | Override detection of Anthropic models that require adaptive thinking and output_config.effort. |
+| `supportsTemperature` | boolean |  | Whether the Anthropic model accepts a temperature parameter. |
 | `supportsStrictMode` | boolean |  | Whether the provider supports strict JSON-schema function tools. |
 | `supportsMidConvoSystemMessages` | boolean |  | Whether the model accepts system or developer messages after the conversation has started. |
 | `supportsLongCacheRetention` | boolean |  | Whether the provider supports long prompt cache retention. |

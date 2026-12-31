@@ -2,7 +2,7 @@
 
 BloodyPi is a native Blood (`0.0.26`) port of [Pi](https://github.com/earendil-works/pi), a minimal, extensible coding agent.
 
-It compiles to a single `15.0 MiB` (`15,727,576 B`) native ELF binary (`./bloodypi`) spanning all 15 workspace packages with no JavaScript runtime. It separates cwd-bound services (`AgentServices`) from live session state (`SessionRuntime`) behind algebraic `layer` boundaries (`CredentialService`, `FileMutationQueue`, `ToolCatalog`, `ModelBridge`, `WorkerGate`, `McpBridge`, `CodemodeHostBridge`), keeps secrets in `std.Redacted<str>`, and handles images in pure Blood via `image`. It supports interactive TUI mode (OkHSL themes, LaTeX math, Mermaid diagrams, word-level diffs, Kitty/iTerm2 images, kill-ring/undo editing, scrollbar drag, overlays, and slash commands `/login` through `/quit`), print mode (`-p`), JSON event streaming (`--mode json`), typed 35-command NDJSON RPC (`--mode rpc`), JSONL v3 sessions with UUIDv4 filenames and live dark/light HTML export (`--export`), trust-gated persistent stdio and HTTP MCP servers, deferred `tool_search`, the four native Fabric Runtime subsystems (`bloodmode` Lua 5.1 codemode with `@options`, `tools.*`, `models.*`, branch-scoped `store`/`load`, `api(...)`, worker queue, CAS mesh, and SQLite WAL index; `jobs`; `map`; and `review`), multi-type (`chat`, `image`, `classifier`) model catalogs with remote refresh and virtual model fallback routing, all 10 OAuth PKCE/device-code providers, and 8 LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, AWS Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, and `mistral-conversations`).
+It compiles to a single native ELF binary of about `19.8 MiB` on Linux x86-64 (`./bloodypi`) spanning all 15 workspace packages with no JavaScript runtime. It separates cwd-bound services (`AgentServices`) from live session state (`SessionRuntime`) behind algebraic `layer` boundaries (`CredentialService`, `FileMutationQueue`, `ToolCatalog`, `ModelBridge`, `WorkerGate`, `McpBridge`, `CodemodeHostBridge`), keeps secrets in `std.Redacted<str>`, and handles images in pure Blood via `image`. It supports interactive TUI mode (OkHSL themes, LaTeX math, Mermaid diagrams, word-level diffs, Kitty/iTerm2 images, kill-ring/undo editing, scrollbar drag, overlays, and slash commands `/login` through `/quit`), print mode (`-p`), JSON event streaming (`--mode json`), typed 35-command NDJSON RPC (`--mode rpc`), JSONL v3 sessions with UUIDv4 filenames and live dark/light HTML export (`--export`), trust-gated persistent stdio and HTTP MCP servers, deferred `tool_search`, the four native Fabric Runtime subsystems (`bloodmode` Lua 5.1 codemode with `@options`, `tools.*`, `models.*`, branch-scoped `store`/`load`, `api(...)`, worker queue, CAS mesh, and SQLite WAL index; `jobs`; `map`; and `review`), multi-type (`chat`, `image`, `classifier`) model catalogs with remote refresh and virtual model fallback routing, all 10 OAuth PKCE/device-code providers, and 8 LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, AWS Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, and `mistral-conversations`).
 
 ## Quickstart
 
@@ -59,10 +59,10 @@ BloodyPi is organized as a 15-package bottom-up workspace (`workspace.blood`):
 | `packages/schema` | `pi_schema` | JSON Schema validation without eval | [README](packages/schema/README.md) |
 | `packages/telemetry` | `pi_telemetry` | Vendor-neutral telemetry contracts and typed schemas | [README](packages/telemetry/README.md) |
 | `packages/env` | `pi_env` | Local execution environment, file listing, and search | [README](packages/env/README.md) |
-| `packages/ai` | `pi_ai` | Unified multi-provider LLM API (44 providers), SSE decoders, all 10 OAuth PKCE/device-code providers, and multi-type (`chat`, `image`, `classifier`) catalog | [README](packages/ai/README.md) |
-| `packages/mcp` | `pi_mcp` | Persistent stdio and HTTP Model Context Protocol client with version negotiation, `std.Redacted` credentials and resource support | [README](packages/mcp/README.md) |
-| `packages/agent` | `pi_agent` | Multi-turn agent loop with per-turn `ToolHost.specs()` refresh, `ToolResult.usage` rollup, queues, and event types | [README](packages/agent/README.md) |
-| `packages/tui` | `pi_tui` | Terminal UI with differential rendering, OkHSL themes, LaTeX, Mermaid, diffs, images, and overlays | [README](packages/tui/README.md) |
+| `packages/ai` | `pi_ai` | Unified multi-provider LLM API (44 providers), output limits based on the current context after compaction, SSE decoders with provider stop reasons, all 10 OAuth PKCE/device-code providers, and multi-type (`chat`, `image`, `classifier`) catalog | [README](packages/ai/README.md) |
+| `packages/mcp` | `pi_mcp` | Model Context Protocol client with paginated tool, resource and template discovery over persistent stdio and HTTP, version negotiation and redacted credentials | [Source map](packages/mcp/README.md#source-map) |
+| `packages/agent` | `pi_agent` | Multi-turn execution, steering, cancellation, ordered tool results and usage accounting | [Source map](packages/agent/README.md#source-map) |
+| `packages/tui` | `pi_tui` | Terminal UI with configurable shortcuts, dictionary word navigation, live slash arguments, undoable paste markers, queues, Unicode scrollback, Kitty images and rich tool cards | [Source map](packages/tui/README.md#source-map) · [Tests](packages/tui/README.md#regression-tests) |
 | `packages/bloodmode` | `pi_bloodmode` | Native Lua 5.1 codemode execution engine (`@options`, `tools.*`, `models.*`, `store`/`load`, `api(...)`, `WorkerGate`), `mesh_cas`, `index_db`, `actors`, `memory`, `tasks`, and `bloodypi bloodmode` CLI | [README](packages/bloodmode/README.md) |
 | `packages/jobs` | `pi_jobs` | Native job runner, 1 MiB stream spooler, state machine, watchdog, batch supervisor, built-in `jobs` tool, and `bloodypi jobs` CLI | [README](packages/jobs/README.md) |
 | `packages/repomap` | `pi_repomap` | Native foveated repository map, first-class `.blood` and multi-language extractor, Chebyshev heat-diffusion `pi_repomap.substrate`, built-in `map` tool, and `bloodypi map` CLI | [README](packages/repomap/README.md) |
@@ -82,11 +82,14 @@ Use Pi's test entry points from the repository root. The scripts run native Bloo
 
 ```bash
 ./test.sh
+./test.sh blood test packages/agent/scripts/test
+./test.sh blood test packages/mcp/scripts/test
+./test.sh blood test packages/tui/scripts/test
 ./test.sh scripts/test-suite.sh coding-agent
 ./test.sh --release
 ```
 
-Run the full gate suite (`check`, `lint`, `test`, `test --release`, and release build) or the `pyte`-based PTY suite:
+The gate suite runs checks, lint, debug and release tests, and a release build. The PTY suite uses a built-in terminal emulator.
 
 ```bash
 ./.agents/skills/verify-bloodypi/scripts/verify-gates.sh

@@ -1,0 +1,106 @@
+// A terminal stream closes its turn exactly once and leaves queued user messages untouched.
+namespace pi_agent.agent_tests
+
+@derive(Copy, Eq)
+priv enum TurnExit {
+    StreamAbort,
+    ModelError,
+    RetryAbort,
+}
+
+test "aborting a partial assistant stream closes the turn before agent_end" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_agent.tests.loopback.reactor()) } {
+        check_turn_exit(.StreamAbort)?
+    }
+}
+
+test "a failed assistant closes the turn without polling follow-ups" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_agent.tests.loopback.reactor()) } {
+        check_turn_exit(.ModelError)?
+    }
+}
+
+test "cancelling retry backoff does not close the failed turn twice" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_agent.tests.loopback.reactor()) } {
+        check_turn_exit(.RetryAbort)?
+    }
+}
+
+priv fn check_turn_exit(exit: TurnExit)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Threads, std.tasks.Tasks, http.Client }
+    fails { std.sys.IoError } {
+    provide { NoToolHost() } {
+        let server = pi_ai.faux.FauxServer.start()?
+        defer server.shutdown()
+        let reply = match exit {
+            .StreamAbort => pi_ai.faux.FauxResponse { text: "partial response" },
+            .ModelError | .RetryAbort => pi_ai.faux.FauxResponse { stop_reason: .Error, text: "overloaded_error" },
+        }
+        server.set_responses([.Reply { response: move reply }])
+        let config = pi_agent.loop.Config {
+            model: server.model("turn"),
+            retry: pi_agent.retry.Policy { max_retries: if exit == .RetryAbort { 1 } else { 0 } },
+        }
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let mcp = pi_mcp.client.McpManager.disabled()
+        let live = pi_agent.loop.LiveQueues.new()
+        defer live.close()
+        live.push_steering("steer")
+        live.push_follow_up("later")
+        let order: Vec<str> = []
+        let terminal = if exit == .StreamAbort { pi_ai.types.StopReason.Aborted } else { pi_ai.types.StopReason.Error }
+        let result = pi_agent.loop.run_agent_loop_live(
+            config, [], [pi_ai.types.text_message(.User, "run", 1)], mut mcp, live, cancel.token(),
+            |event| {
+                match event {
+                    .AgentStart => order.push("agent_start"),
+                    .TurnStart => order.push("turn_start"),
+                    .MessageUpdate { delta, .. } => {
+                        if delta is .TextDelta { .. } {
+                            order.push("text_delta")
+                            cancel.cancel()
+                        }
+                    },
+                    .MessageEnd { message } => {
+                        if message.role == .Assistant {
+                            assert message.stop_reason == .Some(terminal)
+                            order.push("message_end")
+                        }
+                    },
+                    .TurnEnd { message, tool_results, .. } => {
+                        assert message.stop_reason == .Some(terminal)
+                        assert tool_results.is_empty()
+                        order.push("turn_end")
+                    },
+                    .AgentEnd { will_retry, .. } => order.push(if will_retry { "retry_pending" } else { "agent_end" }),
+                    .AutoRetryStart { .. } => {
+                        order.push("retry_start")
+                        live.abort_retry(cancel)
+                    },
+                    .AutoRetryEnd { success, attempt, final_error } => {
+                        assert !success && attempt == 1
+                        assert final_error == .Some("Retry cancelled")
+                        order.push("retry_end")
+                    },
+                    _ => (),
+                }
+            },
+        )
+        let expected: Vec<str> = match exit {
+            .StreamAbort => ["agent_start", "turn_start", "text_delta", "message_end", "turn_end", "agent_end"],
+            .ModelError => ["agent_start", "turn_start", "message_end", "turn_end", "agent_end"],
+            .RetryAbort => [
+                "agent_start", "turn_start", "message_end", "turn_end",
+                "retry_pending", "retry_start", "retry_end", "agent_end",
+            ],
+        }
+        assert order == expected
+        assert result.aborted == (exit != .ModelError)
+        assert result.error_message.is_some() == (exit == .ModelError)
+        assert result.new_messages.len() == 2
+        assert server.recorded_requests().len() == 1
+        assert live.drain_steering() == ["steer"]
+        assert live.drain_follow_up() == ["later"]
+    }
+}

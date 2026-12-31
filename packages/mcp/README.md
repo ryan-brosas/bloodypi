@@ -16,24 +16,39 @@ Model Context Protocol (MCP) client supporting persistent stdio child processes,
 - `jsonrpc` (`source: .Blood`)
 - `http` (`source: .Blood`, `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`)
 
-Functions in `src/*.blood` declare the following `needs` capabilities:
+Runtime functions under `src/` declare these `needs` capabilities.
 
 - `http.Client`
 - `std.sys.Env`
 - `std.sys.Fs`
 - `std.sys.Process`
 
-## Concept-first module layout
+## Source map
 
-| File | Concept and key exports |
+The package follows [Pi’s MCP source tree](https://github.com/earendil-works/pi/tree/6549fef836a13f6e9e8a073761c809616e5dd19a/packages/mcp/src). Blood keeps the existing public namespaces, including `pi_mcp.stdio_client`, `pi_mcp.http_client` and `pi_mcp.protocol`.
+
+| Blood file | Responsibility |
 | --- | --- |
-| `src/lib.blood` | Package root exporting `ready` |
-| `src/types.blood` | Core types and secret containers: `McpSecretPair` (`std.Redacted<str>`), `McpServerState`, `SecureTransport`, `SecureServerConfig`, `McpServerCapabilities`, `McpToolRecord`, `McpResource`, `McpResourceTemplate`, `McpResourceContent`, `ReadResourceResult`, and `CallToolResult` |
-| `src/protocol.blood` | JSON-RPC 2.0 encoding and response decoding: `RpcParseError`, `format_qualified_tool_name`, `build_rpc_request`, `build_rpc_notification`, `initialize_params_json`, `parse_initialize_capabilities`, `parse_tools_list`, `parse_call_tool_result`, `parse_resources_list`, `parse_resource_templates_list`, `parse_read_resource_result`, and `extract_json_from_sse_or_body` |
-| `src/stdio_client.blood` | Persistent stdio child transport (`StdioConnectSpec`, `PersistentStdioClient`) keeping one child process alive across calls with `spawn_count`, `child_pid`, `is_alive`, `reconnect`, `list_tools`, `call_tool`, resource methods, and `shutdown` |
-| `src/http_client.blood` | HTTP MCP transport (`HttpConnectSpec`, `HttpMcpClient`) with `std.Redacted` headers, session tracking, `list_tools`, `call_tool`, resource methods, and `shutdown` |
-| `src/client.blood` | Legacy-compatible manager (`McpTransport`, `McpServerConfig`, `McpToolEntry`, `McpManager`, `load_mcp_configs`, `qualified_tool_name`, `call_tool`, `call_tool_structured`, `shutdown`) |
-| `src/mcp_pkg_tests.blood` | Unit and real-process tests for persistent stdio reuse, HTTP headers, protocol parsing, and resources |
+| `src/lib.blood` | Package entry point and `ready` |
+| `src/client.blood` | Shared pagination loop, `McpManager`, tool discovery and dispatch |
+| `src/config.blood` | `McpServerConfig`, config loading and redacted transport options |
+| `src/naming.blood` | Qualified names such as `mcp__demo__search` |
+| `src/protocol/types.blood` | Connection state, capabilities, `ListPage<T>`, tool records, resources and results |
+| `src/protocol/jsonrpc.blood` | Request encoding, initialization, response matching and JSON-RPC errors |
+| `src/protocol/lists.blood` | Cursor encoding, list validation and record decoding |
+| `src/protocol/content.blood` | Structured tool content and resource reads |
+| `src/transports/stdio.blood` | `PersistentStdioClient` and its child process, framed messages and timeouts |
+| `src/transports/streamable_http.blood` | `HttpMcpClient`, headers, protocol versions and session lifecycle |
+
+## Discovery
+
+`list_tools()`, `list_resources()` and `list_resource_templates()` return every page in server order. A first request omits `params`. Later requests pass the server’s exact `nextCursor` string as `params.cursor`. An empty page can still have a continuation. An absent, null or empty cursor ends the list.
+
+To read one page, call `list_tools_page(.None)`, `list_resources_page(.None)` or `list_resource_templates_page(.None)`. Each returns a `ListPage<T>` with `items` and `next_cursor` on success. Pass a present cursor to the same method on the same connection. A repeated cursor, malformed page, failed continuation or more than 1,000 pages fails the full list. An initial method-not-found response for either optional resource method yields an empty list. A resource read requires each entry in `contents` to include a URI and either text or a blob.
+
+## Regression tests
+
+`scripts/test/` holds the test-only batch. `client_tests.blood` checks discovery and the page limit. `protocol_tests.blood` checks JSON-RPC and redaction. `stdio_tests.blood` exercises child process handling. `list_pagination_tests.blood` and `stdio_pagination_tests.blood` verify request and response sequences over HTTP and stdio.
 
 ## HTTP version negotiation
 
@@ -46,5 +61,5 @@ export TMPDIR=/var/tmp
 DB_DIR=$(mktemp -d /var/tmp/blood-XXXX)
 blood --db "$DB_DIR" check packages/mcp/src/lib.blood
 blood --db "$DB_DIR" lint packages/mcp
-blood --db "$DB_DIR" test -k pi_mcp
+./test.sh blood --db "$DB_DIR" test packages/mcp/scripts/test
 ```

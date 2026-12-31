@@ -1,0 +1,130 @@
+// Aborting a sequential batch must answer each requested tool ID without executing later calls.
+namespace pi_agent.agent_tests
+
+@derive(Copy, Eq)
+priv enum AbortPoint {
+    BeforeDispatch,
+    DuringFirstCall,
+}
+
+priv layer InterruptTool(move executed: std.sync.Shared<std.sync.Mutex<Vec<str>>>): pi_agent.loop.ToolHost
+    needs { std.tasks.Tasks } {
+    fn specs() -> Vec<pi_ai.types.ToolSpec> {
+        [pi_ai.types.ToolSpec { name: "slow", description: "Interrupted tool", parameters_schema_json: "{}" }]
+    }
+
+    fn execute(_name: str, _args_json: str) -> pi_ai.types.ToolResult {
+        pi_ai.types.ToolResult { content: [.Text { text: "unexpected non-cancellable execution" }] }
+    }
+
+    fn execute_cancellable(_name: str, args_json: str, cancel: std.tasks.CancelToken) -> pi_ai.types.ToolResult {
+        std.sync.Shared.with_mutex(executed) { mut calls => calls.push(args_json.clone()) }
+        cancel.cancel()
+        pi_ai.types.ToolResult { content: [.Text { text: "interrupted" }], is_error: true }
+    }
+}
+
+test "aborting a sequential batch during the first call preserves its error and answers later IDs" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_agent.tests.loopback.reactor()) } {
+        check_batch_abort(.DuringFirstCall)?
+    }
+}
+
+test "aborting at tool_execution_start answers all IDs without dispatch or duration" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(pi_agent.tests.loopback.reactor()) } {
+        check_batch_abort(.BeforeDispatch)?
+    }
+}
+
+priv fn check_batch_abort(point: AbortPoint)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Threads, std.tasks.Tasks, http.Client }
+    fails { std.sys.IoError } {
+    let server = pi_ai.faux.FauxServer.start()?
+    defer server.shutdown()
+    server.set_responses([.Reply { response: pi_ai.faux.FauxResponse {
+        tool_calls: [
+            pi_ai.faux.FauxToolCall { id: "tool-1", name: "slow", arguments_json: r#"{"value":"first"}"# },
+            pi_ai.faux.FauxToolCall { id: "tool-2", name: "slow", arguments_json: r#"{"value":"second"}"# },
+            pi_ai.faux.FauxToolCall { id: "tool-3", name: "slow", arguments_json: r#"{"value":"third"}"# },
+        ],
+    } }])
+    let config = pi_agent.loop.Config { model: server.model("batch") }
+    let mcp = pi_mcp.client.McpManager.disabled()
+    let queues = pi_agent.loop.Queues { follow_up: ["later"] }
+    if point == .BeforeDispatch { queues.steering.push("steer") }
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let executed = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move executed)
+    let trace: Vec<str> = []
+    let calls = executed.share()
+    let result = provide { InterruptTool(move calls) } {
+        pi_agent.loop.run_agent_loop(
+            config, [], [pi_ai.types.text_message(.User, "run all", 1)], mut mcp, mut queues, cancel.token(),
+            |event| {
+                match event {
+                    .TurnStart => trace.push("turn_start"),
+                    .ToolExecutionStart { tool_call_id, .. } => {
+                        trace.push("start $tool_call_id")
+                        if point == .BeforeDispatch && tool_call_id == "tool-1" { cancel.cancel() }
+                    },
+                    .ToolExecutionEnd { tool_call_id, is_error, result: tool, duration_ms, .. } => {
+                        trace.push("end $tool_call_id")
+                        assert is_error && tool.is_error
+                        let ran = point == .DuringFirstCall && tool_call_id == "tool-1"
+                        assert duration_ms.is_some() == ran
+                        assert pi_agent.events.event_to_json(event).contains("\"durationMs\"") == ran
+                    },
+                    .MessageStart { message } => {
+                        if message.role == .ToolResult { trace.push("open ${message.tool_call_id.clone() ?? ""}") }
+                    },
+                    .MessageEnd { message } => {
+                        if message.role == .ToolResult { trace.push("close ${message.tool_call_id.clone() ?? ""}") }
+                    },
+                    .TurnEnd { message, tool_results, .. } => {
+                        trace.push("turn_end")
+                        assert message.stop_reason == .Some(.ToolUse)
+                        check_tool_answers(tool_results.view_of(), point)
+                    },
+                    .AgentEnd { messages, .. } => {
+                        trace.push("agent_end")
+                        check_tool_answers(messages[2..messages.len()], point)
+                    },
+                    _ => (),
+                }
+            },
+        )
+    }
+    assert trace == [
+        "turn_start",
+        "start tool-1", "end tool-1", "open tool-1", "close tool-1",
+        "start tool-2", "end tool-2", "open tool-2", "close tool-2",
+        "start tool-3", "end tool-3", "open tool-3", "close tool-3",
+        "turn_end", "agent_end",
+    ]
+    let actual = std.sync.Shared.with_mutex(executed) { args => args.clone() }
+    if point == .BeforeDispatch {
+        assert actual.is_empty()
+        assert queues.steering == ["steer"]
+    } else {
+        assert actual == [r#"{"value":"first"}"#]
+    }
+    assert result.aborted
+    assert queues.follow_up == ["later"]
+    assert server.recorded_requests().len() == 1
+    check_tool_answers(result.new_messages[2..result.new_messages.len()], point)
+}
+
+priv fn check_tool_answers(messages: [pi_ai.types.Message], point: AbortPoint) {
+    assert messages.len() == 3
+    for i in 0..messages.len() {
+        let msg = messages[i]
+        let ran = point == .DuringFirstCall && i == 0
+        let expected = if ran { "interrupted" } else { "Operation aborted" }
+        assert msg.role == .ToolResult && msg.is_error
+        assert msg.tool_name == .Some("slow")
+        assert msg.tool_call_id == .Some("tool-${i + 1}")
+        assert pi_ai.types.message_plain_text(msg) == expected
+        assert msg.duration_ms.is_some() == ran
+    }
+}

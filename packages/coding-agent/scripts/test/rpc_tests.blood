@@ -558,7 +558,7 @@ test "RPC prompt passes images to provider, handles streamingBehavior while stre
                 mut rt, mut streaming_state, mut cs,
                 "{\"id\":\"sb1\",\"type\":\"prompt\",\"message\":\"pivot now\",\"streamingBehavior\":\"steer\"}",
             )
-            assert r_steer[0u64].contains("\"disposition\":\"steered\"")
+            assert r_steer.len() == 1 && r_steer[0].contains("\"disposition\":\"queued\"")
             assert rt.steering_queue.len() == 1u64
             assert rt.steering_queue[0u64].text == "pivot now"
 
@@ -667,6 +667,90 @@ fn send_line(inbox: std.sync.Channel<str>, line: str) {
     let _ = inbox.send("${line}\n")
 }
 
+test "RPC clear_queue takes both raw queues before the worker attaches and leaves an idle clear to the worker" {
+    let live = pi_coding_agent.modes.rpc.live.RpcLive.new()
+    defer live.close()
+    let clear = pi_coding_agent.modes.rpc.protocol.RpcRequest { id: .Some("clear"), command: .ClearQueue }
+    let start = pi_coding_agent.modes.rpc.protocol.RpcRequest { command: .Prompt { message: "start" } }
+    assert live.intercept(clear).is_none()
+    assert live.intercept(start).is_none()
+    let _ = live.intercept(pi_coding_agent.modes.rpc.protocol.RpcRequest { command: .Steer { message: "first" } })
+    let _ = live.intercept(pi_coding_agent.modes.rpc.protocol.RpcRequest { command: .Steer { message: "second" } })
+    let _ = live.intercept(pi_coding_agent.modes.rpc.protocol.RpcRequest { command: .FollowUp { message: "later" } })
+    let cleared = live.intercept(clear)
+    let q = live.begin_turn([])
+    let steering = q.drain_steering_inputs()
+    let follow_up = q.drain_follow_up_inputs()
+    let _ = live.end_turn()
+    pi_agent.loop.LiveQueues.close(move q)
+    assert cleared is .Some(line) && line.contains("\"steering\":[\"first\",\"second\"],\"followUp\":[\"later\"]")
+    assert steering.is_empty() && follow_up.is_empty()
+    assert live.intercept(clear).is_none()
+}
+
+test "RPC abort_retry interrupts backoff, abort_bash leaves the model running, and abort always works" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(faux_reactor_cfg()) } {
+        provide { pi_telemetry.noop.NoopTelemetry, pi_coding_agent.core.tools.mutation_queue.InProcessMutationQueue } {
+            for (command, retrying, should_abort) in [
+                ("abort_bash", false, false), ("abort_retry", false, false), ("abort", false, true),
+                ("abort_bash", true, false), ("abort_retry", true, true), ("abort", true, true),
+            ] {
+                let req = pi_coding_agent.modes.rpc.protocol.parse_rpc_command("{\"id\":\"stop\",\"type\":\"${command}\"}")?
+                let h = pi_coding_agent.tests.harness.Harness.create(
+                    pi_coding_agent.tests.harness.HarnessOptions {
+                        prefix: "rpc_abort",
+                        settings_json: .Some("{\"retry\":{\"enabled\":true,\"maxRetries\":1,\"baseDelayMs\":20,\"maxDelayMs\":20}}"),
+                    },
+                )?
+                if retrying {
+                    h.set_responses([
+                        .Reply { response: pi_ai.faux.FauxResponse { text: "overloaded_error", stop_reason: .Error } },
+                        pi_coding_agent.tests.harness.reply_step("recovered"),
+                    ])
+                } else {
+                    h.set_responses([pi_coding_agent.tests.harness.reply_step("ordinary")])
+                }
+                let live = pi_coding_agent.modes.rpc.live.RpcLive.new()
+                defer live.close()
+                let cs = std.tasks.CancelSource.new()
+                defer cs.close()
+                let prompt = pi_coding_agent.modes.rpc.protocol.RpcRequest { command: .Prompt { message: "start" } }
+                let _ = live.intercept(prompt)
+                live.arm(mut cs, prompt.command)
+                let q = live.begin_turn([])
+                let replies: Vec<str> = []
+                let endings: Vec<str> = []
+                let settled: Vec<bool> = []
+                let _ = h.runtime.prompt_with_images_live("start", [], q, cs.token(), |ev| {
+                    let trigger = if retrying { ev is .AutoRetryStart { .. } } else { ev is .MessageUpdate { .. } }
+                    if trigger && replies.is_empty() { replies.push(live.intercept(req) ?? "") }
+                    if ev is .AutoRetryEnd { .. } { endings.push(pi_agent.events.event_to_json(ev)) }
+                    if ev is .AgentSettled { aborted } { settled.push(aborted) }
+                })
+                let _ = live.end_turn()
+                live.disarm()
+                pi_agent.loop.LiveQueues.close(move q)
+                let count = h.recorded_requests().len()
+                pi_coding_agent.tests.harness.Harness.cleanup(move h)
+                assert replies.len() == 1 && replies[0].contains("\"command\":\"${command}\",\"success\":true")
+                assert settled == [should_abort]
+                if retrying && !should_abort {
+                    assert count == 2
+                    assert endings.len() == 1 && endings[0].contains("\"success\":true")
+                } else {
+                    assert count == 1
+                    if retrying {
+                        assert endings.len() == 1
+                        assert endings[0].contains("\"success\":false,\"attempt\":1,\"finalError\":\"Retry cancelled\"")
+                    } else {
+                        assert endings.is_empty()
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Serves one SSE reply in two parts and withholds the second until the test opens `gate`.
 fn serve_gated_sse(listener: std.os.Fd, gate: std.sync.Channel<str>) needs { std.sys.Net } {
     let accepted = try {
@@ -687,14 +771,29 @@ fn serve_gated_sse(listener: std.os.Fd, gate: std.sync.Channel<str>) needs { std
     let _ = try { std.sys.Net.send(conn, rest)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-/// Sends a prompt, then opens `gate` only after the first text delta reached stdout, so success proves live streaming.
-fn drive_streaming_prompt(inbox: std.sync.Channel<str>, outbox: std.sync.Channel<str>, gate: std.sync.Channel<str>) -> bool {
+/// The model cannot finish until the reader has acknowledged both queue operations and the clear.
+fn drive_streaming_prompt(
+    inbox: std.sync.Channel<str>,
+    outbox: std.sync.Channel<str>,
+    gate: std.sync.Channel<str>,
+) -> (Vec<str>, Vec<str>, bool) {
     send_line(inbox, "{\"id\":\"s1\",\"type\":\"prompt\",\"message\":\"hello\"}")
     let first_delta = read_until(outbox, "part one")
+    let replies: Vec<str> = []
+    send_line(inbox, "{\"id\":\"ab\",\"type\":\"abort_bash\"}")
+    replies.push(read_until(outbox, "\"command\":\"abort_bash\"") ?? "")
+    send_line(inbox, "{\"id\":\"ar\",\"type\":\"abort_retry\"}")
+    replies.push(read_until(outbox, "\"command\":\"abort_retry\"") ?? "")
+    send_line(inbox, "{\"id\":\"s2\",\"type\":\"prompt\",\"message\":\"Change direction\",\"streamingBehavior\":\"steer\"}")
+    replies.push(read_until(outbox, "\"id\":\"s2\"") ?? "")
+    send_line(inbox, "{\"id\":\"s3\",\"type\":\"prompt\",\"message\":\"Summarize when finished\",\"streamingBehavior\":\"followUp\"}")
+    replies.push(read_until(outbox, "\"id\":\"s3\"") ?? "")
+    send_line(inbox, "{\"id\":\"clear\",\"type\":\"clear_queue\"}")
+    replies.push(read_until(outbox, "\"id\":\"clear\"") ?? "")
     let _ = gate.send("open")
-    let settled = read_until(outbox, "\"type\":\"agent_settled\"")
+    let (output, settled) = read_all_until(outbox, "\"type\":\"agent_settled\"")
     inbox.close()
-    first_delta.is_some() && settled.is_some()
+    (move replies, move output, first_delta.is_some() && settled)
 }
 
 /// Starts a slow bash that signals through a fifo once running, aborts it, and returns how long the cancel took in ns.
@@ -759,8 +858,19 @@ test "RPC loop streams prompt events while the turn is still running" {
                 let driver_task = fork { drive_streaming_prompt(inbox, outbox, gate) }
                 let rc = provide { ScriptedStdio(inbox, out_sink) } { pi_coding_agent.modes.rpc.loop.run_rpc_loop(move rt) }
                 assert rc == 0u8
-                assert driver_task.join_ok()
+                let (replies, output, streamed) = driver_task.join_ok()
                 let _ = server_task.join_ok()
+                assert streamed
+                assert replies[0].contains("\"success\":true")
+                assert replies[1].contains("\"success\":true")
+                let queued = "\"success\":true,\"data\":{\"disposition\":\"queued\"}"
+                assert replies[2].contains(queued)
+                assert replies[3].contains(queued)
+                assert replies[4].contains("\"steering\":[\"Change direction\"],\"followUp\":[\"Summarize when finished\"]")
+                let joined = std.text.join(output, "\n")
+                assert joined.contains("part two") && joined.contains("\"aborted\":false")
+                assert !joined.contains("\"type\":\"turn_start\"")
+                assert !joined.contains("Change direction") && !joined.contains("Summarize when finished")
             }
         }
     }

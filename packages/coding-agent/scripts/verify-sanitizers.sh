@@ -25,7 +25,7 @@ blood --db "$DB" test --release --tsan \
 
 echo "[verify-sanitizers] TSan release suite (agent + rpc)..."
 blood --db "$DB" test --release --tsan \
-    packages/agent/src/agent_tests.blood \
+    packages/agent/scripts/test/agent_tests.blood \
     packages/coding-agent/scripts/test/rpc_tests.blood
 
 echo "[verify-sanitizers] Fuzz suite (100 candidates)..."

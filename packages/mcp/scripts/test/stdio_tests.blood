@@ -1,0 +1,232 @@
+// Checks stdio process startup, framing, deadlines and request IDs.
+namespace pi_mcp.tests
+
+test "pi_mcp stdio spawn_child preserves host PATH and overlays server env" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-env-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let script_path = std.path.join(tmp.path(), "env-mcp.sh")
+        let script = """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+              case "$$line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\\n' "$$id"
+                  ;;
+                *'"method":"notifications/initialized"'*)
+                  ;;
+                *'"method":"tools/call"'*)
+                  has_path="no"
+                  if [ -n "$$PATH" ]; then has_path="yes"; fi
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"path=%s,secret=%s,dup=%s"}],"isError":false,"structuredContent":{"hasPath":"%s","secret":"%s","dup":"%s"}}}\\n' "$$id" "$$has_path" "$${MCP_OVERLAY_SECRET:-missing}" "$${MCP_DUP_KEY:-missing}" "$$has_path" "$${MCP_OVERLAY_SECRET:-missing}" "$${MCP_DUP_KEY:-missing}"
+                  ;;
+              esac
+            done
+            """
+        std.sys.write_text(script_path, script)?
+
+        let env_pairs: Vec<pi_mcp.types.McpSecretPair> = [
+            pi_mcp.types.McpSecretPair {
+                key: "MCP_OVERLAY_SECRET",
+                value: std.Redacted.new("secret-42"),
+            },
+            pi_mcp.types.McpSecretPair {
+                key: "MCP_DUP_KEY",
+                value: std.Redacted.new("first"),
+            },
+            pi_mcp.types.McpSecretPair {
+                key: "MCP_DUP_KEY",
+                value: std.Redacted.new("second"),
+            },
+        ]
+        let spec = pi_mcp.stdio_client.StdioConnectSpec {
+            server_name: "envcheck",
+            command: "/bin/sh",
+            args: [script_path],
+            env: move env_pairs,
+            cwd: .Some(tmp.path().clone()),
+            timeout_ms: 5_000u64,
+        }
+        let client = match pi_mcp.stdio_client.PersistentStdioClient.connect(move spec) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let res = client.call_tool("check_env", "{}")
+        client.shutdown()
+        assert !res.is_error
+        let sc = res.structured_content_json ?? ""
+        assert sc.contains("\"hasPath\":\"yes\"")
+        assert sc.contains("\"secret\":\"secret-42\"")
+        assert sc.contains("\"dup\":\"second\"")
+    }
+}
+
+test "pi_mcp stdio handles >200 chunked writes, rejects mismatched JSON-RPC ids, and enforces overall deadline" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-frame-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let script_path = std.path.join(tmp.path(), "frame-mcp.sh")
+        let script = """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+              case "$$line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\\n' "$$id"
+                  ;;
+                *'"method":"notifications/initialized"'*)
+                  ;;
+                *'"name":"mismatch"'*)
+                  # Emit a stale response with wrong id first, then the matching response.
+                  printf '{"jsonrpc":"2.0","id":9999,"result":{"content":[{"type":"text","text":"STALE_WRONG_ID"}],"isError":false}}\\n'
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"MATCHED_ID_%s"}],"isError":false}}\\n' "$$id" "$$id"
+                  ;;
+                *'"name":"chunked"'*)
+                  # Emit >220 separate chunks before terminating newline.
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"' "$$id"
+                  i=0
+                  while [ "$$i" -lt 230 ]; do
+                    printf 'x'
+                    i=$$((i + 1))
+                  done
+                  printf '"}],"isError":false}}\\n'
+                  ;;
+                *'"name":"slow_partial"'*)
+                  # Trickle bytes without newline longer than timeout_ms; must time out without returning partial line.
+                  printf '{"jsonrpc":"2.0","id":%s,"result":' "$$id"
+                  sleep 0.15
+                  printf '{"content":['
+                  sleep 0.15
+                  printf '{"type":"text","text":"late"}]}'
+                  sleep 0.4
+                  printf '\\n'
+                  ;;
+              esac
+            done
+            """
+        std.sys.write_text(script_path, script)?
+
+        let spec = pi_mcp.stdio_client.StdioConnectSpec {
+            server_name: "frame",
+            command: "/bin/sh",
+            args: [script_path.clone()],
+            cwd: .Some(tmp.path().clone()),
+            timeout_ms: 5_000u64,
+        }
+        let client = match pi_mcp.stdio_client.PersistentStdioClient.connect(move spec) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+
+        // 1. Mismatched JSON-RPC id (9999) is ignored; matching response is returned.
+        let r_mismatch = client.call_tool("mismatch", "{}")
+        assert !r_mismatch.is_error
+        let tr_m = r_mismatch.to_tool_result()
+        let txt_m = match tr_m.content[0u64] {
+            .Text { text, .. } => text,
+            _ => "",
+        }
+        assert txt_m.starts_with("MATCHED_ID_")
+        assert !txt_m.contains("STALE_WRONG_ID")
+
+        // 2. Response split across >220 separate writes arrives intact without 200-chunk truncation.
+        let r_chunked = client.call_tool("chunked", "{}")
+        assert !r_chunked.is_error
+        let tr_c = r_chunked.to_tool_result()
+        let txt_c = match tr_c.content[0u64] {
+            .Text { text, .. } => text,
+            _ => "",
+        }
+        assert txt_c.len() == 230u64
+        client.shutdown()
+
+        // 3. Overall deadline triggers cleanly on slow partial trickle without returning partial JSON.
+        let slow_spec = pi_mcp.stdio_client.StdioConnectSpec {
+            server_name: "slowframe",
+            command: "/bin/sh",
+            args: [script_path],
+            cwd: .Some(tmp.path().clone()),
+            timeout_ms: 250u64,
+        }
+        let slow_client = match pi_mcp.stdio_client.PersistentStdioClient.connect(move slow_spec) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let r_slow = slow_client.call_tool("slow_partial", "{}")
+        slow_client.shutdown()
+        assert r_slow.is_error
+        let tr_s = r_slow.to_tool_result()
+        let txt_s = match tr_s.content[0u64] {
+            .Text { text, .. } => text,
+            _ => "",
+        }
+        assert txt_s.contains("Timed out")
+    }
+}
+
+test "pi_mcp stdio skips server-initiated request sharing client request id" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-collide-")?
+        defer {
+            tmp.close() catch { std.sys.IoError { .. } => assert false }
+        }
+        let script_path = std.path.join(tmp.path(), "collide-mcp.sh")
+        let script = """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+              case "$$line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\\n' "$$id"
+                  ;;
+                *'"method":"notifications/initialized"'*)
+                  ;;
+                *'"method":"tools/call"'*)
+                  # Emit a server-initiated request with the exact same id before the real response.
+                  printf '{"jsonrpc":"2.0","id":%s,"method":"sampling/createMessage","params":{}}\\n' "$$id"
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"after-server-req"}],"isError":false}}\\n' "$$id"
+                  ;;
+              esac
+            done
+            """
+        std.sys.write_text(script_path, script)?
+
+        let spec = pi_mcp.stdio_client.StdioConnectSpec {
+            server_name: "collide",
+            command: "/bin/sh",
+            args: [script_path],
+            cwd: .Some(tmp.path().clone()),
+            timeout_ms: 5_000u64,
+        }
+        let client = match pi_mcp.stdio_client.PersistentStdioClient.connect(move spec) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let res = client.call_tool("echo", "{}")
+        client.shutdown()
+        assert !res.is_error
+        let tr = res.to_tool_result()
+        let txt = match tr.content[0u64] {
+            .Text { text, .. } => text,
+            _ => "",
+        }
+        assert txt == "after-server-req"
+    }
+}
