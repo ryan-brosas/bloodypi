@@ -14,7 +14,7 @@ CLI binary (`pi_coding_agent.main`), cwd-bound services (`AgentServices`), unifi
 | `scripts/` | `generate-schemas.sh` (`--check` for drift), `generate-references.sh` (`--check` for drift), `migrate-sessions.sh`, `parity-ledger.json`, `check-parity-ledger.py`, `verify-external-oracles.py`, `run-mcp-conformance.py`, `mcp-conformance-baseline.json`, and `verify-sanitizers.sh` |
 | `examples/` | Workspace member `pi_coding_agent_examples` (`package.blood`, `run-all.sh`, 14 offline SDK examples `src/sdk_01_minimal.blood` through `src/sdk_14_bloodmode_mcp.blood` including `src/sdk_06_extensions.blood` and `src/sdk_09_api_keys_and_oauth.blood`, `src/rpc_client.blood`, `bloodmode/{01_repo_audit,02_batch_transform,03_branch_checkpoint}.lua`, and 4 legacy samples), indexed in `examples/README.md` |
 
-The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`, `patternProperties`, and `add_definitions`) and shared model definitions from `packages/ai/src/providers/model_schema.blood` (`pi_ai.model_schema`), then written by `bloodypi schemas generate`. Run `bloodypi schemas validate <name> <file>` to validate a config file and `bloodypi schemas references` to regenerate or check [docs/models-configuration.md](../../docs/models-configuration.md). Tests in `scripts/test/schemas_tests.blood` fail when the committed schemas or reference doc drift.
+The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`, `patternProperties`, and `add_definitions`) and shared model definitions from `packages/ai/src/providers/model_schema.blood` (`pi_ai.providers.model_schema`), then written by `bloodypi schemas generate`. Run `bloodypi schemas validate <name> <file>` to validate a config file and `bloodypi schemas references` to regenerate or check [docs/models-configuration.md](../../docs/models-configuration.md). Tests in `scripts/test/schemas_tests.blood` fail when the committed schemas or reference doc drift.
 
 ## Purpose and layer
 
@@ -40,7 +40,7 @@ The schemas are built from `src/core/schemas/` with `pi_schema` (`$ref`, `$defs`
 | `ModelBridge` (`pi_bloodmode.models_bridge`) | `CatalogModelBridge`, `ReadOnlyCatalogModelBridge` (`extensions/codemode/models.blood`) | Script `models.*` queries, `classify`, and `generateImages` with `std.Redacted` auth |
 | `WorkerGate` (`pi_bloodmode.workers`) | `LiveWorkerGate` | Process-wide FIFO codemode worker concurrency gate (`PI_CODEMODE_MAX_WORKERS`) |
 | `McpBridge` (`extensions/codemode/exec.blood`) | `RuntimeMcpBridge` (`core/runtime/tool_host.blood`), `NamespaceRegistryMcpBridge` and `NullMcpBridge` (`extensions/codemode/exec.blood`) | Live MCP tool execution, connecting-namespace waits, and MCP tool/namespace discovery |
-| `CodemodeHostBridge` (`pi_bloodmode.sandbox`) | `CodingAgentCodemodeBridge` (`extensions/codemode/exec.blood`) | Built-in and MCP tool execution (delegating MCP calls to `McpBridge`) from inside Lua 5.1 codemode scripts |
+| `CodemodeHostBridge` (`pi_bloodmode.exec`) | `CodingAgentCodemodeBridge` (`extensions/codemode/exec.blood`) | Built-in and MCP tool execution (delegating MCP calls to `McpBridge`) from inside Lua 5.1 codemode scripts |
 | `ToolHost` (`pi_agent.loop`) | `AgentToolHost` (`core/runtime/tool_host.blood`), `RegistryToolHost` (`core/tools/registry.blood`) | Dynamic per-turn `specs()` refresh and tool execution for `pi_agent` |
 | `ExtensionHost` (`core/extensions/runner.blood`) | `NoopExtensionHost`, `RegistryExtensionHost` | Trust-gated extension manifests, custom slash commands, dynamic tool specs, header overrides, and lifecycle event dispatch |
 | `AgentHooks` (`pi_agent.loop`) | `ExtensionAgentHooks` (`core/extensions/runner.blood`) | Bridges `ExtensionHost` into `pi_agent.loop` for `before_tool_call` blocking/termination, `after_tool_call` overrides, and `transform_context` |
@@ -99,7 +99,7 @@ Native builds omit Bun shims, the experimental JS resolver and the optional llam
 | Module | Concept and key exports |
 | --- | --- |
 | `mcp/` | Trust-gated config with runtime schema validation and `std.Redacted` interpolation (`config.blood`), exposure modes (`exposure.blood`), connecting-namespace state machine (`namespaces.blood`, `NamespaceRegistry`), MCP resource tools (`resources.blood`), server connection lifecycle (`connection.blood`), tool and resource dispatch (`dispatch.blood`), persistent `McpRuntime` (`runtime.blood`), and facade (`lib.blood`) |
-| `codemode/` | Tool specification (`tool.blood`), native bloodmode router (`lib.blood`), executor, output, models, store, mesh, memory, actors and tasks |
+| `codemode/` | Tool specification (`tool.blood`), unified Fabric router (`lib.blood`), executor (`exec.blood`), Fabric domain action handlers (`fabric.blood`), lifecycle hooks (`hooks.blood`), `PiSessionMemorySource` (`memory_source.blood`), output (`output.blood`), models (`models.blood`), branch store (`store.blood`), mesh and decisions (`mesh.blood`), memory (`memory.blood`), actors (`actors.blood`), and tasks (`tasks.blood`) |
 | `tool_search/tool.blood` | Deferred tool discovery and activation |
 
 ### `src/modes/` and `src/utils/`

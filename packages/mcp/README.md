@@ -107,7 +107,7 @@ To read one page, call `list_tools_page(.None)`, `list_resources_page(.None)`, `
 
 `HttpMcpClient.connect()` offers `2025-11-25` in the JSON-RPC `initialize` body. It accepts `2025-11-25`, `2025-06-18`, `2025-03-26`, or `2024-11-05`. Missing and unsupported values fail initialization. The negotiated value sets the `MCP-Protocol-Version` header on subsequent requests and session deletion.
 
-When the server responds with `Content-Type: text/event-stream`, `HttpMcpClient` parses events through `pi_ai.sse.Parser`, updates `last_event_id` and `reconnect_delay_ms` from `id:` and `retry:` fields, records server notifications, and returns the matching JSON-RPC response. On HTTP `401` or `403`, `HttpMcpClient` transitions to `.NeedsAuth` and stores the `WWW-Authenticate` header in `last_auth_challenge`.
+When the server responds with `Content-Type: text/event-stream`, `HttpMcpClient` parses events through `pi_ai.utils.sse.Parser`, updates `last_event_id` and `reconnect_delay_ms` from `id:` and `retry:` fields, records server notifications, and returns the matching JSON-RPC response. On HTTP `401` or `403`, `HttpMcpClient` transitions to `.NeedsAuth` and stores the `WWW-Authenticate` header in `last_auth_challenge`.
 
 ## Check and test
 

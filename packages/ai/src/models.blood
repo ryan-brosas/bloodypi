@@ -1,1412 +1,893 @@
-// Model catalog, API kind parsing, and default provider endpoints.
+// Unified thread-safe Models engine owning provider registry, auth resolution, refresh, and dispatch.
 namespace pi_ai.models
 
-@derive(Copy, Eq, Show)
-pub enum ApiKind {
-    AnthropicMessages,
-    OpenAIResponses,
-    OpenAICompletions,
-    GoogleGenerativeAI,
-    PiMessages,
-    GoogleInteractions,
-    MistralConversations,
-    BedrockConverseStream,
+pub struct CreateModelsOptions {
+    pub auth_path: Option<str> = .None,
+    pub models_store_path: Option<str> = .None,
+    pub models_json_path: Option<str> = .None,
+    pub env_overrides: Vec<(str, str)> = [],
+    pub refresh_policy: pi_ai.auth.types.RefreshPolicy = pi_ai.auth.types.RefreshPolicy {},
+    pub token_url_override: Option<str> = .None,
+    pub default_headers: Vec<(str, str)> = [],
 }
 
-pub fn api_kind_to_str(a: ApiKind) -> str {
-    match a {
-        .AnthropicMessages => "anthropic-messages",
-        .OpenAIResponses => "openai-responses",
-        .OpenAICompletions => "openai-completions",
-        .GoogleGenerativeAI => "google-generative-ai",
-        .PiMessages => "pi-messages",
-        .GoogleInteractions => "google-interactions",
-        .MistralConversations => "mistral-conversations",
-        .BedrockConverseStream => "bedrock-converse-stream",
+pub struct RefreshOutcome {
+    pub provider_id: str,
+    pub restored_from_store: bool = false,
+    pub refreshed_from_network: bool = false,
+    pub published: bool = false,
+    pub stale_generation: bool = false,
+    pub error: Option<str> = .None,
+}
+
+priv struct ModelsState {
+    providers: Map<str, pi_ai.providers.types.Provider>,
+    refresh_generations: Map<str, u64>,
+    models_store: pi_ai.models_store.ModelsStore,
+}
+
+/// Linear handle to a thread-safe `Models` registry; call `share()` across tasks and `close()` every handle.
+pub struct Models {
+    priv inner: std.sync.Shared<std.sync.Mutex<ModelsState>>,
+    // Serializes disk writes outside `inner` (lock order: persist_lock -> inner) so fsync never blocks readers.
+    priv persist_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    priv auth_store: Option<pi_ai.auth.credential_store.CredentialStore>,
+    priv session_resources: pi_ai.session_resources.SessionResourceRegistry,
+    priv auth_path: Option<str>,
+    priv env_overrides: Vec<(str, str)>,
+    priv refresh_policy: pi_ai.auth.types.RefreshPolicy,
+    priv token_url_override: Option<str>,
+    priv default_headers: Vec<(str, str)>,
+}
+
+/// Creates an empty `Models` collection backed by optional auth and models-store paths.
+pub fn Models.new(opts: CreateModelsOptions = CreateModelsOptions {}) -> Models {
+    let store = match opts.models_store_path {
+        .Some(p) if !p.trim().is_empty() => pi_ai.models_store.ModelsStore.new(p.trim()),
+        _ => pi_ai.models_store.ModelsStore.in_memory(),
+    }
+    let auth_store: Option<pi_ai.auth.credential_store.CredentialStore> = match opts.auth_path {
+        .Some(p) if !p.trim().is_empty() => .Some(pi_ai.auth.credential_store.CredentialStore.new(p.trim())),
+        _ => .None,
+    }
+    let state = ModelsState {
+        providers: Map.new(),
+        refresh_generations: Map.new(),
+        models_store: move store,
+    }
+    Models {
+        inner: std.sync.Shared.new_mutex(move state),
+        persist_lock: std.sync.Shared.new_mutex(0u64),
+        auth_store: move auth_store,
+        session_resources: pi_ai.session_resources.SessionResourceRegistry.new(),
+        auth_path: opts.auth_path.clone(),
+        env_overrides: opts.env_overrides.clone(),
+        refresh_policy: opts.refresh_policy,
+        token_url_override: opts.token_url_override.clone(),
+        default_headers: opts.default_headers.clone(),
     }
 }
 
-pub fn parse_api_kind(s: str) -> Option<ApiKind> {
-    if s == "anthropic-messages" { return .Some(.AnthropicMessages) }
-    if s == "openai-responses" || s == "openai-codex-responses" || s == "azure-openai-responses" {
-        return .Some(.OpenAIResponses)
+/// Creates a `Models` collection seeded with all 45 built-in providers and generated catalogs.
+pub fn Models.builtin(opts: CreateModelsOptions = CreateModelsOptions {}) -> Models {
+    let m = Models.new(opts)
+    for p in pi_ai.providers.all.builtin_providers() {
+        m.set_provider(p)
     }
-    if s == "openai-completions" {
-        return .Some(.OpenAICompletions)
-    }
-    if s == "google-generative-ai" || s == "google-vertex" {
-        return .Some(.GoogleGenerativeAI)
-    }
-    if s == "pi-messages" {
-        return .Some(.PiMessages)
-    }
-    if s == "google-interactions" {
-        return .Some(.GoogleInteractions)
-    }
-    if s == "mistral-conversations" {
-        return .Some(.MistralConversations)
-    }
-    if s == "bedrock-converse-stream" {
-        return .Some(.BedrockConverseStream)
-    }
-    .None
+    m
 }
 
-@derive(Copy, Eq, Show)
-pub struct ModelCostRates {
-    pub input: f64 = 0.0,
-    pub output: f64 = 0.0,
-    pub cache_read: f64 = 0.0,
-    pub cache_write: f64 = 0.0,
-}
-
-@derive(Copy, Eq, Show)
-pub struct ModelCostTier {
-    pub up_to_tokens: u64,
-    pub input: f64,
-    pub output: f64,
-    pub cache_read: f64 = 0.0,
-    pub cache_write: f64 = 0.0,
-}
-
-@derive(Copy, Eq, Show)
-pub struct ImageResizeLimits {
-    pub max_width: u64 = 2000u64,
-    pub max_height: u64 = 2000u64,
-    pub max_bytes: u64 = 4_718_592u64,
-    pub jpeg_quality: Option<u64> = .None,
-}
-
-@derive(Eq, Show)
-pub struct ModelInputLimits {
-    pub max_request_bytes: Option<u64> = .None,
-    pub max_images_per_message: Option<u64> = .None,
-    pub max_images_per_request: Option<u64> = .None,
-    pub image_resize: Option<ImageResizeLimits> = .None,
-}
-
-@derive(Copy, Eq, Show)
-pub struct ModelPromptCache {
-    pub short_ttl_secs: Option<u64> = .None,
-    pub long_ttl_secs: Option<u64> = .None,
-    pub cache_write_1h_multiplier: Option<f64> = .None,
-}
-
-@derive(Eq, Show)
-pub struct ThinkingLevelMap {
-    pub off: Option<str> = .None,
-    pub minimal: Option<str> = .None,
-    pub low: Option<str> = .None,
-    pub medium: Option<str> = .None,
-    pub high: Option<str> = .None,
-    pub xhigh: Option<str> = .None,
-    pub max: Option<str> = .None,
-    pub hidden_levels: Vec<pi_ai.types.ThinkingLevel> = [],
-}
-
-pub fn ThinkingLevelMap.resolve(m: ThinkingLevelMap, lvl: pi_ai.types.ThinkingLevel) -> Option<str> {
-    match lvl {
-        .Off => m.off.clone(),
-        .Minimal => m.minimal.clone(),
-        .Low => m.low.clone(),
-        .Medium => m.medium.clone(),
-        .High => m.high.clone(),
-        .XHigh => m.xhigh.clone(),
-        .Max => m.max.clone(),
+/// Creates an empty `Models` collection backed by a caller-supplied `CredentialStore`.
+pub fn Models.with_credential_store(
+    opts: CreateModelsOptions,
+    move store: pi_ai.auth.credential_store.CredentialStore,
+) -> Models {
+    let mstore = match opts.models_store_path {
+        .Some(p) if !p.trim().is_empty() => pi_ai.models_store.ModelsStore.new(p.trim()),
+        _ => pi_ai.models_store.ModelsStore.in_memory(),
+    }
+    let state = ModelsState {
+        providers: Map.new(),
+        refresh_generations: Map.new(),
+        models_store: move mstore,
+    }
+    Models {
+        inner: std.sync.Shared.new_mutex(move state),
+        persist_lock: std.sync.Shared.new_mutex(0u64),
+        auth_store: .Some(move store),
+        session_resources: pi_ai.session_resources.SessionResourceRegistry.new(),
+        auth_path: opts.auth_path.clone(),
+        env_overrides: opts.env_overrides.clone(),
+        refresh_policy: opts.refresh_policy,
+        token_url_override: opts.token_url_override.clone(),
+        default_headers: opts.default_headers.clone(),
     }
 }
 
-pub fn ThinkingLevelMap.is_hidden(m: ThinkingLevelMap, lvl: pi_ai.types.ThinkingLevel) -> bool {
-    m.hidden_levels.contains(lvl)
+/// Creates a built-in `Models` collection backed by a caller-supplied `CredentialStore`.
+pub fn Models.builtin_with_credential_store(
+    opts: CreateModelsOptions,
+    move store: pi_ai.auth.credential_store.CredentialStore,
+) -> Models {
+    let m = Models.with_credential_store(opts, move store)
+    for p in pi_ai.providers.all.builtin_providers() {
+        m.set_provider(p)
+    }
+    m
 }
 
-@derive(Copy, Eq, Show)
-pub enum MaxTokensField {
-    MaxTokens,
-    MaxCompletionTokens,
-}
-
-pub fn max_tokens_field_to_str(f: MaxTokensField) -> str {
-    match f {
-        .MaxTokens => "max_tokens",
-        .MaxCompletionTokens => "max_completion_tokens",
+pub fn Models.share(m: Models) -> Models {
+    let shared_auth: Option<pi_ai.auth.credential_store.CredentialStore> = match m.auth_store {
+        .Some(s) => .Some(s.share()),
+        .None => .None,
+    }
+    Models {
+        inner: m.inner.share(),
+        persist_lock: m.persist_lock.share(),
+        auth_store: move shared_auth,
+        session_resources: m.session_resources.share(),
+        auth_path: m.auth_path.clone(),
+        env_overrides: m.env_overrides.clone(),
+        refresh_policy: m.refresh_policy,
+        token_url_override: m.token_url_override.clone(),
+        default_headers: m.default_headers.clone(),
     }
 }
 
-pub fn parse_max_tokens_field(s: str) -> Option<MaxTokensField> {
-    if s == "max_tokens" { return .Some(.MaxTokens) }
-    if s == "max_completion_tokens" { return .Some(.MaxCompletionTokens) }
-    .None
+pub fn Models.close(move m: Models) {
+    if move m.auth_store is .Some(s) {
+        s.close()
+    }
+    m.session_resources.close()
+    std.sync.Shared.release_mutex(move m.persist_lock)
+    std.sync.Shared.release_mutex(move m.inner)
 }
 
-@derive(Copy, Eq, Show)
-pub enum ReasoningFormat {
-    OpenAI,
-    OpenRouter,
-    DeepSeek,
-    Together,
-    Baseten,
-    Zai,
-    Qwen,
-    QwenChatTemplate,
-    ChatTemplate,
-    StringThinking,
+pub fn Models.session_resources(m: Models) -> pi_ai.session_resources.SessionResourceRegistry {
+    m.session_resources.share()
 }
 
-pub fn reasoning_format_to_str(f: ReasoningFormat) -> str {
-    match f {
-        .OpenAI => "openai",
-        .OpenRouter => "openrouter",
-        .DeepSeek => "deepseek",
-        .Together => "together",
-        .Baseten => "baseten",
-        .Zai => "zai",
-        .Qwen => "qwen",
-        .QwenChatTemplate => "qwen-chat-template",
-        .ChatTemplate => "chat-template",
-        .StringThinking => "string-thinking",
+pub fn Models.set_provider(m: Models, provider: pi_ai.providers.types.Provider) {
+    std.sync.Shared.with_mutex(m.inner) { mut st =>
+        let next = (st.refresh_generations.lookup(provider.id) ?? 0u64) + 1u64
+        st.refresh_generations.insert(provider.id.clone(), next)
+        st.providers.insert(provider.id.clone(), provider.clone())
     }
 }
 
-pub fn parse_reasoning_format(s: str) -> Option<ReasoningFormat> {
-    if s == "openai" { return .Some(.OpenAI) }
-    if s == "openrouter" { return .Some(.OpenRouter) }
-    if s == "deepseek" || s == "ant-ling" { return .Some(.DeepSeek) }
-    if s == "together" { return .Some(.Together) }
-    if s == "baseten" { return .Some(.Baseten) }
-    if s == "zai" { return .Some(.Zai) }
-    if s == "qwen" { return .Some(.Qwen) }
-    if s == "qwen-chat-template" { return .Some(.QwenChatTemplate) }
-    if s == "chat-template" { return .Some(.ChatTemplate) }
-    if s == "string-thinking" { return .Some(.StringThinking) }
-    .None
-}
-
-@derive(Copy, Eq, Show)
-pub enum SessionAffinityFormat {
-    OpenAI,
-    OpenAINoSession,
-    OpenRouter,
-}
-
-pub fn session_affinity_format_to_str(f: SessionAffinityFormat) -> str {
-    match f {
-        .OpenAI => "openai",
-        .OpenAINoSession => "openai-nosession",
-        .OpenRouter => "openrouter",
+pub fn Models.delete_provider(m: Models, id: str) -> bool {
+    std.sync.Shared.with_mutex(m.inner) { mut st =>
+        let next = (st.refresh_generations.lookup(id) ?? 0u64) + 1u64
+        st.refresh_generations.insert(id.clone(), next)
+        st.providers.remove(id).is_some()
     }
 }
 
-pub fn parse_session_affinity_format(s: str) -> Option<SessionAffinityFormat> {
-    if s == "openai" { return .Some(.OpenAI) }
-    if s == "openai-nosession" { return .Some(.OpenAINoSession) }
-    if s == "openrouter" { return .Some(.OpenRouter) }
-    .None
-}
-
-@derive(Copy, Eq, Show)
-pub enum ThinkingTokenBudgetField {
-    ThinkingTokenBudget,
-    ThinkingBudget,
-    ThinkingBudgetTokens,
-}
-
-pub fn thinking_token_budget_field_to_str(f: ThinkingTokenBudgetField) -> str {
-    match f {
-        .ThinkingTokenBudget => "thinking_token_budget",
-        .ThinkingBudget => "thinking_budget",
-        .ThinkingBudgetTokens => "thinking_budget_tokens",
+pub fn Models.clear_providers(m: Models) {
+    std.sync.Shared.with_mutex(m.inner) { mut st =>
+        let keys: Vec<str> = []
+        for k in st.providers.keys_view() {
+            keys.push(k.clone())
+        }
+        for k in keys {
+            let next = (st.refresh_generations.lookup(k) ?? 0u64) + 1u64
+            st.refresh_generations.insert(k.clone(), next)
+            let _ = st.providers.remove(k)
+        }
     }
 }
 
-pub fn parse_thinking_token_budget_field(s: str) -> Option<ThinkingTokenBudgetField> {
-    if s == "thinking_token_budget" { return .Some(.ThinkingTokenBudget) }
-    if s == "thinking_budget" { return .Some(.ThinkingBudget) }
-    if s == "thinking_budget_tokens" { return .Some(.ThinkingBudgetTokens) }
-    .None
-}
-
-@derive(Copy, Eq, Show)
-pub enum PromptCacheKeyMode {
-    Auto,
-    Enabled,
-    Disabled,
-}
-
-pub fn prompt_cache_key_mode_to_str(m: PromptCacheKeyMode) -> str {
-    match m {
-        .Auto => "auto",
-        .Enabled => "enabled",
-        .Disabled => "disabled",
+pub fn Models.get_provider(m: Models, id: str) -> Option<pi_ai.providers.types.Provider> {
+    std.sync.Shared.with_mutex(m.inner) { st =>
+        st.providers.get_view(id).map { move p => p.to_owned() }
     }
 }
 
-pub fn parse_prompt_cache_key_mode(s: str) -> Option<PromptCacheKeyMode> {
-    if s == "auto" { return .Some(.Auto) }
-    if s == "enabled" { return .Some(.Enabled) }
-    if s == "disabled" { return .Some(.Disabled) }
-    .None
+pub fn Models.provider_ids(m: Models) -> Vec<str> {
+    let ids = std.sync.Shared.with_mutex(m.inner) { st =>
+        let out: Vec<str> = []
+        for k in st.providers.keys_view() {
+            out.push(k.clone())
+        }
+        out
+    }
+    sort_strs(mut ids)
+    ids
 }
 
-@derive(Copy, Eq, Show)
-pub enum CacheControlFormat {
-    Anthropic,
+pub fn Models.get_models(
+    m: Models,
+    provider: Option<str> = .None,
+) -> Vec<pi_ai.model_types.ChatModel> {
+    let out: Vec<pi_ai.model_types.ChatModel> = []
+    for item in m.get_all_models(provider) {
+        if item is .Chat(c) {
+            out.push(c.clone())
+        }
+    }
+    sort_chat_models(mut out)
+    out
 }
 
-pub fn cache_control_format_to_str(f: CacheControlFormat) -> str {
-    match f {
-        .Anthropic => "anthropic",
+pub fn Models.get_all_models(
+    m: Models,
+    provider: Option<str> = .None,
+) -> Vec<pi_ai.model_types.AnyModel> {
+    std.sync.Shared.with_mutex(m.inner) { st =>
+        let out: Vec<pi_ai.model_types.AnyModel> = []
+        match provider {
+            .Some(pid) => {
+                if st.providers.get_view(pid) is .Some(p) {
+                    for model in p.to_owned().effective_models() {
+                        out.push(model.clone())
+                    }
+                }
+            },
+            .None => {
+                for k in st.providers.keys_view() {
+                    if st.providers.get_view(k) is .Some(p) {
+                        for model in p.to_owned().effective_models() {
+                            out.push(model.clone())
+                        }
+                    }
+                }
+            },
+        }
+        out
     }
 }
 
-pub fn parse_cache_control_format(s: str) -> Option<CacheControlFormat> {
-    if s == "anthropic" { return .Some(.Anthropic) }
-    .None
-}
-
-@derive(Copy, Eq, Show)
-pub enum GoogleThinkingConfig {
-    Level,
-    Budget,
-}
-
-pub fn google_thinking_config_to_str(c: GoogleThinkingConfig) -> str {
-    match c {
-        .Level => "level",
-        .Budget => "budget",
+pub fn Models.get_models_of_type(
+    m: Models,
+    model_type: pi_ai.types.ModelType,
+    provider: Option<str> = .None,
+) -> Vec<pi_ai.types.ModelInfo> {
+    let out: Vec<pi_ai.types.ModelInfo> = []
+    for item in m.get_all_models(provider) {
+        match (model_type, item) {
+            (.Chat, .Chat(c)) => out.push(pi_ai.model_types.model_info_from_chat(c)),
+            (.Image, .Image(im)) => out.push(pi_ai.model_types.model_info_from_image(im)),
+            (.Classifier, .Classifier(cm)) => out.push(pi_ai.model_types.model_info_from_classifier(cm)),
+            _ => (),
+        }
     }
+    sort_model_infos(mut out)
+    out
 }
 
-pub fn parse_google_thinking_config(s: str) -> Option<GoogleThinkingConfig> {
-    if s == "level" { return .Some(.Level) }
-    if s == "budget" { return .Some(.Budget) }
-    .None
-}
-
-@derive(Copy, Eq, Show)
-pub enum SystemOneImageInput {
-    Assets,
-    Images,
-    StateImageUrls,
-}
-
-pub fn system_one_image_input_to_str(i: SystemOneImageInput) -> str {
-    match i {
-        .Assets => "assets",
-        .Images => "images",
-        .StateImageUrls => "state-image-urls",
-    }
-}
-
-pub fn parse_system_one_image_input(s: str) -> Option<SystemOneImageInput> {
-    if s == "assets" { return .Some(.Assets) }
-    if s == "images" { return .Some(.Images) }
-    if s == "state-image-urls" { return .Some(.StateImageUrls) }
-    .None
-}
-
-@derive(Eq, Show)
-pub struct AnthropicFallbackModel {
-    pub provider: str,
-    pub model: str,
-    pub cost: ModelCostRates = ModelCostRates {},
-}
-
-@derive(Eq, Show)
-pub struct ModelCompat {
-    pub max_tokens_field: Option<MaxTokensField> = .None,
-    pub supports_usage_in_streaming: bool = true,
-    pub supports_finish_reason: bool = true,
-    pub supports_max_output_tokens: bool = true,
-    pub force_adaptive_thinking: Option<bool> = .None,
-    pub supports_temperature: Option<bool> = .None,
-    pub supports_store: Option<bool> = .None,
-    pub supports_developer_role: Option<bool> = .None,
-    pub supports_reasoning_effort: Option<bool> = .None,
-    pub requires_tool_result_name: Option<bool> = .None,
-    pub requires_assistant_after_tool_result: Option<bool> = .None,
-    pub requires_non_null_assistant_content: Option<bool> = .None,
-    pub requires_tools_with_tool_history: Option<bool> = .None,
-    pub requires_thinking_as_text: Option<bool> = .None,
-    pub requires_reasoning_content_on_assistant_messages: Option<bool> = .None,
-    pub requires_tool_call_id: Option<bool> = .None,
-    pub thinking_format: Option<ReasoningFormat> = .None,
-    pub thinking_token_budget_field: Option<ThinkingTokenBudgetField> = .None,
-    pub supports_thinking_token_budget: Option<bool> = .None,
-    pub zai_tool_stream: Option<bool> = .None,
-    pub supports_openai_grammar_tools: Option<bool> = .None,
-    pub supports_mid_convo_system_messages: Option<bool> = .None,
-    pub supports_mid_convo_tool_additions: Option<bool> = .None,
-    pub supports_mid_convo_tool_changes: Option<bool> = .None,
-    pub supports_mid_convo_effort: Option<bool> = .None,
-    pub supports_strict_mode: Option<bool> = .None,
-    pub supports_strict_tools: Option<bool> = .None,
-    pub cache_control_format: Option<CacheControlFormat> = .None,
-    pub send_session_affinity_headers: Option<bool> = .None,
-    pub session_affinity_format: Option<SessionAffinityFormat> = .None,
-    pub prompt_cache_key_mode: Option<PromptCacheKeyMode> = .None,
-    pub supports_long_cache_retention: Option<bool> = .None,
-    pub vllm_priority: Option<f64> = .None,
-    pub supports_additional_tools: Option<bool> = .None,
-    pub supports_tool_search: Option<bool> = .None,
-    pub supports_explicit_prompt_cache_mode: Option<bool> = .None,
-    pub supports_eager_tool_input_streaming: Option<bool> = .None,
-    pub supports_cache_control_on_tools: Option<bool> = .None,
-    pub allow_empty_signature: Option<bool> = .None,
-    pub supports_message_threads: Option<bool> = .None,
-    pub supports_reasoning_replay: Option<bool> = .None,
-    pub google_thinking_config: Option<GoogleThinkingConfig> = .None,
-    pub system_one_image_input: Option<SystemOneImageInput> = .None,
-    pub send_image_opt_in_header: Option<bool> = .None,
-    pub open_router_routing_json: Option<str> = .None,
-    pub vercel_gateway_routing_json: Option<str> = .None,
-    pub chat_template_kwargs_json: Option<str> = .None,
-    pub chat_template_args_json: Option<str> = .None,
-    pub allowed_fallback_models: Vec<AnthropicFallbackModel> = [],
-}
-
-pub fn effective_thinking_token_budget_field(c: ModelCompat) -> Option<ThinkingTokenBudgetField> {
-    if c.thinking_token_budget_field is .Some(f) {
-        return .Some(f)
-    }
-    if c.supports_thinking_token_budget == .Some(true) {
-        return .Some(.ThinkingTokenBudget)
+pub fn Models.get_model(
+    m: Models,
+    provider: str,
+    id: str,
+) -> Option<pi_ai.model_types.ChatModel> {
+    for item in m.get_all_models(.Some(provider.clone())) {
+        if item is .Chat(c) && c.id == id {
+            return .Some(c.clone())
+        }
     }
     .None
 }
 
-pub struct ModelSpec {
-    pub id: str,
-    pub name: str,
-    pub api: ApiKind,
-    pub api_raw: str,
-    pub provider: str,
-    pub base_url: str,
-    pub reasoning: bool = false,
-    pub supports_images: bool = true,
-    pub context_window: u64 = 128000u64,
-    pub max_tokens: u64 = 16384u64,
-    pub cost: ModelCostRates = ModelCostRates {},
-    pub cost_tiers: Vec<ModelCostTier> = [],
-    pub input_limits: Option<ModelInputLimits> = .None,
-    pub prompt_cache: Option<ModelPromptCache> = .None,
-    pub thinking_level_map: Option<ThinkingLevelMap> = .None,
-    pub compat: ModelCompat = ModelCompat {},
-    pub headers: Vec<(str, str)> = [],
-    pub api_key_override: Option<str> = .None,
-    pub deprecated: bool = false,
-}
-
-pub fn default_base_url_for_provider(provider: str) -> Option<str> {
-    if provider == "anthropic" { return .Some("https://api.anthropic.com") }
-    if provider == "openai" { return .Some("https://api.openai.com/v1") }
-    if provider == "google" { return .Some("https://generativelanguage.googleapis.com/v1beta") }
-    if provider == "openrouter" { return .Some("https://openrouter.ai/api/v1") }
-    if provider == "groq" { return .Some("https://api.groq.com/openai/v1") }
-    if provider == "xai" { return .Some("https://api.x.ai/v1") }
-    if provider == "deepseek" { return .Some("https://api.deepseek.com/v1") }
-    if provider == "mistral" { return .Some("https://api.mistral.ai/v1") }
-    if provider == "cerebras" { return .Some("https://api.cerebras.ai/v1") }
-    if provider == "github-copilot" { return .Some("https://api.githubcopilot.com") }
-    if provider == "openai-codex" { return .Some("https://chatgpt.com/backend-api") }
-    if provider == "google-vertex" { return .Some("https://us-central1-aiplatform.googleapis.com/v1") }
-    if provider == "google-ai-ultra" { return .Some("https://generativelanguage.googleapis.com/v1beta") }
-    if provider == "azure-openai-responses" || provider == "azure" { return .Some("https://api.openai.com/v1") }
-    if provider == "radius" { return .Some("https://api.radius.pi.dev") }
-    if provider == "amazon-bedrock" { return .Some("https://bedrock-runtime.us-east-1.amazonaws.com") }
-    if provider == "ant-ling" { return .Some("https://api.ant-ling.com/v1") }
-    if provider == "baseten" { return .Some("https://inference.baseten.co/v1") }
-    if provider == "cloudflare-ai-gateway" {
-        return .Some("https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/compat")
+pub fn Models.get_image_model(
+    m: Models,
+    provider: str,
+    id: str,
+) -> Option<pi_ai.model_types.ImageModel> {
+    for item in m.get_all_models(.Some(provider.clone())) {
+        if item is .Image(im) && im.id == id {
+            return .Some(im.clone())
+        }
     }
-    if provider == "cloudflare-workers-ai" {
-        return .Some("https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1")
-    }
-    if provider == "fireworks" { return .Some("https://api.fireworks.ai/inference/v1") }
-    if provider == "huggingface" { return .Some("https://router.huggingface.co/v1") }
-    if provider == "kimi-coding" { return .Some("https://api.kimi.com/coding/v1") }
-    if provider == "meta" { return .Some("https://api.meta.ai/v1") }
-    if provider == "minimax" { return .Some("https://api.minimax.io/anthropic") }
-    if provider == "minimax-cn" { return .Some("https://api.minimaxi.com/anthropic") }
-    if provider == "moonshotai" { return .Some("https://api.moonshot.ai/v1") }
-    if provider == "moonshotai-cn" { return .Some("https://api.moonshot.cn/v1") }
-    if provider == "nvidia" { return .Some("https://integrate.api.nvidia.com/v1") }
-    if provider == "opencode" { return .Some("https://opencode.ai/zen/v1") }
-    if provider == "opencode-go" { return .Some("https://opencode.ai/zen/go/v1") }
-    if provider == "qwen-token-plan" || provider == "qwen-token-plan-individual" {
-        return .Some("https://token-plan.maas.qwencloudapi.com/compatible-mode/v1")
-    }
-    if provider == "qwen-token-plan-cn" || provider == "qwen-token-plan-individual-cn" {
-        return .Some("https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1")
-    }
-    if provider == "together" { return .Some("https://api.together.xyz/v1") }
-    if provider == "typesafe" { return .Some("https://api.typesafe.ai/v1") }
-    if provider == "vercel-ai-gateway" { return .Some("https://ai-gateway.vercel.sh/v1") }
-    if provider == "xiaomi" { return .Some("https://api.xiaomimimo.com/v1") }
-    if provider == "xiaomi-token-plan-ams" { return .Some("https://token-plan-ams.xiaomimimo.com/v1") }
-    if provider == "xiaomi-token-plan-cn" { return .Some("https://token-plan-cn.xiaomimimo.com/v1") }
-    if provider == "xiaomi-token-plan-sgp" { return .Some("https://token-plan-sgp.xiaomimimo.com/v1") }
-    if provider == "zai" { return .Some("https://api.z.ai/api/paas/v4") }
-    if provider == "zai-coding-cn" { return .Some("https://open.bigmodel.cn/api/coding/paas/v4") }
     .None
 }
 
-pub fn default_base_url(provider: str, api: ApiKind) -> str {
-    if default_base_url_for_provider(provider) is .Some(url) {
-        return url
+pub fn Models.get_classifier_model(
+    m: Models,
+    provider: str,
+    id: str,
+) -> Option<pi_ai.model_types.ClassifierModel> {
+    for item in m.get_all_models(.Some(provider.clone())) {
+        if item is .Classifier(cm) && cm.id == id {
+            return .Some(cm.clone())
+        }
     }
-    match api {
-        .AnthropicMessages => "https://api.anthropic.com",
-        .OpenAIResponses => "https://api.openai.com/v1",
-        .OpenAICompletions => "https://api.openai.com/v1",
-        .GoogleGenerativeAI => "https://generativelanguage.googleapis.com/v1beta",
-        .PiMessages => "https://api.radius.pi.dev",
-        .GoogleInteractions => "https://generativelanguage.googleapis.com/v1beta",
-        .MistralConversations => "https://api.mistral.ai/v1",
-        .BedrockConverseStream => "https://bedrock-runtime.us-east-1.amazonaws.com",
+    .None
+}
+
+pub fn Models.get_model_of_type(
+    m: Models,
+    model_type: pi_ai.types.ModelType,
+    provider: str,
+    id: str,
+) -> Option<pi_ai.types.ModelInfo> {
+    match model_type {
+        .Chat => m.get_model(provider, id).map { move c => pi_ai.model_types.model_info_from_chat(c) },
+        .Image => m.get_image_model(provider, id).map { move im => pi_ai.model_types.model_info_from_image(im) },
+        .Classifier => m.get_classifier_model(provider, id).map { move cm => pi_ai.model_types.model_info_from_classifier(cm) },
     }
 }
 
-pub fn builtin_catalog() -> Vec<ModelSpec> {
-    pi_ai.catalog_generated.catalog_models()
+pub fn Models.get_default_model_id(m: Models, provider: str) -> Option<str> {
+    m.get_provider(provider).map { move p => p.default_model_id }.unwrap_or(.None)
 }
-fn parse_headers_obj(v: std.json.Value) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    match v {
-        .Object { keys, values } => {
-            for i in 0u64..keys.len() {
-                if values[i].as_str() is .Some(val) {
-                    out.push((keys[i].clone(), move val))
+
+pub fn Models.resolve_model_pattern(
+    m: Models,
+    pattern: str,
+    provider_opt: Option<str> = .None,
+) -> Option<pi_ai.model_types.ResolvedModel> {
+    let models = m.get_models(.None)
+    resolve_model(models.view_of(), pattern, provider_opt)
+}
+
+/// Loads persisted models from `path` into matching providers and attaches them to the store.
+pub fn Models.load_models_store_file(m: Models, path: str) needs { std.sys.Fs } {
+    let load_res: Result<pi_ai.models_store.ModelsStore, pi_ai.models_store.ModelsStoreError> = try {
+        .Ok(pi_ai.models_store.ModelsStore.load(path)?)
+    } catch {
+        e => .Err(move e),
+    }
+    if load_res is .Ok(loaded) {
+        std.sync.Shared.with_mutex(m.inner) { mut st =>
+            st.models_store = loaded.clone()
+        }
+    }
+    let store_chat = pi_ai.models_store.load_models_store(path)
+    let store_img = pi_ai.models_store.load_image_models_store(path)
+    let store_cls = pi_ai.models_store.load_classifier_models_store(path)
+    merge_overlay_models(m, store_chat.view_of(), store_img.view_of(), store_cls.view_of())
+}
+
+/// Applies `models.json` provider defaults, custom models, and overrides onto the registered providers.
+pub fn Models.apply_models_json_file(m: Models, path: str) needs { std.sys.Fs } {
+    let json_img = pi_ai.models_store.load_image_models_json(path)
+    let json_cls = pi_ai.models_store.load_classifier_models_json(path)
+    let attempt = 0u64
+    loop {
+        let (base_chat, snap_gens) = std.sync.Shared.with_mutex(m.inner) { st =>
+            let chats: Vec<pi_ai.model_types.ChatModel> = []
+            let gens: Map<str, u64> = Map.new()
+            for k in st.refresh_generations.keys_view() {
+                gens.insert(k.clone(), st.refresh_generations.lookup(k) ?? 0u64)
+            }
+            for k in st.providers.keys_view() {
+                gens.insert(k.clone(), st.refresh_generations.lookup(k) ?? 0u64)
+                if st.providers.get_view(k) is .Some(p) {
+                    for model in p.to_owned().effective_models() {
+                        if model is .Chat(c) {
+                            chats.push(c.clone())
+                        }
+                    }
                 }
             }
-        },
-        _ => (),
-    }
-    out
-}
-
-fn merge_headers(base: [(str, str)], overlay: [(str, str)]) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    for pair in base {
-        let overridden = for ov in overlay {
-            if ov.0 == pair.0 { break true }
-        } else { false }
-        if !overridden {
-            out.push((pair.0.clone(), pair.1.clone()))
+            (move chats, move gens)
         }
-    }
-    for ov in overlay {
-        out.push((ov.0.clone(), ov.1.clone()))
-    }
-    out
-}
-
-fn parse_cost_obj(v: std.json.Value) -> ModelCostRates {
-    let inp = match v.get_view("input") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
-    let outp = match v.get_view("output") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
-    let cr = match v.get_view("cacheRead") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
-    let cw = match v.get_view("cacheWrite") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
-    ModelCostRates { input: inp, output: outp, cache_read: cr, cache_write: cw }
-}
-
-fn json_u64_positive(v: std.json.Value, key: str) -> Option<u64> {
-    let .Some(x) = v.get_view(key) else { return .None }
-    if x.as_u64() is .Some(n) {
-        return .Some(n)
-    }
-    if x.as_f64() is .Some(f) {
-        if f > 0.0 {
-            return .Some(f.to_u64())
-        }
-    }
-    .None
-}
-
-fn json_f64(v: std.json.Value, key: str) -> Option<f64> {
-    match v.get_view(key) {
-        .Some(x) => x.as_f64(),
-        .None => .None,
-    }
-}
-
-/// Parses `cost.tiers` from a JSON cost object.
-pub fn parse_cost_tiers_json(cost_val: std.json.Value) -> Vec<ModelCostTier> {
-    let tiers: Vec<ModelCostTier> = []
-    let .Some(arr) = cost_val.get_view("tiers") else { return tiers }
-    if !arr.is_array() { return tiers }
-    for i in 0u64..arr.len() {
-        let .Some(item) = arr.at_view(i) else { continue }
-        let threshold_opt: Option<u64> = match json_u64_positive(item, "inputTokensAbove") {
-            .Some(n) => .Some(n),
-            .None => json_u64_positive(item, "upToTokens"),
-        }
-        let .Some(up_to) = threshold_opt else { continue }
-        let rates = parse_cost_obj(item)
-        tiers.push(ModelCostTier {
-            up_to_tokens: up_to,
-            input: rates.input,
-            output: rates.output,
-            cache_read: rates.cache_read,
-            cache_write: rates.cache_write,
-        })
-    }
-    tiers
-}
-
-fn parse_image_resize_obj(v: std.json.Value) -> Option<ImageResizeLimits> {
-    if !v.is_object() { return .None }
-    let mw = pi_ai.json_u64(v, "maxWidth")
-    let mh = pi_ai.json_u64(v, "maxHeight")
-    let mb = pi_ai.json_u64(v, "maxBytes")
-    let jq = pi_ai.json_u64(v, "jpegQuality")
-    if mw is .None && mh is .None && mb is .None && jq is .None {
-        return .None
-    }
-    let defaults = ImageResizeLimits {}
-    .Some(ImageResizeLimits {
-        max_width: mw ?? defaults.max_width,
-        max_height: mh ?? defaults.max_height,
-        max_bytes: mb ?? defaults.max_bytes,
-        jpeg_quality: jq,
-    })
-}
-
-/// Parses `inputLimits` metadata from a JSON object.
-pub fn parse_input_limits_json(v: std.json.Value) -> Option<ModelInputLimits> {
-    if !v.is_object() { return .None }
-    let max_request_bytes = pi_ai.json_u64(v, "maxRequestBytes")
-    let max_images_per_message = pi_ai.json_u64(v, "maxImagesPerMessage")
-    let max_images_per_request = pi_ai.json_u64(v, "maxImagesPerRequest")
-    let image_resize: Option<ImageResizeLimits> = match v.get_view("imageResize") {
-        .Some(rv) => parse_image_resize_obj(rv),
-        .None => .None,
-    }
-    if v.get_view("images") is .Some(imgs) {
-        if pi_ai.json_u64(imgs, "maxPerMessage") is .Some(n) {
-            max_images_per_message = .Some(n)
-        }
-        if pi_ai.json_u64(imgs, "maxPerRequest") is .Some(n) {
-            max_images_per_request = .Some(n)
-        }
-        if imgs.get_view("resize") is .Some(rv) {
-            if parse_image_resize_obj(rv) is .Some(parsed) {
-                image_resize = .Some(parsed)
+        pi_ai.models_store.apply_models_json(mut base_chat, path)
+        let committed = std.sync.Shared.with_mutex(m.inner) { mut st =>
+            let has_conflict = false
+            for k in snap_gens.keys_view() {
+                let cur = st.refresh_generations.lookup(k) ?? 0u64
+                if cur != (snap_gens.lookup(k) ?? 0u64) {
+                    has_conflict = true
+                    break
+                }
+            }
+            if !has_conflict {
+                for k in st.providers.keys_view() {
+                    if snap_gens.lookup(k) is .None {
+                        has_conflict = true
+                        break
+                    }
+                }
+            }
+            if has_conflict && attempt < 2u64 {
+                false
+            } else {
+                let grouped_chat: Map<str, Vec<pi_ai.model_types.ChatModel>> = Map.new()
+                for c in base_chat {
+                    let list = grouped_chat.remove(c.provider) ?? []
+                    list.push(c.clone())
+                    grouped_chat.insert(c.provider.clone(), move list)
+                }
+                let grouped_img: Map<str, Vec<pi_ai.model_types.ImageModel>> = Map.new()
+                for im in json_img {
+                    let list = grouped_img.remove(im.provider) ?? []
+                    list.push(im.clone())
+                    grouped_img.insert(im.provider.clone(), move list)
+                }
+                let grouped_cls: Map<str, Vec<pi_ai.model_types.ClassifierModel>> = Map.new()
+                for cm in json_cls {
+                    let list = grouped_cls.remove(cm.provider) ?? []
+                    list.push(cm.clone())
+                    grouped_cls.insert(cm.provider.clone(), move list)
+                }
+                let touched: Set<str> = Set.new()
+                for pid in grouped_chat.keys_view() {
+                    let snap_g = snap_gens.lookup(pid) ?? 0u64
+                    let cur_g = st.refresh_generations.lookup(pid) ?? 0u64
+                    if st.providers.get_view(pid) is .None && cur_g == snap_g {
+                        st.providers.insert(pid.clone(), synthetic_provider(pid))
+                        let _ = touched.insert(pid.clone())
+                    }
+                }
+                for pid in grouped_img.keys_view() {
+                    let snap_g = snap_gens.lookup(pid) ?? 0u64
+                    let cur_g = st.refresh_generations.lookup(pid) ?? 0u64
+                    if st.providers.get_view(pid) is .None && cur_g == snap_g {
+                        st.providers.insert(pid.clone(), synthetic_provider(pid))
+                        let _ = touched.insert(pid.clone())
+                    }
+                }
+                for pid in grouped_cls.keys_view() {
+                    let snap_g = snap_gens.lookup(pid) ?? 0u64
+                    let cur_g = st.refresh_generations.lookup(pid) ?? 0u64
+                    if st.providers.get_view(pid) is .None && cur_g == snap_g {
+                        st.providers.insert(pid.clone(), synthetic_provider(pid))
+                        let _ = touched.insert(pid.clone())
+                    }
+                }
+                let pids: Vec<str> = []
+                for k in st.providers.keys_view() {
+                    pids.push(k.clone())
+                }
+                for pid in pids {
+                    // Skip providers modified concurrently after the snapshot to avoid clobbering set_provider/refresh.
+                    let was_new = touched.contains(pid)
+                    if !was_new {
+                        let snap_g = match snap_gens.lookup(pid) {
+                            .Some(g) => g,
+                            .None => continue,
+                        }
+                        let cur_g = st.refresh_generations.lookup(pid) ?? 0u64
+                        if cur_g != snap_g {
+                            continue
+                        }
+                    }
+                    let .Some(prov) = st.providers.remove(pid) else { continue }
+                    let existing_chat: Vec<pi_ai.model_types.ChatModel> = []
+                    let existing_img: Vec<pi_ai.model_types.ImageModel> = []
+                    let existing_cls: Vec<pi_ai.model_types.ClassifierModel> = []
+                    for item in prov.effective_models() {
+                        match item {
+                            .Chat(c) => existing_chat.push(c.clone()),
+                            .Image(im) => existing_img.push(im.clone()),
+                            .Classifier(cm) => existing_cls.push(cm.clone()),
+                        }
+                    }
+                    let next_chat = grouped_chat.remove(pid) ?? existing_chat
+                    let extra_img = grouped_img.remove(pid) ?? []
+                    let next_img = if extra_img.is_empty() {
+                        move existing_img
+                    } else {
+                        pi_ai.models_store.merge_image_catalogs(existing_img.view_of(), extra_img.view_of())
+                    }
+                    let extra_cls = grouped_cls.remove(pid) ?? []
+                    let next_cls = if extra_cls.is_empty() {
+                        move existing_cls
+                    } else {
+                        pi_ai.models_store.merge_classifier_catalogs(existing_cls.view_of(), extra_cls.view_of())
+                    }
+                    let next_models = pack_any_models(next_chat.view_of(), next_img.view_of(), next_cls.view_of())
+                    prov.baseline_models = move next_models
+                    prov.dynamic_models = .None
+                    st.providers.insert(pid.clone(), move prov)
+                    let next_gen = (st.refresh_generations.lookup(pid) ?? 0u64) + 1u64
+                    st.refresh_generations.insert(pid.clone(), next_gen)
+                }
+                true
             }
         }
+        if committed { break }
+        attempt = attempt + 1u64
     }
-    if max_request_bytes is .None && max_images_per_message is .None && max_images_per_request is .None && image_resize is .None {
-        return .None
-    }
-    .Some(ModelInputLimits {
-        max_request_bytes: max_request_bytes,
-        max_images_per_message: max_images_per_message,
-        max_images_per_request: max_images_per_request,
-        image_resize: image_resize,
-    })
 }
 
-/// Parses `promptCache` lifetime metadata from a JSON object.
-pub fn parse_prompt_cache_json(v: std.json.Value) -> Option<ModelPromptCache> {
-    if !v.is_object() { return .None }
-    let short_ttl: Option<u64> = match json_u64_positive(v, "short") {
-        .Some(n) => .Some(n),
-        .None => json_u64_positive(v, "shortTtlSecs"),
+/// Checks provider auth without performing OAuth refresh.
+pub fn Models.check_auth(
+    m: Models,
+    provider: str,
+) -> Option<pi_ai.auth.types.ResolvedAuth> needs { std.sys.Env, std.sys.Fs } {
+    match m.auth_store {
+        .Some(s) => pi_ai.auth.resolve.resolve_provider_auth_with_store(s, provider, .None),
+        .None => pi_ai.auth.resolve.resolve_provider_auth(provider, .None, m.auth_path),
     }
-    let long_ttl: Option<u64> = match json_u64_positive(v, "long") {
-        .Some(n) => .Some(n),
-        .None => json_u64_positive(v, "longTtlSecs"),
-    }
-    let mult = json_f64(v, "cacheWrite1hMultiplier")
-    if short_ttl is .None && long_ttl is .None && mult is .None {
-        return .None
-    }
-    .Some(ModelPromptCache {
-        short_ttl_secs: short_ttl,
-        long_ttl_secs: long_ttl,
-        cache_write_1h_multiplier: mult,
-    })
 }
 
-fn parse_thinking_level_entry(
-    v: std.json.Value,
-    key: str,
-    lvl: pi_ai.types.ThinkingLevel,
-    mut hidden: Vec<pi_ai.types.ThinkingLevel>,
-) -> (Option<str>, bool) {
-    let .Some(entry) = v.get_view(key) else { return (.None, false) }
-    if entry.is_null() {
-        if !hidden.contains(lvl) {
-            hidden.push(lvl)
+/// Resolves provider auth with stored-owns-provider semantics and single-flight OAuth refresh.
+pub fn Models.get_auth(
+    m: Models,
+    provider: str,
+    explicit_key: Option<str> = .None,
+) -> Option<pi_ai.auth.resolve.ResolvedProviderCredential> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { pi_ai.auth.types.CredentialError } {
+    let prov_opt = m.get_provider(provider)
+    let (oauth_flow, known_ids, radius_gw) = refresh_hints_for_provider(prov_opt, provider)
+    let store = open_auth_store(m)
+    let explicit_sec: Option<std.Redacted<str>> = match explicit_key {
+        .Some(k) if !k.trim().is_empty() => .Some(std.Redacted.new(k.trim())),
+        _ => .None,
+    }
+    let ctx = pi_ai.auth.context.AuthContext {
+        store: .Some(move store),
+        explicit_key: move explicit_sec,
+        env_overrides: m.env_overrides.clone(),
+    }
+    defer ctx.close()
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    pi_ai.auth.resolve.resolve_provider_auth_or_refresh(
+        ctx,
+        provider,
+        now_ms,
+        m.refresh_policy,
+        m.token_url_override,
+        oauth_flow,
+        known_ids,
+        radius_gw,
+    )?
+}
+
+/// Returns all available chat models enforcing auth availability and each provider's `ModelFilterPolicy`.
+pub fn Models.get_available(
+    m: Models,
+    provider: Option<str> = .None,
+) -> Vec<pi_ai.model_types.ChatModel> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<pi_ai.model_types.ChatModel> = []
+    for item in m.get_all_available(provider) {
+        if item is .Chat(c) {
+            out.push(c.clone())
         }
-        return (.None, true)
     }
-    if entry.as_str() is .Some(s) {
-        return (.Some(move s), true)
-    }
-    (.None, false)
-}
-
-/// Parses `thinkingLevelMap` overrides from a JSON object.
-pub fn parse_thinking_level_map_json(v: std.json.Value) -> Option<ThinkingLevelMap> {
-    if !v.is_object() { return .None }
-    let hidden: Vec<pi_ai.types.ThinkingLevel> = []
-    let (off, seen_off) = parse_thinking_level_entry(v, "off", .Off, mut hidden)
-    let (minimal, seen_min) = parse_thinking_level_entry(v, "minimal", .Minimal, mut hidden)
-    let (low, seen_low) = parse_thinking_level_entry(v, "low", .Low, mut hidden)
-    let (medium, seen_med) = parse_thinking_level_entry(v, "medium", .Medium, mut hidden)
-    let (high, seen_high) = parse_thinking_level_entry(v, "high", .High, mut hidden)
-    let (xhigh, seen_xhigh) = parse_thinking_level_entry(v, "xhigh", .XHigh, mut hidden)
-    let (max, seen_max) = parse_thinking_level_entry(v, "max", .Max, mut hidden)
-    if !(seen_off || seen_min || seen_low || seen_med || seen_high || seen_xhigh || seen_max) {
-        return .None
-    }
-    .Some(ThinkingLevelMap {
-        off: move off,
-        minimal: move minimal,
-        low: move low,
-        medium: move medium,
-        high: move high,
-        xhigh: move xhigh,
-        max: move max,
-        hidden_levels: move hidden,
-    })
-}
-
-fn parse_allowed_fallback_models(v: std.json.Value) -> Vec<AnthropicFallbackModel> {
-    let out: Vec<AnthropicFallbackModel> = []
-    if !v.is_array() { return out }
-    for i in 0u64..v.len() {
-        let .Some(item) = v.at_view(i) else { continue }
-        let .Some(prov) = pi_ai.json_str(item, "provider") else { continue }
-        let .Some(mod_id) = pi_ai.json_str(item, "model") else { continue }
-        let cost = match item.get_view("cost") {
-            .Some(c) => parse_cost_obj(c),
-            .None => ModelCostRates {},
-        }
-        out.push(AnthropicFallbackModel {
-            provider: move prov,
-            model: move mod_id,
-            cost: cost,
-        })
-    }
+    sort_chat_models(mut out)
     out
 }
 
-/// Parses a JSON `compat` object and overlays all recognized fields onto `defaults`.
-pub fn parse_compat_json(defaults: ModelCompat, compat: std.json.Value) -> ModelCompat {
-    let result = defaults.clone()
-    if !compat.is_object() { return result }
-    if pi_ai.json_str(compat, "maxTokensField") is .Some(field) {
-        if parse_max_tokens_field(field) is .Some(parsed) {
-            result.max_tokens_field = .Some(parsed)
+/// Returns all available models of `model_type`, enforcing auth availability and `ModelFilterPolicy`.
+pub fn Models.get_available_of_type(
+    m: Models,
+    model_type: pi_ai.types.ModelType,
+    provider: Option<str> = .None,
+) -> Vec<pi_ai.types.ModelInfo> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<pi_ai.types.ModelInfo> = []
+    for item in m.get_all_available(provider) {
+        match (model_type, item) {
+            (.Chat, .Chat(c)) => out.push(pi_ai.model_types.model_info_from_chat(c)),
+            (.Image, .Image(im)) => out.push(pi_ai.model_types.model_info_from_image(im)),
+            (.Classifier, .Classifier(cm)) => out.push(pi_ai.model_types.model_info_from_classifier(cm)),
+            _ => (),
         }
     }
-    if pi_ai.json_bool(compat, "supportsUsageInStreaming") is .Some(value) {
-        result.supports_usage_in_streaming = value
-    }
-    if pi_ai.json_bool(compat, "supportsMaxOutputTokens") is .Some(value) {
-        result.supports_max_output_tokens = value
-    }
-    if pi_ai.json_bool(compat, "supportsFinishReason") is .Some(value) {
-        result.supports_finish_reason = value
-    }
-    if pi_ai.json_bool(compat, "forceAdaptiveThinking") is .Some(value) {
-        result.force_adaptive_thinking = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsTemperature") is .Some(value) {
-        result.supports_temperature = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsStore") is .Some(value) {
-        result.supports_store = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsDeveloperRole") is .Some(value) {
-        result.supports_developer_role = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsReasoningEffort") is .Some(value) {
-        result.supports_reasoning_effort = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "requiresToolResultName") is .Some(value) {
-        result.requires_tool_result_name = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "requiresAssistantAfterToolResult") is .Some(value) {
-        result.requires_assistant_after_tool_result = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "requiresNonNullAssistantContent") is .Some(value) {
-        result.requires_non_null_assistant_content = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "requiresToolsWithToolHistory") is .Some(value) {
-        result.requires_tools_with_tool_history = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "requiresThinkingAsText") is .Some(value) {
-        result.requires_thinking_as_text = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "requiresReasoningContentOnAssistantMessages") is .Some(value) {
-        result.requires_reasoning_content_on_assistant_messages = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "requiresToolCallId") is .Some(value) {
-        result.requires_tool_call_id = .Some(value)
-    }
-    if pi_ai.json_str(compat, "thinkingFormat") is .Some(raw) {
-        if parse_reasoning_format(raw) is .Some(fmt) {
-            result.thinking_format = .Some(fmt)
-        }
-    }
-    if pi_ai.json_str(compat, "thinkingTokenBudgetField") is .Some(raw) {
-        if parse_thinking_token_budget_field(raw) is .Some(field) {
-            result.thinking_token_budget_field = .Some(field)
-        }
-    }
-    if pi_ai.json_bool(compat, "supportsThinkingTokenBudget") is .Some(value) {
-        result.supports_thinking_token_budget = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "zaiToolStream") is .Some(value) {
-        result.zai_tool_stream = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsOpenAIGrammarTools") is .Some(value) {
-        result.supports_openai_grammar_tools = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsMidConvoSystemMessages") is .Some(value) {
-        result.supports_mid_convo_system_messages = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsMidConvoToolAdditions") is .Some(value) {
-        result.supports_mid_convo_tool_additions = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsMidConvoToolChanges") is .Some(value) {
-        result.supports_mid_convo_tool_changes = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsMidConvoEffort") is .Some(value) {
-        result.supports_mid_convo_effort = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsStrictMode") is .Some(value) {
-        result.supports_strict_mode = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsStrictTools") is .Some(value) {
-        result.supports_strict_tools = .Some(value)
-    }
-    if pi_ai.json_str(compat, "cacheControlFormat") is .Some(raw) {
-        if parse_cache_control_format(raw) is .Some(fmt) {
-            result.cache_control_format = .Some(fmt)
-        }
-    }
-    if pi_ai.json_bool(compat, "sendSessionAffinityHeaders") is .Some(value) {
-        result.send_session_affinity_headers = .Some(value)
-    }
-    if pi_ai.json_str(compat, "sessionAffinityFormat") is .Some(raw) {
-        if parse_session_affinity_format(raw) is .Some(fmt) {
-            result.session_affinity_format = .Some(fmt)
-        }
-    }
-    if pi_ai.json_str(compat, "promptCacheKeyMode") is .Some(raw) {
-        if parse_prompt_cache_key_mode(raw) is .Some(mode) {
-            result.prompt_cache_key_mode = .Some(mode)
-        }
-    }
-    if pi_ai.json_bool(compat, "supportsLongCacheRetention") is .Some(value) {
-        result.supports_long_cache_retention = .Some(value)
-    }
-    if json_f64(compat, "vllmPriority") is .Some(value) {
-        result.vllm_priority = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsAdditionalTools") is .Some(value) {
-        result.supports_additional_tools = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsToolSearch") is .Some(value) {
-        result.supports_tool_search = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsExplicitPromptCacheMode") is .Some(value) {
-        result.supports_explicit_prompt_cache_mode = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsEagerToolInputStreaming") is .Some(value) {
-        result.supports_eager_tool_input_streaming = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsCacheControlOnTools") is .Some(value) {
-        result.supports_cache_control_on_tools = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "allowEmptySignature") is .Some(value) {
-        result.allow_empty_signature = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsMessageThreads") is .Some(value) {
-        result.supports_message_threads = .Some(value)
-    }
-    if pi_ai.json_bool(compat, "supportsReasoningReplay") is .Some(value) {
-        result.supports_reasoning_replay = .Some(value)
-    }
-    if pi_ai.json_str(compat, "thinkingConfig") is .Some(raw) {
-        if parse_google_thinking_config(raw) is .Some(cfg) {
-            result.google_thinking_config = .Some(cfg)
-        }
-    }
-    if pi_ai.json_str(compat, "imageInput") is .Some(raw) {
-        if parse_system_one_image_input(raw) is .Some(inp) {
-            result.system_one_image_input = .Some(inp)
-        }
-    }
-    if pi_ai.json_bool(compat, "sendImageOptInHeader") is .Some(value) {
-        result.send_image_opt_in_header = .Some(value)
-    }
-    if compat.get_view("openRouterRouting") is .Some(obj) && obj.is_object() {
-        result.open_router_routing_json = .Some(std.json.encode(obj))
-    }
-    if compat.get_view("vercelGatewayRouting") is .Some(obj) && obj.is_object() {
-        result.vercel_gateway_routing_json = .Some(std.json.encode(obj))
-    }
-    if compat.get_view("chatTemplateKwargs") is .Some(obj) && obj.is_object() {
-        result.chat_template_kwargs_json = .Some(std.json.encode(obj))
-    }
-    if compat.get_view("chatTemplateArgs") is .Some(obj) && obj.is_object() {
-        result.chat_template_args_json = .Some(std.json.encode(obj))
-    }
-    if compat.get_view("allowedFallbackModels") is .Some(arr) && arr.is_array() {
-        result.allowed_fallback_models = parse_allowed_fallback_models(arr)
-    }
-    result
+    sort_model_infos(mut out)
+    out
 }
 
-priv fn with_compat(defaults: ModelCompat, entry: std.json.Value) -> ModelCompat {
-    let .Some(compat) = entry.get_view("compat") else { return defaults.clone() }
-    parse_compat_json(defaults, compat)
-}
-
-fn parse_model_obj_with_defaults(
-    v: std.json.Value,
-    default_provider: str,
-    default_api_raw: Option<str>,
-    default_url: Option<str>,
-    default_api_key: Option<str>,
-    default_headers: [(str, str)],
-    default_compat: ModelCompat,
-) -> Option<ModelSpec> {
-    let id = match v.get_view("id") {
-        .Some(x) => match x.as_str() { .Some(s) => s, .None => return .None },
-        .None => return .None,
-    }
-    let name = match v.get_view("name") {
-        .Some(x) => x.as_str() ?? id.clone(),
-        .None => id.clone(),
-    }
-    let provider = match v.get_view("provider") {
-        .Some(x) => x.as_str() ?? default_provider.clone(),
-        .None => default_provider.clone(),
-    }
-    let fallback_api = default_api_raw.clone() ?? "openai-completions"
-    let api_raw = match v.get_view("api") {
-        .Some(x) => x.as_str() ?? fallback_api,
-        .None => fallback_api,
-    }
-    let api = parse_api_kind(api_raw) ?? ApiKind.OpenAICompletions
-    let fallback_url = default_url.clone() ?? default_base_url(provider, api)
-    let base_url = match v.get_view("baseUrl") {
-        .Some(x) => x.as_str() ?? fallback_url,
-        .None => fallback_url,
-    }
-    let reasoning = match v.get_view("reasoning") {
-        .Some(x) => x.as_bool() ?? false,
+/// Returns all available models across chat, image, and classifier types, enforcing `ModelFilterPolicy`.
+pub fn Models.get_all_available(
+    m: Models,
+    provider: Option<str> = .None,
+) -> Vec<pi_ai.model_types.AnyModel> needs { std.sys.Env, std.sys.Fs } {
+    let snapshot = snapshot_providers(m, provider)
+    let in_memory_store = match m.auth_store {
+        .Some(s) => s.is_in_memory(),
         .None => false,
     }
-    let supports_images = match v.get_view("input") {
-        .Some(inp_val) => {
-            if inp_val.is_array() {
-                let has_img = false
-                for i in 0u64..inp_val.len() {
-                    if inp_val.at_view(i) is .Some(elem) {
-                        if elem.as_str() is .Some(s) {
-                            if s == "image" {
-                                has_img = true
-                            }
-                        }
-                    }
-                }
-                has_img
-            } else {
-                true
-            }
-        },
-        .None => true,
+    let (auth_doc, auth_doc_ok) = if in_memory_store {
+        (empty_json_obj(), true)
+    } else {
+        load_auth_doc_for_filter(m)
     }
-    let ctx = match v.get_view("contextWindow") {
-        .Some(x) => x.as_u64() ?? 128000u64,
-        .None => 128000u64,
+    let auth_ctx = pi_ai.auth.context.AuthContext {
+        store: .None,
+        env_overrides: m.env_overrides.clone(),
     }
-    let max_t = match v.get_view("maxTokens") {
-        .Some(x) => x.as_u64() ?? 16384u64,
-        .None => 16384u64,
-    }
-    let cost = match v.get_view("cost") {
-        .Some(c) => parse_cost_obj(c),
-        .None => ModelCostRates {},
-    }
-    let cost_tiers = match v.get_view("cost") {
-        .Some(c) => parse_cost_tiers_json(c),
-        .None => [],
-    }
-    let input_limits: Option<ModelInputLimits> = match v.get_view("inputLimits") {
-        .Some(il) => parse_input_limits_json(il),
-        .None => .None,
-    }
-    let prompt_cache: Option<ModelPromptCache> = match v.get_view("promptCache") {
-        .Some(pc) => parse_prompt_cache_json(pc),
-        .None => .None,
-    }
-    let thinking_level_map: Option<ThinkingLevelMap> = match v.get_view("thinkingLevelMap") {
-        .Some(tlm) => parse_thinking_level_map_json(tlm),
-        .None => .None,
-    }
-    let deprecated = pi_ai.json_bool(v, "deprecated") ?? false
-    let model_headers = match v.get_view("headers") {
-        .Some(h) => parse_headers_obj(h),
-        .None => [],
-    }
-    let headers = merge_headers(default_headers, model_headers.view_of())
-    let api_key_override: Option<str> = match v.get_view("apiKey") {
-        .Some(x) => match x.as_str() { .Some(s) => .Some(move s), .None => default_api_key.clone() },
-        .None => default_api_key.clone(),
-    }
-    .Some(ModelSpec {
-        id: move id,
-        name: move name,
-        api: api,
-        api_raw: move api_raw,
-        provider: move provider,
-        base_url: move base_url,
-        reasoning: reasoning,
-        supports_images: supports_images,
-        context_window: ctx,
-        max_tokens: max_t,
-        cost: cost,
-        cost_tiers: move cost_tiers,
-        input_limits: move input_limits,
-        prompt_cache: move prompt_cache,
-        thinking_level_map: move thinking_level_map,
-        compat: with_compat(default_compat, v),
-        headers: move headers,
-        api_key_override: move api_key_override,
-        deprecated: deprecated,
-    })
-}
-
-fn parse_model_obj(v: std.json.Value, default_provider: str) -> Option<ModelSpec> {
-    parse_model_obj_with_defaults(v, default_provider, .None, .None, .None, [], ModelCompat {})
-}
-
-pub fn load_models_json(path: str) -> Vec<ModelSpec> needs { std.sys.Fs } {
-    let catalog: Vec<ModelSpec> = []
-    apply_models_json(mut catalog, path)
-    catalog
-}
-
-// The most specific override also applies to existing models with no models[] entry.
-pub fn apply_models_json(mut catalog: Vec<ModelSpec>, path: str) needs { std.sys.Fs } {
-    let doc = load_model_doc(path)
-    let .Some(providers) = doc.get_view("providers") else { return }
-    for model in mut catalog {
-        if providers.get_view(model.provider) is .Some(config) {
-            model.compat = with_compat(model.compat, config)
-        }
-    }
-    let added: Vec<ModelSpec> = []
-    if providers is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let provider = values[i]
-            let .Some(models) = provider.get_view("models") else { continue }
-            if !models.is_array() { continue }
-            let api = pi_ai.json_str(provider, "api")
-            let base_url = pi_ai.json_str(provider, "baseUrl")
-            let key = pi_ai.json_str(provider, "apiKey")
-            let headers = match provider.get_view("headers") {
-                .Some(h) => parse_headers_obj(h),
-                .None => [],
-            }
-            let defaults = with_compat(ModelCompat {}, provider)
-            for j in 0..models.len() {
-                let .Some(item) = models.at_view(j) else { continue }
-                if !is_chat_model_item(item) { continue }
-                if parse_model_obj_with_defaults(
-                    item, keys[i], api, base_url, key, headers.view_of(), defaults,
-                ) is .Some(model) {
-                    added.push(move model)
-                }
-            }
-        }
-    }
-    if !added.is_empty() {
-        catalog = merge_catalogs(catalog.view_of(), added.view_of())
-    }
-    for model in mut catalog {
-        let .Some(config) = providers.get_view(model.provider) else { continue }
-        let .Some(overrides) = config.get_view("modelOverrides") else { continue }
-        if overrides.get_view(model.id) is .Some(entry) {
-            model.compat = with_compat(model.compat, entry)
-            model.context_window = pi_ai.json_u64(entry, "contextWindow") ?? model.context_window
-            model.max_tokens = pi_ai.json_u64(entry, "maxTokens") ?? model.max_tokens
-            if entry.get_view("inputLimits") is .Some(il) {
-                if parse_input_limits_json(il) is .Some(parsed) {
-                    model.input_limits = .Some(move parsed)
-                }
-            }
-            if entry.get_view("promptCache") is .Some(pc) {
-                if parse_prompt_cache_json(pc) is .Some(parsed) {
-                    model.prompt_cache = .Some(move parsed)
-                }
-            }
-            if entry.get_view("thinkingLevelMap") is .Some(tlm) {
-                if parse_thinking_level_map_json(tlm) is .Some(parsed) {
-                    model.thinking_level_map = .Some(move parsed)
-                }
-            }
-            if entry.get_view("cost") is .Some(c) {
-                model.cost = parse_cost_obj(c)
-                let tiers = parse_cost_tiers_json(c)
-                if !tiers.is_empty() {
-                    model.cost_tiers = move tiers
-                }
-            }
-            if pi_ai.json_bool(entry, "deprecated") is .Some(dep) {
-                model.deprecated = dep
-            }
-        }
-    }
-}
-
-fn is_chat_model_item(v: std.json.Value) -> bool {
-    match v.get_view("type") {
-        .Some(t) => match t.as_str() {
-            .Some(s) => s == "chat" || s.is_empty(),
-            .None => true,
-        },
-        .None => true,
-    }
-}
-
-pub fn load_models_store(path: str) -> Vec<ModelSpec> needs { std.sys.Fs } {
-    let out: Vec<ModelSpec> = []
-    if !(std.sys.Fs.exists(path) ?? false) {
-        return out
-    }
-    let raw = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => return out,
-        std.Malformed { .. } => return out,
-    }
-    let doc = try { std.json.Value.parse(raw)? } catch {
-        std.json.Bad { .. } => return out,
-    }
-    if doc.get_view("models") is .Some(arr) {
-        if arr.is_array() {
-            for i in 0u64..arr.len() {
-                if arr.at_view(i) is .Some(item) {
-                    if is_chat_model_item(item) {
-                        if parse_model_obj(item, "custom") is .Some(m) {
-                            out.push(move m)
-                        }
-                    }
-                }
-            }
-            return out
-        }
-    }
-    if doc.is_array() {
-        for i in 0u64..doc.len() {
-            if doc.at_view(i) is .Some(item) {
-                if is_chat_model_item(item) {
-                    if parse_model_obj(item, "custom") is .Some(m) {
-                        out.push(move m)
-                    }
-                }
-            }
-        }
-        return out
-    }
-    if doc is .Object { keys, values } {
-        let pi = 0u64
-        while pi < keys.len() && pi < values.len() {
-            let prov_key = keys[pi].clone()
-            let prov_entry = values[pi]
-            let defaults = with_compat(ModelCompat {}, prov_entry)
-            if prov_entry.get_view("models") is .Some(arr) {
-                if arr.is_array() {
-                    for mi in 0u64..arr.len() {
-                        if arr.at_view(mi) is .Some(item) {
-                            if is_chat_model_item(item) {
-                                if parse_model_obj_with_defaults(
-                                    item,
-                                    prov_key,
-                                    .None,
-                                    .None,
-                                    .None,
-                                    [],
-                                    defaults,
-                                ) is .Some(m) {
-                                    out.push(move m)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            pi = pi + 1u64
-        }
-    }
-    out
-}
-
-pub fn filter_available_models(
-    catalog: [ModelSpec],
-    auth_path_override: Option<str>,
-) -> Vec<ModelSpec> needs { std.sys.Env, std.sys.Fs } {
-    let out: Vec<ModelSpec> = []
-    let checked_providers: Vec<(str, bool)> = []
-    let auth_opt = auth_path_override.clone()
-    for m in catalog {
-        let has_override = match m.api_key_override {
-            .Some(k) => !k.trim().is_empty(),
-            .None => false,
-        }
-        let ok = if has_override {
-            true
-        } else {
-            let cached_opt: Option<bool> = for cp in checked_providers {
-                if cp.0 == m.provider { break .Some(cp.1) }
-            } else {
-                .None
-            }
-            match cached_opt {
-                .Some(b) => b,
-                .None => {
-                    let b = pi_ai.auth.has_provider_auth(m.provider, auth_opt)
-                    checked_providers.push((m.provider.clone(), b))
-                    b
+    defer auth_ctx.close()
+    let out: Vec<pi_ai.model_types.AnyModel> = []
+    for p in snapshot {
+        let (cred_opt, cred_ok, filter_ctx) = if in_memory_store {
+            let mem_cred_res: Result<Option<pi_ai.auth.types.StoredCredential>, pi_ai.auth.types.CredentialError> = match m.auth_store {
+                .Some(s) => try {
+                    .Ok(s.get(p.id)?)
+                } catch {
+                    e => .Err(move e),
                 },
+                .None => .Ok(.None),
             }
-        }
-        if ok {
-            out.push(m.clone())
-        }
-    }
-    // Insertion sort by (provider.lower(), id.lower())
-    let i = 1u64
-    while i < out.len() {
-        let j = i
-        while j > 0u64 {
-            let a_prov = std.text.ascii_lower_str(out[j - 1u64].provider)
-            let b_prov = std.text.ascii_lower_str(out[j].provider)
-            let swap = if a_prov != b_prov {
-                a_prov > b_prov
-            } else {
-                std.text.ascii_lower_str(out[j - 1u64].id) > std.text.ascii_lower_str(out[j].id)
+            match move mem_cred_res {
+                .Ok(c) => {
+                    let fctx = pi_ai.providers.behaviors.filter_context_from_credential(c)
+                    (move c, true, move fctx)
+                },
+                .Err(_) => (Option<pi_ai.auth.types.StoredCredential>.None, false, pi_ai.providers.behaviors.ProviderFilterContext {}),
             }
-            if !swap { break }
-            let tmp = out[j - 1u64].clone()
-            out[j - 1u64] = out[j].clone()
-            out[j] = move tmp
-            j = j - 1u64
-        }
-        i = i + 1u64
-    }
-    out
-}
-
-fn load_model_doc(path: str) -> std.json.Value needs { std.sys.Fs } {
-    let ek: Vec<str> = []
-    let ev: Vec<std.json.Value> = []
-    let empty = std.json.Value.Object { keys: ek.items, values: ev.items }
-    if !(std.sys.Fs.exists(path) ?? false) {
-        return empty
-    }
-    let raw = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return empty,
-    }
-    pi_ai.parse_json_obj(raw) ?? empty
-}
-
-fn set_store_field(obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
-    let new_keys: Vec<str> = []
-    let new_vals: Vec<std.json.Value> = []
-    let replaced = false
-    if obj is .Object { keys, values } {
-        let i = 0u64
-        while i < keys.len() && i < values.len() {
-            if keys[i] == key {
-                new_keys.push(keys[i].clone())
-                new_vals.push(val.clone())
-                replaced = true
-            } else {
-                new_keys.push(keys[i].clone())
-                new_vals.push(values[i].clone())
-            }
-            i = i + 1u64
-        }
-    }
-    if !replaced {
-        new_keys.push(key.clone())
-        new_vals.push(val)
-    }
-    std.json.Value.Object { keys: new_keys.items, values: new_vals.items }
-}
-
-fn write_store_doc(path: str, doc: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let parent = std.path.parent(path) catch {
-        std.NotFound { .. } => ".",
-    }
-    if parent != "." {
-        std.sys.Fs.make_dir_all(parent)?
-    }
-    let encoded = std.json.encode_pretty(doc)
-    let buf = std.bytes.Bytes.new()
-    buf.push_str(encoded)
-    buf.push_byte(10u8)
-    std.sys.Fs.write(path, buf.into_vec())?
-}
-
-fn extract_catalog_models_value(doc: std.json.Value) -> Option<std.json.Value> {
-    if doc.is_array() {
-        return .Some(doc.clone())
-    }
-    if doc.get_view("models") is .Some(arr) {
-        if arr.is_array() {
-            return .Some(arr.to_owned())
-        }
-    }
-    if doc is .Object { keys, values } {
-        let items: Vec<std.json.Value> = []
-        let i = 0u64
-        while i < keys.len() && i < values.len() {
-            let v = values[i]
-            if v.get_view("id") is .Some(_) {
-                items.push(v.clone())
-            }
-            i = i + 1u64
-        }
-        return .Some(std.json.Value.List { items: items.items })
-    }
-    .None
-}
-
-pub fn refresh_provider_catalog(
-    provider: str,
-    store_path: str,
-    force: bool,
-) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock } {
-    let doc = load_model_doc(store_path)
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-    let existing_opt = doc.get_view(provider)
-    let validator_opt: Option<str> = .None
-
-    if existing_opt is .Some(existing) {
-        let has_models = match existing.get_view("models") {
-            .Some(arr) => arr.is_array() && arr.len() > 0u64,
-            .None => false,
-        }
-        if has_models {
-            if !force {
-                let checked_at = match existing.get_view("checkedAt") {
-                    .Some(ca) => ca.as_i64() ?? 0i64,
-                    .None => 0i64,
-                }
-                if checked_at > 0i64 && (now_ms - checked_at) < 14_400_000i64 {
-                    return true
-                }
-            }
-            if pi_ai.json_str(existing, "etag") is .Some(et) {
-                if !et.is_empty() {
-                    validator_opt = .Some(move et)
-                }
-            }
-        }
-    }
-
-    let url = "https://pi.dev/api/models/providers/${provider}?types=chat,image,classifier"
-    let req_res = try {
-        let r = http.ClientRequest.get(url)
-            .with_header("Accept", "application/json")?
-            .with_header("User-Agent", "bloodypi/0.1.0")?
-        if validator_opt is .Some(etag) {
-            r = r.with_header("If-None-Match", etag)?
-        }
-        Option<http.ClientRequest>.Some(move r)
-    } catch {
-        http.InvalidHeader.EmptyName
-        | http.InvalidHeader.BadNameByte { .. }
-        | http.InvalidHeader.BadValueByte { .. }
-        | http.InvalidHeader.EmptyBearerToken => Option<http.ClientRequest>.None,
-    }
-    let req = match move req_res {
-        .Some(r) => move r,
-        .None => return false,
-    }
-    let resp = try { http.Client.execute(req)? } catch {
-        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return false,
-    }
-
-    if resp.status == 304u16 {
-        if existing_opt is .Some(existing) {
-            let checked_val = std.json.Value.parse("${now_ms}") catch {
-                std.json.Bad { .. } => return true,
-            }
-            let updated_entry = set_store_field(existing.clone(), "checkedAt", move checked_val)
-            let updated_doc = set_store_field(doc, provider, move updated_entry)
-            let _ = try {
-                write_store_doc(store_path, updated_doc)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-        }
-        return true
-    }
-
-    if resp.status < 200u16 || resp.status >= 300u16 {
-        return false
-    }
-
-    let b = std.bytes.Bytes.new()
-    b.push_bytes(resp.body.view_of())
-    let body_str = pi_ai.bytes_to_str_lossy(move b)
-    let parsed = try { std.json.Value.parse(body_str)? } catch {
-        std.json.Bad { .. } => return false,
-    }
-    let models_val = match extract_catalog_models_value(parsed) {
-        .Some(mv) => move mv,
-        .None => return false,
-    }
-
-    let ek: Vec<str> = ["models", "checkedAt"]
-    let checked_val = std.json.Value.parse("${now_ms}") catch {
-        std.json.Bad { .. } => std.json.Value.Null,
-    }
-    let ev: Vec<std.json.Value> = [move models_val, move checked_val]
-    if resp.header("etag") is .Some(et) {
-        if !et.is_empty() {
-            ek.push("etag")
-            ev.push(std.json.Value.Str { value: et })
-        }
-    }
-    let entry = std.json.Value.Object { keys: ek.items, values: ev.items }
-    let updated_doc = set_store_field(doc, provider, move entry)
-    try {
-        write_store_doc(store_path, updated_doc)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-pub fn merge_catalogs(base: [ModelSpec], extra: [ModelSpec]) -> Vec<ModelSpec> {
-    let out: Vec<ModelSpec> = []
-    for m in extra {
-        out.push(m.clone())
-    }
-    for m in base {
-        let found = for e in out {
-            if e.provider == m.provider && e.id == m.id {
-                break true
-            }
+        } else if !auth_doc_ok {
+            (Option<pi_ai.auth.types.StoredCredential>.None, false, pi_ai.providers.behaviors.ProviderFilterContext {})
         } else {
-            false
+            let c = pi_ai.auth.helpers.doc_get_credential(auth_doc, p.id)
+            let fctx = pi_ai.providers.behaviors.filter_context_from_auth_doc(auth_doc, p.id)
+            (move c, true, move fctx)
         }
-        if !found {
-            out.push(m.clone())
+        let has_auth = if !cred_ok {
+            false
+        } else {
+            match move cred_opt {
+                .Some(cred) => pi_ai.auth.resolve.resolve_stored_credential(auth_ctx, p.id, move cred).is_some(),
+                .None => pi_ai.auth.resolve.resolve_ambient_credential(auth_ctx, p.id).is_some(),
+            }
+        }
+        let filtered = pi_ai.providers.behaviors.apply_filter_policy(
+            p.filter_policy,
+            p.effective_models().view_of(),
+            filter_ctx,
+        )
+        for item in filtered {
+            if has_auth || model_has_api_key_override(item) {
+                out.push(item.clone())
+            }
         }
     }
     out
+}
+
+/// Performs interactive OAuth login for `provider` and persists the resulting token in the credential store.
+@inline
+pub fn Models.login(
+    m: Models,
+    provider: str,
+    opts: pi_ai.auth.oauth.dispatch.OAuthLoginOptions,
+    on_auth_url: (str) -> () from { on_auth_url },
+    on_device_code: (pi_ai.auth.types.DeviceCodeResponse) -> () from { on_device_code },
+) -> pi_ai.auth.types.OAuthToken needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { pi_ai.auth.types.OAuthError, pi_ai.auth.types.CredentialError } {
+    let flow_opt: Option<pi_ai.auth.types.OAuthFlowId> = match m.get_provider(provider) {
+        .Some(p) => match p.oauth {
+            .Some(f) => .Some(f),
+            .None => pi_ai.auth.oauth.dispatch.flow_id_from_str(provider),
+        },
+        .None => pi_ai.auth.oauth.dispatch.flow_id_from_str(provider),
+    }
+    let flow = flow_opt ?? fail pi_ai.auth.types.OAuthError.InvalidResponse("No OAuth flow configured for provider ${provider}")
+    let tok = pi_ai.auth.oauth.dispatch.login(flow, opts, on_auth_url, on_device_code)?
+    let store = open_auth_store(m)
+    defer store.close()
+    store.save_oauth_token(provider, tok)?
+    tok
+}
+
+/// Removes the stored credential for `provider`.
+pub fn Models.logout(
+    m: Models,
+    provider: str,
+) -> bool needs { std.sys.Env, std.sys.Fs } fails { pi_ai.auth.types.CredentialError } {
+    let store = open_auth_store(m)
+    defer store.close()
+    let existed = store.get(provider)?.is_some()
+    if existed {
+        store.remove(provider)?
+    }
+    existed
+}
+
+pub fn Models.refresh_generation(m: Models, provider_id: str) -> u64 {
+    std.sync.Shared.with_mutex(m.inner) { st =>
+        st.refresh_generations.lookup(provider_id) ?? 0u64
+    }
+}
+
+pub fn Models.supersede_refresh(m: Models, provider_id: str) -> u64 {
+    std.sync.Shared.with_mutex(m.inner) { mut st =>
+        let next = (st.refresh_generations.lookup(provider_id) ?? 0u64) + 1u64
+        st.refresh_generations.insert(provider_id.clone(), next)
+        next
+    }
+}
+
+/// Performs a generation-checked refresh for `provider_id`, fetching outside the lock and
+/// refusing to publish if a newer refresh or `set_provider` superseded this generation.
+pub fn Models.refresh(
+    m: Models,
+    provider_id: str,
+    opts: pi_ai.providers.behaviors.RefreshModelsOptions = pi_ai.providers.behaviors.RefreshModelsOptions {},
+) -> RefreshOutcome needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let (gen, prov_opt, store_snap) = std.sync.Shared.with_mutex(m.inner) { mut st =>
+        let next = (st.refresh_generations.lookup(provider_id) ?? 0u64) + 1u64
+        st.refresh_generations.insert(provider_id.clone(), next)
+        let p = st.providers.get_view(provider_id).map { move x => x.to_owned() }
+        (next, move p, st.models_store.clone())
+    }
+    let .Some(provider) = prov_opt else {
+        return RefreshOutcome { provider_id: provider_id.clone() }
+    }
+    let policy_res = pi_ai.providers.behaviors.run_refresh_policy(provider, store_snap, opts)
+    publish_refresh_outcome(m, provider_id, gen, policy_res, opts.save_store)
+}
+
+/// Streams a chat completion after transcript normalization, constrained-sampling validation,
+/// auth resolution/refresh, and header policy application.
+pub fn Models.stream_cancellable(
+    m: Models,
+    model: pi_ai.model_types.ChatModel,
+    ctx: pi_ai.types.ModelContext,
+    opts: pi_ai.model_types.StreamOptions,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> pi_ai.types.Message needs {
+    http.Client,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    std.sys.Env,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let prov_opt = m.get_provider(model.provider)
+    let auth = match resolve_chat_auth(m, prov_opt, model, opts) {
+        .Ok(res) => move res,
+        .Err(detail) => {
+            let err = chat_error_message(model, now_ms, .Error, move detail)
+            let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
+            return err
+        },
+    }
+
+    let effective_model = model.clone()
+    effective_model.base_url = apply_copilot_base_url(
+        model.provider,
+        model.base_url,
+        auth.base_url_override,
+    )
+
+    let prepared_ctx = normalize_and_transform_context(effective_model, ctx)
+    if pi_ai.api.constrained_sampling.validate_constrained_sampling_for_model(
+        effective_model,
+        prepared_ctx.tools.view_of(),
+    ) is .Err(validation_err) {
+        let err = chat_error_message(effective_model, now_ms, .Error, move validation_err)
+        let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
+        return err
+    }
+
+    let effective_opts = opts.clone()
+    let base_req_headers = opts.headers.clone()
+    if prov_opt is .Some(prov) && prov.header_policy == .GitHubCopilot {
+        let has_img = pi_ai.api.github_copilot_headers.has_copilot_vision_input(prepared_ctx.messages.view_of())
+        let dyn_hdrs = pi_ai.api.github_copilot_headers.build_copilot_dynamic_headers(prepared_ctx.messages.view_of(), has_img)
+        base_req_headers = pi_ai.utils.headers.merge_headers_ci(dyn_hdrs.view_of(), base_req_headers.view_of())
+    }
+    effective_opts.headers = apply_provider_headers_for(m, prov_opt, base_req_headers.view_of(), opts.session_id)
+    pi_ai.transport.stream_chat_cancellable(
+        effective_model,
+        prepared_ctx,
+        effective_opts,
+        auth.secret,
+        auth.is_oauth,
+        .Some(m.session_resources.share()),
+        cancel,
+        on_event,
+        auth.headers.view_of(),
+        auth.env.view_of(),
+    )
+}
+
+pub fn Models.stream(
+    m: Models,
+    model: pi_ai.model_types.ChatModel,
+    ctx: pi_ai.types.ModelContext,
+    opts: pi_ai.model_types.StreamOptions,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> pi_ai.types.Message needs {
+    http.Client,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    std.sys.Env,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    scope {
+        let tok = std.tasks.scope_token()
+        m.stream_cancellable(model, ctx, opts, tok, on_event)
+    }
+}
+
+/// Generates images after resolving auth and applying provider header policy.
+pub fn Models.generate_images_cancellable(
+    m: Models,
+    model: pi_ai.model_types.ImageModel,
+    ctx: pi_ai.model_types.ImagesContext,
+    opts: pi_ai.model_types.ImagesOptions,
+    cancel: std.tasks.CancelToken,
+    timeout_ms: Option<u64> = .None,
+) -> pi_ai.model_types.AssistantImages needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let prov_opt = m.get_provider(model.provider)
+    let auth = match resolve_non_chat_auth(m, prov_opt, model.provider, opts.api_key_secret, opts.api_key, opts.auth_path, model.api_key_override) {
+        .Ok(res) => move res,
+        .Err(detail) => return pi_ai.utils.model_operations.image_error_result(model, detail, false),
+    }
+    let effective_model = model.clone()
+    effective_model.base_url = apply_copilot_base_url(
+        model.provider,
+        model.base_url,
+        auth.base_url_override,
+    )
+    let effective_opts = opts.clone()
+    effective_opts.headers = apply_provider_headers_for(m, prov_opt, opts.headers.view_of(), opts.session_id)
+    pi_ai.transport.generate_images_cancellable(
+        effective_model,
+        ctx,
+        effective_opts,
+        auth.secret,
+        cancel,
+        timeout_ms,
+        auth.headers.view_of(),
+        auth.env.view_of(),
+    )
+}
+
+/// Runs classification after validating image input support, resolving auth, and applying header policy.
+pub fn Models.classify_cancellable(
+    m: Models,
+    model: pi_ai.model_types.ClassifierModel,
+    ctx: pi_ai.model_types.ClassifierContext,
+    opts: pi_ai.model_types.ClassifierOptions,
+    cancel: std.tasks.CancelToken,
+    timeout_ms: Option<u64> = .None,
+) -> pi_ai.model_types.ClassifierResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if (try pi_ai.utils.model_operations.assert_classifier_input_supported(model, ctx)) is .Err(err) {
+        return pi_ai.utils.model_operations.classifier_error_result(model, err.describe(), false)
+    }
+    let prov_opt = m.get_provider(model.provider)
+    let auth = match resolve_non_chat_auth(m, prov_opt, model.provider, opts.api_key_secret, opts.api_key, opts.auth_path, model.api_key_override) {
+        .Ok(res) => move res,
+        .Err(detail) => return pi_ai.utils.model_operations.classifier_error_result(model, detail, false),
+    }
+    let effective_model = model.clone()
+    effective_model.base_url = apply_copilot_base_url(
+        model.provider,
+        model.base_url,
+        auth.base_url_override,
+    )
+    let effective_opts = opts.clone()
+    effective_opts.headers = apply_provider_headers_for(m, prov_opt, opts.headers.view_of(), opts.session_id)
+    pi_ai.transport.classify_cancellable(
+        effective_model,
+        ctx,
+        effective_opts,
+        auth.secret,
+        cancel,
+        timeout_ms,
+        auth.headers.view_of(),
+        auth.env.view_of(),
+    )
+}
+
+/// Drains all session-scoped resources registered under `session_id` and returns the drained count.
+pub fn Models.cleanup_session(m: Models, session_id: str) -> u64 {
+    m.session_resources.drain_session(session_id).len()
+}
+
+/// Returns whether a prompt cache warming replay preserves cache keys for `(model, thinking)`.
+pub fn is_cache_warming_replayable(
+    model: pi_ai.model_types.ChatModel,
+    thinking: pi_ai.types.ThinkingLevel,
+) -> bool {
+    pi_ai.cache_warming.is_cache_warming_replayable(model, thinking)
+}
+
+// --- Pure catalog overlay & pattern resolution helpers ---
+
+pub fn apply_models_json(mut catalog: Vec<pi_ai.model_types.ChatModel>, path: str) needs { std.sys.Fs } {
+    pi_ai.models_store.apply_models_json(mut catalog, path)
+}
+
+pub fn merge_catalogs(
+    base: [pi_ai.model_types.ChatModel],
+    extra: [pi_ai.model_types.ChatModel],
+) -> Vec<pi_ai.model_types.ChatModel> {
+    pi_ai.models_store.merge_chat_catalogs(base, extra)
 }
 
 pub fn split_thinking_suffix(text: str) -> (str, Option<pi_ai.types.ThinkingLevel>) {
@@ -1426,14 +907,11 @@ pub fn split_thinking_suffix(text: str) -> (str, Option<pi_ai.types.ThinkingLeve
     (text.clone(), .None)
 }
 
-pub struct ResolvedModel {
-    pub model: ModelSpec,
-    pub thinking: Option<pi_ai.types.ThinkingLevel>,
-}
-
-// The scope picker can include every exact match. A single-model lookup must
-// leave ambiguous bare IDs unresolved until the caller has checked auth.
-pub fn exact_model_indices(catalog: [ModelSpec], pattern: str, provider_opt: Option<str>) -> Vec<u64> {
+pub fn exact_model_indices(
+    catalog: [pi_ai.model_types.ChatModel],
+    pattern: str,
+    provider_opt: Option<str>,
+) -> Vec<u64> {
     let key = pattern.lower()
     let scoped = provider_opt.clone().map { move p => p.lower() }
     let matches: Vec<u64> = []
@@ -1454,9 +932,10 @@ pub fn exact_model_indices(catalog: [ModelSpec], pattern: str, provider_opt: Opt
     matches
 }
 
-// Both providers (e.g. URL-based gateways) and model IDs can contain slashes.
 pub fn split_provider_reference(
-    catalog: [ModelSpec], pattern: str, provider_opt: Option<str>,
+    catalog: [pi_ai.model_types.ChatModel],
+    pattern: str,
+    provider_opt: Option<str>,
 ) -> (Option<str>, str) {
     let key = pattern.lower()
     let scoped = provider_opt.clone().map { move p => p.lower() }
@@ -1477,41 +956,41 @@ pub fn split_provider_reference(
 }
 
 pub fn resolve_model(
-    catalog: [ModelSpec],
+    catalog: [pi_ai.model_types.ChatModel],
     pattern: str,
     provider_opt: Option<str>,
-) -> Option<ResolvedModel> {
+) -> Option<pi_ai.model_types.ResolvedModel> {
     let (clean_pat, thinking) = split_thinking_suffix(pattern.trim())
     if clean_pat.is_empty() { return .None }
     let exact = exact_model_indices(catalog, clean_pat, provider_opt)
     if exact.len() > 1u64 { return .None }
     if exact.len() == 1u64 {
-        return .Some(ResolvedModel { model: catalog[exact[0u64]].clone(), thinking: thinking })
+        return .Some(pi_ai.model_types.ResolvedModel {
+            model: catalog[exact[0u64]].clone(),
+            thinking: thinking,
+        })
     }
     let (pat_prov, pat_id) = split_provider_reference(catalog, clean_pat, provider_opt)
     if pat_id.is_empty() || (pat_prov is .None && clean_pat.contains("/")) { return .None }
 
-    // Case-insensitive substring match
     let low_pat = pat_id.lower()
     for m in catalog {
-        if pat_prov is .Some(pv) {
-            if m.provider.lower() != pv { continue }
-        }
+        if pat_prov is .Some(pv) && m.provider.lower() != pv { continue }
         if m.id.lower().contains(low_pat) || m.name.lower().contains(low_pat) {
-            return .Some(ResolvedModel { model: m.clone(), thinking: thinking })
+            return .Some(pi_ai.model_types.ResolvedModel {
+                model: m.clone(),
+                thinking: thinking,
+            })
         }
     }
 
-    // Fuzzy match
     let matcher = fuzzy.Matcher.new(.Smart)
     let best_score: Option<i64> = .None
     let best_idx: Option<u64> = .None
     let needle = std.bytes.of_str(pat_id)
     for i in 0u64..catalog.len() {
         let m = catalog[i]
-        if pat_prov is .Some(pv) {
-            if m.provider.lower() != pv { continue }
-        }
+        if pat_prov is .Some(pv) && m.provider.lower() != pv { continue }
         let hay = std.bytes.of_str(m.id)
         if matcher.score_only(needle.view_of(), hay.view_of()) is .Some(sc) {
             let better = match best_score {
@@ -1525,121 +1004,637 @@ pub fn resolve_model(
         }
     }
     if best_idx is .Some(idx) {
-        return .Some(ResolvedModel { model: catalog[idx].clone(), thinking: thinking })
+        return .Some(pi_ai.model_types.ResolvedModel {
+            model: catalog[idx].clone(),
+            thinking: thinking,
+        })
     }
     .None
 }
 
-pub fn builtin_image_catalog() -> Vec<pi_ai.images.ImageModelSpec> {
-    pi_ai.non_chat_catalog.builtin_image_catalog()
+// --- Internal helpers ---
+
+priv struct ResolvedRequestAuth {
+    secret: std.Redacted<str>,
+    is_oauth: bool = false,
+    headers: Vec<(str, std.Redacted<str>)> = [],
+    env: Vec<(str, str)> = [],
+    base_url_override: Option<str> = .None,
 }
 
-pub fn builtin_classifier_catalog() -> Vec<pi_ai.classifiers.ClassifierModelSpec> {
-    pi_ai.non_chat_catalog.builtin_classifier_catalog()
+priv fn open_auth_store(m: Models) -> pi_ai.auth.credential_store.CredentialStore needs { std.sys.Env } {
+    match m.auth_store {
+        .Some(s) => s.share(),
+        .None => {
+            let path = match m.auth_path {
+                .Some(p) if !p.trim().is_empty() => p.trim(),
+                _ => pi_ai.auth.helpers.default_auth_path(),
+            }
+            pi_ai.auth.credential_store.CredentialStore.new(path)
+        },
+    }
 }
 
-pub fn load_image_models_store(path: str) -> Vec<pi_ai.images.ImageModelSpec> needs { std.sys.Fs } {
-    pi_ai.non_chat_catalog.load_image_models_store(path)
-}
-
-pub fn load_classifier_models_store(
-    path: str,
-) -> Vec<pi_ai.classifiers.ClassifierModelSpec> needs { std.sys.Fs } {
-    pi_ai.non_chat_catalog.load_classifier_models_store(path)
-}
-
-pub fn load_image_models_json(path: str) -> Vec<pi_ai.images.ImageModelSpec> needs { std.sys.Fs } {
-    pi_ai.non_chat_catalog.load_image_models_json(path)
-}
-
-pub fn load_classifier_models_json(
-    path: str,
-) -> Vec<pi_ai.classifiers.ClassifierModelSpec> needs { std.sys.Fs } {
-    pi_ai.non_chat_catalog.load_classifier_models_json(path)
-}
-
-pub fn merge_image_catalogs(
-    base: [pi_ai.images.ImageModelSpec],
-    extra: [pi_ai.images.ImageModelSpec],
-) -> Vec<pi_ai.images.ImageModelSpec> {
-    pi_ai.non_chat_catalog.merge_image_catalogs(base, extra)
-}
-
-pub fn merge_classifier_catalogs(
-    base: [pi_ai.classifiers.ClassifierModelSpec],
-    extra: [pi_ai.classifiers.ClassifierModelSpec],
-) -> Vec<pi_ai.classifiers.ClassifierModelSpec> {
-    pi_ai.non_chat_catalog.merge_classifier_catalogs(base, extra)
-}
-
-pub fn model_info_from_chat(m: ModelSpec) -> pi_ai.types.ModelInfo {
-    pi_ai.non_chat_catalog.model_info_from_chat(m)
-}
-
-pub fn model_info_from_image(m: pi_ai.images.ImageModelSpec) -> pi_ai.types.ModelInfo {
-    pi_ai.non_chat_catalog.model_info_from_image(m)
-}
-
-pub fn model_info_from_classifier(
-    m: pi_ai.classifiers.ClassifierModelSpec,
-) -> pi_ai.types.ModelInfo {
-    pi_ai.non_chat_catalog.model_info_from_classifier(m)
-}
-
-pub fn get_models_of_type(
-    catalog: pi_ai.non_chat_catalog.ModelCatalog,
-    model_type: pi_ai.types.ModelType,
-    provider: Option<str>,
-) -> Vec<pi_ai.types.ModelInfo> {
-    pi_ai.non_chat_catalog.get_models_of_type(catalog, model_type, provider)
-}
-
-pub fn get_available_of_type(
-    catalog: pi_ai.non_chat_catalog.ModelCatalog,
-    model_type: pi_ai.types.ModelType,
-    provider: Option<str>,
+priv fn open_auth_store_for_path(
+    m: Models,
     auth_path_override: Option<str>,
-) -> Vec<pi_ai.types.ModelInfo> needs { std.sys.Env, std.sys.Fs } {
-    pi_ai.non_chat_catalog.get_available_of_type(catalog, model_type, provider, auth_path_override)
+) -> pi_ai.auth.credential_store.CredentialStore needs { std.sys.Env } {
+    match auth_path_override {
+        .Some(p) if !p.trim().is_empty() => {
+            let trimmed = p.trim()
+            if m.auth_store is .Some(s) && !s.is_in_memory() && s.path() == trimmed {
+                return s.share()
+            }
+            pi_ai.auth.credential_store.CredentialStore.new(trimmed)
+        },
+        _ => open_auth_store(m),
+    }
 }
 
-pub fn get_model_of_type(
-    catalog: pi_ai.non_chat_catalog.ModelCatalog,
-    model_type: pi_ai.types.ModelType,
+priv fn refresh_hints_for_provider(
+    prov_opt: Option<pi_ai.providers.types.Provider>,
     provider: str,
-    id: str,
-) -> Option<pi_ai.types.ModelInfo> {
-    pi_ai.non_chat_catalog.get_model_of_type(catalog, model_type, provider, id)
+) -> (Option<pi_ai.auth.types.OAuthFlowId>, Option<Vec<str>>, Option<str>) {
+    let oauth_flow: Option<pi_ai.auth.types.OAuthFlowId> = match prov_opt {
+        .Some(p) => p.oauth,
+        .None => .None,
+    }
+    let known_ids: Option<Vec<str>> = if provider == "github-copilot" {
+        match prov_opt {
+            .Some(p) => {
+                let ids: Vec<str> = []
+                for item in p.effective_models() {
+                    let id = match item {
+                        .Chat(c) => c.id.clone(),
+                        .Image(im) => im.id.clone(),
+                        .Classifier(cm) => cm.id.clone(),
+                    }
+                    if !id.is_empty() && !ids.contains(id) {
+                        ids.push(move id)
+                    }
+                }
+                .Some(move ids)
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let radius_gw: Option<str> = match prov_opt {
+        .Some(p) => match p.refresh_policy {
+            .RadiusGateway { gateway_url } => match p.base_url {
+                .Some(u) if !u.trim().is_empty() => .Some(u.trim()),
+                _ => .Some(gateway_url.clone()),
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+    (oauth_flow, move known_ids, move radius_gw)
 }
 
-pub fn find_chat_model(
-    catalog: pi_ai.non_chat_catalog.ModelCatalog,
+priv fn apply_copilot_base_url(
     provider: str,
-    id: str,
-) -> Option<ModelSpec> {
-    pi_ai.non_chat_catalog.find_chat_model(catalog, provider, id)
+    model_base_url: str,
+    account_base_url: Option<str>,
+) -> str {
+    if provider != "github-copilot" {
+        return model_base_url.clone()
+    }
+    let .Some(override_url) = account_base_url else {
+        return model_base_url.clone()
+    }
+    let trimmed_override = override_url.trim()
+    if trimmed_override.is_empty() {
+        return model_base_url.clone()
+    }
+    let cur = model_base_url.trim()
+    if cur.is_empty()
+        || cur == "https://api.githubcopilot.com"
+        || cur == "https://api.individual.githubcopilot.com"
+    {
+        return move trimmed_override
+    }
+    model_base_url.clone()
 }
 
-pub fn find_image_model(
-    catalog: pi_ai.non_chat_catalog.ModelCatalog,
-    provider: str,
-    id: str,
-) -> Option<pi_ai.images.ImageModelSpec> {
-    pi_ai.non_chat_catalog.find_image_model(catalog, provider, id)
+priv fn resolve_chat_auth(
+    m: Models,
+    prov_opt: Option<pi_ai.providers.types.Provider>,
+    model: pi_ai.model_types.ChatModel,
+    opts: pi_ai.model_types.StreamOptions,
+) -> Result<ResolvedRequestAuth, str> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if opts.api_key_secret is .Some(sec) {
+        let trimmed = sec.expose().trim()
+        let oauth = opts.is_oauth || (model.provider == "anthropic" && pi_ai.auth.helpers.is_anthropic_oauth_token(trimmed))
+        return .Ok(ResolvedRequestAuth {
+            secret: std.Redacted.new(move trimmed),
+            is_oauth: oauth,
+            env: m.env_overrides.clone(),
+        })
+    }
+    if opts.api_key is .Some(k) && !k.trim().is_empty() {
+        let trimmed = k.trim()
+        let oauth = opts.is_oauth || (model.provider == "anthropic" && pi_ai.auth.helpers.is_anthropic_oauth_token(trimmed))
+        return .Ok(ResolvedRequestAuth {
+            secret: std.Redacted.new(move trimmed),
+            is_oauth: oauth,
+            env: m.env_overrides.clone(),
+        })
+    }
+    let (oauth_flow, known_ids, radius_gw) = refresh_hints_for_provider(prov_opt, model.provider)
+    let store = open_auth_store_for_path(m, opts.auth_path)
+    let ctx = pi_ai.auth.context.AuthContext {
+        store: .Some(move store),
+        env_overrides: m.env_overrides.clone(),
+    }
+    defer ctx.close()
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let auth_res: Result<Option<pi_ai.auth.resolve.ResolvedProviderCredential>, pi_ai.auth.types.CredentialError> = try {
+        .Ok(pi_ai.auth.resolve.resolve_provider_auth_or_refresh(
+            ctx,
+            model.provider,
+            now_ms,
+            m.refresh_policy,
+            m.token_url_override,
+            oauth_flow,
+            known_ids,
+            radius_gw,
+        )?)
+    } catch {
+        e => .Err(move e),
+    }
+    match move auth_res {
+        .Err(e) => .Err(e.describe()),
+        .Ok(.Some(cred)) => {
+            let tok = cred.token ?? std.Redacted.new("")
+            .Ok(ResolvedRequestAuth {
+                secret: move tok,
+                is_oauth: opts.is_oauth || cred.is_oauth,
+                headers: move cred.headers,
+                env: move cred.env,
+                base_url_override: move cred.base_url,
+            })
+        },
+        .Ok(.None) => match model.api_key_override {
+            .Some(ov) if !ov.trim().is_empty() => .Ok(ResolvedRequestAuth {
+                secret: std.Redacted.new(ov.trim()),
+                is_oauth: opts.is_oauth,
+                env: m.env_overrides.clone(),
+            }),
+            _ => .Ok(ResolvedRequestAuth {
+                secret: std.Redacted.new(""),
+                is_oauth: opts.is_oauth,
+                env: m.env_overrides.clone(),
+            }),
+        },
+    }
 }
 
-pub fn find_classifier_model(
-    catalog: pi_ai.non_chat_catalog.ModelCatalog,
+priv fn resolve_non_chat_auth(
+    m: Models,
+    prov_opt: Option<pi_ai.providers.types.Provider>,
     provider: str,
-    id: str,
-) -> Option<pi_ai.classifiers.ClassifierModelSpec> {
-    pi_ai.non_chat_catalog.find_classifier_model(catalog, provider, id)
+    api_key_secret: Option<std.Redacted<str>>,
+    api_key: Option<str>,
+    auth_path: Option<str>,
+    model_override: Option<std.Redacted<str>>,
+) -> Result<ResolvedRequestAuth, str> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if api_key_secret is .Some(sec) && !sec.expose().trim().is_empty() {
+        let trimmed = sec.expose().trim()
+        return .Ok(ResolvedRequestAuth {
+            secret: std.Redacted.new(move trimmed),
+            env: m.env_overrides.clone(),
+        })
+    }
+    if api_key is .Some(k) && !k.trim().is_empty() {
+        return .Ok(ResolvedRequestAuth {
+            secret: std.Redacted.new(k.trim()),
+            env: m.env_overrides.clone(),
+        })
+    }
+    let (oauth_flow, known_ids, radius_gw) = refresh_hints_for_provider(prov_opt, provider)
+    let store = open_auth_store_for_path(m, auth_path)
+    let ctx = pi_ai.auth.context.AuthContext {
+        store: .Some(move store),
+        env_overrides: m.env_overrides.clone(),
+    }
+    defer ctx.close()
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let auth_res: Result<Option<pi_ai.auth.resolve.ResolvedProviderCredential>, pi_ai.auth.types.CredentialError> = try {
+        .Ok(pi_ai.auth.resolve.resolve_provider_auth_or_refresh(
+            ctx,
+            provider,
+            now_ms,
+            m.refresh_policy,
+            m.token_url_override,
+            oauth_flow,
+            known_ids,
+            radius_gw,
+        )?)
+    } catch {
+        e => .Err(move e),
+    }
+    match move auth_res {
+        .Err(e) => .Err(e.describe()),
+        .Ok(.Some(cred)) => {
+            let tok = cred.token ?? std.Redacted.new("")
+            .Ok(ResolvedRequestAuth {
+                secret: move tok,
+                is_oauth: cred.is_oauth,
+                headers: move cred.headers,
+                env: move cred.env,
+                base_url_override: move cred.base_url,
+            })
+        },
+        .Ok(.None) => match model_override {
+            .Some(ov) => match pi_ai.utils.http.resolve_key_ref_no_commands(ov.expose()) {
+                .Some(resolved) => .Ok(ResolvedRequestAuth {
+                    secret: move resolved,
+                    env: m.env_overrides.clone(),
+                }),
+                .None => .Ok(ResolvedRequestAuth {
+                    secret: std.Redacted.new(""),
+                    env: m.env_overrides.clone(),
+                }),
+            },
+            .None => .Ok(ResolvedRequestAuth {
+                secret: std.Redacted.new(""),
+                env: m.env_overrides.clone(),
+            }),
+        },
+    }
 }
 
-pub fn detect_model_type(
-    catalog: pi_ai.non_chat_catalog.ModelCatalog,
-    provider: str,
-    id: str,
-) -> Option<pi_ai.types.ModelType> {
-    pi_ai.non_chat_catalog.detect_model_type(catalog, provider, id)
+priv fn normalize_and_transform_context(
+    model: pi_ai.model_types.ChatModel,
+    ctx: pi_ai.types.ModelContext,
+) -> pi_ai.types.ModelContext {
+    let normalized = pi_ai.utils.transcript.normalize_context(ctx)
+    let resolved = pi_ai.utils.transcript.resolve_transcript(
+        normalized,
+        model.compat.supports_mid_convo_system_messages == .Some(true),
+    )
+    let system_prompt = if model.compat.supports_mid_convo_system_messages == .Some(true) {
+        ctx.system_prompt.clone()
+    } else {
+        let replayed = pi_ai.utils.transcript.get_current_system_prompt(resolved.messages.view_of())
+        if replayed.is_empty() { ctx.system_prompt.clone() } else { move replayed }
+    }
+    let body_entries = pi_ai.utils.transcript.without_initial_system_message(resolved.messages.view_of())
+    let flat_msgs = pi_ai.utils.transcript.transcript_to_messages(
+        pi_ai.utils.transcript.TranscriptContext { messages: move body_entries },
+    )
+    let transformed_msgs = pi_ai.api.transform_messages.transform_for_model(
+        flat_msgs.view_of(),
+        model.provider,
+        model.api_raw,
+        model.id,
+    )
+    pi_ai.types.ModelContext {
+        system_prompt: move system_prompt,
+        messages: move transformed_msgs,
+        tools: ctx.tools.clone(),
+    }
+}
+
+priv fn apply_provider_headers_for(
+    m: Models,
+    prov_opt: Option<pi_ai.providers.types.Provider>,
+    request_headers: [(str, str)],
+    session_id: Option<str>,
+) -> Vec<(str, str)> {
+    let base = pi_ai.utils.headers.merge_headers_ci(m.default_headers.view_of(), request_headers)
+    match prov_opt {
+        .Some(prov) => pi_ai.providers.behaviors.apply_header_policy(prov, base.view_of(), session_id),
+        .None => base,
+    }
+}
+
+priv fn publish_refresh_outcome(
+    m: Models,
+    provider_id: str,
+    gen: u64,
+    policy_res: pi_ai.providers.behaviors.RefreshPolicyResult,
+    save_store: bool,
+) -> RefreshOutcome needs { std.sys.Fs } {
+    if save_store && policy_res.published {
+        if policy_res.persist_entry is .Some(entry) {
+            return std.sync.Shared.with_mutex(m.persist_lock) { mut _seq =>
+                let (stale, store_snap) = std.sync.Shared.with_mutex(m.inner) { st =>
+                    let current_gen = st.refresh_generations.lookup(provider_id) ?? 0u64
+                    if current_gen != gen {
+                        (true, pi_ai.models_store.ModelsStore.in_memory())
+                    } else {
+                        (false, st.models_store.clone())
+                    }
+                }
+                if stale {
+                    return RefreshOutcome {
+                        provider_id: provider_id.clone(),
+                        stale_generation: true,
+                        error: policy_res.error.clone(),
+                    }
+                }
+                // Release `m.inner` before disk I/O so fsync never blocks readers or header lookups.
+                if !store_snap.is_in_memory() {
+                    store_snap.upsert_provider(provider_id, entry)
+                    let save_res: Result<(), pi_ai.models_store.ModelsStoreError> = try {
+                        store_snap.save_atomic()?
+                        Result<(), pi_ai.models_store.ModelsStoreError>.Ok(())
+                    } catch {
+                        e => Result<(), pi_ai.models_store.ModelsStoreError>.Err(move e),
+                    }
+                    if save_res is .Err(store_err) {
+                        return RefreshOutcome {
+                            provider_id: provider_id.clone(),
+                            restored_from_store: policy_res.restored_from_store,
+                            refreshed_from_network: policy_res.refreshed_from_network,
+                            published: false,
+                            error: .Some(describe_store_error(store_err)),
+                        }
+                    }
+                }
+                std.sync.Shared.with_mutex(m.inner) { mut st =>
+                    let current_gen = st.refresh_generations.lookup(provider_id) ?? 0u64
+                    if current_gen != gen {
+                        return RefreshOutcome {
+                            provider_id: provider_id.clone(),
+                            stale_generation: true,
+                            error: policy_res.error.clone(),
+                        }
+                    }
+                    st.models_store.upsert_provider(provider_id, entry)
+                    apply_refreshed_provider_models(mut st, provider_id, policy_res)
+                    RefreshOutcome {
+                        provider_id: provider_id.clone(),
+                        restored_from_store: policy_res.restored_from_store,
+                        refreshed_from_network: policy_res.refreshed_from_network,
+                        published: true,
+                        error: policy_res.error.clone(),
+                    }
+                }
+            }
+        }
+    }
+
+    std.sync.Shared.with_mutex(m.inner) { mut st =>
+        let current_gen = st.refresh_generations.lookup(provider_id) ?? 0u64
+        if current_gen != gen {
+            return RefreshOutcome {
+                provider_id: provider_id.clone(),
+                stale_generation: true,
+                error: policy_res.error.clone(),
+            }
+        }
+        let outcome = RefreshOutcome {
+            provider_id: provider_id.clone(),
+            restored_from_store: policy_res.restored_from_store,
+            refreshed_from_network: policy_res.refreshed_from_network,
+            published: policy_res.published,
+            error: policy_res.error.clone(),
+        }
+        if !policy_res.published {
+            return outcome
+        }
+        if policy_res.persist_entry is .Some(entry) {
+            st.models_store.upsert_provider(provider_id, entry)
+        }
+        apply_refreshed_provider_models(mut st, provider_id, policy_res)
+        outcome
+    }
+}
+
+priv fn apply_refreshed_provider_models(
+    mut st: ModelsState,
+    provider_id: str,
+    policy_res: pi_ai.providers.behaviors.RefreshPolicyResult,
+) {
+    if st.providers.remove(provider_id) is .Some(prov) {
+        let next_models = pack_any_models(
+            policy_res.chat_models.view_of(),
+            policy_res.image_models.view_of(),
+            policy_res.classifier_models.view_of(),
+        )
+        prov.dynamic_models = .Some(move next_models)
+        prov.default_model_id = policy_res.default_model_id.clone()
+        st.providers.insert(provider_id.clone(), move prov)
+    }
+}
+
+priv fn merge_overlay_models(
+    m: Models,
+    chat: [pi_ai.model_types.ChatModel],
+    images: [pi_ai.model_types.ImageModel],
+    classifiers: [pi_ai.model_types.ClassifierModel],
+) {
+    std.sync.Shared.with_mutex(m.inner) { mut st =>
+        let grouped_chat: Map<str, Vec<pi_ai.model_types.ChatModel>> = Map.new()
+        for c in chat {
+            let list = grouped_chat.remove(c.provider) ?? []
+            list.push(c.clone())
+            grouped_chat.insert(c.provider.clone(), move list)
+        }
+        let grouped_img: Map<str, Vec<pi_ai.model_types.ImageModel>> = Map.new()
+        for im in images {
+            let list = grouped_img.remove(im.provider) ?? []
+            list.push(im.clone())
+            grouped_img.insert(im.provider.clone(), move list)
+        }
+        let grouped_cls: Map<str, Vec<pi_ai.model_types.ClassifierModel>> = Map.new()
+        for cm in classifiers {
+            let list = grouped_cls.remove(cm.provider) ?? []
+            list.push(cm.clone())
+            grouped_cls.insert(cm.provider.clone(), move list)
+        }
+        let touched: Set<str> = Set.new()
+        for k in grouped_chat.keys_view() { let _ = touched.insert(k.clone()) }
+        for k in grouped_img.keys_view() { let _ = touched.insert(k.clone()) }
+        for k in grouped_cls.keys_view() { let _ = touched.insert(k.clone()) }
+        for pid in touched.items_view() {
+            let prov = st.providers.remove(pid) ?? synthetic_provider(pid)
+            let base_chat: Vec<pi_ai.model_types.ChatModel> = []
+            let base_img: Vec<pi_ai.model_types.ImageModel> = []
+            let base_cls: Vec<pi_ai.model_types.ClassifierModel> = []
+            for item in prov.effective_models() {
+                match item {
+                    .Chat(c) => base_chat.push(c.clone()),
+                    .Image(im) => base_img.push(im.clone()),
+                    .Classifier(cm) => base_cls.push(cm.clone()),
+                }
+            }
+            let extra_chat = grouped_chat.remove(pid) ?? []
+            let extra_img = grouped_img.remove(pid) ?? []
+            let extra_cls = grouped_cls.remove(pid) ?? []
+            let next_chat = pi_ai.models_store.merge_chat_catalogs(base_chat.view_of(), extra_chat.view_of())
+            let next_img = pi_ai.models_store.merge_image_catalogs(base_img.view_of(), extra_img.view_of())
+            let next_cls = pi_ai.models_store.merge_classifier_catalogs(base_cls.view_of(), extra_cls.view_of())
+            prov.baseline_models = pack_any_models(next_chat.view_of(), next_img.view_of(), next_cls.view_of())
+            prov.dynamic_models = .None
+            st.providers.insert(pid.clone(), move prov)
+            let next_gen = (st.refresh_generations.lookup(pid) ?? 0u64) + 1u64
+            st.refresh_generations.insert(pid.clone(), next_gen)
+        }
+    }
+}
+
+priv fn pack_any_models(
+    chat: [pi_ai.model_types.ChatModel],
+    images: [pi_ai.model_types.ImageModel],
+    classifiers: [pi_ai.model_types.ClassifierModel],
+) -> Vec<pi_ai.model_types.AnyModel> {
+    let out: Vec<pi_ai.model_types.AnyModel> = []
+    for c in chat { out.push(.Chat(c.clone())) }
+    for im in images { out.push(.Image(im.clone())) }
+    for cm in classifiers { out.push(.Classifier(cm.clone())) }
+    out
+}
+
+priv fn synthetic_provider(id: str) -> pi_ai.providers.types.Provider {
+    pi_ai.providers.types.Provider {
+        id: id.clone(),
+        name: if id == "llama-cpp" { "llama.cpp" } else { id.clone() },
+        base_url: pi_ai.model_types.default_base_url_for_provider(id),
+        api_key_policy: pi_ai.providers.all.provider_default_api_key_policy(id),
+    }
+}
+
+priv fn snapshot_providers(m: Models, provider: Option<str>) -> Vec<pi_ai.providers.types.Provider> {
+    std.sync.Shared.with_mutex(m.inner) { st =>
+        let out: Vec<pi_ai.providers.types.Provider> = []
+        match provider {
+            .Some(pid) => {
+                if st.providers.get_view(pid) is .Some(p) {
+                    out.push(p.to_owned())
+                }
+            },
+            .None => {
+                for k in st.providers.keys_view() {
+                    if st.providers.get_view(k) is .Some(p) {
+                        out.push(p.to_owned())
+                    }
+                }
+            },
+        }
+        out
+    }
+}
+
+priv fn empty_json_obj() -> std.json.Value {
+    let empty_keys: Vec<str> = []
+    let empty_vals: Vec<std.json.Value> = []
+    std.json.Value.Object { keys: empty_keys.items, values: empty_vals.items }
+}
+
+priv fn load_auth_doc_for_filter(m: Models) -> (std.json.Value, bool) needs { std.sys.Env, std.sys.Fs } {
+    let empty = empty_json_obj()
+    let path = match m.auth_store {
+        .Some(s) => {
+            if s.is_in_memory() { return (empty, true) }
+            s.path()
+        },
+        .None => match m.auth_path {
+            .Some(p) if !p.trim().is_empty() => p.trim(),
+            _ => pi_ai.auth.helpers.default_auth_path(),
+        },
+    }
+    if !(std.sys.Fs.exists(path) ?? false) { return (empty, true) }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return (empty, false),
+    }
+    match pi_ai.utils.json.parse_json_obj(raw) {
+        .Some(doc) => (move doc, true),
+        .None => (empty, false),
+    }
+}
+
+priv fn model_has_api_key_override(item: pi_ai.model_types.AnyModel) -> bool {
+    match item {
+        .Chat(c) => match c.api_key_override { .Some(k) => !k.trim().is_empty(), .None => false },
+        .Image(im) => match im.api_key_override { .Some(k) => !k.expose().trim().is_empty(), .None => false },
+        .Classifier(cm) => match cm.api_key_override { .Some(k) => !k.expose().trim().is_empty(), .None => false },
+    }
+}
+
+priv fn chat_error_message(
+    model: pi_ai.model_types.ChatModel,
+    timestamp: i64,
+    reason: pi_ai.types.StopReason,
+    move detail: str,
+) -> pi_ai.types.Message {
+    pi_ai.types.Message {
+        role: .Assistant,
+        content: [],
+        timestamp: timestamp,
+        stop_reason: .Some(reason),
+        error_message: .Some(move detail),
+        provider: .Some(model.provider.clone()),
+        model: .Some(model.id.clone()),
+        api: .Some(pi_ai.model_types.chat_api_to_str(model.api)),
+    }
+}
+
+priv fn describe_store_error(err: pi_ai.models_store.ModelsStoreError) -> str {
+    match err {
+        .Io(io_err) => "ModelsStore I/O error: ${io_err.path}",
+        .Parse(msg) => "ModelsStore parse error: ${msg}",
+    }
+}
+
+priv fn sort_strs(mut list: Vec<str>) {
+    let i = 1u64
+    while i < list.len() {
+        let j = i
+        while j > 0u64 && list[j - 1u64] > list[j] {
+            let tmp = list[j - 1u64].clone()
+            list[j - 1u64] = list[j].clone()
+            list[j] = move tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn sort_chat_models(mut out: Vec<pi_ai.model_types.ChatModel>) {
+    let i = 1u64
+    while i < out.len() {
+        let j = i
+        while j > 0u64 {
+            let a_prov = std.text.ascii_lower_str(out[j - 1u64].provider)
+            let b_prov = std.text.ascii_lower_str(out[j].provider)
+            let swap = if a_prov != b_prov {
+                a_prov > b_prov
+            } else {
+                std.text.ascii_lower_str(out[j - 1u64].id) > std.text.ascii_lower_str(out[j].id)
+            }
+            if !swap { break }
+            let tmp = out[j - 1u64].clone()
+            out[j - 1u64] = out[j].clone()
+            out[j] = move tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn sort_model_infos(mut list: Vec<pi_ai.types.ModelInfo>) {
+    let i = 1u64
+    while i < list.len() {
+        let j = i
+        while j > 0u64 {
+            let a_prov = std.text.ascii_lower_str(list[j - 1u64].provider)
+            let b_prov = std.text.ascii_lower_str(list[j].provider)
+            let swap = if a_prov != b_prov {
+                a_prov > b_prov
+            } else {
+                std.text.ascii_lower_str(list[j - 1u64].id) > std.text.ascii_lower_str(list[j].id)
+            }
+            if !swap { break }
+            let tmp = list[j - 1u64].clone()
+            list[j - 1u64] = list[j].clone()
+            list[j] = move tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
 }
