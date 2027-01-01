@@ -1,0 +1,645 @@
+// Real loopback TCP HTTP/SSE tests: fragmented chunk splits (mid-line, mid-JSON, mid-UTF-8),
+// 429/529 retries with Retry-After, non-retryable 400, provider error bodies across APIs,
+// mid-stream abort cancellation, and OAuth loopback callback server.
+namespace pi_ai.loopback_http_tests
+
+priv fn loopback_model(api: pi_ai.model_types.ChatApi, provider: str, port: u16) -> pi_ai.model_types.ChatModel {
+    pi_ai.model_types.ChatModel {
+        id: "loopback-model",
+        name: "Loopback Model",
+        api: api,
+        api_raw: pi_ai.model_types.chat_api_to_str(api),
+        provider: provider.clone(),
+        base_url: "http://127.0.0.1:${port}/v1",
+        reasoning: false,
+        context_window: 128_000u64,
+        max_tokens: 4_096u64,
+    }
+}
+
+priv fn drain_http_req(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let req_buf = std.bytes.Bytes.new()
+    let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    std.text.from_utf8_lossy(req_buf.view_of())
+}
+
+priv fn send_raw(conn: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.from_vec(bytes.to_vec())
+    let pos: u64 = 0u64
+    while pos < bytes.len() {
+        match try std.sys.Net.send_from(conn, tx, pos) {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                pos += n
+            },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+test "loopback SSE: handles fragmented chunk splits mid-line, mid-JSON, and mid-UTF-8" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"café \"}}]}\n\n"
+        payload.push("data: {\"choices\":[{\"delta\":{\"content\":\"🚀\"}}]}\n\n")
+        payload.push("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        let raw = std.bytes.of_str(payload)
+
+        scope {
+            let server_task = fork {
+                let accepted = try {
+                    Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match move accepted {
+                    .Some(conn) => {
+                        defer std.sys.Net.close_quiet(move conn)
+                        let _ = drain_http_req(conn)
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                        let _ = send_raw(conn, std.bytes.of_str(head).view_of())
+                        // 3-byte chunks deliberately split SSE prefixes, JSON tokens, and multibyte UTF-8 scalars.
+                        let i: u64 = 0u64
+                        while i < raw.len() {
+                            let end = if i + 3u64 < raw.len() { i + 3u64 } else { raw.len() }
+                            let _ = send_raw(conn, raw.view_of()[i..end])
+                            i = end
+                        }
+                    },
+                    .None => (),
+                }
+            }
+
+            let reactor_cfg = http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true)
+            let msg = provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let models = pi_ai.models.Models.new()
+                defer models.close()
+                let ctx = pi_ai.types.ModelContext {
+                    messages: [pi_ai.types.text_message(.User, "hello", 1i64)],
+                }
+                models.stream(
+                    loopback_model(.OpenAICompletions, "custom-openai", port),
+                    ctx,
+                    pi_ai.model_types.StreamOptions { api_key: .Some("sk-test"), max_retries: 0u64 },
+                    |_d, _u| true,
+                )
+            }
+            server_task.join_ok()
+            assert msg.stop_reason == .Some(.Stop)
+            assert pi_ai.types.message_plain_text(msg) == "café 🚀"
+        }
+    }
+}
+
+test "loopback retry: 429 and 529 retry honoring Retry-After: 0; 400 fails immediately" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        // 429 -> 200 (2 attempts)
+        let l429 = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move l429)
+        let p429 = std.sys.Net.local_port(l429)?
+        let hits_429 = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        defer std.sync.Shared.release(move hits_429)
+        scope {
+            let srv = fork {
+                let h = hits_429.share()
+                defer std.sync.Shared.release(move h)
+                for i in 0u64..2u64 {
+                    let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(l429)?) } catch { std.sys.IoError { .. } => .None }
+                    match move conn_opt {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let _ = drain_http_req(conn)
+                            let _ = std.sync.Shared.with(h) { a => a.fetch_add(1u64, .Relaxed) }
+                            if i == 0u64 {
+                                let r = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit_error\"}}"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else {
+                                let r = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+            let msg = provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let models = pi_ai.models.Models.new()
+                defer models.close()
+                models.stream(
+                    loopback_model(.OpenAICompletions, "custom-openai", p429),
+                    pi_ai.types.ModelContext { messages: [pi_ai.types.text_message(.User, "hi", 1i64)] },
+                    pi_ai.model_types.StreamOptions { api_key: .Some("sk-test"), max_retries: 1u64 },
+                    |_d, _u| true,
+                )
+            }
+            srv.join_ok()
+            assert (std.sync.Shared.with(hits_429) { a => a.load(.Relaxed) }) == 2u64
+            assert msg.stop_reason == .Some(.Stop)
+            assert pi_ai.types.message_plain_text(msg) == "recovered"
+        }
+
+        // 529 -> 200 (2 attempts on Anthropic Messages)
+        let l529 = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move l529)
+        let p529 = std.sys.Net.local_port(l529)?
+        let hits_529 = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        defer std.sync.Shared.release(move hits_529)
+        scope {
+            let srv = fork {
+                let h = hits_529.share()
+                defer std.sync.Shared.release(move h)
+                for i in 0u64..2u64 {
+                    let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(l529)?) } catch { std.sys.IoError { .. } => .None }
+                    match move conn_opt {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let _ = drain_http_req(conn)
+                            let _ = std.sync.Shared.with(h) { a => a.fetch_add(1u64, .Relaxed) }
+                            if i == 0u64 {
+                                let r = "HTTP/1.1 529 Overloaded\r\nContent-Type: application/json\r\nRetry-After: 0\r\nConnection: close\r\n\r\n{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else {
+                                let r = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok-529\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+            let msg = provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let models = pi_ai.models.Models.new()
+                defer models.close()
+                models.stream(
+                    loopback_model(.AnthropicMessages, "anthropic", p529),
+                    pi_ai.types.ModelContext { messages: [pi_ai.types.text_message(.User, "hi", 1i64)] },
+                    pi_ai.model_types.StreamOptions { api_key: .Some("sk-ant-test"), max_retries: 1u64 },
+                    |_d, _u| true,
+                )
+            }
+            srv.join_ok()
+            assert (std.sync.Shared.with(hits_529) { a => a.load(.Relaxed) }) == 2u64
+            assert msg.stop_reason == .Some(.Stop)
+            assert pi_ai.types.message_plain_text(msg) == "ok-529"
+        }
+
+        // 400 fails immediately without retrying.
+        let l400 = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move l400)
+        let p400 = std.sys.Net.local_port(l400)?
+        let hits_400 = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        defer std.sync.Shared.release(move hits_400)
+        scope {
+            let srv = fork {
+                let h = hits_400.share()
+                defer std.sync.Shared.release(move h)
+                let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(l400)?) } catch { std.sys.IoError { .. } => .None }
+                match move conn_opt {
+                    .Some(conn) => {
+                        defer std.sys.Net.close_quiet(move conn)
+                        let _ = drain_http_req(conn)
+                        let _ = std.sync.Shared.with(h) { a => a.fetch_add(1u64, .Relaxed) }
+                        let r = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"invalid parameter\"}}"
+                        let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                    },
+                    .None => (),
+                }
+            }
+            let msg = provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let models = pi_ai.models.Models.new()
+                defer models.close()
+                models.stream(
+                    loopback_model(.OpenAICompletions, "custom-openai", p400),
+                    pi_ai.types.ModelContext { messages: [pi_ai.types.text_message(.User, "hi", 1i64)] },
+                    pi_ai.model_types.StreamOptions { api_key: .Some("sk-test"), max_retries: 2u64 },
+                    |_d, _u| true,
+                )
+            }
+            srv.join_ok()
+            assert (std.sync.Shared.with(hits_400) { a => a.load(.Relaxed) }) == 1u64
+            assert msg.stop_reason == .Some(.Error)
+            let err_s = msg.error_message ?? ""
+            assert err_s.contains("400") && err_s.contains("invalid parameter")
+        }
+    }
+}
+
+test "loopback provider error bodies propagate across Completions, Responses, Anthropic, and Google" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        let apis: Vec<(pi_ai.model_types.ChatApi, str)> = [
+            (.OpenAICompletions, "custom-openai"),
+            (.OpenAIResponses, "openai"),
+            (.AnthropicMessages, "anthropic"),
+            (.GoogleGenerativeAI, "google"),
+        ]
+        for i in 0u64..apis.len() {
+            let api = apis[i].0
+            let prov = apis[i].1
+            let listener = std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+                std.sys.ListenOptions { backlog: 4 },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            scope {
+                let srv = fork {
+                    let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                    match move conn_opt {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let _ = drain_http_req(conn)
+                            let r = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"boom-${prov}\"}}"
+                            let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                        },
+                        .None => (),
+                    }
+                }
+                let msg = provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                    let models = pi_ai.models.Models.new()
+                    defer models.close()
+                    models.stream(
+                        loopback_model(api, prov, port),
+                        pi_ai.types.ModelContext { messages: [pi_ai.types.text_message(.User, "hi", 1i64)] },
+                        pi_ai.model_types.StreamOptions { api_key: .Some("sk-test"), max_retries: 0u64 },
+                        |_d, _u| true,
+                    )
+                }
+                srv.join_ok()
+                assert msg.stop_reason == .Some(.Error)
+                let err_s = msg.error_message ?? ""
+                assert err_s.contains("500") && err_s.contains("boom-${prov}")
+            }
+        }
+    }
+}
+
+test "loopback abort mid-stream cancels promptly after first SSE delta" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let cs = std.tasks.CancelSource.new()
+        defer cs.close()
+        let srv_stop = std.tasks.CancelSource.new()
+        defer srv_stop.close()
+        let seen_delta = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer std.sync.Shared.release(move seen_delta)
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        let start_ns = std.sys.Clock.now()
+        let msg_opt: Option<pi_ai.types.Message> = .None
+        scope {
+            let srv = fork {
+                let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                match move conn_opt {
+                    .Some(conn) => {
+                        defer std.sys.Net.close_quiet(move conn)
+                        let _ = drain_http_req(conn)
+                        let part = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n"
+                        let _ = send_raw(conn, std.bytes.of_str(part).view_of())
+                        let _ = srv_stop.token().wait_timeout(5_000_000_000u64)
+                    },
+                    .None => (),
+                }
+            }
+            let out_msg = provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let models = pi_ai.models.Models.new()
+                defer models.close()
+                models.stream_cancellable(
+                    loopback_model(.OpenAICompletions, "custom-openai", port),
+                    pi_ai.types.ModelContext { messages: [pi_ai.types.text_message(.User, "hi", 1i64)] },
+                    pi_ai.model_types.StreamOptions { api_key: .Some("sk-test"), max_retries: 0u64 },
+                    cs.token(),
+                    |delta, _u| {
+                        if delta is .TextDelta { .. } {
+                            std.sync.Shared.with(seen_delta) { a => a.store(true, .Release) }
+                            cs.cancel()
+                        }
+                        true
+                    },
+                )
+            }
+            msg_opt = .Some(move out_msg)
+            srv_stop.cancel()
+            srv.join_ok()
+        }
+        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+        assert (std.sync.Shared.with(seen_delta) { a => a.load(.Acquire) })
+        assert elapsed_ms < 2_500u64
+        match msg_opt {
+            .Some(m) => assert m.stop_reason == .Some(.Aborted) || m.stop_reason == .Some(.Error),
+            .None => assert false,
+        }
+    }
+}
+
+test "loopback OAuth callback server captures valid code+state after ignoring favicon" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = pi_ai.auth.oauth.callback_server.CallbackServerConfig {
+            provider_name: "TestOAuth",
+            port: 0u16,
+            path: "/callback",
+            expected_state: .Some("good-state"),
+            timeout_ms: 5_000u64,
+        }
+        let server = pi_ai.auth.oauth.callback_server.start_callback_server(cfg)?
+        let port = server.port
+        defer server.close()
+        let capture_res: Result<pi_ai.auth.oauth.callback_server.CallbackCapture, pi_ai.auth.types.OAuthError> = .Err(.TimedOut)
+        scope {
+            let client = fork {
+                let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c1) {
+                    let _ = send_raw(c1, std.bytes.of_str("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").view_of())
+                    let _ = drain_http_req(c1)
+                    std.sys.Net.close_quiet(move c1)
+                }
+                if (try std.sys.Net.connect(addr, .None)) is .Ok(c2) {
+                    let _ = send_raw(c2, std.bytes.of_str("GET /callback?code=abc123&state=good-state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").view_of())
+                    let _ = drain_http_req(c2)
+                    std.sys.Net.close_quiet(move c2)
+                }
+            }
+            capture_res = try pi_ai.auth.oauth.callback_server.await_callback_on(server.listener, server.config)
+            client.join_ok()
+        }
+        match move capture_res {
+            .Ok(cap) => {
+                assert cap.code == "abc123"
+                assert cap.state == "good-state"
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "loopback GoogleInteractions 429 monthly allowance fails immediately without retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let hits = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        defer std.sync.Shared.release(move hits)
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                let h = hits.share()
+                defer std.sync.Shared.release(move h)
+                let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                match move conn_opt {
+                    .Some(conn) => {
+                        defer std.sys.Net.close_quiet(move conn)
+                        let _ = drain_http_req(conn)
+                        let _ = std.sync.Shared.with(h) { a => a.fetch_add(1u64, .Relaxed) }
+                        let r = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3600\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"You have reached your monthly allowance\"}}"
+                        let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                    },
+                    .None => (),
+                }
+            }
+            let msg = provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let models = pi_ai.models.Models.new()
+                defer models.close()
+                models.stream(
+                    loopback_model(.GoogleInteractions, "google-ai-ultra", port),
+                    pi_ai.types.ModelContext { messages: [pi_ai.types.text_message(.User, "hi", 1i64)] },
+                    pi_ai.model_types.StreamOptions { api_key: .Some("ultra-tok"), max_retries: 2u64 },
+                    |_d, _u| true,
+                )
+            }
+            srv.join_ok()
+            assert (std.sync.Shared.with(hits) { a => a.load(.Relaxed) }) == 1u64
+            assert msg.stop_reason == .Some(.Error)
+            let err_s = msg.error_message ?? ""
+            assert err_s.contains("429") && err_s.contains("1h") && err_s.contains("ai.dev/connect")
+        }
+    }
+}
+
+test "loopback Anthropic strict-tool rejection retries once non-strict and caches per session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move seen)
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        let model = loopback_model(.AnthropicMessages, "anthropic", port)
+        model.compat.supports_strict_tools = .Some(true)
+        let ctx = pi_ai.types.ModelContext {
+            messages: [pi_ai.types.text_message(.User, "run tool", 1i64)],
+            tools: [pi_ai.types.ToolSpec {
+                name: "echo",
+                description: "echo input",
+                parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}},\"required\":[\"x\"],\"additionalProperties\":false}",
+                constrained_sampling: .Some(.StrictJsonSchema { schema_json: "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}},\"required\":[\"x\"],\"additionalProperties\":false}" }),
+            }],
+        }
+        let ok_sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+        scope {
+            let srv = fork {
+                let s = seen.share()
+                defer std.sync.Shared.release_mutex(move s)
+                for i in 0u64..3u64 {
+                    let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                    match move conn_opt {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let req = drain_http_req(conn)
+                            std.sync.Shared.with_mutex(s) { mut list => list.push(req) }
+                            if i == 0u64 {
+                                let r = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The compiled grammar is too large\"}}"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else {
+                                let _ = send_raw(conn, std.bytes.of_str(ok_sse).view_of())
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+            let (m1, m2) = provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let models = pi_ai.models.Models.new()
+                defer models.close()
+                let opts = pi_ai.model_types.StreamOptions {
+                    api_key: .Some("sk-ant-test"),
+                    session_id: .Some("strict-sess-1"),
+                    max_retries: 1u64,
+                }
+                let r1 = models.stream(model, ctx, opts, |_d, _u| true)
+                let r2 = models.stream(model, ctx, opts, |_d, _u| true)
+                (move r1, move r2)
+            }
+            srv.join_ok()
+            assert m1.stop_reason == .Some(.Stop)
+            assert m2.stop_reason == .Some(.Stop)
+            std.sync.Shared.with_mutex(seen) { list =>
+                assert list.len() == 3u64
+                assert list[0u64].contains("\"strict\":true")
+                assert !list[1u64].contains("\"strict\":true")
+                assert !list[2u64].contains("\"strict\":true")
+            }
+        }
+    }
+}
+
+test "loopback post_json_request aborts retry backoff immediately when cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cs = std.tasks.CancelSource.new()
+        defer cs.close()
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        let start_ns = std.sys.Clock.now()
+        let res_err = ""
+        scope {
+            let srv = fork {
+                let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                match move conn_opt {
+                    .Some(conn) => {
+                        defer std.sys.Net.close_quiet(move conn)
+                        let _ = drain_http_req(conn)
+                        let r = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 30\r\nConnection: close\r\n\r\n{\"error\":\"busy\"}"
+                        let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                        cs.cancel()
+                    },
+                    .None => (),
+                }
+            }
+            let out = provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                pi_ai.api.json_request.post_json_request(
+                    "test-json",
+                    pi_ai.utils.http.HttpRequestSpec {
+                        url: "http://127.0.0.1:${port}/json",
+                        headers: [("content-type", "application/json")],
+                        body_json: "{}",
+                    },
+                    cs.token(),
+                    .Some(10_000u64),
+                    2u64,
+                )
+            }
+            srv.join_ok()
+            match out {
+                .Err(e) => { res_err = e.message },
+                .Ok(_) => assert false,
+            }
+        }
+        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+        assert elapsed_ms < 2_500u64
+        assert res_err.contains("cancelled") || res_err.contains("Cancelled")
+    }
+}
+
+test "loopback post_json_request honors x-should-retry false and preserves response headers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cs = std.tasks.CancelSource.new()
+        defer cs.close()
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        let hits = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move hits)
+        let err_hdrs: Vec<(str, str)> = []
+        scope {
+            let srv = fork {
+                let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                match move conn_opt {
+                    .Some(conn) => {
+                        defer std.sys.Net.close_quiet(move conn)
+                        let _ = drain_http_req(conn)
+                        std.sync.Shared.with_mutex(hits) { n => n += 1u64 }
+                        let r = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nx-should-retry: false\r\nRetry-After: 30\r\nConnection: close\r\n\r\n{\"error\":\"rate limited\"}"
+                        let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                    },
+                    .None => (),
+                }
+            }
+            let out = provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                pi_ai.api.json_request.post_json_request(
+                    "test-json",
+                    pi_ai.utils.http.HttpRequestSpec {
+                        url: "http://127.0.0.1:${port}/json",
+                        headers: [("content-type", "application/json")],
+                        body_json: "{}",
+                    },
+                    cs.token(),
+                    .Some(5_000u64),
+                    2u64,
+                )
+            }
+            srv.join_ok()
+            match out {
+                .Err(e) => {
+                    assert e.status == .Some(429u16)
+                    err_hdrs = e.headers
+                },
+                .Ok(_) => assert false,
+            }
+        }
+        std.sync.Shared.with_mutex(hits) { n => assert n == 1u64 }
+        assert pi_ai.utils.headers.get_header_ci(err_hdrs.view_of(), "x-should-retry") == .Some("false")
+        assert pi_ai.utils.headers.get_header_ci(err_hdrs.view_of(), "retry-after") == .Some("30")
+    }
+}

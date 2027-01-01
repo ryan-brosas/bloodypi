@@ -62,6 +62,7 @@ Workspace {
     members: ["packages/schema", "packages/telemetry", "packages/ai", "packages/catalog-cli"]
     grants: [
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
     ]
 }
 EOF

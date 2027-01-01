@@ -1,0 +1,185 @@
+// Shared JSON HTTP error typing, numeric guards, and Pi usage parsing (`upstream-pi/packages/ai/src/api/json-request.ts`).
+namespace pi_ai.api.json_request
+
+/// Structured HTTP failure compatible with retry classification and error formatting.
+@derive(Eq, Show)
+pub struct JsonHttpError {
+    pub message: str,
+    pub status: Option<u16> = .None,
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+}
+
+/// Returns true when `value` is a JSON object (excluding arrays and primitives).
+pub fn is_record(value: std.json.Value) -> bool {
+    value is .Object { .. }
+}
+
+/// Returns `value` when finite and non-negative, otherwise `0.0`.
+pub fn finite_non_negative(value: f64) -> f64 {
+    if std.f64.is_finite(value) && value >= 0.0 { value } else { 0.0 }
+}
+
+/// Posts one JSON provider request with retries respecting `no_retry_statuses`.
+pub fn post_json_request(
+    label: str,
+    spec: pi_ai.utils.http.HttpRequestSpec,
+    cancel: std.tasks.CancelToken,
+    timeout_ms: Option<u64>,
+    max_retries: u64 = 2u64,
+    no_retry_statuses: [u16] = [],
+) -> Result<std.json.Value, JsonHttpError> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let attempt: u64 = 0u64
+    loop {
+        match pi_ai.utils.http.post_json_cancellable_with_headers(spec, cancel, timeout_ms) {
+            .Err(msg) => {
+                return .Err(JsonHttpError { message: move msg })
+            },
+            .Ok((status, resp_headers, body)) => {
+                if status >= 200u16 && status < 300u16 {
+                    let parsed = try { std.json.Value.parse(body)? } catch {
+                        std.json.Bad { .. } => {
+                            return .Err(JsonHttpError {
+                                message: "${label} returned invalid JSON",
+                                status: .Some(status),
+                                headers: move resp_headers,
+                                body: move body,
+                            })
+                        },
+                    }
+                    return .Ok(move parsed)
+                }
+                let blocked = for s in no_retry_statuses {
+                    if s == status {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                let decision = pi_ai.utils.provider_retry.classify_http_retry(
+                    status,
+                    resp_headers.view_of(),
+                    body,
+                    now_ms,
+                )
+                if blocked || !decision.retryable || attempt >= max_retries {
+                    return .Err(JsonHttpError {
+                        message: "${label} returned ${status}",
+                        status: .Some(status),
+                        headers: move resp_headers,
+                        body: move body,
+                    })
+                }
+                let delay_ms = pi_ai.utils.retry.compute_retry_delay_ms(
+                    attempt + 1u64,
+                    200u64,
+                    pi_ai.utils.retry.DEFAULT_MAX_RETRY_DELAY_MS,
+                    decision.retry_after_ms,
+                    0.0,
+                )
+                if cancel.wait_timeout(delay_ms * 1_000_000u64) || std.tasks.scope_cancelled() {
+                    return .Err(JsonHttpError {
+                        message: "Request cancelled",
+                        status: .Some(status),
+                        headers: move resp_headers,
+                        body: move body,
+                    })
+                }
+                attempt += 1u64
+            },
+        }
+    }
+}
+
+/// Parses a canonical Pi `Usage` object returned by `pi-decision` or `pi-image` backends.
+/// Trusts provider-reported `cost.total` when present; otherwise computes cost from `rates`.
+pub fn parse_pi_usage(
+    value: std.json.Value,
+    rates: pi_ai.model_types.ModelCostRates,
+) -> Option<pi_ai.types.Usage> {
+    if !is_record(value) {
+        return .None
+    }
+    let has_tokens = has_f64_field(value, "input") || has_f64_field(value, "output")
+    let raw_cost_opt: Option<std.json.Value> = match value.get_view("cost") {
+        .Some(cv) if is_record(cv.to_owned()) => .Some(cv.to_owned()),
+        _ => .None,
+    }
+    let provider_total: Option<f64> = match raw_cost_opt {
+        .Some(rc) => match rc.get_view("total") {
+            .Some(tv) => match tv.as_f64() {
+                .Some(tf) if std.f64.is_finite(tf) && tf >= 0.0 => .Some(tf),
+                _ => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if !has_tokens && provider_total.is_none() {
+        return .None
+    }
+    let input = json_non_neg_u64(value, "input")
+    let output = json_non_neg_u64(value, "output")
+    let cache_read = json_non_neg_u64(value, "cacheRead")
+    let cache_write = json_non_neg_u64(value, "cacheWrite")
+    let total_tokens = match value.get_view("totalTokens") {
+        .Some(tv) => match tv.as_f64() {
+            .Some(tf) if std.f64.is_finite(tf) && tf >= 0.0 => tf.to_u64(),
+            _ => input + output + cache_read + cache_write,
+        },
+        .None => input + output + cache_read + cache_write,
+    }
+    let reasoning_opt: Option<u64> = match value.get_view("reasoning") {
+        .Some(rv) => match rv.as_f64() {
+            .Some(rf) if std.f64.is_finite(rf) && rf >= 0.0 => .Some(rf.to_u64()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let usage = pi_ai.types.Usage {
+        input: input,
+        output: output,
+        cache_read: cache_read,
+        cache_write: cache_write,
+        reasoning: reasoning_opt,
+        total_tokens: total_tokens,
+    }
+    match (raw_cost_opt, provider_total) {
+        (.Some(rc), .Some(total)) => {
+            usage.cost = pi_ai.types.UsageCost {
+                input: json_non_neg_f64(rc, "input"),
+                output: json_non_neg_f64(rc, "output"),
+                cache_read: json_non_neg_f64(rc, "cacheRead"),
+                cache_write: json_non_neg_f64(rc, "cacheWrite"),
+                total: total,
+                total_from_provider: .Some(total),
+            }
+        },
+        _ => {
+            usage.cost = pi_ai.model_types.compute_usage_cost(usage, rates)
+        },
+    }
+    .Some(usage)
+}
+
+priv fn has_f64_field(obj: std.json.Value, key: str) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_f64().is_some(),
+        .None => false,
+    }
+}
+
+priv fn json_non_neg_f64(obj: std.json.Value, key: str) -> f64 {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => finite_non_negative(f),
+            .None => 0.0,
+        },
+        .None => 0.0,
+    }
+}
+
+priv fn json_non_neg_u64(obj: std.json.Value, key: str) -> u64 {
+    json_non_neg_f64(obj, key).to_u64()
+}

@@ -17,12 +17,101 @@ pub fn parse_streaming_json(partial: str) -> std.json.Value {
         return empty_object()
     }
     if (try std.json.Value.parse(trimmed)) is .Ok(val) {
-        return move val
+        return dedupe_value(move val)
     }
     let p = Parser { raw: trimmed, pos: 0u64 }
     match parse_value(mut p, 0u64) {
         .Some(val) => move val,
         .None => empty_object(),
+    }
+}
+
+priv fn has_duplicate_keys(keys: [str]) -> bool {
+    let n = keys.len
+    if n <= 1u64 {
+        return false
+    }
+    if n <= 16u64 {
+        for i in 0u64..n {
+            let ki = keys[i]
+            let ki_len = ki.len()
+            for j in (i + 1u64)..n {
+                let kj = keys[j]
+                if kj.len() == ki_len && kj == ki {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0u64..n {
+        if !seen.insert(keys[i].clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_duplicate_keys_deep(val: std.json.Value) -> bool {
+    match val {
+        .Object { keys, values } => {
+            if has_duplicate_keys(std.buf.view_of(keys)) {
+                return true
+            }
+            let vs = std.buf.view_of(values)
+            for i in 0u64..vs.len {
+                if has_duplicate_keys_deep(vs[i]) {
+                    return true
+                }
+            }
+            false
+        },
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            for i in 0u64..xs.len {
+                if has_duplicate_keys_deep(xs[i]) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+// `std.json.Value.parse` retains duplicate object members, while JS `JSON.parse` keeps the last value.
+// Only rebuild when a duplicate actually exists so unique-key fast paths stay allocation-free.
+priv fn dedupe_value(move val: std.json.Value) -> std.json.Value {
+    if !has_duplicate_keys_deep(val) {
+        return move val
+    }
+    rebuild_deduped(val)
+}
+
+priv fn rebuild_deduped(val: std.json.Value) -> std.json.Value {
+    match val {
+        .Object { keys, values } => {
+            let out_keys = std.buf.new<str>()
+            let out_vals = std.buf.new<std.json.Value>()
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for i in 0u64..ks.len {
+                let dval = rebuild_deduped(vs[i])
+                upsert_member(mut out_keys, mut out_vals, ks[i].clone(), move dval)
+            }
+            std.json.Value.Object { keys: move out_keys, values: move out_vals }
+        },
+        .List { items } => {
+            let out_items = std.buf.new<std.json.Value>()
+            let xs = std.buf.view_of(items)
+            std.buf.reserve<std.json.Value>(mut out_items, xs.len)
+            for i in 0u64..xs.len {
+                std.buf.push<std.json.Value>(mut out_items, rebuild_deduped(xs[i]))
+            }
+            std.json.Value.List { items: move out_items }
+        },
+        other => other.clone(),
     }
 }
 
@@ -76,21 +165,29 @@ priv fn parse_value(mut p: Parser, depth: u64) -> Option<std.json.Value> {
     parse_scalar(mut p)
 }
 
-priv fn upsert_member(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, move key: str, move val: std.json.Value) {
-    for i in 0u64..keys.len() {
-        if keys[i] == key {
-            vals[i] = move val
+priv fn upsert_member(
+    mut keys: buf<str>,
+    mut vals: buf<std.json.Value>,
+    move key: str,
+    move val: std.json.Value,
+) {
+    let ks = std.buf.view_of(keys)
+    let key_len = key.len()
+    for i in 0u64..ks.len {
+        let cur = ks[i]
+        if cur.len() == key_len && cur == key {
+            std.buf.set<std.json.Value>(mut vals, i, move val)
             return
         }
     }
-    keys.push(move key)
-    vals.push(move val)
+    std.buf.push<str>(mut keys, move key)
+    std.buf.push<std.json.Value>(mut vals, move val)
 }
 
 priv fn parse_object(mut p: Parser, depth: u64) -> std.json.Value {
     p.pos += 1u64 // consume '{'
-    let keys: Vec<str> = []
-    let vals: Vec<std.json.Value> = []
+    let keys = std.buf.new<str>()
+    let vals = std.buf.new<std.json.Value>()
 
     loop {
         skip_ws(mut p)
@@ -146,14 +243,7 @@ priv fn parse_object(mut p: Parser, depth: u64) -> std.json.Value {
         }
     }
 
-    let builder = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    for i in 0u64..keys.len() {
-        builder.push(keys[i], vals[i])
-    }
-    builder.finish()
+    std.json.Value.Object { keys: move keys, values: move vals }
 }
 
 priv fn parse_array(mut p: Parser, depth: u64) -> std.json.Value {
@@ -238,8 +328,30 @@ priv fn is_trailing_low_surrogate_prefix(s: str, at: u64) -> bool {
 // Reads a JSON string starting at `"`, holding back incomplete trailing escapes.
 priv fn parse_string(mut p: Parser) -> (str, bool) {
     p.pos += 1u64 // consume '"'
-    let out = std.bytes.Bytes.new()
+    let start = p.pos
     let len = p.raw.len()
+
+    // Fast path: unescaped strings slice directly with no intermediate Bytes buffer.
+    while p.pos < len {
+        let b = p.raw.byte(p.pos)
+        if b == 34u8 {
+            let sliced = p.raw[start..p.pos].clone()
+            p.pos += 1u64
+            return (move sliced, true)
+        }
+        if b == 92u8 {
+            break
+        }
+        p.pos += 1u64
+    }
+    if p.pos >= len {
+        return (p.raw[start..len].clone(), false)
+    }
+
+    let out = std.bytes.Bytes.new()
+    if p.pos > start {
+        out.push_str(p.raw[start..p.pos])
+    }
 
     while p.pos < len {
         let b = p.raw.byte(p.pos)
@@ -332,11 +444,7 @@ priv fn parse_scalar(mut p: Parser) -> Option<std.json.Value> {
         return .None
     }
     let at_eof = p.pos >= len
-    let out = std.bytes.Bytes.new()
-    for i in start..p.pos {
-        out.push_byte(p.raw.byte(i))
-    }
-    let tok = pi_ai.utils.json.bytes_to_str_lossy(move out)
+    let tok = p.raw[start..p.pos]
 
     if tok == "true" { return .Some(std.json.Value.Bool { value: true }) }
     if tok == "false" { return .Some(std.json.Value.Bool { value: false }) }
@@ -349,7 +457,7 @@ priv fn parse_scalar(mut p: Parser) -> Option<std.json.Value> {
     }
 
     if is_valid_json_number(tok) {
-        return .Some(std.json.Value.Number { value: std.json.Number { text: move tok } })
+        return .Some(std.json.Value.Number { value: std.json.Number { text: tok.clone() } })
     }
 
     if at_eof {
@@ -441,9 +549,5 @@ priv fn normalize_pending_number(s: str) -> Option<str> {
 }
 
 priv fn slice_ascii(s: str, from: u64, to: u64) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in from..to {
-        out.push_byte(s.byte(i))
-    }
-    pi_ai.utils.json.bytes_to_str_lossy(move out)
+    s[from..to].clone()
 }
