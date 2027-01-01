@@ -1,0 +1,168 @@
+// Live RemoteTerminal suite mirroring `upstream-pi/packages/env/test/terminal.test.ts`.
+namespace pi_env.live.terminal
+
+fn wait_for_text(
+    mut conn: pi_env.connection.Connection,
+    mut term: pi_env.terminal.RemoteTerminal,
+    mut buf: str,
+    needle: str,
+    timeout_ms: u64 = 5_000u64,
+) -> Option<i32> needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.live.daemon.LiveError } {
+    let timer = std.time.Timer.start()
+    loop {
+        if buf.contains(needle) {
+            return .None
+        }
+        let ev = try {
+            term.next_event(mut conn, 100u64)?
+        } catch {
+            e => fail pi_env.live.daemon.LiveError { msg: "term.next_event: ${e.describe()}" }
+        }
+        match ev {
+            .Some(.Data { bytes, .. }) => buf.push(std.text.from_utf8_lossy(bytes.view_of())),
+            .Some(.Exited { exit_code }) => return .Some(exit_code),
+            .None => {}
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail pi_env.live.daemon.LiveError { msg: "timed out waiting for '${needle}' in terminal output" }
+        }
+    }
+}
+
+pub fn run() needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { pi_env.live.daemon.LiveError } {
+    let daemon = pi_env.live.daemon.require_daemon_path()?
+    let tmp = try { std.r#test.TempDir.with_prefix("pi_env_live_term_")? } catch { e => fail pi_env.live.daemon.LiveError { msg: "tempdir: ${e.kind}" } }
+    defer pi_env.live.daemon.cleanup_tempdir(move tmp)
+    let root = tmp.path()
+
+    let conn = pi_env.live.daemon.connect_daemon(daemon)?
+    defer conn.close()
+
+    // 1. Interactive shell: TTY check, initial stty size, resize, exit code 3.
+    let term = try {
+        pi_env.terminal.open_terminal(
+            mut conn,
+            pi_env.terminal.TerminalOptions {
+                cwd: root.clone(),
+                argv: .Some(["/bin/sh", "-i"]),
+                env: [("PS1", "$ "), ("TERM", "xterm-256color")],
+                cols: 80u16,
+                rows: 24u16,
+            },
+        )?
+    } catch {
+        e => fail pi_env.live.daemon.LiveError { msg: "open_terminal: ${e.describe()}" }
+    }
+    pi_env.live.daemon.expect(term.pid > 0u32, "expected positive pty pid")?
+    let acc = ""
+    term.write_str(mut conn, "test -t 0 && echo IS-A-TTY; stty size; echo $$TERM\n")
+    let _ = wait_for_text(mut conn, mut term, mut acc, "IS-A-TTY")?
+    let _ = wait_for_text(mut conn, mut term, mut acc, "24 80")?
+    let _ = wait_for_text(mut conn, mut term, mut acc, "xterm-256color")?
+    term.resize(mut conn, 100u16, 30u16)
+    term.write_str(mut conn, "stty size\n")
+    let _ = wait_for_text(mut conn, mut term, mut acc, "30 100")?
+
+    // 2. foreground() reports .Program once shell reclaims controlling terminal, and .Job while running sleep.
+    let prompt_timer = std.time.Timer.start()
+    let saw_program = false
+    loop {
+        let fg_prompt = try { term.foreground(mut conn)? } catch { e => fail pi_env.live.daemon.LiveError { msg: "foreground prompt: ${e.describe()}" } }
+        if fg_prompt == .Program {
+            saw_program = true
+            break
+        }
+        if prompt_timer.elapsed_ms() >= 2_000u64 {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    pi_env.live.daemon.expect(saw_program, "expected .Program at prompt")?
+    term.write_str(mut conn, "sleep 30\n")
+    let fg_timer = std.time.Timer.start()
+    let saw_sleep = false
+    loop {
+        let fg = try { term.foreground(mut conn)? } catch { e => fail pi_env.live.daemon.LiveError { msg: "foreground job: ${e.describe()}" } }
+        if fg is .Job { pid, name } {
+            if pid != term.pid && name == .Some("sleep") {
+                saw_sleep = true
+                break
+            }
+        }
+        if fg_timer.elapsed_ms() >= 3_000u64 {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    pi_env.live.daemon.expect(saw_sleep, "did not observe sleep foreground job")?
+    term.close(mut conn)
+
+    // 3. Raw byte delivery (`a`, 0xff, `b`) without UTF-8 corruption.
+    let raw_term = try {
+        pi_env.terminal.open_terminal(
+            mut conn,
+            pi_env.terminal.TerminalOptions {
+                cwd: root.clone(),
+                argv: .Some(["sh", "-c", "printf 'a\\377b'"]),
+                cols: 80u16,
+                rows: 24u16,
+            },
+        )?
+    } catch {
+        e => fail pi_env.live.daemon.LiveError { msg: "open_terminal raw: ${e.describe()}" }
+    }
+    let raw_out: Vec<u8> = []
+    let raw_timer = std.time.Timer.start()
+    loop {
+        let ev = try { raw_term.next_event(mut conn, 100u64)? } catch { e => fail pi_env.live.daemon.LiveError { msg: "raw next_event: ${e.describe()}" } }
+        match ev {
+            .Some(.Data { bytes, .. }) => {
+                for i in 0u64..bytes.len() {
+                    raw_out.push(bytes[i])
+                }
+            }
+            .Some(.Exited { exit_code }) => {
+                pi_env.live.daemon.expect(exit_code == 0, "raw term exit != 0")?
+                break
+            }
+            .None => {
+                if raw_timer.elapsed_ms() >= 5_000u64 {
+                    fail pi_env.live.daemon.LiveError { msg: "raw term timed out (got ${raw_out.len()} bytes)" }
+                }
+            }
+        }
+    }
+    pi_env.live.daemon.expect(raw_out == [0x61u8, 0xffu8, 0x62u8], "raw pty bytes mutated")?
+
+    // 4. Error cases: missing cwd and invalid ptyWrite target.
+    let bad_dir = try pi_env.terminal.open_terminal(
+        mut conn,
+        pi_env.terminal.TerminalOptions { cwd: std.path.join(root, "missing"), cols: 80u16, rows: 24u16 },
+    )
+    pi_env.live.daemon.expect(bad_dir is .Err(_), "expected missing cwd error")?
+    let bad_write = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    bad_write.push("target", std.json.Value.from_u64(999u64))
+    let ebadf = try conn.request("ptyWrite", bad_write.finish())
+    pi_env.live.daemon.expect(ebadf is .Err(_), "expected EBADF for unknown ptyWrite target")?
+    if ebadf is .Err(e) {
+        pi_env.live.daemon.expect(e.code == "EBADF", "expected EBADF, got ${e.code}")?
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    pi_env.live.daemon.exit_for_result("terminal", try run())
+}

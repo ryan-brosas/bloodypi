@@ -8,47 +8,57 @@ Platform path resolution, bounded `.gitignore`-aware file listing, stateful fuzz
 
 ## Dependencies and capability grants
 
-`packages/env/package.blood` defines a runtime-only `pi_env` batch (`packages/env/src/*.blood`) and a test-only `tests` batch (`packages/env/scripts/test/*.blood`), with three already-locked Blood dependencies (zero additional workspace capability grants):
+`packages/env/package.blood` defines a runtime-only `pi_env` batch (`packages/env/src/*.blood`), a test-only `tests` batch (`packages/env/scripts/test/*.blood`, excluding `packages/env/scripts/test/live/*.blood`), and a `live` leaf batch (`packages/env/scripts/test/live/*.blood`) for `pub fn main() -> u8` live daemon harnesses (kept out of default `./test.sh` because Blood `0.0.30` collects `test "..."` items from every batch regardless of `.Test`). It declares three already-locked Blood dependencies (zero additional workspace capability grants):
 
 - `walk` (`source: .Blood`, `caps: [.Env, .Fs]`, `allow_ffi: true`)
 - `fuzzy` (`source: .Blood`)
 - `ansi` (`source: .Blood`, pure)
 
-Runtime functions declare explicit `needs` capabilities from `std.sys.Env`, `std.sys.Fs`, `std.sys.Process`, `std.sys.Clock`, and `std.tasks.Tasks`.
+Runtime functions declare explicit `needs` capabilities from `std.sys.Env`, `std.sys.Fs`, `std.sys.Process`, `std.sys.Clock`, `std.sys.Random`, and `std.tasks.Tasks`.
 
-## Source files and exports
+## Source files and upstream map
 
-- `src/lib.blood` (`pi_env`): Package root exporting `PROTOCOL_VERSION`, `ready`, and `protocol_version`.
-- `src/errors.blood` (`pi_env.errors`): Typed `EnvError` enum (`NotFound`, `PermissionDenied`, `AlreadyExists`, `NotDirectory`, `IsDirectory`, `Invalid`, `NotSupported`, `Timeout`, `Cancelled`, `ProcessFailed`, `ConnectionLost`, `Io`) with `describe`, `from_io`, and `from_remote_code`.
-- `src/paths.blood` (`pi_env.paths`): `Platform` (`Linux`, `MacOS`, `Windows`, `Android`), `PiFolders`, `EnvPaths`, `PiInstanceFolders`, `Platform.parse`, `host_platform`, `pi_folders_for`, `env_paths_for`, `pi_instance_folders`, `remote_tools_dir`, `remote_uploads_dir`, plus host helpers `pi_folders_on`, `env_paths_on`, `xdg_config_home`, `xdg_cache_home`, `xdg_data_home`, and `xdg_state_home` matching `upstream-pi/packages/env/docs/platform-paths.json`.
-- `src/frame.blood` (`pi_env.frame`): Wire protocol framing matching `upstream-pi/packages/env/docs/protocol.md` — `PI-ENV <token>\n` sync-line encoder/scanner (discarding up to 1 MiB sliding shell startup noise), big-endian `u32 length | u8 type | u32 id | u32 json_length | UTF-8 JSON | payload` codec (16 MiB cap), `FrameType`, `FrameError`, `Frame`, and streaming `FrameDecoder`.
-- `src/connection.blood` (`pi_env.connection`): Multiplexed `Connection`, algebraic `Transport` service, `LoopbackEndpoint` / `create_loopback_pair`, `StdioPipeTransport`, `RemoteInfo`, `node_platform`, `RemoteError`, `is_connection_lost`, `Reply`, `EventFrame`, request/response ID multiplexing, streaming events, `cancel`/`kill`, heartbeat/silence detection (5 s ping / 30 s limit), session-bound handle guards, and ANSI-sanitized stderr tail capture via `ansi.strip_into`.
-- `src/daemon_commands.blood` (`pi_env.daemon_commands`): `DaemonCommands` and `DaemonCommandsExecutionEnv` running `exec` and `cleanup` (`Cancel { mode: "kill" }`) over `Connection`, with output windowing/spilling and timeout/abort/callback-error precedence.
-- `src/http.blood` (`pi_env.http`): `HttpProxyClient`, `MachineHttp` (`open_http`), and `ConnectionFetch` (`connection_fetch`) speaking `hello` / `http` / `httpCredit` (1 MiB window, 256 KiB grant step), redirect policy (`Follow` max 20, `Manual`, `Error`), cross-origin credential stripping, and `std.Redacted<str>` header protection.
-- `src/decode.blood` (`pi_env.decode`): `starts_with_bom`, `RangeDecoder`, and `StreamDecoder` for chunk-boundary-safe UTF-8 decoding with leading-only BOM stripping.
-- `src/line_scan.blood` (`pi_env.line_scan`): Bounded-memory single-pass `LineScanner` and `LineScan`.
-- `src/binary_reader.blood` (`pi_env.binary_reader`): `FileInfo`, `TextLine`, `DirPage`, `BinaryReader` (linear fd-pinned positional reads + `scan_lines`), `TextLineReader`, and paginated `DirReader`.
-- `src/fsync.blood` (`pi_env.fsync`): `flush_file` and `flush_dir` durable flush helpers.
-- `src/shell_spill.blood` (`pi_env.shell_spill`): `ShellSpillOptions`, `ShellOutputWindow`, `ShellOutputSkip`, `OutputStream`, `ShellOutputInfo`, `ShellExitedBeforeTimeout`, `ShellExecResult`, `ShellSpillTracker`, and `OutputWindowBuffer`.
-- `src/list_files.blood` (`pi_env.list_files`): `FileKind`, `FileEntry`, `ListFilesOptions`, `ListFilesResult`, `FileEntriesResult`, `list_files`, `list_files_with_options`, `list_file_entries_with_options`, `decode_list_files_payload`, and legacy `LocalExecutionEnv`.
-- `src/file_search.blood` (`pi_env.file_search`): `FileMatch`, `RemoteFileSearchOptions`, `FileSearchMatch`, `FileSearchResult`, `search_files`, and stateful `FileSearchSession`.
-- `src/process.blood` (`pi_env.process`): Local `run_command`, `run_command_with_options`, `run_command_exec`, plus remote `RemoteProcess` and `open_process` (`process`, 1 MiB chunked `processWrite`, `processCloseStdin`, `close`).
-- `src/watch.blood` (`pi_env.watch`): Local `DirectorySnapshot` / `snapshot_directory` / `diff_snapshots`, plus streaming daemon `RemoteWatcher` (`watch`, `poll_change`, reconnect backoff, and `FileChange.Overflow`).
-- `src/ssh.blood` (`pi_env.ssh`): `SshTarget`, `SshConnectionSpec`, `parse_ssh_target`, `shell_quote_posix`, `shell_quote_powershell`, `encode_powershell_command`, `ssh_arguments`, `build_ssh_argv`, `ssh_spec_arguments`, `HostKeyError` (`Unknown`, `Changed`, `InvalidLine`, `SshFailed`, `Io`), `parse_host_key_line`, `check_host_key`, `scan_host_key`, `accept_host_key`, `forget_host_key`, `parse_platform_probe`, `detect_platform`, `deploy_daemon_commands`, and `deploy_daemon`.
-- `src/remote_env.blood` (`pi_env.remote_env`): Expanded algebraic `ExecutionEnv` service (`default LocalExecutionEnv`) covering `cwd`, `read_bytes`, `write_bytes`, `exists`, `lstat`, `realpath`, `mkdir`, `rm`, `rename`, `truncate`, `fsync`, `fsyncdir`, `mkdtemp`, `open_reader`/`pread`/`close_reader`, `scan_lines`, `read_dir`, `list_files`, `search_open`/`search_query`, `watch`, `exec`, `cleanup`, plus daemon-backed `RemoteExecutionEnv` (512 KiB staged writes, 256 KiB pipelined reads).
-- `src/terminal.blood` (`pi_env.terminal`): `DEFAULT_REPLAY_MAX_BYTES` (4 MiB), `ReplaySlice`, `TerminalReplayBuffer`, plus `RemoteTerminal`, `open_terminal`, `attach_terminal`, `list_terminals`, `close_terminal`, and `TerminalForeground`.
+Top-level `packages/env/src/` mirrors `upstream-pi/packages/env/src/` 1-to-1 (13 files):
+
+| BloodyPi (`packages/env/src/`) | Namespace | Upstream (`upstream-pi/packages/env/src/`) | Role |
+|---|---|---|---|
+| `lib.blood` | `pi_env` | `index.ts` | Package root exporting `PROTOCOL_VERSION`, `ready`, and `protocol_version`. |
+| `errors.blood` | `pi_env.errors` | `errors.ts` | Typed `EnvError` enum with `describe`, `from_io`, and `from_remote_code` (`ERR_FS_EISDIR` maps to `.Io`, matching `errors.ts` and `docs/semantics.md`). |
+| `paths.blood` | `pi_env.paths` | `paths.ts` | `Platform`, `PiFolders`, `EnvPaths`, `PiInstanceFolders`, `pi_folders_for`, `env_paths_for`, `pi_instance_folders`, `remote_tools_dir`, `remote_uploads_dir`, `pi_folders_on`, `env_paths_on` (`"pi"`/`"Pi"`), and `xdg_{config,cache,data,state}_home`. |
+| `list_files.blood` | `pi_env.list_files` | `list-files.ts` | `FileKind`, `FileEntry`, `ListFilesOptions`, `ListFilesResult`, `FileEntriesResult`, `list_files`, `list_files_with_options`, `list_file_entries_with_options`, and `decode_list_files_payload`. |
+| `file_search.blood` | `pi_env.file_search` | `file-search.ts` | `FileMatch`, `RemoteFileSearchOptions`, `FileSearchMatch`, `FileSearchResult`, `search_files`, and `FileSearchSession`. |
+| `connection.blood` | `pi_env.connection` | `connection.ts` | Wire protocol framing (folded from former `frame.blood`), `PI-ENV <token>\n` sync-line scanner, big-endian 16 MiB codec, `FrameDecoder`, multiplexed `Connection` with auto-restart, `TransportCallbacks` / `ConnectionFactory`, `generate_token`, `LoopbackEndpoint`, `StdioPipeTransport`, `RemoteInfo`, `RemoteError`, automatic 5 s / 30 s liveness, `cancel`/`kill`, and ANSI-sanitized stderr tail capture. |
+| `daemon_commands.blood` | `pi_env.daemon_commands` | `daemon-commands.ts` | `DaemonCommands` and `DaemonCommandsExecutionEnv` running `exec` / `exec_with_timer` and `cleanup` (`mode: "kill"`) with integer `timeout_ms` (timer started before `cwd()` and `start_request`), windowing/spilling, and timeout/abort/callback-error precedence. |
+| `http.blood` | `pi_env.http` | `http.ts` | `HttpProxyClient`, `MachineHttp` (`open_http`), and `ConnectionFetch` (`connection_fetch`) speaking `hello` / `http` / `httpCredit` (1 MiB window, 256 KiB grant step), CSPRNG tokens, redirect policy (`Follow` max 20, `Manual`, `Error`), cross-origin credential stripping, and `std.Redacted<str>` headers. |
+| `process.blood` | `pi_env.process` | `process.ts` | Local `run_command`, `run_command_with_options`, `run_command_exec`, plus remote `RemoteProcess` and `open_process` (`process`, 1 MiB chunked `processWrite`, `processCloseStdin`, `close`). |
+| `remote_env.blood` | `pi_env.remote_env` | `remote-env.ts` | Algebraic `ExecutionEnv` service (`default LocalExecutionEnv` with linear fd-pinned `ReaderHandle`, `TMPDIR`/`TMP`/`TEMP` `mkdtemp`, `ERR_FS_EISDIR` on non-recursive dir `rm`), plus `RemoteExecutionEnv` (`join_path`, `READ_FILE_MAX` 2 GiB guard, 512 KiB staged writes with `parents`, 256 KiB pipelined reads, `raw`-byte POSIX `read_dir` sorting, `read_text_file`, `create_temp_file`, `RemoteTextLineReader` / `open_text_line_reader` / `read_text_lines`, `poll_watch` / `reconnect_watch` / `stop_watch`, timer-before-`info()` `exec`). |
+| `ssh.blood` | `pi_env.ssh` | `ssh.ts` | `SshTarget`, `SshConnectionSpec`, `SshConnectOptions`, `SshConnected`, `SshConnection`, quoting, hardened argv builders, `HostKeyError`, `scan_host_key`/`accept_host_key`/`forget_host_key`/`check_host_key`, platform probe, `packaged_daemon`, `local_daemon`, `run_daemon`, `deploy_daemon_commands`, `deploy_daemon`, `ssh_connection`, and `connect_ssh`. |
+| `terminal.blood` | `pi_env.terminal` | `terminal.ts` | `DEFAULT_REPLAY_MAX_BYTES` (4 MiB), `ReplaySlice`, `TerminalReplayBuffer`, `RemoteTerminal`, `open_terminal`, `attach_terminal`, `list_terminals`, `close_terminal`, and `TerminalForeground`. |
+| `watch.blood` | `pi_env.watch` | `watch.ts` | Local `DirectorySnapshot` / `snapshot_directory` / `diff_snapshots`, plus streaming daemon `RemoteWatcher` (`watch`, `poll_change`, `poll_and_dispatch`, reconnect backoff, and `FileChange.Overflow`). |
+
+### Quarantined local helpers (`packages/env/src/local/`)
+
+Five durable-origin modules live under `src/local/` (`pi_env.local.*`) pending final package ownership confirmation:
+
+- `src/local/binary_reader.blood` (`pi_env.local.binary_reader`): `FileInfo`, `TextLine`, `DirPage`, `BinaryReader`, `TextLineReader`, `DirReader`.
+- `src/local/decode.blood` (`pi_env.local.decode`): `starts_with_bom`, `RangeDecoder`, `StreamDecoder`.
+- `src/local/fsync.blood` (`pi_env.local.fsync`): `flush_file`, `flush_dir`.
+- `src/local/line_scan.blood` (`pi_env.local.line_scan`): `LineScan`, `LineScanner`.
+- `src/local/shell_spill.blood` (`pi_env.local.shell_spill`): `ShellSpillOptions`, `ShellOutputWindow`, `ShellOutputSkip`, `OutputStream`, `ShellOutputInfo`, `ShellExitedBeforeTimeout`, `ShellExecResult`, `ShellSpillTracker`, `OutputWindowBuffer`.
+
+### Architecture decisions (locked)
+
+- **Daemon binary:** Standalone native Blood `0.0.30` daemon under `packages/env/daemon/` (`pi-env`) built via `packages/env/scripts/build-daemon.sh`; root `workspace.blood`, root `package.lock`, and `packages/env/package.blood` stay untouched.
+- **Native `pi-env http` TLS divergences (`tls.awslc`):** Unlike upstream Rust (`rustls` + `aws-lc-rs`), Blood `tls.awslc` (`v5.19.0-1`) is **TLS 1.3 only** (`tls_shim.c` pins both min and max protocol version to `TLS1_3_VERSION`, so TLS 1.2-only servers fail handshake) and does **not** offer the hybrid post-quantum **`X25519MLKEM768`** key-exchange group (`tls.Group` supports `X25519`, `Secp256r1`, and `Secp384r1` only).
+- **`src/local/` ownership:** Keep the five durable-origin helpers quarantined under `packages/env/src/local/` until `packages/durable` is rewritten, then move them into `packages/durable`.
+- **Pi Roam `agent` surface:** Defer `docs/agent.md` / `forwards` / Radius relay until a BloodyPi consumer needs it.
+- **BloodyPi local/XDG helpers:** Keep `paths.xdg_*`, `list_files.list_files`, and `file_search.search_files` as documented `pi_env` convenience exports; `LocalExecutionEnv` defaults to in-process `walk` + `fuzzy`.
 
 ## Tests
 
-All tests live outside `src/` under `packages/env/scripts/test/`:
+Offline tests live under `packages/env/scripts/test/*.blood` (`paths_tests.blood`, `connection_tests.blood`, `ssh_tests.blood`, `old_daemon_tests.blood`, `local_tests.blood`, `fuzz_tests.blood`) and run in default `./test.sh`.
 
-- `scripts/test/env_tests.blood`: Unit and real-host integration tests covering existing modules.
-- `scripts/test/paths_conformance_tests.blood`: Conformance suite covering every platform case in `upstream-pi/packages/env/docs/platform-paths.json` plus `remote_tools_dir` and `remote_uploads_dir`.
-- `scripts/test/frame_tests.blood`: Sync-line noise skipping, big-endian framing, 16 MiB cap, truncated/malformed frame rejection.
-- `scripts/test/connection_tests.blood`: Mock daemon handshake, multiplexed concurrent out-of-order requests, streaming events, cancel/kill, connection loss, heartbeat silence timeout, session handle guards, and stderr ANSI sanitization.
-- `scripts/test/remote_env_tests.blood`: `RemoteExecutionEnv` staged 512 KiB writes + pipelined 256 KiB reads + full FS ops, `DaemonCommands`, `HttpProxyClient` 1 MiB credit flow + redirect & cross-origin credential stripping + nested `open_http`/`connection_fetch`, `RemoteProcess`, `RemoteTerminal`, `RemoteWatcher`, `SshConnectionSpec`/host keys/platform probe/deploy commands, `LineScanner`/`StreamDecoder`/`BinaryReader`/`TextLineReader`/`DirReader`/`fsync`/`ShellOutputWindow`.
-
-## Check, lint, and test
+Live daemon harnesses live under `packages/env/scripts/test/live/*.blood` (`daemon.blood`, `with_tmpdir.blood`, `paths.blood`, `connection.blood`, `remote.blood`, `remote_abort.blood`, `conformance.blood`, `differential.blood`, `http.blood`, `process.blood`, `terminal.blood`, `kept_terminal.blood`, `file_search.blood`, `watch.blood`, and umbrella `all.blood`) as `pub fn main() -> u8` entrypoints (no `test "..."` items), failing if `PI_ENV_DAEMON` is unset:
 
 ```bash
 export TMPDIR=/var/tmp
@@ -57,4 +67,5 @@ blood --db "$DB" check
 blood --db "$DB" lint packages/env
 blood --db "$DB" test packages/env/scripts/test
 blood --db "$DB" test packages/env/scripts/test --release
+PI_ENV_DAEMON=/var/tmp/pi-env-target/debug/pi-env blood --db "$DB" run pi_env.live.all.main
 ```

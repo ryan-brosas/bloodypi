@@ -1,0 +1,399 @@
+// Property-based fuzz tests for FrameDecoder, decode_list_files_payload, TerminalReplayBuffer, resolve_remote_path, and SSH helpers.
+namespace pi_env.fuzz_tests
+
+priv fn gen_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n = t.pick(max_len + 1u64)
+    let out = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn gen_ascii_str(mut t: std.Tape, max_len: u64, alphabet: str) -> str {
+    let n = t.pick(max_len + 1u64)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alphabet.byte(t.pick(alphabet.len())))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn unquote_posix(quoted: str) -> Option<str> {
+    if quoted.len() < 2u64 || quoted.byte(0u64) != 39u8 || quoted.byte(quoted.len() - 1u64) != 39u8 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(quoted.len())
+    let i: u64 = 1u64
+    let end = quoted.len() - 1u64
+    while i < end {
+        let b = quoted.byte(i)
+        if b == 39u8 {
+            if i + 3u64 < end && quoted.byte(i + 1u64) == 92u8 && quoted.byte(i + 2u64) == 39u8 && quoted.byte(i + 3u64) == 39u8 {
+                out.push_byte(39u8)
+                i += 4u64
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    .Some(out.to_str() catch { std.Malformed { .. } => return .None })
+}
+
+priv fn unquote_powershell(quoted: str) -> Option<str> {
+    if quoted.len() < 2u64 || quoted.byte(0u64) != 39u8 || quoted.byte(quoted.len() - 1u64) != 39u8 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(quoted.len())
+    let i: u64 = 1u64
+    let end = quoted.len() - 1u64
+    while i < end {
+        let b = quoted.byte(i)
+        if b == 39u8 {
+            if i + 1u64 < end && quoted.byte(i + 1u64) == 39u8 {
+                out.push_byte(39u8)
+                i += 2u64
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    .Some(out.to_str() catch { std.Malformed { .. } => return .None })
+}
+
+priv fn has_ctrl_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mk_remote_info(os_name: str, home: str, cwd: str, d_cwd: str) -> pi_env.connection.RemoteInfo {
+    let dc: Map<str, str> = Map.new()
+    if !d_cwd.is_empty() {
+        dc.insert("D:", d_cwd.clone())
+    }
+    pi_env.connection.RemoteInfo {
+        protocol: 1u64,
+        version: "1.0.0",
+        os: os_name.clone(),
+        arch: "x86_64",
+        home: home.clone(),
+        tmpdir: if os_name == "windows" { "C:\\Temp" } else { "/tmp" },
+        separator: if os_name == "windows" { "\\" } else { "/" },
+        cwd: cwd.clone(),
+        drive_cwds: dc,
+        pid: 1u32,
+        exe: .None,
+        data_home: .None,
+        features: [],
+    }
+}
+
+test "fuzz: FrameDecoder round-trips valid frames over arbitrary splits and survives hostile bytes" (_seed: u64, mut t: std.Tape) {
+    let token = "deadbeef01234567"
+    // 1. Valid frames prefixed by arbitrary noise + false markers, fed in random chunk sizes.
+    let dec = match try pi_env.connection.FrameDecoder.new(token) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let noise_n = t.pick(48u64)
+    let noise = std.bytes.Bytes.with_capacity(noise_n + 24u64)
+    for _ in 0u64..noise_n {
+        let b = t.pick(256u64).to_u8()
+        noise.push_byte(b)
+    }
+    if t.pick(2u64) == 0u64 {
+        noise.push_str("\nPI-ENV wrong\n")
+    }
+    let sync = match try pi_env.connection.encode_sync_line(token) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let payload = gen_bytes(mut t, 64u64)
+    let id = t.pick(10_000u64).to_u32()
+    let kind: pi_env.connection.FrameType = match t.pick(6u64) {
+        0u64 => .Request,
+        1u64 => .Result,
+        2u64 => .Error,
+        3u64 => .Event,
+        4u64 => .Cancel,
+        _ => .Ping,
+    }
+    let json = "{\"seq\":${id}}"
+    let wire = match try pi_env.connection.encode_frame(kind, id, json, payload.view_of()) {
+        .Ok(w) => w,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+
+    let stream = std.bytes.Bytes.with_capacity(noise.len() + sync.len() + wire.len())
+    stream.push_bytes(noise.view_of())
+    stream.push_bytes(sync.view_of())
+    stream.push_bytes(wire.view_of())
+    let all = std.bytes.Bytes.into_vec(move stream)
+
+    let got_frames: Vec<pi_env.connection.Frame> = []
+    let pos: u64 = 0u64
+    while pos < all.len() {
+        let step = 1u64 + t.pick(16u64)
+        let end = if pos + step < all.len() { pos + step } else { all.len() }
+        dec.push(all.view_of()[pos..end])
+        pos = end
+        loop {
+            match try dec.next_frame() {
+                .Ok(.Some(f)) => got_frames.push(move f),
+                .Ok(.None) => break,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+        }
+    }
+    assert dec.is_synced()
+    assert got_frames.len() == 1u64
+    assert got_frames[0u64].kind == kind
+    assert got_frames[0u64].id == id
+    assert got_frames[0u64].json_text == json
+    assert got_frames[0u64].payload == payload
+
+    // 2. Hostile / corrupted frames must never panic (either Ok(None), Ok(Some), or Err).
+    let raw_dec = pi_env.connection.FrameDecoder.new_synced()
+    let mode = t.pick(5u64)
+    let bad = std.bytes.Bytes.new()
+    if mode == 0u64 {
+        let bs = gen_bytes(mut t, 96u64)
+        bad.push_bytes(bs.view_of())
+    } else if mode == 1u64 {
+        // Length out of bounds (< 9 or > MAX_FRAME_BYTES).
+        let bad_len = if t.pick(2u64) == 0u64 { t.pick(9u64).to_u32() } else { (pi_env.connection.MAX_FRAME_BYTES + 1u64 + t.pick(1000u64)).to_u32() }
+        bad.push_u32_be(bad_len)
+        bad.push_bytes(gen_bytes(mut t, 16u64).view_of())
+    } else if mode == 2u64 {
+        // Invalid frame type byte.
+        bad.push_u32_be(11u32)
+        bad.push_byte((7u64 + t.pick(249u64)).to_u8())
+        bad.push_u32_be(1u32)
+        bad.push_u32_be(2u32)
+        bad.push_str("{}")
+    } else if mode == 3u64 {
+        // Invalid json_length exceeding body.
+        bad.push_u32_be(11u32)
+        bad.push_byte(1u8)
+        bad.push_u32_be(1u32)
+        bad.push_u32_be((3u64 + t.pick(100u64)).to_u32())
+        bad.push_str("{}")
+    } else {
+        // Valid header, random UTF-8 / non-object JSON payload.
+        let jbytes = gen_bytes(mut t, 32u64)
+        bad.push_u32_be((9u64 + jbytes.len()).to_u32())
+        bad.push_byte(1u8)
+        bad.push_u32_be(1u32)
+        bad.push_u32_be(jbytes.len().to_u32())
+        bad.push_bytes(jbytes.view_of())
+    }
+    raw_dec.push(bad.view_of())
+    let _ = try raw_dec.next_frame()
+}
+
+test "fuzz: decode_list_files_payload handles arbitrary bytes, invalid UTF-8, and truncated records safely" (_seed: u64, mut t: std.Tape) {
+    let payload_len = t.pick(128u64)
+    let buf = std.bytes.Bytes.with_capacity(payload_len)
+    let nuls: u64 = 0u64
+    let mode = t.pick(3u64)
+    if mode == 0u64 {
+        // Completely arbitrary bytes.
+        for _ in 0u64..payload_len {
+            let b = t.pick(256u64).to_u8()
+            if b == 0u8 {
+                nuls += 1u64
+            }
+            buf.push_byte(b)
+        }
+    } else {
+        // Structured kind + random path bytes + optional NUL (testing truncation & invalid UTF-8).
+        let recs = t.pick(12u64)
+        for _ in 0u64..recs {
+            let kb: u8 = match t.pick(5u64) {
+                0u64 => 102u8,
+                1u64 => 100u8,
+                2u64 => 108u8,
+                _ => t.pick(256u64).to_u8(),
+            }
+            buf.push_byte(kb)
+            if kb == 0u8 {
+                nuls += 1u64
+            }
+            let pbytes = gen_bytes(mut t, 16u64)
+            for j in 0u64..pbytes.len() {
+                if pbytes[j] == 0u8 {
+                    nuls += 1u64
+                }
+                buf.push_byte(pbytes[j])
+            }
+            if t.pick(4u64) != 0u64 {
+                buf.push_byte(0u8)
+                nuls += 1u64
+            }
+        }
+    }
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    let entries = pi_env.list_files.decode_list_files_payload(raw.view_of())
+    assert entries.len() <= raw.len()
+    assert entries.len() <= nuls + 1u64
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        assert e.kind == .File || e.kind == .Directory || e.kind == .Symlink
+    }
+}
+
+test "fuzz: TerminalReplayBuffer matches reference tail across random pushes, wraps, offsets, and clears" (_seed: u64, mut t: std.Tape) {
+    let cap = 1u64 + t.pick(64u64)
+    let rb = pi_env.terminal.TerminalReplayBuffer.new(cap)
+    let ref_tail: Vec<u8> = []
+    let ref_total: u64 = 0u64
+    let ref_dropped: u64 = 0u64
+
+    let ops = 1u64 + t.pick(40u64)
+    for _ in 0u64..ops {
+        let action = t.pick(5u64)
+        if action <= 2u64 {
+            let chunk = gen_bytes(mut t, cap * 2u64 + 8u64)
+            rb.push(chunk.view_of())
+            ref_total += chunk.len()
+            for j in 0u64..chunk.len() {
+                ref_tail.push(chunk[j])
+            }
+            if ref_tail.len() > cap {
+                let drop_n = ref_tail.len() - cap
+                ref_dropped += drop_n
+                let trimmed = Vec.with_capacity<u8>(cap)
+                for j in drop_n..ref_tail.len() {
+                    trimmed.push(ref_tail[j])
+                }
+                ref_tail = move trimmed
+            }
+        } else if action == 3u64 {
+            let req = match t.pick(4u64) {
+                0u64 => 0u64,
+                1u64 => ref_dropped,
+                2u64 => ref_total + t.pick(16u64),
+                _ => t.pick(ref_total + 10u64),
+            }
+            let sl = rb.snapshot_from(req)
+            let exp_from = if req < ref_dropped { ref_dropped } else if req > ref_total { ref_total } else { req }
+            let exp_skip = if req < ref_dropped { ref_dropped - req } else { 0u64 }
+            assert sl.end == ref_total
+            assert sl.from == exp_from
+            assert sl.skipped == exp_skip
+            assert sl.bytes.len() == ref_total - exp_from
+            let offset_in_ref = exp_from - ref_dropped
+            for j in 0u64..sl.bytes.len() {
+                assert sl.bytes[j] == ref_tail[offset_in_ref + j]
+            }
+        } else {
+            rb.clear()
+            ref_tail.clear()
+            ref_total = 0u64
+            ref_dropped = 0u64
+        }
+        assert rb.retained_bytes() <= rb.max_bytes()
+        assert rb.total_bytes() == rb.dropped_bytes() + rb.retained_bytes()
+        assert rb.total_bytes() == ref_total
+        assert rb.dropped_bytes() == ref_dropped
+        assert rb.retained_bytes() == ref_tail.len()
+    }
+}
+
+test "fuzz: resolve_remote_path preserves POSIX and Windows absolute/normalized invariants" (_seed: u64, mut t: std.Tape) {
+    let seg_alpha = "abcXYZ012._-~:/\\ "
+    let p_info = mk_remote_info("linux", "/home/ada", "/home/ada/work", "")
+    let w_info = mk_remote_info("windows", "C:\\Users\\Ada", "C:\\Users\\Ada\\work", "D:\\repo")
+
+    let prefix = match t.pick(8u64) {
+        0u64 => "",
+        1u64 => "~",
+        2u64 => "~/",
+        3u64 => "~\\",
+        4u64 => "file:///",
+        5u64 => "file:///c:/",
+        6u64 => "d:",
+        _ => "../",
+    }
+    let tail = gen_ascii_str(mut t, 24u64, seg_alpha)
+    let input = "${prefix}${tail}"
+
+    let pr = pi_env.remote_env.resolve_remote_path(p_info, "/home/ada/work", input)
+    assert pr.starts_with("/")
+    assert !pr.contains("/../")
+
+    let wr = pi_env.remote_env.resolve_remote_path(w_info, "C:\\Users\\Ada\\work", input)
+    assert !wr.is_empty()
+    let has_drive = wr.len() >= 2u64 && wr.byte(1u64) == 58u8
+    assert has_drive || wr.starts_with("\\")
+}
+
+test "fuzz: ssh quoting round-trips exactly and target/host-key/argv reject injection" (_seed: u64, mut t: std.Tape) {
+    // 1. POSIX and PowerShell quoting round-trip losslessly for arbitrary printable + metacharacter strings.
+    let q_alpha = "abcXYZ012 '\"$`\\;|&()<>*?[]!\n\r\t%"
+    let text = gen_ascii_str(mut t, 40u64, q_alpha)
+    let qp = pi_env.ssh.shell_quote_posix(text)
+    assert unquote_posix(qp) == .Some(text.clone())
+    let qw = pi_env.ssh.shell_quote_powershell(text)
+    assert unquote_powershell(qw) == .Some(text.clone())
+
+    // 2. Host-key parser rejects markers, mismatched aliases, and control chars.
+    let bad_alias = "other"
+    let key_txt = gen_ascii_str(mut t, 24u64, "abc012+/= \n\r@")
+    assert (try pi_env.ssh.parse_host_key_line("pi-env-test", "@cert-authority pi-env-test ssh-ed25519 ${key_txt}")).is_err()
+    assert (try pi_env.ssh.parse_host_key_line("pi-env-test", "${bad_alias} ssh-ed25519 AAAA")).is_err()
+
+    // 3. Target parser rejects leading `-` and control chars; valid targets pass ssh_arguments without injection.
+    let h_alpha = "abc012.-:@[]\n\r\t =/"
+    let raw_target = gen_ascii_str(mut t, 28u64, h_alpha)
+    let parsed = pi_env.ssh.parse_ssh_target(raw_target)
+    if raw_target.is_empty() || raw_target.starts_with("-") || has_ctrl_byte(raw_target) {
+        assert parsed.is_err()
+    } else if parsed is .Ok(target) {
+        assert !target.host.is_empty()
+        assert !target.host.starts_with("-")
+        assert !has_ctrl_byte(target.host)
+        if target.user is .Some(u) {
+            assert !u.is_empty()
+            assert !u.starts_with("-")
+            assert !has_ctrl_byte(u)
+        }
+        let argv_res = pi_env.ssh.ssh_arguments(target)
+        assert argv_res.is_ok()
+        if argv_res is .Ok(argv) {
+            assert argv.contains("--")
+        }
+    }
+
+    // Direct ssh_arguments rejects leading `-` host and quote/control-char injection.
+    let evil = gen_ascii_str(mut t, 16u64, "abc-\"\n\r% ")
+    if evil.starts_with("-") || has_ctrl_byte(evil) {
+        assert pi_env.ssh.ssh_arguments(pi_env.ssh.SshTarget { host: evil.clone() }).is_err()
+    }
+    if evil.contains("\"") || has_ctrl_byte(evil) {
+        assert pi_env.ssh.ssh_arguments(pi_env.ssh.SshTarget { host: "example.com", known_hosts: .Some(evil) }).is_err()
+    }
+}

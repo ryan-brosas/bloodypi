@@ -64,20 +64,19 @@ pub linear struct HttpProxyClient {
     priv total_credits_granted: u64 = 0u64,
 }
 
-/// Remote `pi-env http` subprocess multiplexed over a parent `Connection`'s `process` wire op.
-pub struct MachineHttp {
+/// Remote `pi-env http` subprocess backed by a nested `Connection` bridged over a `LoopbackEndpoint` pair.
+pub linear struct MachineHttp {
     priv proc: pi_env.process.RemoteProcess,
-    priv decoder: pi_env.frame.FrameDecoder,
-    priv next_id: u32 = 2u32,
+    priv conn: pi_env.connection.Connection,
+    priv bridge: pi_env.connection.LoopbackEndpoint,
     priv ended: bool = false,
     priv total_credits_granted: u64 = 0u64,
-    priv pending_frames: Vec<pi_env.frame.Frame> = [],
 }
 
 /// Lazy auto-restarting HTTP client over a parent `Connection` (matching `connectionFetch` in `http.ts`).
-pub struct ConnectionFetch {
+pub linear struct ConnectionFetch {
     priv opts: OpenHttpOptions,
-    priv active: Option<MachineHttp> = .None,
+    priv active: Vec<MachineHttp>,
     priv closed: bool = false,
 }
 
@@ -122,12 +121,12 @@ pub fn HttpHeader.is_framing_header(name: str) -> bool {
     lower == "content-length" || lower == "transfer-encoding"
 }
 
-/// Return the first response header matching `name` (ASCII case-insensitive), exposing its value.
+/// Return the first header value matching `name` (case-insensitive).
 pub fn HttpResponse.header(resp: HttpResponse, name: str) -> Option<str> {
     find_header_value(resp.headers.view_of(), name)
 }
 
-/// Return all response header values matching `name` (ASCII case-insensitive), preserving duplicates.
+/// Return all header values matching `name` (case-insensitive).
 pub fn HttpResponse.headers_for(resp: HttpResponse, name: str) -> Vec<str> {
     let target = std.text.ascii_lower_str(name)
     let out: Vec<str> = []
@@ -139,22 +138,22 @@ pub fn HttpResponse.headers_for(resp: HttpResponse, name: str) -> Vec<str> {
     out
 }
 
-/// Decode `resp.body` as lossy UTF-8 text.
+/// Decode `resp.body` as UTF-8 (lossy on invalid sequences).
 pub fn HttpResponse.body_text(resp: HttpResponse) -> str {
     std.text.from_utf8_lossy(resp.body.view_of())
 }
 
-/// Perform `hello` on `conn` and wrap it as a direct `HttpProxyClient`.
+/// Wrap an already-created `Connection` and perform its `hello` handshake.
 pub fn HttpProxyClient.from_connection(
     move conn: pi_env.connection.Connection,
-) -> HttpProxyClient fails { pi_env.connection.RemoteError } {
+) -> HttpProxyClient needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
     let info_res: Result<pi_env.connection.RemoteInfo, pi_env.connection.RemoteError> = try {
         Result<pi_env.connection.RemoteInfo, pi_env.connection.RemoteError>.Ok(conn.connect()?)
     } catch {
         err => Result<pi_env.connection.RemoteInfo, pi_env.connection.RemoteError>.Err(err)
     }
     if info_res is .Err(err) {
-        let _ = drop_connection_best_effort(move conn)
+        conn.close()
         fail err
     }
     HttpProxyClient { conn: move conn }
@@ -174,7 +173,7 @@ pub fn HttpProxyClient.total_credits_granted(client: HttpProxyClient) -> u64 {
 pub fn HttpProxyClient.fetch(
     mut client: HttpProxyClient,
     req: HttpRequest,
-) -> HttpResponse fails { pi_env.connection.RemoteError } {
+) -> HttpResponse needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
     let collected: Vec<u8> = []
     let head = client.fetch_streaming(
         req,
@@ -183,7 +182,7 @@ pub fn HttpProxyClient.fetch(
             for i in 0u64..chunk.len() {
                 collected.push(chunk[i])
             }
-            Result<(), str>.Ok(())
+            .Ok(())
         },
     )?
     HttpResponse {
@@ -201,7 +200,7 @@ pub fn HttpProxyClient.fetch_streaming(
     req: HttpRequest,
     on_head: (HttpResponseHead) -> (),
     on_chunk: ([u8]) -> Result<(), str>,
-) -> HttpResponseHead fails { pi_env.connection.RemoteError } {
+) -> HttpResponseHead needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
     if client.ended || !client.conn.is_live() {
         fail program_ended()
     }
@@ -246,19 +245,20 @@ pub fn HttpProxyClient.fetch_streaming(
     }
 }
 
-/// Close `client` and terminate its underlying `Connection`.
+/// Close `client` and its underlying daemon connection.
 pub fn HttpProxyClient.close(move client: HttpProxyClient) needs { std.sys.Process } {
     let HttpProxyClient { conn, ended: _, total_credits_granted: _ } = move client
     conn.close()
 }
 
-/// Start `pi-env http --token <hex>` over a parent `Connection`'s `process` wire op and complete `hello`.
+/// Start `pi-env http --token <hex>` over a parent `Connection`'s `process` wire op using a nested `Connection`
+/// bridged safely via a `LoopbackEndpoint` pair, and complete `hello`.
 /// Fails with `not_supported` when the daemon omits `exe` or lacks the `"process"` feature.
 pub fn open_http(
     mut parent: pi_env.connection.Connection,
     opts: OpenHttpOptions = OpenHttpOptions {},
-    token: str = "7069656e766874747030303030303031",
-) -> MachineHttp fails { pi_env.connection.RemoteError } {
+    token: Option<str> = .None,
+) -> MachineHttp needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
     let info = parent.info()?
     let .Some(exe) = info.exe else {
         fail pi_env.connection.RemoteError.not_supported(
@@ -270,54 +270,95 @@ pub fn open_http(
             "The pi-env daemon cannot start pi-env http; update it",
         )
     }
-    let decoder = try {
-        pi_env.frame.FrameDecoder.new(token)?
-    } catch {
-        err => fail pi_env.connection.RemoteError.with_code("EINVAL", err.describe())
+    let tok = match token {
+        .Some(t) => t.clone(),
+        .None => pi_env.connection.generate_token()?,
     }
-    let argv: Vec<str> = [exe.clone(), "http", "--token", token.clone()]
-    let proc = pi_env.process.open_process(
-        mut parent,
-        pi_env.process.RemoteProcessOptions {
-            cwd: info.cwd.clone(),
-            argv: move argv,
-            env: opts.env.clone(),
-            inherit_env: .Some(true),
-        },
-    )?
-    let machine = MachineHttp {
-        proc: proc,
-        decoder: move decoder,
-    }
-    let hello_body = build_hello_json()
-    let hello_frame = try {
-        pi_env.frame.encode_frame_value(.Request, 1u32, hello_body, [])?
+    let (client_ep, bridge_ep) = pi_env.connection.create_loopback_pair()
+    let conn_res = try {
+        Result<pi_env.connection.Connection, pi_env.connection.RemoteError>.Ok(
+            pi_env.connection.Connection.from_loopback(move client_ep, tok)?,
+        )
     } catch {
-        err => {
-            machine.close(mut parent)
-            fail pi_env.connection.RemoteError.with_code("EINVAL", err.describe())
+        err => Result<pi_env.connection.Connection, pi_env.connection.RemoteError>.Err(err)
+    }
+    let inner_conn = match move conn_res {
+        .Ok(c) => move c,
+        .Err(err) => {
+            bridge_ep.release()
+            fail err
         }
     }
-    machine.proc.write(mut parent, hello_frame.view_of())
-    let reply_res = try {
-        wait_nested_reply(mut machine, mut parent, 1u32, 10_000u64)?
+    let argv: Vec<str> = [exe.clone(), "http", "--token", tok.clone()]
+    let proc_res = try {
+        Result<pi_env.process.RemoteProcess, pi_env.connection.RemoteError>.Ok(
+            pi_env.process.open_process(
+                mut parent,
+                pi_env.process.RemoteProcessOptions {
+                    cwd: info.cwd.clone(),
+                    argv: move argv,
+                    env: opts.env.clone(),
+                    inherit_env: .Some(true),
+                },
+            )?,
+        )
     } catch {
-        err => {
+        err => Result<pi_env.process.RemoteProcess, pi_env.connection.RemoteError>.Err(err)
+    }
+    let proc = match move proc_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            inner_conn.close()
+            bridge_ep.release()
+            fail err
+        }
+    }
+    let machine = MachineHttp {
+        proc: proc,
+        conn: move inner_conn,
+        bridge: move bridge_ep,
+    }
+    let hello_handle_res = try {
+        Result<pi_env.connection.RequestHandle, pi_env.connection.RemoteError>.Ok(
+            machine.conn.start_request_raw_hello()?,
+        )
+    } catch {
+        err => Result<pi_env.connection.RequestHandle, pi_env.connection.RemoteError>.Err(err)
+    }
+    let hello_handle = match hello_handle_res {
+        .Ok(h) => h,
+        .Err(err) => {
             machine.close(mut parent)
             fail err
         }
     }
-    let proto = pi_env.connection.json_opt_u64(reply_res.0, "protocol") ?? 0u64
+    flush_bridge_outbound(mut machine, mut parent)
+    let reply_res = try {
+        Result<pi_env.connection.Reply, pi_env.connection.RemoteError>.Ok(
+            wait_nested_reply(mut machine, mut parent, hello_handle.id, 10_000u64)?,
+        )
+    } catch {
+        err => Result<pi_env.connection.Reply, pi_env.connection.RemoteError>.Err(err)
+    }
+    let reply = match move reply_res {
+        .Ok(r) => move r,
+        .Err(err) => {
+            machine.close(mut parent)
+            fail err
+        }
+    }
+    let proto = pi_env.connection.json_opt_u64(reply.json, "protocol") ?? 0u64
     if proto != 1u64 {
         machine.close(mut parent)
         fail pi_env.connection.RemoteError.lost("Unsupported http protocol ${proto}")
     }
+    machine.conn.mark_ready(reply.json)
     machine
 }
 
 /// Return whether the nested `pi-env http` process has ended.
 pub fn MachineHttp.is_ended(m: MachineHttp) -> bool {
-    m.ended
+    m.ended || !m.conn.is_live()
 }
 
 /// Return total credit bytes granted over this `MachineHttp` instance.
@@ -330,8 +371,37 @@ pub fn MachineHttp.fetch(
     mut m: MachineHttp,
     mut parent: pi_env.connection.Connection,
     req: HttpRequest,
-) -> HttpResponse fails { pi_env.connection.RemoteError } {
-    if m.ended {
+) -> HttpResponse needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    let collected: Vec<u8> = []
+    let head = m.fetch_streaming(
+        mut parent,
+        req,
+        |_h| {},
+        |chunk| {
+            for i in 0u64..chunk.len() {
+                collected.push(chunk[i])
+            }
+            .Ok(())
+        },
+    )?
+    HttpResponse {
+        status: head.status,
+        headers: move head.headers,
+        body: move collected,
+        url: move head.url,
+        redirected: head.redirected,
+    }
+}
+
+/// Send `req` through nested `MachineHttp` over `parent`, streaming head and body chunks via the shared state machine.
+pub fn MachineHttp.fetch_streaming(
+    mut m: MachineHttp,
+    mut parent: pi_env.connection.Connection,
+    req: HttpRequest,
+    on_head: (HttpResponseHead) -> (),
+    on_chunk: ([u8]) -> Result<(), str>,
+) -> HttpResponseHead needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    if m.ended || !m.conn.is_live() {
         fail program_ended()
     }
     validate_request(req)?
@@ -342,19 +412,30 @@ pub fn MachineHttp.fetch(
 
     let redirects: u64 = 0u64
     loop {
-        let res = send_nested_once(
-            mut m,
-            mut parent,
-            method,
-            current_url,
-            headers.view_of(),
-            body.view_of(),
-            req.timeout_ms,
-            redirects > 0u64,
-            req.redirect,
-        )?
-        match move res {
-            .Complete(resp) => return resp,
+        let exchange_res = try {
+            send_nested_once(
+                mut m,
+                mut parent,
+                method,
+                current_url,
+                headers.view_of(),
+                body.view_of(),
+                req.timeout_ms,
+                redirects > 0u64,
+                req.redirect,
+                on_head,
+                on_chunk,
+            )?
+        } catch {
+            err => {
+                if pi_env.connection.is_connection_lost(err) {
+                    m.ended = true
+                }
+                fail err
+            }
+        }
+        match move exchange_res {
+            .Final(head) => return head,
             .Redirect { status, location } => {
                 let next_url = resolve_redirect_url(current_url, location, req.redirect, redirects)?
                 apply_redirect_mutations(status, current_url, next_url, mut method, mut headers, mut body)
@@ -365,15 +446,17 @@ pub fn MachineHttp.fetch(
     }
 }
 
-/// Terminate the nested `pi-env http` process.
-pub fn MachineHttp.close(mut m: MachineHttp, mut parent: pi_env.connection.Connection) {
-    m.ended = true
-    m.proc.close(mut parent)
+/// Terminate the nested `pi-env http` process and release its nested `Connection` and bridge endpoints.
+pub fn MachineHttp.close(move m: MachineHttp, mut parent: pi_env.connection.Connection) needs { std.sys.Process } {
+    let MachineHttp { proc, conn, bridge, ended: _, total_credits_granted: _ } = move m
+    proc.close(mut parent)
+    conn.close()
+    bridge.release()
 }
 
 /// Create a lazy auto-restarting `ConnectionFetch` helper matching `connectionFetch` in `http.ts`.
 pub fn connection_fetch(opts: OpenHttpOptions = OpenHttpOptions {}) -> ConnectionFetch {
-    ConnectionFetch { opts: opts.clone() }
+    ConnectionFetch { opts: opts.clone(), active: Vec.new_linear<MachineHttp>() }
 }
 
 /// Execute `req` via `cf`, lazily opening `pi-env http` on first call and restarting on the NEXT
@@ -382,20 +465,21 @@ pub fn ConnectionFetch.fetch(
     mut cf: ConnectionFetch,
     mut parent: pi_env.connection.Connection,
     req: HttpRequest,
-    token: str = "7069656e766874747030303030303031",
-) -> HttpResponse fails { pi_env.connection.RemoteError } {
+    token: Option<str> = .None,
+) -> HttpResponse needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
     if cf.closed {
         fail pi_env.connection.RemoteError.with_code("unknown", "Closed")
     }
-    let existing = std.mem.replace(mut cf.active, .None)
-    let machine = match move existing {
-        .Some(m) => if m.is_ended() {
+    let machine = if !cf.active.is_empty_linear() {
+        let m = cf.active.pop_linear() catch { NotFound { .. } => open_http(mut parent, cf.opts, token)? }
+        if m.is_ended() {
             m.close(mut parent)
             open_http(mut parent, cf.opts, token)?
         } else {
             move m
         }
-        .None => open_http(mut parent, cf.opts, token)?
+    } else {
+        open_http(mut parent, cf.opts, token)?
     }
     let res: Result<HttpResponse, pi_env.connection.RemoteError> = try {
         Result<HttpResponse, pi_env.connection.RemoteError>.Ok(machine.fetch(mut parent, req)?)
@@ -405,7 +489,7 @@ pub fn ConnectionFetch.fetch(
     match move res {
         .Ok(resp) => {
             if !machine.is_ended() {
-                cf.active = .Some(move machine)
+                cf.active.push_linear(move machine)
             } else {
                 machine.close(mut parent)
             }
@@ -415,7 +499,7 @@ pub fn ConnectionFetch.fetch(
             if pi_env.connection.is_connection_lost(err) || machine.is_ended() {
                 machine.close(mut parent)
             } else {
-                cf.active = .Some(move machine)
+                cf.active.push_linear(move machine)
             }
             fail err
         }
@@ -423,22 +507,33 @@ pub fn ConnectionFetch.fetch(
 }
 
 /// Close `cf` and stop any running `pi-env http` helper process.
-pub fn ConnectionFetch.close(mut cf: ConnectionFetch, mut parent: pi_env.connection.Connection) {
-    cf.closed = true
-    let active = std.mem.replace(mut cf.active, .None)
-    if active is .Some(m) {
-        m.close(mut parent)
-    }
+pub fn ConnectionFetch.close(move cf: ConnectionFetch, mut parent: pi_env.connection.Connection) needs { std.sys.Process } {
+    let ConnectionFetch { opts: _, active, closed: _ } = move cf
+    active.drain_with(|move m| m.close(mut parent))
 }
 
-enum DirectExchangeOutcome {
+enum ExchangeOutcome {
     Final(HttpResponseHead),
     Redirect { status: u16, location: str },
 }
 
-enum NestedExchangeOutcome {
-    Complete(HttpResponse),
+enum EventStep {
+    Continue,
+    CreditOwed(u64),
     Redirect { status: u16, location: str },
+}
+
+struct ExchangeState {
+    req_id: u32,
+    session: u64,
+    method: str,
+    url_href: str,
+    redirected: bool,
+    redirect_policy: RedirectPolicy,
+    got_head: Option<HttpResponseHead> = .None,
+    is_redirect: bool = false,
+    empty_body: bool = false,
+    owed: u64 = 0u64,
 }
 
 fn send_direct_once(
@@ -452,118 +547,31 @@ fn send_direct_once(
     redirect_policy: RedirectPolicy,
     on_head: (HttpResponseHead) -> (),
     on_chunk: ([u8]) -> Result<(), str>,
-) -> DirectExchangeOutcome fails { pi_env.connection.RemoteError } {
-    let wire_json = build_http_request_json(method, url.href(), headers, timeout_ms)
-    let handle = client.conn.start_request(
-        "http",
-        wire_json,
-        pi_env.connection.RequestOptions { payload: body.to_vec() },
-    )?
-    let req_id = handle.id
-    let session = handle.session
-
-    let got_head: Option<HttpResponseHead> = .None
-    let is_redirect = false
-    let redirect_status: u16 = 0u16
-    let redirect_location = ""
-    let empty_body = false
-    let owed: u64 = 0u64
-
+) -> ExchangeOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    let state = start_exchange(mut client.conn, method, url, headers, body, timeout_ms, redirected, redirect_policy)?
     loop {
-        let next = client.conn.wait_next_event(req_id, 50u64)?
+        let next = client.conn.wait_next_event(state.req_id, 50u64)?
         match move next {
             .Event(frame) => {
-                let kind = pi_env.connection.json_opt_str(frame.json, "kind") ?? ""
-                if kind == "head" {
-                    let status_u64 = pi_env.connection.json_opt_u64(frame.json, "status") ?? 0u64
-                    if status_u64 < 200u64 || status_u64 > 599u64 {
-                        client.conn.cancel(req_id, session)
-                        fail pi_env.connection.RemoteError.with_code(
-                            "EPROTO",
-                            "The server answered with status ${status_u64}",
-                        )
-                    }
-                    let status = status_u64.to_u16()
-                    let resp_headers = parse_wire_headers(frame.json)
-                    let loc_opt = find_header_value(resp_headers.view_of(), "location")
-                    if is_redirect_status(status) && redirect_policy != .Manual {
-                        if loc_opt is .Some(loc) {
-                            is_redirect = true
-                            redirect_status = status
-                            redirect_location = move loc
-                            client.conn.abandon(req_id, session)
-                            return .Redirect { status: redirect_status, location: move redirect_location }
+                match handle_exchange_event(mut state, mut client.conn, frame, on_head, on_chunk)? {
+                    .Continue => {}
+                    .CreditOwed(bytes) => {
+                        if send_credit(mut client.conn, state.req_id, state.session, bytes) {
+                            client.total_credits_granted += bytes
                         }
                     }
-                    empty_body = is_null_body_status(status) || method == "HEAD"
-                    let head = HttpResponseHead {
-                        status: status,
-                        headers: move resp_headers,
-                        url: url.href(),
-                        redirected: redirected,
-                    }
-                    on_head(HttpResponseHead {
-                        status: head.status,
-                        headers: clone_headers(head.headers.view_of()),
-                        url: head.url.clone(),
-                        redirected: head.redirected,
-                    })
-                    got_head = .Some(move head)
-                } else if kind == "body" {
-                    if !empty_body && !is_redirect && frame.payload.len() > 0u64 {
-                        if on_chunk(frame.payload.view_of()) is .Err(msg) {
-                            client.conn.cancel(req_id, session)
-                            fail pi_env.connection.RemoteError.with_code("aborted", msg)
-                        }
-                        owed += frame.payload.len()
-                        if owed >= HTTP_GRANT_STEP_BYTES {
-                            grant_direct_credit(mut client, req_id, session, owed)
-                            owed = 0u64
-                        }
+                    .Redirect { status, location } => {
+                        return .Redirect { status: status, location: move location }
                     }
                 }
             }
-            .Done(_) => {
-                if is_redirect {
-                    return .Redirect { status: redirect_status, location: move redirect_location }
-                }
-                let .Some(head) = move got_head else {
-                    fail pi_env.connection.RemoteError.with_code("EPROTO", "http response ended without head")
-                }
-                return .Final(move head)
-            }
+            .Done(_) => return finish_exchange(move state)?,
             .Timeout => {
                 if !client.conn.is_live() {
                     fail program_ended()
                 }
             }
         }
-    }
-}
-
-fn grant_direct_credit(
-    mut client: HttpProxyClient,
-    target_id: u32,
-    session: u64,
-    bytes: u64,
-) {
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("target", std.json.Value.from_u64(target_id.to_u64()))
-    obj.push("bytes", std.json.Value.from_u64(bytes))
-    let sent = try {
-        let _ = client.conn.request("httpCredit", obj.finish(), pi_env.connection.RequestOptions {
-            session: .Some(session),
-            timeout_ms: .Some(5_000u64),
-        })?
-        true
-    } catch {
-        pi_env.connection.RemoteError { .. } => false
-    }
-    if sent {
-        client.total_credits_granted += bytes
     }
 }
 
@@ -577,94 +585,195 @@ fn send_nested_once(
     timeout_ms: Option<u64>,
     redirected: bool,
     redirect_policy: RedirectPolicy,
-) -> NestedExchangeOutcome fails { pi_env.connection.RemoteError } {
-    let req_id = m.next_id
-    m.next_id += 1u32
-    let req_json = pi_env.connection.with_op_field(
-        build_http_request_json(method, url.href(), headers, timeout_ms),
-        "http",
-    )
-    let encoded = try {
-        pi_env.frame.encode_frame_value(.Request, req_id, req_json, body)?
-    } catch {
-        err => fail pi_env.connection.RemoteError.with_code("EINVAL", err.describe())
-    }
-    m.proc.write(mut parent, encoded.view_of())
-
-    let got_head: Option<HttpResponseHead> = .None
-    let collected: Vec<u8> = []
-    let empty_body = false
-    let owed: u64 = 0u64
-
+    on_head: (HttpResponseHead) -> (),
+    on_chunk: ([u8]) -> Result<(), str>,
+) -> ExchangeOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    let state = start_exchange(mut m.conn, method, url, headers, body, timeout_ms, redirected, redirect_policy)?
+    flush_bridge_outbound(mut m, mut parent)
     loop {
-        let frame = next_nested_frame(mut m, mut parent, 10_000u64)?
-        if frame.id != req_id {
-            continue
+        let next = m.conn.wait_next_event(state.req_id, 0u64)?
+        match move next {
+            .Event(frame) => {
+                match handle_exchange_event(mut state, mut m.conn, frame, on_head, on_chunk)? {
+                    .Continue => {}
+                    .CreditOwed(bytes) => {
+                        if send_credit(mut m.conn, state.req_id, state.session, bytes) {
+                            m.total_credits_granted += bytes
+                        }
+                        flush_bridge_outbound(mut m, mut parent)
+                    }
+                    .Redirect { status, location } => {
+                        flush_bridge_outbound(mut m, mut parent)
+                        return .Redirect { status: status, location: move location }
+                    }
+                }
+            }
+            .Done(_) => return finish_exchange(move state)?,
+            .Timeout => {
+                pump_bridge_inbound(mut m, mut parent, 50u64)?
+                flush_bridge_outbound(mut m, mut parent)
+            }
         }
-        let parsed = try {
-            frame.parse_json()?
-        } catch {
-            _ => {
+    }
+}
+
+fn start_exchange(
+    mut conn: pi_env.connection.Connection,
+    method: str,
+    url: std.url.Url,
+    headers: [HttpHeader],
+    body: [u8],
+    timeout_ms: Option<u64>,
+    redirected: bool,
+    redirect_policy: RedirectPolicy,
+) -> ExchangeState needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    let wire_json = build_http_request_json(method, url.href(), headers, timeout_ms)
+    let handle = conn.start_request(
+        "http",
+        wire_json,
+        pi_env.connection.RequestOptions { payload: body.to_vec() },
+    )?
+    ExchangeState {
+        req_id: handle.id,
+        session: handle.session,
+        method: method.clone(),
+        url_href: url.href(),
+        redirected: redirected,
+        redirect_policy: redirect_policy,
+    }
+}
+
+fn handle_exchange_event(
+    mut state: ExchangeState,
+    mut conn: pi_env.connection.Connection,
+    frame: pi_env.connection.EventFrame,
+    on_head: (HttpResponseHead) -> (),
+    on_chunk: ([u8]) -> Result<(), str>,
+) -> EventStep fails { pi_env.connection.RemoteError } {
+    let kind = pi_env.connection.json_opt_str(frame.json, "kind") ?? ""
+    if kind == "head" {
+        let status_u64 = pi_env.connection.json_opt_u64(frame.json, "status") ?? 0u64
+        if status_u64 < 200u64 || status_u64 > 599u64 {
+            conn.cancel(state.req_id, state.session)
+            fail pi_env.connection.RemoteError.with_code(
+                "EPROTO",
+                "The server answered with status ${status_u64}",
+            )
+        }
+        let status = status_u64.to_u16()
+        let resp_headers = parse_wire_headers(frame.json)
+        let loc_opt = find_header_value(resp_headers.view_of(), "location")
+        if is_redirect_status(status) && state.redirect_policy != .Manual {
+            if loc_opt is .Some(loc) {
+                state.is_redirect = true
+                conn.abandon(state.req_id, state.session)
+                return .Redirect { status: status, location: move loc }
+            }
+        }
+        state.empty_body = is_null_body_status(status) || state.method == "HEAD"
+        let head = HttpResponseHead {
+            status: status,
+            headers: move resp_headers,
+            url: state.url_href.clone(),
+            redirected: state.redirected,
+        }
+        on_head(HttpResponseHead {
+            status: head.status,
+            headers: clone_headers(head.headers.view_of()),
+            url: head.url.clone(),
+            redirected: head.redirected,
+        })
+        state.got_head = .Some(move head)
+        return .Continue
+    }
+    if kind == "body" && !state.empty_body && !state.is_redirect && frame.payload.len() > 0u64 {
+        if on_chunk(frame.payload.view_of()) is .Err(msg) {
+            conn.cancel(state.req_id, state.session)
+            fail pi_env.connection.RemoteError.with_code("aborted", msg)
+        }
+        state.owed += frame.payload.len()
+        if state.owed >= HTTP_GRANT_STEP_BYTES {
+            let grant = state.owed
+            state.owed = 0u64
+            return .CreditOwed(grant)
+        }
+    }
+    .Continue
+}
+
+fn finish_exchange(move state: ExchangeState) -> ExchangeOutcome fails { pi_env.connection.RemoteError } {
+    let .Some(head) = move state.got_head else {
+        fail pi_env.connection.RemoteError.with_code("EPROTO", "http response ended without head")
+    }
+    .Final(move head)
+}
+
+fn send_credit(
+    mut conn: pi_env.connection.Connection,
+    target_id: u32,
+    session: u64,
+    bytes: u64,
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("target", std.json.Value.from_u64(target_id.to_u64()))
+    obj.push("bytes", std.json.Value.from_u64(bytes))
+    try {
+        let _ = conn.start_request("httpCredit", obj.finish(), pi_env.connection.RequestOptions {
+            session: .Some(session),
+            timeout_ms: .Some(5_000u64),
+        })?
+        true
+    } catch {
+        pi_env.connection.RemoteError { .. } => false
+    }
+}
+
+fn flush_bridge_outbound(
+    mut m: MachineHttp,
+    mut parent: pi_env.connection.Connection,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
+    while m.bridge.recv_event(0u64) is .Some(ev) {
+        match move ev {
+            .Data { bytes } => m.proc.write(mut parent, bytes.view_of()),
+            .Log { .. } => {}
+            .End { .. } => {
+                m.ended = true
+                break
+            }
+        }
+    }
+}
+
+fn pump_bridge_inbound(
+    mut m: MachineHttp,
+    mut parent: pi_env.connection.Connection,
+    timeout_ms: u64,
+) needs { std.sys.Clock } fails { pi_env.connection.RemoteError } {
+    let ev = try {
+        m.proc.next_event(mut parent, timeout_ms)?
+    } catch {
+        err => {
+            m.ended = true
+            fail err
+        }
+    }
+    match move ev {
+        .Some(.Stdout { bytes }) => {
+            if m.bridge.send_bytes(bytes.view_of()) is .Err(_) {
                 m.ended = true
                 fail program_ended()
             }
         }
-        match frame.kind {
-            .Event => {
-                let kind = pi_env.connection.json_opt_str(parsed, "kind") ?? ""
-                if kind == "head" {
-                    let status_u64 = pi_env.connection.json_opt_u64(parsed, "status") ?? 0u64
-                    if status_u64 < 200u64 || status_u64 > 599u64 {
-                        send_nested_cancel(m, mut parent, req_id)
-                        fail pi_env.connection.RemoteError.with_code(
-                            "EPROTO",
-                            "The server answered with status ${status_u64}",
-                        )
-                    }
-                    let status = status_u64.to_u16()
-                    let resp_headers = parse_wire_headers(parsed)
-                    let loc_opt = find_header_value(resp_headers.view_of(), "location")
-                    if is_redirect_status(status) && redirect_policy != .Manual {
-                        if loc_opt is .Some(loc) {
-                            send_nested_cancel(m, mut parent, req_id)
-                            return .Redirect { status: status, location: move loc }
-                        }
-                    }
-                    empty_body = is_null_body_status(status) || method == "HEAD"
-                    got_head = .Some(HttpResponseHead {
-                        status: status,
-                        headers: move resp_headers,
-                        url: url.href(),
-                        redirected: redirected,
-                    })
-                } else if kind == "body" {
-                    if !empty_body && frame.payload.len() > 0u64 {
-                        for i in 0u64..frame.payload.len() {
-                            collected.push(frame.payload[i])
-                        }
-                        owed += frame.payload.len()
-                        if owed >= HTTP_GRANT_STEP_BYTES {
-                            send_nested_credit(mut m, mut parent, req_id, owed)
-                            owed = 0u64
-                        }
-                    }
-                }
-            }
-            .Result => {
-                let .Some(head) = move got_head else {
-                    fail pi_env.connection.RemoteError.with_code("EPROTO", "http response ended without head")
-                }
-                return .Complete(HttpResponse {
-                    status: head.status,
-                    headers: move head.headers,
-                    body: move collected,
-                    url: move head.url,
-                    redirected: head.redirected,
-                })
-            }
-            .Error => fail pi_env.connection.RemoteError.from_json(parsed),
-            .Ping | .Request | .Cancel => {}
+        .Some(.Stderr { bytes: _ }) => {}
+        .Some(.Exited { exit_code: _ }) => {
+            m.ended = true
+            m.bridge.send_end("pi-env http ended")
+            fail program_ended()
         }
+        .None => {}
     }
 }
 
@@ -673,72 +782,18 @@ fn wait_nested_reply(
     mut parent: pi_env.connection.Connection,
     req_id: u32,
     timeout_ms: u64,
-) -> (std.json.Value, Vec<u8>) fails { pi_env.connection.RemoteError } {
-    loop {
-        let frame = next_nested_frame(mut m, mut parent, timeout_ms)?
-        if frame.id != req_id {
-            continue
-        }
-        let parsed = try {
-            frame.parse_json()?
-        } catch {
-            _ => {
-                m.ended = true
-                fail program_ended()
-            }
-        }
-        match frame.kind {
-            .Result => return (move parsed, move frame.payload),
-            .Error => fail pi_env.connection.RemoteError.from_json(parsed),
-            .Event | .Ping | .Request | .Cancel => {}
-        }
-    }
-}
-
-fn next_nested_frame(
-    mut m: MachineHttp,
-    mut parent: pi_env.connection.Connection,
-    timeout_ms: u64,
-) -> pi_env.frame.Frame fails { pi_env.connection.RemoteError } {
-    if !m.pending_frames.is_empty() {
-        let first = m.pending_frames[0u64].clone()
-        let rest = Vec.with_capacity<pi_env.frame.Frame>(m.pending_frames.len() - 1u64)
-        for i in 1u64..m.pending_frames.len() {
-            rest.push(m.pending_frames[i].clone())
-        }
-        m.pending_frames = move rest
-        return first
-    }
+) -> pi_env.connection.Reply needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
     let waited: u64 = 0u64
-    let slice: u64 = 10u64
     loop {
-        let decoded = try {
-            m.decoder.next_frame()?
-        } catch {
-            _ => {
-                m.ended = true
-                fail program_ended()
-            }
-        }
-        if decoded is .Some(f) {
-            return f
-        }
-        let ev = try {
-            m.proc.next_event(mut parent, slice)?
-        } catch {
-            err => {
-                m.ended = true
-                fail err
-            }
-        }
-        match move ev {
-            .Some(.Stdout { bytes }) => m.decoder.push(bytes.view_of()),
-            .Some(.Stderr { bytes: _ }) => {}
-            .Some(.Exited { exit_code: _ }) => {
-                m.ended = true
-                fail program_ended()
-            }
-            .None => {
+        let next = m.conn.wait_next_event(req_id, 0u64)?
+        match move next {
+            .Done(reply) => return move reply,
+            .Event(_) => {}
+            .Timeout => {
+                let rem = if timeout_ms > waited { timeout_ms - waited } else { 1u64 }
+                let slice = pi_env.connection.poll_step_ms(rem)
+                pump_bridge_inbound(mut m, mut parent, slice)?
+                flush_bridge_outbound(mut m, mut parent)
                 waited += slice
                 if waited >= timeout_ms {
                     fail pi_env.connection.RemoteError.with_code("ETIMEDOUT", "http proxy request timed out")
@@ -748,38 +803,7 @@ fn next_nested_frame(
     }
 }
 
-fn send_nested_credit(
-    mut m: MachineHttp,
-    mut parent: pi_env.connection.Connection,
-    target_id: u32,
-    bytes: u64,
-) {
-    let credit_id = m.next_id
-    m.next_id += 1u32
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("op", std.json.Value.Str { value: "httpCredit" })
-    obj.push("target", std.json.Value.from_u64(target_id.to_u64()))
-    obj.push("bytes", std.json.Value.from_u64(bytes))
-    if (try pi_env.frame.encode_frame_value(.Request, credit_id, obj.finish(), [])) is .Ok(encoded) {
-        m.proc.write(mut parent, encoded.view_of())
-        m.total_credits_granted += bytes
-    }
-}
-
-fn send_nested_cancel(
-    m: MachineHttp,
-    mut parent: pi_env.connection.Connection,
-    req_id: u32,
-) {
-    if (try pi_env.frame.encode_frame(.Cancel, req_id, "{}", [])) is .Ok(encoded) {
-        m.proc.write(mut parent, encoded.view_of())
-    }
-}
-
-fn validate_request(req: HttpRequest) -> () fails { pi_env.connection.RemoteError } {
+fn validate_request(req: HttpRequest) -> () needs { std.sys.Clock } fails { pi_env.connection.RemoteError } {
     if !is_http_token(req.method) {
         fail pi_env.connection.RemoteError.with_code("EINVAL", "Invalid HTTP method")
     }
@@ -792,6 +816,10 @@ fn validate_request(req: HttpRequest) -> () fails { pi_env.connection.RemoteErro
     if req.timeout_ms is .Some(ms) {
         if ms == 0u64 {
             fail pi_env.connection.RemoteError.with_code("EINVAL", "timeoutMs must be positive")
+        }
+        let now_ms = std.time.wall_ns() / 1_000_000i64
+        if ms > (std.i64.MAX - (if now_ms > 0i64 { now_ms } else { 0i64 })).to_u64() {
+            fail pi_env.connection.RemoteError.with_code("EINVAL", "timeoutMs exceeds clock range")
         }
     }
     for i in 0u64..req.headers.len() {
@@ -823,7 +851,6 @@ fn parse_http_url(raw: str) -> std.url.Url fails { pi_env.connection.RemoteError
     if !parsed.username().is_empty() || !parsed.password().is_empty() {
         fail pi_env.connection.RemoteError.with_code("EINVAL", "Credentials in URL are not allowed")
     }
-    // Strip fragment per docs/http.md.
     let hash_pos: Option<u64> = try {
         Option<u64>.Some(href.find("#")?)
     } catch {
@@ -935,16 +962,6 @@ fn build_http_request_json(
     obj.finish()
 }
 
-fn build_hello_json() -> std.json.Value {
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("op", std.json.Value.Str { value: "hello" })
-    obj.push("protocol", std.json.Value.from_u64(1u64))
-    obj.finish()
-}
-
 fn parse_wire_headers(json: std.json.Value) -> Vec<HttpHeader> {
     let out: Vec<HttpHeader> = []
     if json.get_view("headers") is .Some(hv) {
@@ -1015,11 +1032,4 @@ fn is_http_token(s: str) -> bool {
 
 fn program_ended() -> pi_env.connection.RemoteError {
     pi_env.connection.RemoteError.lost("pi-env http ended")
-}
-
-fn drop_connection_best_effort(move conn: pi_env.connection.Connection) -> bool {
-    provide { std.sys.Process.Test } {
-        conn.close()
-    }
-    true
 }

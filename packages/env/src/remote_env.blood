@@ -11,6 +11,10 @@ pub const WRITE_CHUNK_BYTES: u64 = 524_288u64
 pub const WRITE_PIPELINE_DEPTH: u64 = 8u64
 /// Chunk size for unknown-size sequential reads (64 KiB).
 pub const READ_UNKNOWN_CHUNK_BYTES: u64 = 65_536u64
+/// Maximum file size `read_bytes` reads (matching Node `2^31 - 1` = 2 GiB - 1).
+pub const READ_FILE_MAX: u64 = 2_147_483_647u64
+/// Chunk size for remote text-line reader positional reads (64 KiB).
+pub const LINE_READ_CHUNK_BYTES: u64 = 65_536u64
 
 /// Removal options for `ExecutionEnv.rm` and `RemoteExecutionEnv.rm` (matching Node `fs.rm`).
 @derive(Copy, std.Eq, std.Show)
@@ -19,13 +23,38 @@ pub struct RmOptions {
     pub force: bool = false,
 }
 
+/// Write options for `RemoteExecutionEnv.write_bytes`.
+@derive(Copy, std.Eq, std.Show)
+pub struct WriteOptions {
+    pub append: bool = false,
+    pub parents: bool = true,
+}
+
 /// Handle returned by `ExecutionEnv.open_reader` / `RemoteExecutionEnv.open_reader`.
-@derive(std.Eq, std.Show)
-pub struct ReaderHandle {
+/// On `LocalExecutionEnv` it keeps the opened `BinaryReader` fd pinned across renames/unlinks.
+pub linear struct ReaderHandle {
     pub id: u64,
     pub session: u64,
     pub path: str,
     pub no_follow: bool = false,
+    priv local: Vec<pi_env.local.binary_reader.BinaryReader>,
+}
+
+/// Close any pinned local `BinaryReader` held by `handle` and consume `handle`.
+pub fn ReaderHandle.close_local(move handle: ReaderHandle) needs { std.sys.Fs } {
+    let ReaderHandle { id: _, session: _, path: _, no_follow: _, local } = move handle
+    local.drain_with { move r => r.close() }
+}
+
+/// Streaming UTF-8 line reader over a remote `open { mode: "read" }` handle (64 KiB `pread`).
+pub linear struct RemoteTextLineReader {
+    pub id: u64,
+    pub session: u64,
+    pub path: str,
+    priv decoder: pi_env.local.decode.StreamDecoder,
+    priv offset: u64 = 0u64,
+    priv buffered: str = "",
+    priv ended: bool = false,
 }
 
 /// Handle returned by `ExecutionEnv.search_open` / `RemoteExecutionEnv.search_open`.
@@ -64,7 +93,7 @@ pub service ExecutionEnv default LocalExecutionEnv {
         opts: pi_env.process.ProcessOptions,
     ) -> pi_env.process.ProcessOutput fails { pi_env.errors.EnvError }
 
-    fn lstat(_path: str) -> pi_env.binary_reader.FileInfo fails { pi_env.errors.EnvError } {
+    fn lstat(_path: str) -> pi_env.local.binary_reader.FileInfo fails { pi_env.errors.EnvError } {
         fail pi_env.errors.EnvError.NotSupported { message: "lstat not implemented" }
     }
     fn realpath(_path: str) -> str fails { pi_env.errors.EnvError } {
@@ -94,18 +123,18 @@ pub service ExecutionEnv default LocalExecutionEnv {
     fn open_reader(_path: str, _no_follow: bool) -> ReaderHandle fails { pi_env.errors.EnvError } {
         fail pi_env.errors.EnvError.NotSupported { message: "open_reader not implemented" }
     }
-    fn pread(_handle: ReaderHandle, _offset: u64, _length: u64) -> Vec<u8> fails { pi_env.errors.EnvError } {
+    fn pread(mut _handle: ReaderHandle, _offset: u64, _length: u64) -> Vec<u8> fails { pi_env.errors.EnvError } {
         fail pi_env.errors.EnvError.NotSupported { message: "pread not implemented" }
     }
-    fn close_reader(_handle: ReaderHandle) fails { pi_env.errors.EnvError } {}
+    fn close_reader(move handle: ReaderHandle) fails { pi_env.errors.EnvError }
     fn scan_lines(
         _path: str,
         _start_line: u64,
         _end_line: Option<u64>,
-    ) -> pi_env.line_scan.LineScan fails { pi_env.errors.EnvError } {
+    ) -> pi_env.local.line_scan.LineScan fails { pi_env.errors.EnvError } {
         fail pi_env.errors.EnvError.NotSupported { message: "scan_lines not implemented" }
     }
-    fn read_dir(_path: str) -> Vec<pi_env.binary_reader.FileInfo> fails { pi_env.errors.EnvError } {
+    fn read_dir(_path: str) -> Vec<pi_env.local.binary_reader.FileInfo> fails { pi_env.errors.EnvError } {
         fail pi_env.errors.EnvError.NotSupported { message: "read_dir not implemented" }
     }
     fn search_open(
@@ -159,9 +188,12 @@ pub layer LocalExecutionEnv: ExecutionEnv needs {
     }
 
     fn exists(path: str) -> bool fails { pi_env.errors.EnvError } {
+        // Match `RemoteExecutionEnv.exists`: `std.sys.Fs.exists` swallows `ENOTDIR` and follows symlinks.
         try {
-            std.sys.Fs.exists(path)?
+            let _ = std.sys.Fs.lstat(path)?
+            true
         } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false
             err => fail pi_env.errors.EnvError.from_io(err)
         }
     }
@@ -189,13 +221,13 @@ pub layer LocalExecutionEnv: ExecutionEnv needs {
         pi_env.process.run_command_exec(cmd, args, opts)?
     }
 
-    fn lstat(path: str) -> pi_env.binary_reader.FileInfo fails { pi_env.errors.EnvError } {
+    fn lstat(path: str) -> pi_env.local.binary_reader.FileInfo fails { pi_env.errors.EnvError } {
         let st = try {
             std.sys.Fs.lstat(path)?
         } catch {
             err => fail pi_env.errors.EnvError.from_io(err)
         }
-        pi_env.binary_reader.file_info_from_stat(path, st)?
+        pi_env.local.binary_reader.file_info_from_stat(path, st)?
     }
 
     fn realpath(path: str) -> str fails { pi_env.errors.EnvError } {
@@ -220,9 +252,12 @@ pub layer LocalExecutionEnv: ExecutionEnv needs {
 
     fn rm(path: str, opts: RmOptions) fails { pi_env.errors.EnvError } {
         if opts.recursive {
+            // Use `lstat` instead of `exists`: `exists` swallows `ENOTDIR` and follows symlinks.
             let exists = try {
-                std.sys.Fs.exists(path)?
+                let _ = std.sys.Fs.lstat(path)?
+                true
             } catch {
+                std.sys.IoError { kind: .NotFound, .. } => false
                 err => fail pi_env.errors.EnvError.from_io(err)
             }
             if !exists {
@@ -244,6 +279,11 @@ pub layer LocalExecutionEnv: ExecutionEnv needs {
             std.sys.IoError { kind: .NotFound, .. } => {
                 if !opts.force {
                     fail pi_env.errors.EnvError.NotFound { path: path.clone() }
+                }
+            }
+            std.sys.IoError { kind: .IsDir, .. } => {
+                fail pi_env.errors.EnvError.Io {
+                    message: "Path is a directory: rm returned EISDIR (is a directory) ${path}",
                 }
             }
             err => fail pi_env.errors.EnvError.from_io(err)
@@ -277,19 +317,18 @@ pub layer LocalExecutionEnv: ExecutionEnv needs {
     }
 
     fn fsync(path: str) fails { pi_env.errors.EnvError } {
-        pi_env.fsync.flush_file(path)?
+        pi_env.local.fsync.flush_file(path)?
     }
 
     fn fsyncdir(path: str) fails { pi_env.errors.EnvError } {
-        pi_env.fsync.flush_dir(path)?
+        pi_env.local.fsync.flush_dir(path)?
     }
 
     fn mkdtemp(prefix: str) -> str fails { pi_env.errors.EnvError } {
-        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let tmp = local_tmpdir()
         let seed = std.sys.Fs.temp_seed(prefix)
         let base = if prefix.is_empty() { "tmp-" } else { prefix }
-        let suffix = "${seed.0}-${seed.1}"
-        let candidate = std.path.join(tmp, "${base}${suffix}")
+        let candidate = std.path.join_in(.Posix, tmp, "${base}${seed.0}-${seed.1}")
         try {
             std.sys.Fs.create_dir_mode(candidate, 448u32)?
         } catch {
@@ -299,40 +338,51 @@ pub layer LocalExecutionEnv: ExecutionEnv needs {
     }
 
     fn open_reader(path: str, no_follow: bool) -> ReaderHandle fails { pi_env.errors.EnvError } {
-        let reader = pi_env.binary_reader.BinaryReader.open(path, no_follow)?
-        reader.close()
+        let reader = pi_env.local.binary_reader.BinaryReader.open(path, no_follow)?
+        let local = Vec.new_linear<pi_env.local.binary_reader.BinaryReader>()
+        local.push_linear(move reader)
         ReaderHandle {
             id: 0u64,
             session: 0u64,
             path: path.clone(),
             no_follow: no_follow,
+            local: move local,
         }
     }
 
-    fn pread(handle: ReaderHandle, offset: u64, length: u64) -> Vec<u8> fails { pi_env.errors.EnvError } {
-        let reader = pi_env.binary_reader.BinaryReader.open(handle.path, handle.no_follow)?
+    fn pread(mut handle: ReaderHandle, offset: u64, length: u64) -> Vec<u8> fails { pi_env.errors.EnvError } {
+        let reader = handle.local.pop_linear() catch {
+            NotFound { .. } => fail pi_env.errors.EnvError.Invalid {
+                path: handle.path.clone(),
+                message: "Binary reader is closed",
+            }
+        }
         let res: Result<Vec<u8>, pi_env.errors.EnvError> = try {
             Result<Vec<u8>, pi_env.errors.EnvError>.Ok(reader.read(offset, length)?)
         } catch {
             err => Result<Vec<u8>, pi_env.errors.EnvError>.Err(err)
         }
-        reader.close()
+        handle.local.push_linear(move reader)
         match move res {
             .Ok(bytes) => bytes,
             .Err(err) => fail err,
         }
     }
 
+    fn close_reader(move handle: ReaderHandle) fails { pi_env.errors.EnvError } {
+        handle.close_local()
+    }
+
     fn scan_lines(
         path: str,
         start_line: u64,
         end_line: Option<u64>,
-    ) -> pi_env.line_scan.LineScan fails { pi_env.errors.EnvError } {
-        let reader = pi_env.binary_reader.BinaryReader.open(path, false)?
-        let res: Result<pi_env.line_scan.LineScan, pi_env.errors.EnvError> = try {
-            Result<pi_env.line_scan.LineScan, pi_env.errors.EnvError>.Ok(reader.scan_lines(start_line, end_line)?)
+    ) -> pi_env.local.line_scan.LineScan fails { pi_env.errors.EnvError } {
+        let reader = pi_env.local.binary_reader.BinaryReader.open(path, false)?
+        let res: Result<pi_env.local.line_scan.LineScan, pi_env.errors.EnvError> = try {
+            Result<pi_env.local.line_scan.LineScan, pi_env.errors.EnvError>.Ok(reader.scan_lines(start_line, end_line)?)
         } catch {
-            err => Result<pi_env.line_scan.LineScan, pi_env.errors.EnvError>.Err(err)
+            err => Result<pi_env.local.line_scan.LineScan, pi_env.errors.EnvError>.Err(err)
         }
         reader.close()
         match res {
@@ -341,9 +391,9 @@ pub layer LocalExecutionEnv: ExecutionEnv needs {
         }
     }
 
-    fn read_dir(path: str) -> Vec<pi_env.binary_reader.FileInfo> fails { pi_env.errors.EnvError } {
-        let reader = pi_env.binary_reader.DirReader.open(path)?
-        let all: Vec<pi_env.binary_reader.FileInfo> = []
+    fn read_dir(path: str) -> Vec<pi_env.local.binary_reader.FileInfo> fails { pi_env.errors.EnvError } {
+        let reader = pi_env.local.binary_reader.DirReader.open(path)?
+        let all: Vec<pi_env.local.binary_reader.FileInfo> = []
         loop {
             let page = reader.next(1_000u64)?
             for i in 0u64..page.entries.len() {
@@ -445,7 +495,7 @@ pub fn RemoteExecutionEnv.new(
 /// Connect (if needed) and return the daemon's `RemoteInfo`.
 pub fn RemoteExecutionEnv.info(
     mut env: RemoteExecutionEnv,
-) -> pi_env.connection.RemoteInfo fails { pi_env.errors.EnvError } {
+) -> pi_env.connection.RemoteInfo needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     try {
         env.conn.info()?
     } catch {
@@ -457,16 +507,37 @@ pub fn RemoteExecutionEnv.info(
 pub fn RemoteExecutionEnv.absolute_path(
     mut env: RemoteExecutionEnv,
     path: str,
-) -> str fails { pi_env.errors.EnvError } {
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     resolve_remote_path(info, env.cwd, path)
+}
+
+/// Join `parts` using the remote machine's path flavor (POSIX or Windows).
+pub fn RemoteExecutionEnv.join_path(
+    mut env: RemoteExecutionEnv,
+    parts: [str],
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    let info = env.info()?
+    let flavor = if pi_env.connection.node_platform(info).platform == "win32" {
+        std.path.PathFlavor.Windows
+    } else {
+        std.path.PathFlavor.Posix
+    }
+    if parts.len() == 0u64 {
+        return ""
+    }
+    let acc = parts[0u64].clone()
+    for i in 1u64..parts.len() {
+        acc = std.path.join_in(flavor, acc, parts[i])
+    }
+    acc
 }
 
 /// Fetch `lstat` metadata for `path` on the remote machine.
 pub fn RemoteExecutionEnv.lstat(
     mut env: RemoteExecutionEnv,
     path: str,
-) -> pi_env.binary_reader.FileInfo fails { pi_env.errors.EnvError } {
+) -> pi_env.local.binary_reader.FileInfo needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
     let reply = remote_req(mut env, "lstat", obj_path(resolved), [], resolved)?
@@ -477,7 +548,7 @@ pub fn RemoteExecutionEnv.lstat(
 pub fn RemoteExecutionEnv.realpath(
     mut env: RemoteExecutionEnv,
     path: str,
-) -> str fails { pi_env.errors.EnvError } {
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
     let reply = remote_req(mut env, "realpath", obj_path(resolved), [], resolved)?
@@ -488,7 +559,7 @@ pub fn RemoteExecutionEnv.realpath(
 pub fn RemoteExecutionEnv.exists(
     mut env: RemoteExecutionEnv,
     path: str,
-) -> bool fails { pi_env.errors.EnvError } {
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     try {
         let _ = env.lstat(path)?
         true
@@ -503,15 +574,12 @@ pub fn RemoteExecutionEnv.mkdir(
     mut env: RemoteExecutionEnv,
     path: str,
     recursive: bool = true,
-) fails { pi_env.errors.EnvError } {
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("path", std.json.Value.Str { value: resolved.clone() })
-    obj.push("recursive", std.json.Value.Bool { value: recursive })
+    let obj = new_obj()
+    obj_push_str(mut obj, "path", resolved)
+    obj_push_bool(mut obj, "recursive", recursive)
     let _ = remote_req(mut env, "mkdir", obj.finish(), [], resolved)?
 }
 
@@ -520,16 +588,13 @@ pub fn RemoteExecutionEnv.rm(
     mut env: RemoteExecutionEnv,
     path: str,
     opts: RmOptions = RmOptions {},
-) fails { pi_env.errors.EnvError } {
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("path", std.json.Value.Str { value: resolved.clone() })
-    obj.push("recursive", std.json.Value.Bool { value: opts.recursive })
-    obj.push("force", std.json.Value.Bool { value: opts.force })
+    let obj = new_obj()
+    obj_push_str(mut obj, "path", resolved)
+    obj_push_bool(mut obj, "recursive", opts.recursive)
+    obj_push_bool(mut obj, "force", opts.force)
     let _ = remote_req(mut env, "rm", obj.finish(), [], resolved)?
 }
 
@@ -538,16 +603,13 @@ pub fn RemoteExecutionEnv.rename(
     mut env: RemoteExecutionEnv,
     from: str,
     to: str,
-) fails { pi_env.errors.EnvError } {
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let src = resolve_remote_path(info, env.cwd, from)
     let dst = resolve_remote_path(info, env.cwd, to)
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("path", std.json.Value.Str { value: src.clone() })
-    obj.push("to", std.json.Value.Str { value: dst.clone() })
+    let obj = new_obj()
+    obj_push_str(mut obj, "path", src)
+    obj_push_str(mut obj, "to", dst)
     let _ = remote_req(mut env, "rename", obj.finish(), [], src)?
 }
 
@@ -556,15 +618,12 @@ pub fn RemoteExecutionEnv.truncate(
     mut env: RemoteExecutionEnv,
     path: str,
     size: u64,
-) fails { pi_env.errors.EnvError } {
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("path", std.json.Value.Str { value: resolved.clone() })
-    obj.push("size", std.json.Value.from_u64(size))
+    let obj = new_obj()
+    obj_push_str(mut obj, "path", resolved)
+    obj_push_u64(mut obj, "size", size)
     let _ = remote_req(mut env, "truncate", obj.finish(), [], resolved)?
 }
 
@@ -572,7 +631,7 @@ pub fn RemoteExecutionEnv.truncate(
 pub fn RemoteExecutionEnv.fsync(
     mut env: RemoteExecutionEnv,
     path: str,
-) fails { pi_env.errors.EnvError } {
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
     let _ = remote_req(mut env, "fsync", obj_path(resolved), [], resolved)?
@@ -582,7 +641,7 @@ pub fn RemoteExecutionEnv.fsync(
 pub fn RemoteExecutionEnv.fsyncdir(
     mut env: RemoteExecutionEnv,
     path: str,
-) fails { pi_env.errors.EnvError } {
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
     if !info.has_feature("fsyncdir") {
@@ -597,7 +656,7 @@ pub fn RemoteExecutionEnv.fsyncdir(
 pub fn RemoteExecutionEnv.mkdtemp(
     mut env: RemoteExecutionEnv,
     prefix: str = "tmp-",
-) -> str fails { pi_env.errors.EnvError } {
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let flavor = if info.os == "windows" { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
     let full_prefix = std.path.join_in(flavor, info.tmpdir, prefix)
@@ -605,46 +664,65 @@ pub fn RemoteExecutionEnv.mkdtemp(
     pi_env.connection.json_opt_str(reply.json, "path") ?? full_prefix
 }
 
+/// Create an empty temporary file inside a fresh `tmp-` directory (`parents: false`, matching `remote-env.ts`).
+pub fn RemoteExecutionEnv.create_temp_file(
+    mut env: RemoteExecutionEnv,
+    prefix: str = "",
+    suffix: str = "",
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    let dir = env.mkdtemp("tmp-")?
+    let info = env.info()?
+    let flavor = if info.os == "windows" { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let token = try {
+        pi_env.connection.generate_token()?
+    } catch {
+        err => fail err.to_env_error(dir)
+    }
+    let file_path = std.path.join_in(flavor, dir, "${prefix}${token}${suffix}")
+    env.write_bytes(file_path, [], WriteOptions { parents: false })?
+    file_path
+}
+
 /// Write or append `data` to `path` using 512 KiB chunks; uses atomic staged writes (`stageChunk` + `commit`)
-/// when `!append`, `data.len() > 512 KiB`, and daemon advertises `"stagedWrite"`.
+/// when `!opts.append`, `data.len() > 512 KiB`, and daemon advertises `"stagedWrite"`.
 pub fn RemoteExecutionEnv.write_bytes(
     mut env: RemoteExecutionEnv,
     path: str,
     data: [u8],
-    append: bool = false,
-) fails { pi_env.errors.EnvError } {
+    opts: WriteOptions = WriteOptions {},
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
     if data.len() <= WRITE_CHUNK_BYTES {
-        let obj = std.json.ObjectBuilder {
-            keys: std.buf.new<str>(),
-            values: std.buf.new<std.json.Value>(),
+        let obj = new_obj()
+        obj_push_str(mut obj, "path", resolved)
+        obj_push_bool(mut obj, "append", opts.append)
+        if !opts.parents {
+            obj_push_bool(mut obj, "parents", false)
         }
-        obj.push("path", std.json.Value.Str { value: resolved.clone() })
-        obj.push("append", std.json.Value.Bool { value: append })
-        let _ = remote_req(mut env, "write", obj.finish(), data.to_vec(), resolved)?
+        let _ = remote_req_bytes(mut env, "write", obj.finish(), data, resolved)?
         return
     }
 
-    let use_stage = !append && info.has_feature("stagedWrite")
-    let first = slice_bytes(data, 0u64, WRITE_CHUNK_BYTES)
-    let init_obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
+    let use_stage = !opts.append && info.has_feature("stagedWrite")
+    let init_obj = new_obj()
+    obj_push_str(mut init_obj, "path", resolved)
+    if !opts.parents {
+        obj_push_bool(mut init_obj, "parents", false)
     }
-    init_obj.push("path", std.json.Value.Str { value: resolved.clone() })
     if use_stage {
-        init_obj.push("stage", std.json.Value.Bool { value: true })
-        init_obj.push("size", std.json.Value.from_u64(data.len()))
+        obj_push_bool(mut init_obj, "stage", true)
+        obj_push_u64(mut init_obj, "size", data.len())
     } else {
-        init_obj.push("append", std.json.Value.Bool { value: append })
-        init_obj.push("keep", std.json.Value.Bool { value: true })
+        obj_push_bool(mut init_obj, "append", opts.append)
+        obj_push_bool(mut init_obj, "keep", true)
     }
-    let init_reply = remote_req(mut env, "write", init_obj.finish(), first, resolved)?
+    let init_reply = remote_req_bytes(mut env, "write", init_obj.finish(), data[0u64..WRITE_CHUNK_BYTES], resolved)?
     let handle_id = pi_env.connection.json_opt_u64(init_reply.json, "handle") ?? 0u64
     let session = init_reply.session
 
     let in_flight: Vec<u32> = []
+    let head: u64 = 0u64
     let offset = WRITE_CHUNK_BYTES
     let write_res: Result<(), pi_env.errors.EnvError> = try {
         while offset < data.len() {
@@ -653,27 +731,24 @@ pub fn RemoteExecutionEnv.write_bytes(
             } else {
                 data.len()
             }
-            let chunk = slice_bytes(data, offset, end)
-            let chunk_obj = std.json.ObjectBuilder {
-                keys: std.buf.new<str>(),
-                values: std.buf.new<std.json.Value>(),
-            }
-            chunk_obj.push("handle", std.json.Value.from_u64(handle_id))
+            let chunk_obj = obj_handle_builder(handle_id)
             if use_stage {
-                chunk_obj.push("offset", std.json.Value.from_u64(offset))
+                obj_push_u64(mut chunk_obj, "offset", offset)
             }
             let op = if use_stage { "stageChunk" } else { "writeChunk" }
             let h = try {
-                env.conn.start_request(op, chunk_obj.finish(), pi_env.connection.RequestOptions {
-                    payload: move chunk,
-                    session: .Some(session),
-                })?
+                env.conn.start_request_bytes(op, chunk_obj.finish(), data[offset..end], .Some(session))?
             } catch {
                 err => fail err.to_env_error(resolved)
             }
             in_flight.push(h.id)
-            if in_flight.len() >= WRITE_PIPELINE_DEPTH {
-                let oldest = pop_front_u32(mut in_flight)
+            if in_flight.len() - head >= WRITE_PIPELINE_DEPTH {
+                let oldest = in_flight[head]
+                head += 1u64
+                if head >= in_flight.len() {
+                    in_flight.clear()
+                    head = 0u64
+                }
                 let _ = try {
                     env.conn.wait_reply(oldest)?
                 } catch {
@@ -682,7 +757,7 @@ pub fn RemoteExecutionEnv.write_bytes(
             }
             offset = end
         }
-        for i in 0u64..in_flight.len() {
+        for i in head..in_flight.len() {
             let _ = try {
                 env.conn.wait_reply(in_flight[i])?
             } catch {
@@ -700,9 +775,8 @@ pub fn RemoteExecutionEnv.write_bytes(
     }
 
     if use_stage {
-        let c_obj = obj_handle(handle_id)
         let _ = try {
-            env.conn.request("commit", c_obj, pi_env.connection.RequestOptions {
+            env.conn.request("commit", obj_handle(handle_id), pi_env.connection.RequestOptions {
                 session: .Some(session),
             })?
         } catch {
@@ -718,15 +792,12 @@ pub fn RemoteExecutionEnv.open_reader(
     mut env: RemoteExecutionEnv,
     path: str,
     no_follow: bool = false,
-) -> ReaderHandle fails { pi_env.errors.EnvError } {
+) -> ReaderHandle needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("path", std.json.Value.Str { value: resolved.clone() })
-    obj.push("noFollow", std.json.Value.Bool { value: no_follow })
+    let obj = new_obj()
+    obj_push_str(mut obj, "path", resolved)
+    obj_push_bool(mut obj, "noFollow", no_follow)
     let reply = remote_req(mut env, "open", obj.finish(), [], resolved)?
     let handle_id = pi_env.connection.json_opt_u64(reply.json, "handle") ?? 0u64
     ReaderHandle {
@@ -734,7 +805,116 @@ pub fn RemoteExecutionEnv.open_reader(
         session: reply.session,
         path: move resolved,
         no_follow: no_follow,
+        local: Vec.new_linear<pi_env.local.binary_reader.BinaryReader>(),
     }
+}
+
+/// Open any remote file for streaming LF text-line reading (`open { mode: "read" }`).
+pub fn RemoteExecutionEnv.open_text_line_reader(
+    mut env: RemoteExecutionEnv,
+    path: str,
+) -> RemoteTextLineReader needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    let info = env.info()?
+    let resolved = resolve_remote_path(info, env.cwd, path)
+    let obj = new_obj()
+    obj_push_str(mut obj, "path", resolved)
+    obj_push_str(mut obj, "mode", "read")
+    let reply = remote_req(mut env, "open", obj.finish(), [], resolved)?
+    let handle_id = pi_env.connection.json_opt_u64(reply.json, "handle") ?? 0u64
+    RemoteTextLineReader {
+        id: handle_id,
+        session: reply.session,
+        path: move resolved,
+        decoder: pi_env.local.decode.StreamDecoder.new(),
+    }
+}
+
+/// Read the next LF-delimited line from `reader` over `env`, returning `.None` at EOF.
+pub fn RemoteTextLineReader.read_line(
+    mut reader: RemoteTextLineReader,
+    mut env: RemoteExecutionEnv,
+) -> Option<pi_env.local.binary_reader.TextLine> needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    let newline = find_lf(reader.buffered, 0u64)
+    while newline.is_none() && !reader.ended {
+        let chunk = pread_pipelined(mut env, reader.id, reader.session, reader.path, reader.offset, LINE_READ_CHUNK_BYTES, LINE_READ_CHUNK_BYTES)?
+        reader.offset += chunk.len()
+        if chunk.is_empty() {
+            reader.ended = true
+            let tail = reader.decoder.finish()
+            let base = reader.buffered.len()
+            if !tail.is_empty() {
+                if find_lf(tail, 0u64) is .Some(idx) {
+                    newline = .Some(base + idx)
+                }
+                reader.buffered.push(tail)
+            }
+        } else {
+            let text = reader.decoder.decode(chunk.view_of())
+            let base = reader.buffered.len()
+            if !text.is_empty() {
+                if find_lf(text, 0u64) is .Some(idx) {
+                    newline = .Some(base + idx)
+                }
+                reader.buffered.push(text)
+            }
+        }
+    }
+    if newline is .Some(idx) {
+        let line = reader.buffered[0u64..idx].clone()
+        reader.buffered = reader.buffered[idx + 1u64..reader.buffered.len()].clone()
+        return .Some(pi_env.local.binary_reader.TextLine { text: move line, terminated: true })
+    }
+    if reader.buffered.is_empty() {
+        return .None
+    }
+    let last = std.mem.replace(mut reader.buffered, "")
+    .Some(pi_env.local.binary_reader.TextLine { text: move last, terminated: false })
+}
+
+/// Close a `RemoteTextLineReader` and its daemon handle.
+pub fn RemoteTextLineReader.close(
+    move reader: RemoteTextLineReader,
+    mut env: RemoteExecutionEnv,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let RemoteTextLineReader { id, session, path: _, decoder: _, offset: _, buffered: _, ended: _ } = move reader
+    send_close_handle_quiet(mut env, id, session)
+}
+
+/// Read up to `max_lines` (`.None` = all) LF-delimited text lines from a remote file.
+pub fn RemoteExecutionEnv.read_text_lines(
+    mut env: RemoteExecutionEnv,
+    path: str,
+    max_lines: Option<u64> = .None,
+) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    if max_lines is .Some(limit) {
+        if limit == 0u64 {
+            return []
+        }
+    }
+    let reader = env.open_text_line_reader(path)?
+    let lines: Vec<str> = []
+    let read_res: Result<(), pi_env.errors.EnvError> = try {
+        loop {
+            if max_lines is .Some(limit) {
+                if lines.len() >= limit {
+                    break
+                }
+            }
+            let next = reader.read_line(mut env)?
+            let .Some(line) = move next else {
+                break
+            }
+            lines.push(move line.text)
+        }
+        Result<(), pi_env.errors.EnvError>.Ok(())
+    } catch {
+        err => Result<(), pi_env.errors.EnvError>.Err(err)
+    }
+    reader.close(mut env)
+    if read_res is .Err(err) {
+        fail err
+    }
+    lines
 }
 
 /// Read up to `length` bytes from `handle` at `offset` using 256 KiB pipelined `pread` requests (depth 8).
@@ -743,7 +923,7 @@ pub fn RemoteExecutionEnv.pread(
     handle: ReaderHandle,
     offset: u64,
     length: u64,
-) -> Vec<u8> fails { pi_env.errors.EnvError } {
+) -> Vec<u8> needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     if length == 0u64 {
         return []
     }
@@ -754,7 +934,7 @@ pub fn RemoteExecutionEnv.pread(
 pub fn RemoteExecutionEnv.fstat(
     mut env: RemoteExecutionEnv,
     handle: ReaderHandle,
-) -> pi_env.binary_reader.FileInfo fails { pi_env.errors.EnvError } {
+) -> pi_env.local.binary_reader.FileInfo needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let reply = try {
         env.conn.request("fstat", obj_handle(handle.id), pi_env.connection.RequestOptions {
@@ -772,20 +952,16 @@ pub fn RemoteExecutionEnv.scan_lines(
     handle: ReaderHandle,
     start_line: u64,
     end_line: Option<u64> = .None,
-) -> pi_env.line_scan.LineScan fails { pi_env.errors.EnvError } {
+) -> pi_env.local.line_scan.LineScan needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     if end_line is .Some(e) {
         if e <= start_line {
             fail pi_env.errors.EnvError.Invalid { path: handle.path.clone(), message: "Invalid line range" }
         }
     }
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("handle", std.json.Value.from_u64(handle.id))
-    obj.push("startLine", std.json.Value.from_u64(start_line))
+    let obj = obj_handle_builder(handle.id)
+    obj_push_u64(mut obj, "startLine", start_line)
     if end_line is .Some(e) {
-        obj.push("endLine", std.json.Value.from_u64(e))
+        obj_push_u64(mut obj, "endLine", e)
     }
     let reply = try {
         env.conn.request("scanLines", obj.finish(), pi_env.connection.RequestOptions {
@@ -794,7 +970,7 @@ pub fn RemoteExecutionEnv.scan_lines(
     } catch {
         err => fail err.to_env_error(handle.path)
     }
-    pi_env.line_scan.LineScan {
+    pi_env.local.line_scan.LineScan {
         newlines: pi_env.connection.json_opt_u64(reply.json, "newlines") ?? 0u64,
         start: pi_env.connection.json_opt_u64(reply.json, "start") ?? 0u64,
         end: pi_env.connection.json_opt_u64(reply.json, "end") ?? 0u64,
@@ -806,23 +982,38 @@ pub fn RemoteExecutionEnv.scan_lines(
 }
 
 /// Close a remote `ReaderHandle` (`close` op).
-pub fn RemoteExecutionEnv.close_reader(mut env: RemoteExecutionEnv, handle: ReaderHandle) {
-    send_close_handle_quiet(mut env, handle.id, handle.session)
+pub fn RemoteExecutionEnv.close_reader(
+    mut env: RemoteExecutionEnv,
+    move handle: ReaderHandle,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let id = handle.id
+    let session = handle.session
+    handle.close_local()
+    send_close_handle_quiet(mut env, id, session)
+}
+
+/// Read an entire remote file as UTF-8 text (lossy decode, preserving BOM as Node `StringDecoder` does).
+pub fn RemoteExecutionEnv.read_text_file(
+    mut env: RemoteExecutionEnv,
+    path: str,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    let bytes = env.read_bytes(path)?
+    if bytes.is_empty() {
+        return ""
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
 }
 
 /// Read an entire remote file using `open { mode: "read" }` + pipelined 256 KiB `pread` (or sequential 64 KiB for size 0).
 pub fn RemoteExecutionEnv.read_bytes(
     mut env: RemoteExecutionEnv,
     path: str,
-) -> Vec<u8> fails { pi_env.errors.EnvError } {
+) -> Vec<u8> needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
-    let open_obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    open_obj.push("path", std.json.Value.Str { value: resolved.clone() })
-    open_obj.push("mode", std.json.Value.Str { value: "read" })
+    let open_obj = new_obj()
+    obj_push_str(mut open_obj, "path", resolved)
+    obj_push_str(mut open_obj, "mode", "read")
     let open_reply = remote_req(mut env, "open", open_obj.finish(), [], resolved)?
     let handle_id = pi_env.connection.json_opt_u64(open_reply.json, "handle") ?? 0u64
     let session = open_reply.session
@@ -843,15 +1034,16 @@ pub fn RemoteExecutionEnv.read_bytes(
             }
             .None => 0u64,
         }
+        if size > READ_FILE_MAX {
+            fail pi_env.errors.EnvError.Io {
+                message: "File size (${size}) is greater than 2 GiB",
+            }
+        }
         if size == 0u64 {
             let out = std.bytes.Bytes.new()
             loop {
-                let p_obj = std.json.ObjectBuilder {
-                    keys: std.buf.new<str>(),
-                    values: std.buf.new<std.json.Value>(),
-                }
-                p_obj.push("handle", std.json.Value.from_u64(handle_id))
-                p_obj.push("length", std.json.Value.from_u64(READ_UNKNOWN_CHUNK_BYTES))
+                let p_obj = obj_handle_builder(handle_id)
+                obj_push_u64(mut p_obj, "length", READ_UNKNOWN_CHUNK_BYTES)
                 let chunk_reply = try {
                     env.conn.request("pread", p_obj.finish(), pi_env.connection.RequestOptions {
                         session: .Some(session),
@@ -881,10 +1073,11 @@ pub fn RemoteExecutionEnv.read_bytes(
 }
 
 /// Read all entries in remote directory `path` via `opendir` + paginated `readdir` + `close`.
+/// On POSIX, entries are sorted by `entry.raw` bytes when present (matching libuv / `remote-env.ts`).
 pub fn RemoteExecutionEnv.read_dir(
     mut env: RemoteExecutionEnv,
     path: str,
-) -> Vec<pi_env.binary_reader.FileInfo> fails { pi_env.errors.EnvError } {
+) -> Vec<pi_env.local.binary_reader.FileInfo> needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
     let is_win = info.os == "windows"
@@ -893,15 +1086,11 @@ pub fn RemoteExecutionEnv.read_dir(
     let handle_id = pi_env.connection.json_opt_u64(open_reply.json, "handle") ?? 0u64
     let session = open_reply.session
 
-    let out: Vec<pi_env.binary_reader.FileInfo> = []
+    let keyed: Vec<(Vec<u8>, pi_env.local.binary_reader.FileInfo)> = []
     let read_res: Result<(), pi_env.errors.EnvError> = try {
         loop {
-            let r_obj = std.json.ObjectBuilder {
-                keys: std.buf.new<str>(),
-                values: std.buf.new<std.json.Value>(),
-            }
-            r_obj.push("handle", std.json.Value.from_u64(handle_id))
-            r_obj.push("max", std.json.Value.from_u64(1_000u64))
+            let r_obj = obj_handle_builder(handle_id)
+            obj_push_u64(mut r_obj, "max", 1_000u64)
             let reply = try {
                 env.conn.request("readdir", r_obj.finish(), pi_env.connection.RequestOptions {
                     session: .Some(session),
@@ -923,8 +1112,8 @@ pub fn RemoteExecutionEnv.read_dir(
                             fail rerr.to_env_error(entry_path)
                         }
                         if item.get_view("info") is .Some(inf_v) {
-                            let fi_opt: Option<pi_env.binary_reader.FileInfo> = try {
-                                Option<pi_env.binary_reader.FileInfo>.Some(
+                            let fi_opt: Option<pi_env.local.binary_reader.FileInfo> = try {
+                                Option<pi_env.local.binary_reader.FileInfo>.Some(
                                     remote_file_info_from_json(entry_path, inf_v.to_owned(), is_win)?,
                                 )
                             } catch {
@@ -932,7 +1121,12 @@ pub fn RemoteExecutionEnv.read_dir(
                                 err => fail err
                             }
                             if fi_opt is .Some(fi) {
-                                out.push(move fi)
+                                let sort_key = if is_win {
+                                    []
+                                } else {
+                                    extract_raw_sort_key(item, fi.name)
+                                }
+                                keyed.push((move sort_key, move fi))
                             }
                         }
                     }
@@ -952,7 +1146,11 @@ pub fn RemoteExecutionEnv.read_dir(
         fail err
     }
     if !is_win {
-        out.sort_by(|a, b| compare_str(a.name, b.name))
+        keyed.sort_by(|a, b| compare_bytes(a.0.view_of(), b.0.view_of()))
+    }
+    let out = Vec.with_capacity<pi_env.local.binary_reader.FileInfo>(keyed.len())
+    for i in 0u64..keyed.len() {
+        out.push(keyed[i].1.clone())
     }
     out
 }
@@ -962,7 +1160,7 @@ pub fn RemoteExecutionEnv.list_files(
     mut env: RemoteExecutionEnv,
     path: str,
     opts: pi_env.list_files.ListFilesOptions = pi_env.list_files.ListFilesOptions {},
-) -> pi_env.list_files.FileEntriesResult fails { pi_env.errors.EnvError } {
+) -> pi_env.list_files.FileEntriesResult needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
     if !info.has_feature("listFiles") {
@@ -970,28 +1168,21 @@ pub fn RemoteExecutionEnv.list_files(
             message: "The pi-env daemon does not list files; update it",
         }
     }
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("path", std.json.Value.Str { value: resolved.clone() })
-    obj.push("hidden", std.json.Value.Bool { value: opts.include_hidden })
-    obj.push("gitignore", std.json.Value.Bool { value: opts.gitignore })
+    let obj = new_obj()
+    obj_push_str(mut obj, "path", resolved)
+    obj_push_bool(mut obj, "hidden", opts.include_hidden)
+    obj_push_bool(mut obj, "gitignore", opts.gitignore)
     if !opts.exclude.is_empty() {
-        let ex_items = std.buf.new<std.json.Value>()
-        for i in 0u64..opts.exclude.len() {
-            ex_items.push(std.json.Value.Str { value: opts.exclude[i].clone() })
-        }
-        obj.push("exclude", std.json.Value.List { items: move ex_items })
+        obj_push_str_list(mut obj, "exclude", opts.exclude.view_of())
     }
     if opts.max_entries is .Some(me) {
-        obj.push("maxEntries", std.json.Value.from_u64(me))
+        obj_push_u64(mut obj, "maxEntries", me)
     }
     if opts.max_bytes is .Some(mb) {
-        obj.push("maxBytes", std.json.Value.from_u64(mb))
+        obj_push_u64(mut obj, "maxBytes", mb)
     }
     if opts.timeout_ms is .Some(tm) {
-        obj.push("timeoutMs", std.json.Value.from_u64(tm))
+        obj_push_u64(mut obj, "timeoutMs", tm)
     }
     let reply = remote_req(mut env, "listFiles", obj.finish(), [], resolved)?
     let entries = pi_env.list_files.decode_list_files_payload(reply.payload.view_of())
@@ -1007,7 +1198,7 @@ pub fn RemoteExecutionEnv.search_open(
     mut env: RemoteExecutionEnv,
     path: str,
     opts: pi_env.file_search.RemoteFileSearchOptions = pi_env.file_search.RemoteFileSearchOptions {},
-) -> SearchHandle fails { pi_env.errors.EnvError } {
+) -> SearchHandle needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = resolve_remote_path(info, env.cwd, path)
     if !info.has_feature("search") {
@@ -1015,25 +1206,14 @@ pub fn RemoteExecutionEnv.search_open(
             message: "The pi-env daemon cannot search files; update it",
         }
     }
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("path", std.json.Value.Str { value: resolved.clone() })
-    obj.push("gitignore", std.json.Value.Bool { value: opts.gitignore })
+    let obj = new_obj()
+    obj_push_str(mut obj, "path", resolved)
+    obj_push_bool(mut obj, "gitignore", opts.gitignore)
     if !opts.exclude.is_empty() {
-        let items = std.buf.new<std.json.Value>()
-        for i in 0u64..opts.exclude.len() {
-            items.push(std.json.Value.Str { value: opts.exclude[i].clone() })
-        }
-        obj.push("exclude", std.json.Value.List { items: move items })
+        obj_push_str_list(mut obj, "exclude", opts.exclude.view_of())
     }
     if !opts.defer_dirs.is_empty() {
-        let items = std.buf.new<std.json.Value>()
-        for i in 0u64..opts.defer_dirs.len() {
-            items.push(std.json.Value.Str { value: opts.defer_dirs[i].clone() })
-        }
-        obj.push("defer", std.json.Value.List { items: move items })
+        obj_push_str_list(mut obj, "defer", opts.defer_dirs.view_of())
     }
     if opts.max_entries is .Some(me) {
         if me == 0u64 {
@@ -1042,7 +1222,7 @@ pub fn RemoteExecutionEnv.search_open(
                 message: "maxEntries must be positive",
             }
         }
-        obj.push("maxEntries", std.json.Value.from_u64(me))
+        obj_push_u64(mut obj, "maxEntries", me)
     }
     let reply = remote_req(mut env, "searchOpen", obj.finish(), [], resolved)?
     let handle_id = pi_env.connection.json_opt_u64(reply.json, "handle") ?? 0u64
@@ -1059,15 +1239,11 @@ pub fn RemoteExecutionEnv.search_query(
     handle: SearchHandle,
     query: str,
     limit: Option<u64> = .None,
-) -> pi_env.file_search.FileSearchResult fails { pi_env.errors.EnvError } {
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("handle", std.json.Value.from_u64(handle.id))
-    obj.push("query", std.json.Value.Str { value: query.clone() })
+) -> pi_env.file_search.FileSearchResult needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    let obj = obj_handle_builder(handle.id)
+    obj_push_str(mut obj, "query", query)
     if limit is .Some(lim) {
-        obj.push("limit", std.json.Value.from_u64(lim))
+        obj_push_u64(mut obj, "limit", lim)
     }
     let reply = try {
         env.conn.request("searchQuery", obj.finish(), pi_env.connection.RequestOptions {
@@ -1108,7 +1284,10 @@ pub fn RemoteExecutionEnv.search_query(
 }
 
 /// Close an open remote search handle.
-pub fn RemoteExecutionEnv.search_close(mut env: RemoteExecutionEnv, handle: SearchHandle) {
+pub fn RemoteExecutionEnv.search_close(
+    mut env: RemoteExecutionEnv,
+    handle: SearchHandle,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
     send_close_handle_quiet(mut env, handle.id, handle.session)
 }
 
@@ -1116,7 +1295,7 @@ pub fn RemoteExecutionEnv.search_close(mut env: RemoteExecutionEnv, handle: Sear
 pub fn RemoteExecutionEnv.watch(
     mut env: RemoteExecutionEnv,
     targets: Vec<pi_env.watch.WatchTarget>,
-) -> pi_env.watch.RemoteWatcher fails { pi_env.errors.EnvError } {
+) -> pi_env.watch.RemoteWatcher needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let info = env.info()?
     let resolved = Vec.with_capacity<pi_env.watch.WatchTarget>(targets.len())
     for i in 0u64..targets.len() {
@@ -1130,14 +1309,45 @@ pub fn RemoteExecutionEnv.watch(
     pi_env.watch.RemoteWatcher.open(mut env.conn, resolved, env.watch_opts)?
 }
 
+/// Poll one change event from `watcher` using `env`'s private daemon connection.
+pub fn RemoteExecutionEnv.poll_watch(
+    mut env: RemoteExecutionEnv,
+    mut watcher: pi_env.watch.RemoteWatcher,
+    timeout_ms: u64,
+) -> Option<pi_env.watch.FileChange> needs { std.sys.Clock } {
+    watcher.poll_change(mut env.conn, timeout_ms)
+}
+
+/// Reconnect `watcher` on `env`'s connection after loss (emitting `Overflow`).
+pub fn RemoteExecutionEnv.reconnect_watch(
+    mut env: RemoteExecutionEnv,
+    mut watcher: pi_env.watch.RemoteWatcher,
+    timeout_ms: u64 = 10_000u64,
+) -> pi_env.watch.FileChange needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    watcher.reconnect(mut env.conn, timeout_ms)?
+}
+
+/// Stop `watcher` cleanly on `env`'s daemon connection.
+pub fn RemoteExecutionEnv.stop_watch(
+    mut env: RemoteExecutionEnv,
+    mut watcher: pi_env.watch.RemoteWatcher,
+) {
+    watcher.stop(mut env.conn)
+}
+
 /// Execute `command` through the remote daemon via `DaemonCommands`.
+/// Timeout starts before `info()` and `cwd()` resolution.
 pub fn RemoteExecutionEnv.exec(
     mut env: RemoteExecutionEnv,
     command: pi_env.daemon_commands.ExecCommand,
     opts: pi_env.daemon_commands.ShellExecOptions,
     is_cancelled: || -> bool,
-    on_output: (str, pi_env.shell_spill.ShellOutputInfo) -> Result<(), str>,
-) -> pi_env.shell_spill.ShellExecResult fails { pi_env.daemon_commands.ExecutionError } {
+    on_output: (str, pi_env.local.shell_spill.ShellOutputInfo) -> Result<(), str>,
+) -> pi_env.local.shell_spill.ShellExecResult needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.daemon_commands.ExecutionError } {
+    let timer = std.time.Timer.start()
+    if is_cancelled() {
+        fail pi_env.daemon_commands.ExecutionError { code: .Aborted, message: "aborted" }
+    }
     let info = try {
         env.conn.info()?
     } catch {
@@ -1150,7 +1360,7 @@ pub fn RemoteExecutionEnv.exec(
         .Some(c) => resolve_remote_path(info, env.cwd, c),
         .None => env.cwd.clone(),
     }
-    env.commands.exec(mut env.conn, command, folder, opts, is_cancelled, on_output)?
+    env.commands.exec_with_timer(mut env.conn, command, folder, opts, timer, is_cancelled, on_output)?
 }
 
 /// Kill all in-flight remote commands started by `env` (`Cancel { mode: "kill" }`).
@@ -1219,24 +1429,21 @@ fn pread_pipelined(
     offset: u64,
     length: u64,
     chunk_size: u64,
-) -> Vec<u8> fails { pi_env.errors.EnvError } {
+) -> Vec<u8> needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
     let out = std.bytes.Bytes.with_capacity(if length < 1_048_576u64 { length } else { 1_048_576u64 })
     let total: u64 = 0u64
     let next_off = offset
     let end_off = offset + length
     let in_flight: Vec<(u32, u64)> = []
+    let head_idx: u64 = 0u64
 
     while total < length {
-        while in_flight.len() < READ_PIPELINE_DEPTH && next_off < end_off {
+        while in_flight.len() - head_idx < READ_PIPELINE_DEPTH && next_off < end_off {
             let rem = end_off - next_off
             let want = if rem < chunk_size { rem } else { chunk_size }
-            let obj = std.json.ObjectBuilder {
-                keys: std.buf.new<str>(),
-                values: std.buf.new<std.json.Value>(),
-            }
-            obj.push("handle", std.json.Value.from_u64(handle_id))
-            obj.push("offset", std.json.Value.from_u64(next_off))
-            obj.push("length", std.json.Value.from_u64(want))
+            let obj = obj_handle_builder(handle_id)
+            obj_push_u64(mut obj, "offset", next_off)
+            obj_push_u64(mut obj, "length", want)
             let req = try {
                 env.conn.start_request("pread", obj.finish(), pi_env.connection.RequestOptions {
                     session: .Some(session),
@@ -1247,7 +1454,12 @@ fn pread_pipelined(
             in_flight.push((req.id, want))
             next_off += want
         }
-        let head = pop_front_pair(mut in_flight)
+        let head = in_flight[head_idx]
+        head_idx += 1u64
+        if head_idx >= in_flight.len() {
+            in_flight.clear()
+            head_idx = 0u64
+        }
         let reply = try {
             env.conn.wait_reply(head.0)?
         } catch {
@@ -1262,10 +1474,25 @@ fn pread_pipelined(
         if got_len < head.1 {
             // Short read invalidates speculative pipelined offsets; restart right after what landed.
             in_flight.clear()
+            head_idx = 0u64
             next_off = offset + total
         }
     }
     std.bytes.Bytes.into_vec(move out)
+}
+
+fn remote_req_bytes(
+    mut env: RemoteExecutionEnv,
+    op: str,
+    json: std.json.Value,
+    payload: [u8],
+    fallback_path: str,
+) -> pi_env.connection.Reply needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    try {
+        env.conn.request_bytes(op, json, payload)?
+    } catch {
+        err => fail err.to_env_error(fallback_path)
+    }
 }
 
 fn remote_req(
@@ -1274,15 +1501,15 @@ fn remote_req(
     json: std.json.Value,
     payload: Vec<u8>,
     fallback_path: str,
-) -> pi_env.connection.Reply fails { pi_env.errors.EnvError } {
-    try {
-        env.conn.request(op, json, pi_env.connection.RequestOptions { payload: payload.clone() })?
-    } catch {
-        err => fail err.to_env_error(fallback_path)
-    }
+) -> pi_env.connection.Reply needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    remote_req_bytes(mut env, op, json, payload.view_of(), fallback_path)?
 }
 
-fn send_close_handle_quiet(mut env: RemoteExecutionEnv, handle_id: u64, session: u64) {
+fn send_close_handle_quiet(
+    mut env: RemoteExecutionEnv,
+    handle_id: u64,
+    session: u64,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
     let _ = try {
         let _ = env.conn.request("close", obj_handle(handle_id), pi_env.connection.RequestOptions {
             session: .Some(session),
@@ -1298,7 +1525,7 @@ fn remote_file_info_from_json(
     path: str,
     json: std.json.Value,
     is_win: bool,
-) -> pi_env.binary_reader.FileInfo fails { pi_env.errors.EnvError } {
+) -> pi_env.local.binary_reader.FileInfo fails { pi_env.errors.EnvError } {
     let kind_str = pi_env.connection.json_opt_str(json, "kind") ?? "other"
     let kind = match kind_str {
         "file" => pi_env.list_files.FileKind.File,
@@ -1310,7 +1537,7 @@ fn remote_file_info_from_json(
     let nsec = pi_env.connection.json_opt_i64(json, "mtimeNsec") ?? 0i64
     let size = pi_env.connection.json_opt_u64(json, "size") ?? 0u64
     let name = basename_platform(path, is_win)
-    pi_env.binary_reader.FileInfo {
+    pi_env.local.binary_reader.FileInfo {
         name: move name,
         path: path.clone(),
         kind: kind,
@@ -1339,58 +1566,106 @@ fn basename_platform(path: str, is_win: bool) -> str {
     path[start..end].clone()
 }
 
-fn obj_path(path: str) -> std.json.Value {
-    let obj = std.json.ObjectBuilder {
+fn new_obj() -> std.json.ObjectBuilder {
+    std.json.ObjectBuilder {
         keys: std.buf.new<str>(),
         values: std.buf.new<std.json.Value>(),
     }
-    obj.push("path", std.json.Value.Str { value: path.clone() })
+}
+
+fn obj_push_str(mut obj: std.json.ObjectBuilder, key: str, value: str) {
+    obj.push(key, std.json.Value.Str { value: value.clone() })
+}
+
+fn obj_push_u64(mut obj: std.json.ObjectBuilder, key: str, value: u64) {
+    obj.push(key, std.json.Value.from_u64(value))
+}
+
+fn obj_push_bool(mut obj: std.json.ObjectBuilder, key: str, value: bool) {
+    obj.push(key, std.json.Value.Bool { value: value })
+}
+
+fn obj_push_str_list(mut obj: std.json.ObjectBuilder, key: str, items_in: [str]) {
+    let items = std.buf.new<std.json.Value>()
+    for i in 0u64..items_in.len() {
+        items.push(std.json.Value.Str { value: items_in[i].clone() })
+    }
+    obj.push(key, std.json.Value.List { items: move items })
+}
+
+fn obj_handle_builder(handle_id: u64) -> std.json.ObjectBuilder {
+    let obj = new_obj()
+    obj_push_u64(mut obj, "handle", handle_id)
+    obj
+}
+
+fn obj_path(path: str) -> std.json.Value {
+    let obj = new_obj()
+    obj_push_str(mut obj, "path", path)
     obj.finish()
 }
 
 fn obj_handle(handle_id: u64) -> std.json.Value {
-    let obj = std.json.ObjectBuilder {
-        keys: std.buf.new<str>(),
-        values: std.buf.new<std.json.Value>(),
-    }
-    obj.push("handle", std.json.Value.from_u64(handle_id))
-    obj.finish()
+    obj_handle_builder(handle_id).finish()
 }
 
-fn slice_bytes(data: [u8], from: u64, to: u64) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(to - from)
-    for i in from..to {
-        out.push(data[i])
+fn local_tmpdir() -> str needs { std.sys.Env } {
+    let keys: Vec<str> = ["TMPDIR", "TMP", "TEMP"]
+    for i in 0u64..keys.len() {
+        if std.sys.Env.var(keys[i]) is .Some(val) {
+            if !val.is_empty() {
+                let end = val.len()
+                while end > 1u64 && val.byte(end - 1u64) == 47u8 {
+                    end -= 1u64
+                }
+                return val[0u64..end].clone()
+            }
+        }
     }
-    out
+    "/tmp"
 }
 
-fn pop_front_u32(mut v: Vec<u32>) -> u32 {
-    let first = v[0u64]
-    let rest = Vec.with_capacity<u32>(v.len() - 1u64)
-    for i in 1u64..v.len() {
-        rest.push(v[i])
+fn extract_raw_sort_key(item: std.json.Value, fallback_name: str) -> Vec<u8> {
+    if item.get_view("raw") is .Some(rv) {
+        if rv.to_owned() is .List { items } {
+            let bytes = Vec.with_capacity<u8>(items.len())
+            for i in 0u64..items.len() {
+                if items[i].as_u64() is .Some(b) {
+                    bytes.push(b.to_u8())
+                }
+            }
+            if !bytes.is_empty() {
+                return bytes
+            }
+        }
     }
-    v = move rest
-    first
+    std.bytes.of_str(fallback_name)
 }
 
-fn pop_front_pair(mut v: Vec<(u32, u64)>) -> (u32, u64) {
-    let first = v[0u64]
-    let rest = Vec.with_capacity<(u32, u64)>(v.len() - 1u64)
-    for i in 1u64..v.len() {
-        rest.push(v[i])
+fn compare_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
     }
-    v = move rest
-    first
-}
-
-fn compare_str(a: str, b: str) -> Ordering {
-    if a < b {
+    if a.len() < b.len() {
         .Less
-    } else if a > b {
+    } else if a.len() > b.len() {
         .Greater
     } else {
         .Equal
     }
+}
+
+fn find_lf(s: str, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == 0x0Au8 {
+            return .Some(i)
+        }
+    }
+    .None
 }

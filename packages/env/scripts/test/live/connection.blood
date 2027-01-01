@@ -1,0 +1,101 @@
+// Live connection suite mirroring `upstream-pi/packages/env/test/connection.test.ts` against real `pi-env serve`.
+namespace pi_env.live.connection
+
+pub fn run() needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { pi_env.live.daemon.LiveError } {
+    let daemon = pi_env.live.daemon.require_daemon_path()?
+    let tmp = try { std.r#test.TempDir.with_prefix("pi_env_live_conn_")? } catch { e => fail pi_env.live.daemon.LiveError { msg: "tempdir: ${e.kind}" } }
+    defer pi_env.live.daemon.cleanup_tempdir(move tmp)
+
+    // 1. Pre-sync shell noise wrapper script + live hello + out-of-order requests.
+    let wrapper = std.path.join(tmp.path(), "noisy_daemon.sh")
+    let wrapper_src = "#!/bin/sh\necho 'banner line 1'\necho 'PI-ENV wrong-token'\nexec '${daemon}' \"$$@\"\n"
+    try { std.sys.write_text(wrapper, wrapper_src)? } catch { e => fail pi_env.live.daemon.LiveError { msg: "write wrapper: ${e.kind}" } }
+    let _ = try {
+        pi_env.process.run_command(pi_env.process.CommandOptions { program: "/bin/chmod", args: ["+x", wrapper.clone()] })?
+    } catch {
+        e => fail pi_env.live.daemon.LiveError { msg: "chmod wrapper: ${e.kind}" }
+    }
+
+    let conn = pi_env.connection.Connection.from_command(wrapper, [])
+    defer conn.close()
+    let info = try { conn.info()? } catch { e => fail pi_env.live.daemon.LiveError { msg: "hello failed: ${e.describe()}" } }
+    pi_env.live.daemon.expect(info.protocol == 1u64, "expected protocol 1")?
+    let logs = conn.take_logs()
+    let joined_logs = std.text.join(logs, "\n")
+    pi_env.live.daemon.expect(joined_logs.contains("banner line 1"), "missing pre-sync noise banner")?
+
+    // Concurrent out-of-order requests: slow exec started first, quick lstat finishes before it.
+    let slow_body = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    slow_body.push("command", std.json.Value.Str { value: "sleep 0.25; echo done" })
+    slow_body.push("cwd", std.json.Value.Str { value: tmp.path().clone() })
+    let stat_body = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    stat_body.push("path", std.json.Value.Str { value: tmp.path().clone() })
+    let stat_json = stat_body.finish()
+    let h_slow = try { conn.start_request("exec", slow_body.finish())? } catch { e => fail pi_env.live.daemon.LiveError { msg: "start slow: ${e.describe()}" } }
+    let h_stat = try { conn.start_request("lstat", stat_json)? } catch { e => fail pi_env.live.daemon.LiveError { msg: "start lstat: ${e.describe()}" } }
+    let r_stat = try { conn.wait_reply(h_stat.id)? } catch { e => fail pi_env.live.daemon.LiveError { msg: "wait lstat: ${e.describe()}" } }
+    pi_env.live.daemon.expect(pi_env.connection.json_opt_str(r_stat.json, "kind") == .Some("directory"), "lstat kind mismatch")?
+    let r_slow = try { conn.wait_reply(h_slow.id)? } catch { e => fail pi_env.live.daemon.LiveError { msg: "wait slow: ${e.describe()}" } }
+    pi_env.live.daemon.expect(pi_env.connection.json_opt_i64(r_slow.json, "exitCode") == .Some(0i64), "slow exec exit != 0")?
+
+    // 2. Cancel vs kill on running command.
+    let kill_body = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    kill_body.push("command", std.json.Value.Str { value: "sleep 30" })
+    kill_body.push("cwd", std.json.Value.Str { value: tmp.path().clone() })
+    let kill_json = kill_body.finish()
+    let h_kill = try { conn.start_request("exec", kill_json)? } catch { e => fail pi_env.live.daemon.LiveError { msg: "start kill cmd: ${e.describe()}" } }
+    std.sys.Clock.sleep(std.time.millis(80i64))
+    conn.kill(h_kill.id, h_kill.session)
+    let r_kill = try { conn.wait_reply(h_kill.id, .Some(5_000u64))? } catch { e => fail pi_env.live.daemon.LiveError { msg: "wait killed cmd: ${e.describe()}" } }
+    pi_env.live.daemon.expect((pi_env.connection.json_opt_i64(r_kill.json, "exitCode") ?? 0i64) != 0i64, "killed command returned 0")?
+
+    // 3. SIGKILL daemon -> lost error, stale-session guard rejects, next unpinned op auto-restarts.
+    let old_pid = info.pid
+    let old_session = conn.session_id()
+    let h_drop = try { conn.start_request("exec", kill_json)? } catch { e => fail pi_env.live.daemon.LiveError { msg: "start drop cmd: ${e.describe()}" } }
+    std.sys.Clock.sleep(std.time.millis(50i64))
+    pi_env.live.daemon.expect(pi_env.live.daemon.signal_pid(old_pid, "KILL"), "failed to SIGKILL daemon")?
+    let drop_res = try conn.wait_reply(h_drop.id, .Some(5_000u64))
+    pi_env.live.daemon.expect(drop_res is .Err(_), "expected lost error after SIGKILL")?
+    if drop_res is .Err(err) {
+        pi_env.live.daemon.expect(pi_env.connection.is_connection_lost(err), "expected connection lost error")?
+    }
+    let stale_res = try conn.start_request("lstat", stat_json, pi_env.connection.RequestOptions { session: .Some(old_session) })
+    pi_env.live.daemon.expect(stale_res is .Err(_), "expected stale session rejection")?
+
+    let info2 = try { conn.info()? } catch { e => fail pi_env.live.daemon.LiveError { msg: "auto-restart hello failed: ${e.describe()}" } }
+    pi_env.live.daemon.expect(conn.session_id() > old_session, "session did not advance after restart")?
+    pi_env.live.daemon.expect(info2.pid != old_pid, "restarted daemon reused old pid")?
+
+    // 4. Failing startup captures sanitized stderr tail.
+    let bad = pi_env.connection.Connection.from_command(
+        "/bin/sh",
+        ["-c", "printf '\\033[31mfatal:\\033[0m boot fail\\n' >&2; exit 42"],
+    )
+    let bad_res = try bad.info()
+    bad.close()
+    pi_env.live.daemon.expect(bad_res is .Err(_), "expected startup error")?
+    if bad_res is .Err(err) {
+        pi_env.live.daemon.expect(pi_env.connection.is_connection_lost(err), "startup error should be lost")?
+        pi_env.live.daemon.expect(err.message.contains("fatal: boot fail"), "missing sanitized stderr: ${err.message}")?
+        pi_env.live.daemon.expect(!err.message.contains("\x1b["), "stderr ANSI escape was not stripped")?
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    pi_env.live.daemon.exit_for_result("connection", try run())
+}
