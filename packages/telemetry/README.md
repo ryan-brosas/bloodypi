@@ -1,43 +1,33 @@
 # pi_telemetry
 
-Structured spans, typed telemetry schemas, backend-neutral trace/metric store queries, metrics, opaque trace context propagation, in-memory recording, no-op telemetry layers, chronological trace forest rendering, and adapter conformance checks.
+Structured spans, metrics, opaque propagation handles, in-memory recording with intrusive arena slabs, backend-neutral trace/metric store queries, JS-exact chronological trace rendering, serializable telemetry schema types, and adapter/store conformance suites mirroring `upstream-pi/packages/telemetry/src/`.
 
-## Purpose and layer
+## Layout (8 runtime files)
 
-`pi_telemetry` sits in the foundational layer of the 15-package workspace (`workspace.blood`). It has no internal `pi_*` dependencies and is consumed by `pi_durable`, `pi_chord`, `pi_coding_agent`, and `pi_evals`.
+`packages/telemetry/src/` contains the exact 8-file upstream core (no `src/compat/` legacy shims):
 
-## Dependencies, batches, and capability grants
+- `src/lib.blood` (`pi_telemetry`):
+  - Core attribute, span, link, status, store snapshot, and query types (`AttributeValue`, `SpanError`, `SpanStatus`, `SpanLink`, `SpanOptions`, `StoredEvent`, `StoredLink`, `StoredSpan`, `StoredTrace`, `TraceQuery`, `TracePage`, `MetricQuery`, `StoredMetric`).
+  - Opaque `pub enum TelemetryContextHandle` (`Noop`, `Root`, `Span(SpanHandleData)`, `Extracted(ExtractedHandleData)`, `Inert`) with private-field payload structs `SpanHandleData` / `ExtractedHandleData`, public constructors `noop()`, `root()`, `inert()` (plus recorder-internal `span_handle` / `extracted_handle`), and accessors `is_noop`, `is_root`, `is_inert`, `is_span`, `is_extracted`, `carrier_scope`, `carrier_span`, `carrier_trace`, `to_carrier`, `clone_handle`.
+  - Traits `TelemetryAdapter` and `TelemetryStore`, plus `start_span` / `start_child_span` (explicit adapter threading; no public `end()`/`end_span()`).
+  - Shareable service `Telemetry` (explicit handles, no ambient span stack, no public `end()`/`end_span()`) and `with_span` / `with_child_span` (`errdefer` settles with `failed = true, error = .None`).
+  - `push_js_f64`, `attr_scalar_eq`, clone helpers, and serializable schema types (`define_telemetry_schema`, `TypedSpanStarter`, `create_typed_span_starter`).
+- `src/noop.blood` (`pi_telemetry.noop`): zero-allocation `@derive(Copy)` `NoopTelemetryContext`, `NoopTelemetryMetrics`, `NoopTelemetryPropagation`, instruments, factories, and stateless `layer NoopTelemetry: pi_telemetry.Telemetry`.
+- `src/metrics.blood` (`pi_telemetry.metrics`): `TelemetryMetricKind` (`Counter`, `UpDownCounter`, `Histogram`), instrument/metric definitions, `TypedTelemetryMetrics`, and `create_typed_metrics` (construction-time duplicate and high-cardinality rejection; zero runtime recording validation).
+- `src/memory.blood` (`pi_telemetry.memory`): `InMemoryTelemetryContext` (compact handles, lazy carrier materialization, flat intrusive `AttrNode`/`EventNode`/`LinkNode` arena slabs, `u64`-keyed local CSR grouping + `std.SecureMap` with deterministic `SipKey` for remote trace IDs to avoid `std.Map` `wy_fold` collisions while keeping `needs {}` — not offline crafting against a known key, streaming `std.json.Cursor` cursor parser, `TelemetryClock` + `set_clock_override`/`advance_clock_ms`), `shareable service MemoryControl`, `layer MemoryTelemetry` (`needs { std.sys.Clock }` only via `std.Uuid.v7_from`), and `layer MemoryTelemetryWith(state)`.
+- `src/render.blood` (`pi_telemetry.render`): exports only `render_trace(spans: [StoredSpan]) -> str` (`std.SecureMap` with deterministic `SipKey` to avoid `wy_fold` collisions while keeping `needs {}`, zero-clone CSR adjacency, iterative DFS, exact JS `JSON.stringify` float and control-character escaping).
+- `src/testing/{lib,types,conformance}.blood`: `TelemetryAdapterFixture`, `TelemetryStoreFixture`, `run_adapter_conformance` (14 cases), and `run_store_conformance` (6 cases).
 
-`packages/telemetry/package.blood` declares no external dependencies or `caps` grants, and defines two batches:
+## Batches and checks
 
-- `pi_telemetry`: runtime-only sources (`packages/telemetry/src/*.blood`, including `src/testing/*.blood`)
-- `tests`: test-only leaf batch (`packages/telemetry/scripts/test/*.blood`)
-
-Functions in `src/*.blood` declare the following `needs` capabilities:
-
-- `Telemetry` (effect capability for span and metric recording)
-- `MemoryControl` (inspection and reset capability for `MemoryTelemetry`)
-- `std.sys.Clock` (used by `MemoryTelemetry` for span timestamps)
-
-## Source files and exports
-
-- `src/lib.blood`: Package root exporting `ready`.
-- `src/types.blood`: Core types `AttributeValue` (scalar and list variants `Str`, `Int`, `Float`, `Bool`, `StrList`, `IntList`, `FloatList`, `BoolList`), `SpanStatus`, `TelemetryCarrier` (with opaque key-value helpers `from_fields`, `get_field`, `has_field`, `to_fields`, `is_empty`), `SpanLink`, `SpanOptions`, `SpanEvent`, `SpanRecord`, and clone helpers.
-- `src/metrics.blood`: `MetricKind` (`Counter`, `UpDownCounter`, `Gauge`, `Histogram`), `MetricDefinition`, `MetricSample`, `MetricsCollector`, `record_up_down_counter`, and `up_down_counter_sample`.
-- `src/schema.blood`: Typed telemetry schema definitions (`Cardinality`, `AttributeType`, `AttributeSchemaDef`, `ParentRule`, `EventSchemaDef`, `SpanSchemaDef`, `MetricSchemaDef`, `TelemetrySchema`, `SchemaViolation`, `ValidationResult`), validators (`validate_span_against_schema`, `validate_metric_against_schema`, `validate_trace_against_schema`, `validate_schema_definitions`), and `redact_sensitive_attributes`.
-- `src/store.blood`: Backend-neutral `TelemetryStore` snapshot types (`StoredSpan`, `StoredTrace`, `StoredMetric`), queries (`TraceQuery`, `TracePage`, `MetricQuery`), converters (`stored_span_from_record`, `stored_spans_from_records`, `stored_metric_from_sample`), and readers (`query_traces_from_spans`, `get_trace_by_id`, `query_metrics_from_samples`).
-- `src/memory.blood`: `Telemetry` and `MemoryControl` services, `with_span`, `extract_parent_or_root` (root fallback on absent/invalid/unknown carriers), `MemoryRecorder`, and `MemoryTelemetry`.
-- `src/noop.blood`: Zero-overhead no-op `Telemetry` service layer (`NoopTelemetry`).
-- `src/render.blood`: Compact text, chronological forest, and JSON renderers (`render_spans_text`, `render_trace_forest`, `render_metrics_text`, `render_spans_json`, `render_metrics_json`).
-- `src/testing/lib.blood` and `src/testing/conformance.blood`: Reusable adapter conformance report types and checks (`verify_memory_adapter_conformance`, `verify_noop_adapter_conformance`, `verify_noop_service_conformance`).
-- `scripts/test/telemetry_tests.blood` and `scripts/test/conformance_tests.blood`: Package unit, store, schema, rendering, and adapter conformance tests.
-
-## Check and test
+- `pi_telemetry`: runtime sources (`packages/telemetry/src/*.blood`)
+- `tests`: leaf test suite (`packages/telemetry/scripts/test/*.blood`)
+- `bench`: leaf benchmarks (`packages/telemetry/scripts/bench/*.blood`)
+- `worker`: leaf propagation subprocess worker (`packages/telemetry/scripts/worker/*.blood`)
 
 ```bash
 export TMPDIR=/var/tmp
 DB=$(mktemp -d /var/tmp/blood-XXXX)
-blood --db "$DB" check
-blood --db "$DB" lint packages/telemetry
+blood --db "$DB" check packages/telemetry
 blood --db "$DB" test packages/telemetry/scripts/test
 ```

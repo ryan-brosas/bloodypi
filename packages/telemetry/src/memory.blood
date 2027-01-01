@@ -1,583 +1,1251 @@
-// Telemetry service, in-memory recorder, opaque carrier propagation, and MemoryTelemetry layer.
+// In-memory reference TelemetryAdapter and TelemetryStore mirroring upstream memory.ts with compact handles, lazy carrier materialization, flat intrusive slabs, and u64-keyed CSR trace grouping.
 namespace pi_telemetry.memory
 
-pub shareable service Telemetry {
-    fn start_span(options: pi_telemetry.types.SpanOptions) -> u64
-    fn end_span(span_id: u64, status: pi_telemetry.types.SpanStatus)
-    fn add_event(span_id: u64, name: str, attributes: Map<str, pi_telemetry.types.AttributeValue>)
-    fn add_link(span_id: u64, link: pi_telemetry.types.SpanLink)
-    fn set_attributes(span_id: u64, attributes: Map<str, pi_telemetry.types.AttributeValue>)
-    fn set_status(span_id: u64, status: pi_telemetry.types.SpanStatus)
-    fn record_metric(sample: pi_telemetry.metrics.MetricSample)
-    fn inject(span_id: u64) -> Option<pi_telemetry.types.TelemetryCarrier>
-    fn extract(carrier: pi_telemetry.types.TelemetryCarrier) -> Option<u64>
+pub const TOLERANCE_MS: f64 = 10.0
+
+const MEM_NO_SLOT: u32 = std.u32.MAX
+const MEM_NO_IDX: u32 = std.u32.MAX
+const MEM_NO_ID: u64 = std.u64.MAX
+const DEFAULT_TRACE_LIMIT: u64 = 20u64
+
+const FLAG_SETTLED: u8 = 1u8
+const FLAG_EXPLICIT_STATUS: u8 = 2u8
+const FLAG_ERROR: u8 = 4u8
+const FLAG_HAS_ERROR_DETAIL: u8 = 8u8
+
+pub struct RecordedTelemetryEvent {
+    pub name: str,
+    pub attributes: Map<str, pi_telemetry.AttributeValue>,
 }
 
-pub shareable service MemoryControl {
-    fn spans() -> Vec<pi_telemetry.types.SpanRecord>
-    fn settled_spans() -> Vec<pi_telemetry.types.SpanRecord>
-    fn metrics() -> Vec<pi_telemetry.metrics.MetricSample>
-    fn find_span(span_id: u64) -> Option<pi_telemetry.types.SpanRecord>
-    fn reset()
+pub struct RecordedTelemetryLink {
+    pub context: Map<str, str>,
+    pub attributes: Map<str, pi_telemetry.AttributeValue>,
 }
 
-pub fn with_span<T: ?Discard>(
-    options: pi_telemetry.types.SpanOptions,
-    body: |u64| -> T from { body } fails E,
-) -> T needs { Telemetry } fails E {
-    let id = Telemetry.start_span(options)
-    errdefer Telemetry.end_span(id, .Error { name: "error", message: "span failed" })
-    let result = body(id)?
-    Telemetry.end_span(id, .Ok)
-    result
+pub struct RecordedTelemetrySpan {
+    pub id: u64,
+    pub parent_id: Option<u64>,
+    pub context: Map<str, str>,
+    pub parent_context: Option<Map<str, str>>,
+    pub links: Vec<RecordedTelemetryLink>,
+    pub name: str,
+    pub attributes: Map<str, pi_telemetry.AttributeValue>,
+    pub events: Vec<RecordedTelemetryEvent>,
+    pub status: pi_telemetry.SpanStatus,
+    pub settled: bool,
+    pub end_sequence: Option<u64>,
 }
 
-/// Extract a parent handle from an optional carrier, falling back to root (`.None`) on absent,
-/// invalid, or unrecognized carriers instead of failing.
-pub fn extract_parent_or_root(
-    carrier: Option<pi_telemetry.types.TelemetryCarrier>,
-) -> Option<u64> needs { Telemetry } {
-    let .Some(c) = carrier else {
-        return .None
-    }
-    Telemetry.extract(c)
+pub struct RecordedTelemetryMeasurement {
+    pub kind: pi_telemetry.metrics.TelemetryMetricKind,
+    pub name: str,
+    pub description: Option<str>,
+    pub unit: Option<str>,
+    pub boundaries: Option<Vec<f64>>,
+    pub value: f64,
+    pub attributes: Map<str, pi_telemetry.AttributeValue>,
+    pub context: Option<Map<str, str>>,
 }
 
-struct ExtractedParent {
-    trace_id: str,
-    span_id: str,
-    traceparent: Option<str>,
-    baggage: Map<str, str>,
-    opaque_fields: Map<str, str>,
+@derive(Copy)
+pub struct TelemetryClock {
+    priv anchor_ms: f64,
+    priv override_wall_ms: Option<f64> = .None,
+    priv override_mono_ms: Option<f64> = .None,
 }
 
-struct SpanEntry {
-    record: pi_telemetry.types.SpanRecord,
-    baggage: Map<str, str>,
-    explicit_status: bool,
+pub fn TelemetryClock.new(mono_ms: f64, wall_ms: f64) -> TelemetryClock {
+    TelemetryClock { anchor_ms: wall_ms - mono_ms, override_wall_ms: .None, override_mono_ms: .None }
 }
 
-pub struct MemoryRecorder {
-    priv scope_id: u64,
-    priv next_id: u64,
-    priv entries: Vec<SpanEntry>,
-    priv extracted: Map<u64, ExtractedParent>,
-    priv collector: pi_telemetry.metrics.MetricsCollector,
+pub fn round_micros_ms(ms: f64) -> f64 {
+    let scaled = ms * 1000.0
+    let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    rounded.to_f64() / 1000.0
 }
 
-pub fn MemoryRecorder.new() -> MemoryRecorder {
-    MemoryRecorder {
-        scope_id: std.sync.next_unique_id(),
-        next_id: 1u64,
-        entries: [],
-        extracted: Map.new(),
-        collector: pi_telemetry.metrics.MetricsCollector.new(),
+pub fn telemetry_now_ms(mut clock: TelemetryClock, mono_ms: f64, wall_ms: f64) -> f64 {
+    let projected = clock.anchor_ms + mono_ms
+    let diff = projected - wall_ms
+    let abs_diff = if diff < 0.0 { -diff } else { diff }
+    if abs_diff > TOLERANCE_MS {
+        clock.anchor_ms = wall_ms - mono_ms
+        return round_micros_ms(wall_ms)
     }
+    round_micros_ms(projected)
 }
 
-fn format_hex_u64(val: u64, width: u64) -> str {
-    let hex_digits = "0123456789abcdef"
-    let rev = std.bytes.Bytes.with_capacity(width)
-    loop (n: u64 = val, count: u64 = 0u64) {
-        if n == 0u64 && count >= width {
-            break
-        }
-        let nibble = n % 16u64
-        rev.push_byte(hex_digits.byte(nibble))
-        continue(n / 16u64, count + 1u64)
+pub fn sample_now(mut clock: TelemetryClock) -> (f64, f64, f64) needs { std.sys.Clock } {
+    if clock.override_wall_ms is .Some(w) {
+        let m = match clock.override_mono_ms { .Some(mv) => mv, .None => w }
+        let rw = round_micros_ms(w)
+        return (round_micros_ms(m), rw, rw)
     }
-    let out = std.bytes.Bytes.with_capacity(rev.len())
-    let raw = rev.view_of()
-    let len = raw.len()
-    for i in 0u64..len {
-        out.push_byte(raw[len - 1u64 - i])
-    }
-    out.to_str() catch { std.Malformed { .. } => "0" }
+    let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+    let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+    (mono_ms, wall_ms, telemetry_now_ms(mut clock, mono_ms, wall_ms))
 }
 
-fn format_trace_id(scope_id: u64, span_id: u64) -> str {
-    let hi = format_hex_u64(scope_id, 16u64)
-    let lo = format_hex_u64(span_id, 16u64)
-    "$hi$lo"
-}
+struct RemoteCarrier { scope: str, span: str, trace: str }
+struct AttrNode { key: str, value: pi_telemetry.AttributeValue, next: u32 }
+struct EventNode { time_ms: f64, name: str, attr_head: u32, attr_tail: u32, next: u32 }
+@derive(Copy)
+struct LinkNode { remote_idx: u32, attr_head: u32, attr_tail: u32, next: u32 }
 
-fn is_all_zero_hex(text: str) -> bool {
-    if text.is_empty() {
-        return true
-    }
-    for i in 0u64..text.len() {
-        if text.byte(i) != 0x30u8 {
-            return false
-        }
-    }
-    true
-}
-
-fn is_hex_str(text: str) -> bool {
-    if text.is_empty() {
-        return false
-    }
-    for i in 0u64..text.len() {
-        let b = text.byte(i)
-        let is_digit = b >= 0x30u8 && b <= 0x39u8
-        let is_lower = b >= 0x61u8 && b <= 0x66u8
-        let is_upper = b >= 0x41u8 && b <= 0x46u8
-        if !is_digit && !is_lower && !is_upper {
-            return false
-        }
-    }
-    true
-}
-
-fn parse_traceparent(tp: str) -> Option<(str, str)> {
-    let parts = tp.trim().split("-")
-    if parts.len() != 4u64 {
-        return .None
-    }
-    let version = parts[0].trim()
-    let trace_id = parts[1].trim()
-    let span_id = parts[2].trim()
-    let flags = parts[3].trim()
-    if version.len() != 2u64 || !is_hex_str(version) || version == "ff" || version == "FF" {
-        return .None
-    }
-    if flags.len() != 2u64 || !is_hex_str(flags) {
-        return .None
-    }
-    if trace_id.len() != 32u64 || !is_hex_str(trace_id) || is_all_zero_hex(trace_id) {
-        return .None
-    }
-    if span_id.len() != 16u64 || !is_hex_str(span_id) || is_all_zero_hex(span_id) {
-        return .None
-    }
-    .Some((trace_id, span_id))
-}
-
-fn extract_opaque_triple(
-    fields: Map<str, str>,
-    scope_key: str,
-    trace_key: str,
-    span_key: str,
-) -> Option<(str, str)> {
-    let .Some(scope_v) = fields.get_view(scope_key) else {
-        return .None
-    }
-    let .Some(trace_v) = fields.get_view(trace_key) else {
-        return .None
-    }
-    let .Some(span_v) = fields.get_view(span_key) else {
-        return .None
-    }
-    let scope = scope_v.to_owned()
-    let trace_id = trace_v.to_owned()
-    let span_id = span_v.to_owned()
-    if scope.is_empty() || trace_id.is_empty() || span_id.is_empty() {
-        return .None
-    }
-    .Some((trace_id, span_id))
-}
-
-fn resolve_carrier(carrier: pi_telemetry.types.TelemetryCarrier) -> Option<ExtractedParent> {
-    if carrier.traceparent is .Some(tp) {
-        if parse_traceparent(tp) is .Some((tid, sid)) {
-            return .Some(ExtractedParent {
-                trace_id: tid,
-                span_id: sid,
-                traceparent: .Some(tp.clone()),
-                baggage: pi_telemetry.types.clone_str_map(carrier.baggage),
-                opaque_fields: pi_telemetry.types.clone_str_map(carrier.fields),
-            })
-        }
-    }
-    if carrier.fields.get_view("traceparent") is .Some(tp_view) {
-        let tp = tp_view.to_owned()
-        if parse_traceparent(tp) is .Some((tid, sid)) {
-            return .Some(ExtractedParent {
-                trace_id: tid,
-                span_id: sid,
-                traceparent: .Some(tp),
-                baggage: pi_telemetry.types.clone_str_map(carrier.baggage),
-                opaque_fields: pi_telemetry.types.clone_str_map(carrier.fields),
-            })
-        }
-    }
-    if extract_opaque_triple(
-        carrier.fields,
-        "pi-memory-scope",
-        "pi-memory-trace",
-        "pi-memory-span",
-    ) is .Some((tid, sid)) {
-        return .Some(ExtractedParent {
-            trace_id: tid,
-            span_id: sid,
-            traceparent: .None,
-            baggage: pi_telemetry.types.clone_str_map(carrier.baggage),
-            opaque_fields: pi_telemetry.types.clone_str_map(carrier.fields),
-        })
-    }
-    if extract_opaque_triple(
-        carrier.fields,
-        "bloodypi-memory-scope",
-        "bloodypi-memory-trace",
-        "bloodypi-memory-span",
-    ) is .Some((tid, sid)) {
-        return .Some(ExtractedParent {
-            trace_id: tid,
-            span_id: sid,
-            traceparent: .None,
-            baggage: pi_telemetry.types.clone_str_map(carrier.baggage),
-            opaque_fields: pi_telemetry.types.clone_str_map(carrier.fields),
-        })
-    }
-    .None
-}
-
-fn find_entry_index(entries: Vec<SpanEntry>, span_id: u64) -> Option<u64> {
-    for i in 0u64..entries.len() {
-        if entries[i].record.id == span_id {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-pub fn MemoryRecorder.start_span(
-    mut r: MemoryRecorder,
-    options: pi_telemetry.types.SpanOptions,
-    now_ns: u64,
-) -> u64 {
-    let id = r.next_id
-    r.next_id += 1u64
-    let span_hex = format_hex_u64(id, 16u64)
-
-    let mut_trace_id: str = format_trace_id(r.scope_id, id)
-    let mut_parent_id: Option<u64> = .None
-    let mut_parent_span_id: Option<str> = .None
-    let mut_baggage: Map<str, str> = Map.new()
-
-    if options.parent_id is .Some(pid) {
-        if find_entry_index(r.entries, pid) is .Some(idx) {
-            mut_trace_id = r.entries[idx].record.trace_id.clone()
-            mut_parent_id = .Some(pid)
-            mut_parent_span_id = .Some(r.entries[idx].record.span_id.clone())
-            mut_baggage = pi_telemetry.types.clone_str_map(r.entries[idx].baggage)
-        } else if r.extracted.get_view(pid) is .Some(ext) {
-            mut_trace_id = ext.trace_id.clone()
-            mut_parent_span_id = .Some(ext.span_id.clone())
-            mut_baggage = pi_telemetry.types.clone_str_map(ext.baggage)
-        }
-    } else if options.parent_carrier is .Some(carrier) {
-        if resolve_carrier(carrier) is .Some(ext) {
-            mut_trace_id = ext.trace_id
-            mut_parent_span_id = .Some(ext.span_id)
-            mut_baggage = ext.baggage
-        }
-    }
-
-    let lnks: Vec<pi_telemetry.types.SpanLink> = []
-    for lnk in options.links.view_of() {
-        lnks.push(lnk.duplicate())
-    }
-
-    let rec = pi_telemetry.types.SpanRecord {
-        id: id,
-        trace_id: mut_trace_id,
-        span_id: span_hex,
-        parent_id: mut_parent_id,
-        parent_span_id: mut_parent_span_id,
-        name: options.name.clone(),
-        start_ns: now_ns,
-        end_ns: now_ns,
-        duration_ns: 0u64,
-        attributes: pi_telemetry.types.clone_attributes(options.attributes),
-        events: [],
-        links: lnks,
-        status: .Ok,
-        settled: false,
-    }
-    r.entries.push(SpanEntry {
-        record: rec,
-        baggage: mut_baggage,
-        explicit_status: false,
-    })
-    id
-}
-
-pub fn MemoryRecorder.end_span(
-    mut r: MemoryRecorder,
-    span_id: u64,
-    status: pi_telemetry.types.SpanStatus,
-    now_ns: u64,
-) {
-    if find_entry_index(r.entries, span_id) is .Some(idx) {
-        if r.entries[idx].record.settled {
-            return
-        }
-        let start = r.entries[idx].record.start_ns
-        let end = if now_ns >= start { now_ns } else { start }
-        r.entries[idx].record.end_ns = end
-        r.entries[idx].record.duration_ns = end - start
-        r.entries[idx].record.settled = true
-        // Preserve the last explicit status set by the caller without automatic overwrite.
-        if !r.entries[idx].explicit_status {
-            r.entries[idx].record.status = pi_telemetry.types.clone_span_status(status)
-        }
-    }
-}
-
-pub fn MemoryRecorder.add_event(
-    mut r: MemoryRecorder,
-    span_id: u64,
+struct MutableSpan {
+    started_ms: f64,
+    start_mono_ms: f64,
+    ended_ms: f64,
+    id: u64,
+    parent_id: u64,
+    trace_root_id: u64,
+    end_sequence: u64,
+    remote_parent_idx: u32,
+    remote_trace_idx: u32,
+    attr_head: u32,
+    attr_tail: u32,
+    event_head: u32,
+    event_tail: u32,
+    link_head: u32,
+    link_tail: u32,
     name: str,
-    attributes: Map<str, pi_telemetry.types.AttributeValue>,
-    now_ns: u64,
-) {
-    if find_entry_index(r.entries, span_id) is .Some(idx) {
-        if r.entries[idx].record.settled {
-            return
-        }
-        let start = r.entries[idx].record.start_ns
-        let rel_ns = if now_ns >= start { now_ns - start } else { 0u64 }
-        r.entries[idx].record.events.push(pi_telemetry.types.SpanEvent {
-            name: name.clone(),
-            time_ns: rel_ns,
-            attributes: pi_telemetry.types.clone_attributes(attributes),
-        })
+    error_name: str,
+    error_message: str,
+    flags: u8,
+}
+
+struct StoredMeasurementEntry {
+    interval_ms: f64,
+    measurement: RecordedTelemetryMeasurement,
+}
+
+pub struct InMemoryTelemetryContext {
+    priv scope_id: str,
+    priv clock: TelemetryClock,
+    priv last_mono_ms: f64,
+    priv last_wall_ms: f64,
+    priv last_anchored_ms: f64,
+    priv spans: Vec<MutableSpan>,
+    priv entry_slot: Vec<u32>,
+    priv attrs: Vec<AttrNode>,
+    priv events: Vec<EventNode>,
+    priv links: Vec<LinkNode>,
+    priv remote_carriers: Vec<RemoteCarrier>,
+    priv remote_traces: Vec<str>,
+    priv measurements: Vec<StoredMeasurementEntry>,
+    priv next_span_id: u64,
+    priv next_end_sequence: u64,
+}
+
+pub fn InMemoryTelemetryContext.new() -> InMemoryTelemetryContext needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let scope_id = std.Uuid.v4()?.text()
+    let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+    let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+    InMemoryTelemetryContext {
+        scope_id: scope_id, clock: TelemetryClock.new(mono_ms, wall_ms),
+        last_mono_ms: mono_ms, last_wall_ms: wall_ms, last_anchored_ms: round_micros_ms(wall_ms),
+        spans: [], entry_slot: [], attrs: [], events: [], links: [], remote_carriers: [], remote_traces: [], measurements: [],
+        next_span_id: 1u64, next_end_sequence: 1u64,
     }
 }
 
-pub fn MemoryRecorder.add_link(
-    mut r: MemoryRecorder,
-    span_id: u64,
-    link: pi_telemetry.types.SpanLink,
-) {
-    if find_entry_index(r.entries, span_id) is .Some(idx) {
-        if r.entries[idx].record.settled {
-            return
-        }
-        r.entries[idx].record.links.push(link.duplicate())
+/// Builds a recorder using only `std.sys.Clock` (`std.Uuid.v7_from`), requiring no `std.sys.Random`.
+pub fn InMemoryTelemetryContext.new_from_clock() -> InMemoryTelemetryContext needs { std.sys.Clock } {
+    let mono_ns = std.sys.Clock.now()
+    let wall_ns_signed = std.sys.Clock.wall().ns
+    let wall_ns = if wall_ns_signed < 0i64 { 0u64 } else { wall_ns_signed.to_u64() }
+    let ms48 = (wall_ns / 1_000_000u64) & 0xffffffffffffu64
+    let m0 = mem_mix_u64(mono_ns ^ wall_ns)
+    let m1 = mem_mix_u64(m0 ^ (wall_ns << 13u64))
+    let scope_id = std.Uuid.v7_from(ms48, m0 & 0xfffu64, m1 & std.uuid.LOW_BITS).text()
+    let mono_ms = mono_ns.to_f64() / 1000000.0
+    let wall_ms = wall_ns_signed.to_f64() / 1000000.0
+    InMemoryTelemetryContext {
+        scope_id: scope_id, clock: TelemetryClock.new(mono_ms, wall_ms),
+        last_mono_ms: mono_ms, last_wall_ms: wall_ms, last_anchored_ms: round_micros_ms(wall_ms),
+        spans: [], entry_slot: [], attrs: [], events: [], links: [], remote_carriers: [], remote_traces: [], measurements: [],
+        next_span_id: 1u64, next_end_sequence: 1u64,
     }
 }
 
-pub fn MemoryRecorder.set_attributes(
-    mut r: MemoryRecorder,
-    span_id: u64,
-    attributes: Map<str, pi_telemetry.types.AttributeValue>,
-) {
-    if find_entry_index(r.entries, span_id) is .Some(idx) {
-        if r.entries[idx].record.settled {
-            return
-        }
-        for k in attributes.keys_view() {
-            if attributes.get_view(k) is .Some(v) {
-                r.entries[idx].record.attributes.insert(
-                    k.clone(),
-                    pi_telemetry.types.clone_attribute_value(v),
-                )
-            }
-        }
-    }
+pub fn InMemoryTelemetryContext.reset(mut ctx: InMemoryTelemetryContext) {
+    ctx.spans.clear()
+    ctx.entry_slot.clear()
+    ctx.attrs.clear()
+    ctx.events.clear()
+    ctx.links.clear()
+    ctx.remote_carriers.clear()
+    ctx.remote_traces.clear()
+    ctx.measurements.clear()
+    ctx.next_span_id = 1u64
+    ctx.next_end_sequence = 1u64
 }
 
-pub fn MemoryRecorder.set_status(
-    mut r: MemoryRecorder,
-    span_id: u64,
-    status: pi_telemetry.types.SpanStatus,
-) {
-    if find_entry_index(r.entries, span_id) is .Some(idx) {
-        if r.entries[idx].record.settled {
-            return
-        }
-        r.entries[idx].record.status = pi_telemetry.types.clone_span_status(status)
-        r.entries[idx].explicit_status = true
-    }
+fn mem_new_shared_from_clock() -> std.sync.Shared<std.sync.Mutex<InMemoryTelemetryContext>> needs { std.sys.Clock } {
+    std.sync.Shared.new_mutex<InMemoryTelemetryContext>(InMemoryTelemetryContext.new_from_clock())
 }
 
-pub fn MemoryRecorder.record_metric(
-    mut r: MemoryRecorder,
-    sample: pi_telemetry.metrics.MetricSample,
-    now_ns: u64,
-) {
-    let ts = if sample.timestamp_ns == 0u64 { now_ns } else { sample.timestamp_ns }
-    let u: Option<str> = match sample.unit {
-        .Some(s) => .Some(s.clone()),
-        .None => .None,
-    }
-    r.collector.record(pi_telemetry.metrics.MetricSample {
-        name: sample.name.clone(),
-        kind: sample.kind,
-        value: sample.value,
-        timestamp_ns: ts,
-        unit: u,
-        attributes: pi_telemetry.types.clone_attributes(sample.attributes),
-        span_id: sample.span_id,
-    })
-}
-
-pub fn MemoryRecorder.inject(
-    r: MemoryRecorder,
-    span_id: u64,
-) -> Option<pi_telemetry.types.TelemetryCarrier> {
-    if find_entry_index(r.entries, span_id) is .Some(idx) {
-        let rec = r.entries[idx].record
-        let tp = "00-${rec.trace_id}-${rec.span_id}-01"
-        let fields: Map<str, str> = Map.new()
-        fields.insert("bloodypi-memory-scope", format_hex_u64(r.scope_id, 16u64))
-        fields.insert("bloodypi-memory-span", rec.span_id.clone())
-        fields.insert("bloodypi-memory-trace", rec.trace_id.clone())
-        return .Some(pi_telemetry.types.TelemetryCarrier {
-            traceparent: .Some(tp),
-            baggage: pi_telemetry.types.clone_str_map(r.entries[idx].baggage),
-            fields: fields,
-        })
-    }
-    if r.extracted.get_view(span_id) is .Some(ext) {
-        if ext.opaque_fields.len() > 0u64 {
-            let tp_copy: Option<str> = match ext.traceparent {
-                .Some(s) => .Some(s.clone()),
-                .None => .None,
-            }
-            return .Some(pi_telemetry.types.TelemetryCarrier {
-                traceparent: tp_copy,
-                baggage: pi_telemetry.types.clone_str_map(ext.baggage),
-                fields: pi_telemetry.types.clone_str_map(ext.opaque_fields),
-            })
-        }
-        let tp = "00-${ext.trace_id}-${ext.span_id}-01"
-        let fields: Map<str, str> = Map.new()
-        fields.insert("bloodypi-memory-scope", format_hex_u64(r.scope_id, 16u64))
-        fields.insert("bloodypi-memory-span", ext.span_id.clone())
-        fields.insert("bloodypi-memory-trace", ext.trace_id.clone())
-        return .Some(pi_telemetry.types.TelemetryCarrier {
-            traceparent: .Some(tp),
-            baggage: pi_telemetry.types.clone_str_map(ext.baggage),
-            fields: fields,
-        })
-    }
-    .None
-}
-
-pub fn MemoryRecorder.extract(
-    mut r: MemoryRecorder,
-    carrier: pi_telemetry.types.TelemetryCarrier,
-) -> Option<u64> {
-    if resolve_carrier(carrier) is .Some(ext) {
-        let handle = r.next_id
-        r.next_id += 1u64
-        r.extracted.insert(handle, ext)
-        return .Some(handle)
-    }
-    .None
-}
-
-pub fn MemoryRecorder.extract_parent_or_root(
-    mut r: MemoryRecorder,
-    carrier: Option<pi_telemetry.types.TelemetryCarrier>,
-) -> Option<u64> {
-    let .Some(c) = carrier else {
-        return .None
-    }
-    r.extract(c)
-}
-
-pub fn MemoryRecorder.spans(r: MemoryRecorder) -> Vec<pi_telemetry.types.SpanRecord> {
-    let out: Vec<pi_telemetry.types.SpanRecord> = []
-    for entry in r.entries.view_of() {
-        out.push(entry.record.duplicate())
-    }
-    out
-}
-
-pub fn MemoryRecorder.settled_spans(r: MemoryRecorder) -> Vec<pi_telemetry.types.SpanRecord> {
-    let out: Vec<pi_telemetry.types.SpanRecord> = []
-    for entry in r.entries.view_of() {
-        if entry.record.settled {
-            out.push(entry.record.duplicate())
-        }
-    }
-    out
-}
-
-pub fn MemoryRecorder.metrics(r: MemoryRecorder) -> Vec<pi_telemetry.metrics.MetricSample> {
-    r.collector.samples()
-}
-
-pub fn MemoryRecorder.find_span(r: MemoryRecorder, span_id: u64) -> Option<pi_telemetry.types.SpanRecord> {
-    if find_entry_index(r.entries, span_id) is .Some(idx) {
-        .Some(r.entries[idx].record.duplicate())
+fn mem_snapshot_span(ctx: InMemoryTelemetryContext, span: MutableSpan) -> RecordedTelemetrySpan {
+    let trace_id = mem_trace_id_of(ctx.scope_id, ctx.remote_traces.view_of(), span)
+    let parent_id: Option<u64> = if span.parent_id == MEM_NO_ID { .None } else { .Some(span.parent_id) }
+    let parent_ctx: Option<Map<str, str>> = if span.remote_parent_idx != MEM_NO_IDX {
+        let rc = ctx.remote_carriers[span.remote_parent_idx.to_u64()]
+        .Some(pi_telemetry.make_carrier(rc.scope, rc.span, rc.trace))
+    } else if span.parent_id != MEM_NO_ID {
+        .Some(pi_telemetry.make_carrier(ctx.scope_id, std.text.show(span.parent_id), trace_id))
     } else {
         .None
     }
+    let links: Vec<RecordedTelemetryLink> = []
+    let lc = span.link_head
+    while lc != MEM_NO_IDX {
+        let lnk = ctx.links[lc.to_u64()]
+        let rc = ctx.remote_carriers[lnk.remote_idx.to_u64()]
+        links.push(RecordedTelemetryLink { context: pi_telemetry.make_carrier(rc.scope, rc.span, rc.trace), attributes: mem_materialize_attrs(ctx.attrs.view_of(), lnk.attr_head) })
+        lc = lnk.next
+    }
+    let events: Vec<RecordedTelemetryEvent> = []
+    let ec = span.event_head
+    while ec != MEM_NO_IDX {
+        let ev = ctx.events[ec.to_u64()]
+        events.push(RecordedTelemetryEvent { name: ev.name.clone(), attributes: mem_materialize_attrs(ctx.attrs.view_of(), ev.attr_head) })
+        ec = ev.next
+    }
+    RecordedTelemetrySpan {
+        id: span.id, parent_id: parent_id,
+        context: pi_telemetry.make_carrier(ctx.scope_id, std.text.show(span.id), trace_id),
+        parent_context: parent_ctx, links: links, name: span.name.clone(),
+        attributes: mem_materialize_attrs(ctx.attrs.view_of(), span.attr_head),
+        events: events, status: mem_status_of(span),
+        settled: (span.flags & FLAG_SETTLED) != 0u8,
+        end_sequence: if span.end_sequence == 0u64 { .None } else { .Some(span.end_sequence) },
+    }
 }
 
-pub fn MemoryRecorder.reset(mut r: MemoryRecorder) {
-    r.entries.clear()
-    r.extracted = Map.new()
-    r.collector.clear()
-    r.next_id = 1u64
+pub fn InMemoryTelemetryContext.get_settled_spans(ctx: InMemoryTelemetryContext) -> Vec<RecordedTelemetrySpan> {
+    if ctx.spans.is_empty() { return [] }
+    let out: Vec<RecordedTelemetrySpan> = []
+    for span in ctx.spans.view_of() {
+        if (span.flags & FLAG_SETTLED) != 0u8 { out.push(mem_snapshot_span(ctx, span)) }
+    }
+    out
 }
 
-pub layer MemoryTelemetry: Telemetry, MemoryControl needs { std.sys.Clock } {
-    let state: std.sync.Shared<std.sync.Mutex<MemoryRecorder>> =
-        std.sync.Shared.new_mutex<MemoryRecorder>(MemoryRecorder.new())
+pub shareable service MemoryControl {
+    fn spans() -> Vec<RecordedTelemetrySpan>
+    fn settled_spans() -> Vec<RecordedTelemetrySpan>
+    fn metrics() -> Vec<RecordedTelemetryMeasurement>
+    fn find_traces(query: pi_telemetry.TraceQuery) -> pi_telemetry.TracePage
+    fn get_trace(trace_id: str) -> Option<pi_telemetry.StoredTrace>
+    fn find_metrics(query: pi_telemetry.MetricQuery) -> Vec<pi_telemetry.StoredMetric>
+    fn reset()
+}
 
-    fn start_span(options: pi_telemetry.types.SpanOptions) -> u64 {
-        let now_ns = std.sys.Clock.now()
-        std.sync.Shared.with_mutex(state) { mut rec => rec.start_span(options, now_ns) }
+/// Shareable in-memory `Telemetry` + `MemoryControl` layer backed by `std.sys.Clock` only (no `std.sys.Random`).
+pub layer MemoryTelemetry: pi_telemetry.Telemetry, MemoryControl needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<InMemoryTelemetryContext>> = mem_new_shared_from_clock()
+
+    fn root_handle() -> pi_telemetry.TelemetryContextHandle { pi_telemetry.TelemetryContextHandle.root() }
+    fn has_metrics() -> bool { true }
+    fn has_propagation() -> bool { true }
+
+    fn open_span(parent: pi_telemetry.TelemetryContextHandle, options: pi_telemetry.SpanOptions) -> pi_telemetry.TelemetryContextHandle {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.open_span(parent, options)
+        }
     }
 
-    fn end_span(span_id: u64, status: pi_telemetry.types.SpanStatus) {
-        let now_ns = std.sys.Clock.now()
-        std.sync.Shared.with_mutex(state) { mut rec => rec.end_span(span_id, status, now_ns) }
+    fn settle_span(span: pi_telemetry.TelemetryContextHandle, failed: bool, error: Option<pi_telemetry.SpanError>) {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.settle_span(span, failed, error)
+        }
     }
 
-    fn add_event(span_id: u64, name: str, attributes: Map<str, pi_telemetry.types.AttributeValue>) {
-        let now_ns = std.sys.Clock.now()
-        std.sync.Shared.with_mutex(state) { mut rec => rec.add_event(span_id, name, attributes, now_ns) }
+    fn set_attributes(span: pi_telemetry.TelemetryContextHandle, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        std.sync.Shared.with_mutex(state) { mut rec => rec.set_attributes(span, attributes) }
     }
 
-    fn add_link(span_id: u64, link: pi_telemetry.types.SpanLink) {
-        std.sync.Shared.with_mutex(state) { mut rec => rec.add_link(span_id, link) }
+    fn add_event(span: pi_telemetry.TelemetryContextHandle, name: str, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.add_event(span, name, attributes)
+        }
     }
 
-    fn set_attributes(span_id: u64, attributes: Map<str, pi_telemetry.types.AttributeValue>) {
-        std.sync.Shared.with_mutex(state) { mut rec => rec.set_attributes(span_id, attributes) }
+    fn add_link(span: pi_telemetry.TelemetryContextHandle, link: pi_telemetry.SpanLink) {
+        std.sync.Shared.with_mutex(state) { mut rec => rec.add_link(span, link) }
     }
 
-    fn set_status(span_id: u64, status: pi_telemetry.types.SpanStatus) {
-        std.sync.Shared.with_mutex(state) { mut rec => rec.set_status(span_id, status) }
+    fn set_status(span: pi_telemetry.TelemetryContextHandle, status: pi_telemetry.SpanStatus) {
+        std.sync.Shared.with_mutex(state) { mut rec => rec.set_status(span, status) }
     }
 
-    fn record_metric(sample: pi_telemetry.metrics.MetricSample) {
-        let now_ns = std.sys.Clock.now()
-        std.sync.Shared.with_mutex(state) { mut rec => rec.record_metric(sample, now_ns) }
+    fn inject(context: pi_telemetry.TelemetryContextHandle) -> Option<Map<str, str>> {
+        std.sync.Shared.with_mutex(state) { mut rec => rec.inject(context) }
     }
 
-    fn inject(span_id: u64) -> Option<pi_telemetry.types.TelemetryCarrier> {
-        std.sync.Shared.with_mutex(state) { mut rec => rec.inject(span_id) }
-    }
-
-    fn extract(carrier: pi_telemetry.types.TelemetryCarrier) -> Option<u64> {
+    fn extract(carrier: Option<Map<str, str>>) -> pi_telemetry.TelemetryContextHandle {
         std.sync.Shared.with_mutex(state) { mut rec => rec.extract(carrier) }
     }
 
-    fn spans() -> Vec<pi_telemetry.types.SpanRecord> {
-        std.sync.Shared.with_mutex(state) { mut rec => rec.spans() }
+    fn record_counter(name: str, description: Option<str>, unit: Option<str>, value: f64, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.record_counter(name, description, unit, value, attributes)
+        }
     }
 
-    fn settled_spans() -> Vec<pi_telemetry.types.SpanRecord> {
-        std.sync.Shared.with_mutex(state) { mut rec => rec.settled_spans() }
+    fn record_up_down_counter(name: str, description: Option<str>, unit: Option<str>, value: f64, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.record_up_down_counter(name, description, unit, value, attributes)
+        }
     }
 
-    fn metrics() -> Vec<pi_telemetry.metrics.MetricSample> {
-        std.sync.Shared.with_mutex(state) { mut rec => rec.metrics() }
+    fn record_histogram(name: str, description: Option<str>, unit: Option<str>, boundaries: Option<Vec<f64>>, value: f64, attributes: Map<str, pi_telemetry.AttributeValue>, context: Option<pi_telemetry.TelemetryContextHandle>) {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.record_histogram(name, description, unit, boundaries, value, attributes, context)
+        }
     }
 
-    fn find_span(span_id: u64) -> Option<pi_telemetry.types.SpanRecord> {
-        std.sync.Shared.with_mutex(state) { mut rec => rec.find_span(span_id) }
+    fn spans() -> Vec<RecordedTelemetrySpan> { std.sync.Shared.with_mutex(state) { mut rec => rec.get_spans() } }
+    fn settled_spans() -> Vec<RecordedTelemetrySpan> { std.sync.Shared.with_mutex(state) { mut rec => rec.get_settled_spans() } }
+    fn metrics() -> Vec<RecordedTelemetryMeasurement> { std.sync.Shared.with_mutex(state) { mut rec => rec.get_metrics() } }
+    fn find_traces(query: pi_telemetry.TraceQuery) -> pi_telemetry.TracePage { std.sync.Shared.with_mutex(state) { mut rec => rec.find_traces(query) } }
+    fn get_trace(trace_id: str) -> Option<pi_telemetry.StoredTrace> { std.sync.Shared.with_mutex(state) { mut rec => rec.get_trace(trace_id) } }
+    fn find_metrics(query: pi_telemetry.MetricQuery) -> Vec<pi_telemetry.StoredMetric> { std.sync.Shared.with_mutex(state) { mut rec => rec.find_metrics(query) } }
+    fn reset() { std.sync.Shared.with_mutex(state) { mut rec => rec.reset() } }
+}
+
+/// Shareable `Telemetry` + `MemoryControl` layer bound to a caller-owned `Shared<Mutex<InMemoryTelemetryContext>>`.
+pub layer MemoryTelemetryWith(
+    state: std.sync.Shared<std.sync.Mutex<InMemoryTelemetryContext>>,
+): pi_telemetry.Telemetry, MemoryControl needs { std.sys.Clock } {
+    fn root_handle() -> pi_telemetry.TelemetryContextHandle { pi_telemetry.TelemetryContextHandle.root() }
+    fn has_metrics() -> bool { true }
+    fn has_propagation() -> bool { true }
+
+    fn open_span(parent: pi_telemetry.TelemetryContextHandle, options: pi_telemetry.SpanOptions) -> pi_telemetry.TelemetryContextHandle {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.open_span(parent, options)
+        }
     }
 
-    fn reset() {
-        std.sync.Shared.with_mutex(state) { mut rec => rec.reset() }
+    fn settle_span(span: pi_telemetry.TelemetryContextHandle, failed: bool, error: Option<pi_telemetry.SpanError>) {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.settle_span(span, failed, error)
+        }
     }
+
+    fn set_attributes(span: pi_telemetry.TelemetryContextHandle, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        std.sync.Shared.with_mutex(state) { mut rec => rec.set_attributes(span, attributes) }
+    }
+
+    fn add_event(span: pi_telemetry.TelemetryContextHandle, name: str, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.add_event(span, name, attributes)
+        }
+    }
+
+    fn add_link(span: pi_telemetry.TelemetryContextHandle, link: pi_telemetry.SpanLink) {
+        std.sync.Shared.with_mutex(state) { mut rec => rec.add_link(span, link) }
+    }
+
+    fn set_status(span: pi_telemetry.TelemetryContextHandle, status: pi_telemetry.SpanStatus) {
+        std.sync.Shared.with_mutex(state) { mut rec => rec.set_status(span, status) }
+    }
+
+    fn inject(context: pi_telemetry.TelemetryContextHandle) -> Option<Map<str, str>> {
+        std.sync.Shared.with_mutex(state) { mut rec => rec.inject(context) }
+    }
+
+    fn extract(carrier: Option<Map<str, str>>) -> pi_telemetry.TelemetryContextHandle {
+        std.sync.Shared.with_mutex(state) { mut rec => rec.extract(carrier) }
+    }
+
+    fn record_counter(name: str, description: Option<str>, unit: Option<str>, value: f64, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.record_counter(name, description, unit, value, attributes)
+        }
+    }
+
+    fn record_up_down_counter(name: str, description: Option<str>, unit: Option<str>, value: f64, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.record_up_down_counter(name, description, unit, value, attributes)
+        }
+    }
+
+    fn record_histogram(name: str, description: Option<str>, unit: Option<str>, boundaries: Option<Vec<f64>>, value: f64, attributes: Map<str, pi_telemetry.AttributeValue>, context: Option<pi_telemetry.TelemetryContextHandle>) {
+        let mono_ms = std.sys.Clock.now().to_f64() / 1000000.0
+        let wall_ms = std.sys.Clock.wall().ns.to_f64() / 1000000.0
+        std.sync.Shared.with_mutex(state) { mut rec =>
+            mem_apply_clock_sample(mut rec, mono_ms, wall_ms)
+            rec.record_histogram(name, description, unit, boundaries, value, attributes, context)
+        }
+    }
+
+    fn spans() -> Vec<RecordedTelemetrySpan> { std.sync.Shared.with_mutex(state) { mut rec => rec.get_spans() } }
+    fn settled_spans() -> Vec<RecordedTelemetrySpan> { std.sync.Shared.with_mutex(state) { mut rec => rec.get_settled_spans() } }
+    fn metrics() -> Vec<RecordedTelemetryMeasurement> { std.sync.Shared.with_mutex(state) { mut rec => rec.get_metrics() } }
+    fn find_traces(query: pi_telemetry.TraceQuery) -> pi_telemetry.TracePage { std.sync.Shared.with_mutex(state) { mut rec => rec.find_traces(query) } }
+    fn get_trace(trace_id: str) -> Option<pi_telemetry.StoredTrace> { std.sync.Shared.with_mutex(state) { mut rec => rec.get_trace(trace_id) } }
+    fn find_metrics(query: pi_telemetry.MetricQuery) -> Vec<pi_telemetry.StoredMetric> { std.sync.Shared.with_mutex(state) { mut rec => rec.find_metrics(query) } }
+    fn reset() { std.sync.Shared.with_mutex(state) { mut rec => rec.reset() } }
+}
+
+pub fn InMemoryTelemetryContext.new_with_scope(scope: str) -> InMemoryTelemetryContext {
+    InMemoryTelemetryContext.new_with_clock(scope, TelemetryClock.new(0.0, 0.0))
+}
+
+pub fn InMemoryTelemetryContext.new_with_clock(scope: str, clock: TelemetryClock) -> InMemoryTelemetryContext {
+    InMemoryTelemetryContext {
+        scope_id: scope.clone(), clock: clock,
+        last_mono_ms: 0.0, last_wall_ms: 0.0, last_anchored_ms: 0.0,
+        spans: [], entry_slot: [], attrs: [], events: [], links: [], remote_carriers: [], remote_traces: [], measurements: [],
+        next_span_id: 1u64, next_end_sequence: 1u64,
+    }
+}
+
+pub fn InMemoryTelemetryContext.scope(ctx: InMemoryTelemetryContext) -> str { ctx.scope_id.clone() }
+
+/// Overrides wall time while preserving the active `wall - mono` offset so `event.time_ms` and `ended_ms` stay aligned when `mono != wall`.
+pub fn InMemoryTelemetryContext.set_clock_override(mut ctx: InMemoryTelemetryContext, override_ms: Option<f64>) {
+    match override_ms {
+        .Some(w) => {
+            let m = ctx.last_mono_ms + (w - ctx.last_wall_ms)
+            ctx.clock.override_wall_ms = .Some(w)
+            ctx.clock.override_mono_ms = .Some(m)
+            let rw = round_micros_ms(w)
+            ctx.last_wall_ms = rw
+            ctx.last_mono_ms = round_micros_ms(m)
+            ctx.last_anchored_ms = rw
+        }
+        .None => {
+            ctx.clock.override_wall_ms = .None
+            ctx.clock.override_mono_ms = .None
+        }
+    }
+}
+
+pub fn InMemoryTelemetryContext.advance_clock_ms(mut ctx: InMemoryTelemetryContext, delta_ms: f64) {
+    let next_w = match ctx.clock.override_wall_ms { .Some(w) => w + delta_ms, .None => ctx.last_wall_ms + delta_ms }
+    ctx.set_clock_override(.Some(next_w))
+}
+
+pub fn InMemoryTelemetryContext.counter(_ctx: InMemoryTelemetryContext, name: str, options: pi_telemetry.metrics.InstrumentOptions) -> pi_telemetry.metrics.SchemaTelemetryCounter {
+    pi_telemetry.metrics.SchemaTelemetryCounter { name: name.clone(), description: pi_telemetry.clone_opt_str(options.description), unit: pi_telemetry.clone_opt_str(options.unit) }
+}
+
+pub fn InMemoryTelemetryContext.up_down_counter(_ctx: InMemoryTelemetryContext, name: str, options: pi_telemetry.metrics.InstrumentOptions) -> pi_telemetry.metrics.SchemaTelemetryUpDownCounter {
+    pi_telemetry.metrics.SchemaTelemetryUpDownCounter { name: name.clone(), description: pi_telemetry.clone_opt_str(options.description), unit: pi_telemetry.clone_opt_str(options.unit) }
+}
+
+pub fn InMemoryTelemetryContext.histogram(_ctx: InMemoryTelemetryContext, name: str, options: pi_telemetry.metrics.HistogramOptions) -> pi_telemetry.metrics.SchemaTelemetryHistogram {
+    pi_telemetry.metrics.SchemaTelemetryHistogram { name: name.clone(), description: pi_telemetry.clone_opt_str(options.description), unit: pi_telemetry.clone_opt_str(options.unit), boundaries: mem_clone_opt_f64_vec(options.boundaries) }
+}
+
+pub fn InMemoryTelemetryContext.start_span<T: ?Discard>(
+    mut ctx: InMemoryTelemetryContext,
+    options: pi_telemetry.SpanOptions,
+    body: (mut InMemoryTelemetryContext, move pi_telemetry.TelemetryContextHandle) -> T from { body } fails E,
+) -> T needs { std.sys.Clock } fails E {
+    ctx.start_child_span(pi_telemetry.TelemetryContextHandle.root(), options, body)?
+}
+
+pub fn InMemoryTelemetryContext.start_child_span<T: ?Discard>(
+    mut ctx: InMemoryTelemetryContext,
+    parent: pi_telemetry.TelemetryContextHandle,
+    options: pi_telemetry.SpanOptions,
+    body: (mut InMemoryTelemetryContext, move pi_telemetry.TelemetryContextHandle) -> T from { body } fails E,
+) -> T needs { std.sys.Clock } fails E {
+    mem_refresh_clock(mut ctx)
+    let span = ctx.open_span(parent, options)
+    let local_id = mem_local_id_of(ctx.scope_id, span)
+    errdefer { mem_refresh_clock(mut ctx); mem_settle_local_id(mut ctx, local_id, true, .None) }
+    let out = body(mut ctx, move span)?
+    mem_refresh_clock(mut ctx)
+    mem_settle_local_id(mut ctx, local_id, false, .None)
+    out
+}
+
+pub fn InMemoryTelemetryContext.start_span_at<T: ?Discard>(
+    mut ctx: InMemoryTelemetryContext,
+    parent: pi_telemetry.TelemetryContextHandle,
+    options: pi_telemetry.SpanOptions,
+    mono_ms: f64,
+    wall_ms: f64,
+    body: (mut InMemoryTelemetryContext, move pi_telemetry.TelemetryContextHandle) -> T from { body } fails E,
+) -> T fails E {
+    ctx.clock.override_wall_ms = .None
+    ctx.clock.override_mono_ms = .None
+    ctx.last_mono_ms = mono_ms
+    ctx.last_wall_ms = wall_ms
+    ctx.last_anchored_ms = telemetry_now_ms(mut ctx.clock, mono_ms, wall_ms)
+    let span = ctx.open_span(parent, options)
+    let local_id = mem_local_id_of(ctx.scope_id, span)
+    errdefer mem_settle_local_id(mut ctx, local_id, true, .None)
+    let out = body(mut ctx, move span)?
+    mem_settle_local_id(mut ctx, local_id, false, .None)
+    out
+}
+
+pub fn InMemoryTelemetryContext.get_spans(ctx: InMemoryTelemetryContext) -> Vec<RecordedTelemetrySpan> {
+    if ctx.spans.is_empty() { return [] }
+    let out: Vec<RecordedTelemetrySpan> = Vec.with_capacity(ctx.spans.len())
+    for span in ctx.spans.view_of() {
+        out.push(mem_snapshot_span(ctx, span))
+    }
+    out
+}
+
+pub fn InMemoryTelemetryContext.get_metrics(ctx: InMemoryTelemetryContext) -> Vec<RecordedTelemetryMeasurement> {
+    if ctx.measurements.is_empty() { return [] }
+    let out: Vec<RecordedTelemetryMeasurement> = Vec.with_capacity(ctx.measurements.len())
+    for entry in ctx.measurements.view_of() {
+        let m = entry.measurement
+        let ctx_copy: Option<Map<str, str>> = match m.context { .Some(c) => .Some(pi_telemetry.clone_carrier(c)), .None => .None }
+        out.push(RecordedTelemetryMeasurement {
+            kind: m.kind, name: m.name.clone(),
+            description: pi_telemetry.clone_opt_str(m.description), unit: pi_telemetry.clone_opt_str(m.unit),
+            boundaries: mem_clone_opt_f64_vec(m.boundaries), value: m.value,
+            attributes: pi_telemetry.clone_attributes(m.attributes), context: ctx_copy,
+        })
+    }
+    out
+}
+
+impl pi_telemetry.TelemetryAdapter for InMemoryTelemetryContext {
+    fn root_handle(_a: InMemoryTelemetryContext) -> pi_telemetry.TelemetryContextHandle { pi_telemetry.TelemetryContextHandle.root() }
+    fn has_metrics(_a: InMemoryTelemetryContext) -> bool { true }
+    fn has_propagation(_a: InMemoryTelemetryContext) -> bool { true }
+
+    fn open_span(mut ctx: InMemoryTelemetryContext, parent: pi_telemetry.TelemetryContextHandle, options: pi_telemetry.SpanOptions) -> pi_telemetry.TelemetryContextHandle {
+        let local_parent: Option<(u64, u64, u32)> = match parent {
+            .Inert => return .Inert,
+            .Span(d) => {
+                if d.adapter_scope == ctx.scope_id {
+                    let .Some(slot) = mem_lookup_slot(ctx.entry_slot.view_of(), d.span_id) else { return .Inert }
+                    let p = ctx.spans[slot.to_u64()]
+                    if (p.flags & FLAG_SETTLED) != 0u8 { return .Inert }
+                    .Some((d.span_id, p.trace_root_id, p.remote_trace_idx))
+                } else {
+                    .None
+                }
+            }
+            _ => .None,
+        }
+        let (started_ms, start_mono_ms) = mem_current_times(ctx)
+        let id = ctx.next_span_id
+        ctx.next_span_id += 1u64
+        let (parent_id, remote_parent_idx, trace_root_id, remote_trace_idx) = match local_parent {
+            .Some((pid, root_id, rt_idx)) => (pid, MEM_NO_IDX, root_id, rt_idx),
+            .None => mem_resolve_parent(mut ctx, parent, id),
+        }
+        let (attr_head, attr_tail) = mem_slab_append_map(mut ctx.attrs, MEM_NO_IDX, MEM_NO_IDX, options.attributes)
+        let link_head = MEM_NO_IDX
+        let link_tail = MEM_NO_IDX
+        for lnk in options.links.view_of() {
+            if mem_intern_link_ctx(mut ctx.remote_carriers, lnk.context) is .Some(ridx) {
+                let (lh, lt) = mem_slab_append_map(mut ctx.attrs, MEM_NO_IDX, MEM_NO_IDX, lnk.attributes)
+                let (nh, nt) = mem_slab_push_link(mut ctx.links, link_head, link_tail, ridx, lh, lt)
+                link_head = nh
+                link_tail = nt
+            }
+        }
+        let slot_idx = ctx.spans.len().to_u32()
+        ctx.spans.push(MutableSpan {
+            started_ms: started_ms, start_mono_ms: start_mono_ms, ended_ms: started_ms,
+            id: id, parent_id: parent_id, trace_root_id: trace_root_id, end_sequence: 0u64,
+            remote_parent_idx: remote_parent_idx, remote_trace_idx: remote_trace_idx,
+            attr_head: attr_head, attr_tail: attr_tail,
+            event_head: MEM_NO_IDX, event_tail: MEM_NO_IDX,
+            link_head: link_head, link_tail: link_tail,
+            name: options.name.clone(), error_name: "", error_message: "", flags: 0u8,
+        })
+        mem_record_slot(mut ctx.entry_slot, id, slot_idx)
+        let trace_remote: Option<str> = if remote_trace_idx == MEM_NO_IDX { .None } else { .Some(ctx.remote_traces[remote_trace_idx.to_u64()].clone()) }
+        pi_telemetry.span_handle(ctx.scope_id, id, trace_root_id, trace_remote)
+    }
+
+    fn settle_span(mut ctx: InMemoryTelemetryContext, span: pi_telemetry.TelemetryContextHandle, failed: bool, error: Option<pi_telemetry.SpanError>) {
+        mem_settle_local_id(mut ctx, mem_local_id_of(ctx.scope_id, span), failed, error)
+    }
+
+    fn set_attributes(mut ctx: InMemoryTelemetryContext, span: pi_telemetry.TelemetryContextHandle, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        if attributes.is_empty() { return }
+        let .Some(slot) = mem_active_local_slot(ctx, span) else { return }
+        let idx = slot.to_u64()
+        let (nh, nt) = mem_slab_merge_map(mut ctx.attrs, ctx.spans[idx].attr_head, ctx.spans[idx].attr_tail, attributes)
+        ctx.spans[idx].attr_head = nh
+        ctx.spans[idx].attr_tail = nt
+    }
+
+    fn add_event(mut ctx: InMemoryTelemetryContext, span: pi_telemetry.TelemetryContextHandle, name: str, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        let .Some(slot) = mem_active_local_slot(ctx, span) else { return }
+        let idx = slot.to_u64()
+        let (_, mono_ms) = mem_current_times(ctx)
+        let time_ms = round_micros_ms(mono_ms - ctx.spans[idx].start_mono_ms)
+        let (ah, at) = mem_slab_append_map(mut ctx.attrs, MEM_NO_IDX, MEM_NO_IDX, attributes)
+        let eidx = ctx.events.len().to_u32()
+        ctx.events.push(EventNode { time_ms: time_ms, name: name.clone(), attr_head: ah, attr_tail: at, next: MEM_NO_IDX })
+        if ctx.spans[idx].event_head == MEM_NO_IDX { ctx.spans[idx].event_head = eidx } else { ctx.events[ctx.spans[idx].event_tail.to_u64()].next = eidx }
+        ctx.spans[idx].event_tail = eidx
+    }
+
+    fn add_link(mut ctx: InMemoryTelemetryContext, span: pi_telemetry.TelemetryContextHandle, link: pi_telemetry.SpanLink) {
+        let .Some(slot) = mem_active_local_slot(ctx, span) else { return }
+        let .Some(ridx) = mem_intern_link_ctx(mut ctx.remote_carriers, link.context) else { return }
+        let idx = slot.to_u64()
+        let (ah, at) = mem_slab_append_map(mut ctx.attrs, MEM_NO_IDX, MEM_NO_IDX, link.attributes)
+        let (nh, nt) = mem_slab_push_link(mut ctx.links, ctx.spans[idx].link_head, ctx.spans[idx].link_tail, ridx, ah, at)
+        ctx.spans[idx].link_head = nh
+        ctx.spans[idx].link_tail = nt
+    }
+
+    fn set_status(mut ctx: InMemoryTelemetryContext, span: pi_telemetry.TelemetryContextHandle, status: pi_telemetry.SpanStatus) {
+        let .Some(slot) = mem_active_local_slot(ctx, span) else { return }
+        let idx = slot.to_u64()
+        let base_flags = (ctx.spans[idx].flags & FLAG_SETTLED) | FLAG_EXPLICIT_STATUS
+        match status {
+            .Ok => { ctx.spans[idx].flags = base_flags; ctx.spans[idx].error_name = ""; ctx.spans[idx].error_message = "" }
+            .Error { error } => match error {
+                .Some(e) => { ctx.spans[idx].flags = base_flags | FLAG_ERROR | FLAG_HAS_ERROR_DETAIL; ctx.spans[idx].error_name = e.name.clone(); ctx.spans[idx].error_message = e.message.clone() }
+                .None => { ctx.spans[idx].flags = base_flags | FLAG_ERROR; ctx.spans[idx].error_name = ""; ctx.spans[idx].error_message = "" }
+            }
+        }
+    }
+
+    fn inject(_ctx: InMemoryTelemetryContext, context: pi_telemetry.TelemetryContextHandle) -> Option<Map<str, str>> {
+        context.to_carrier()
+    }
+
+    fn extract(_ctx: InMemoryTelemetryContext, carrier: Option<Map<str, str>>) -> pi_telemetry.TelemetryContextHandle {
+        let .Some(map) = carrier else { return pi_telemetry.TelemetryContextHandle.root() }
+        let .Some(scope_v) = map.get_view(pi_telemetry.CARRIER_SCOPE_KEY) else { return pi_telemetry.TelemetryContextHandle.root() }
+        let .Some(span_v) = map.get_view(pi_telemetry.CARRIER_SPAN_KEY) else { return pi_telemetry.TelemetryContextHandle.root() }
+        let .Some(trace_v) = map.get_view(pi_telemetry.CARRIER_TRACE_KEY) else { return pi_telemetry.TelemetryContextHandle.root() }
+        pi_telemetry.extracted_handle(scope_v.to_owned(), span_v.to_owned(), trace_v.to_owned())
+    }
+
+    fn record_counter(mut ctx: InMemoryTelemetryContext, name: str, description: Option<str>, unit: Option<str>, value: f64, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        mem_push_measurement(mut ctx, .Counter, name, description, unit, .None, value, attributes, .None)
+    }
+
+    fn record_up_down_counter(mut ctx: InMemoryTelemetryContext, name: str, description: Option<str>, unit: Option<str>, value: f64, attributes: Map<str, pi_telemetry.AttributeValue>) {
+        mem_push_measurement(mut ctx, .UpDownCounter, name, description, unit, .None, value, attributes, .None)
+    }
+
+    fn record_histogram(mut ctx: InMemoryTelemetryContext, name: str, description: Option<str>, unit: Option<str>, boundaries: Option<Vec<f64>>, value: f64, attributes: Map<str, pi_telemetry.AttributeValue>, context: Option<pi_telemetry.TelemetryContextHandle>) {
+        mem_push_measurement(mut ctx, .Histogram, name, description, unit, boundaries, value, attributes, context)
+    }
+}
+
+impl pi_telemetry.TelemetryStore for InMemoryTelemetryContext {
+    fn get_trace(ctx: InMemoryTelemetryContext, trace_id: str) -> Option<pi_telemetry.StoredTrace> {
+        let matched: Vec<u32> = []
+        for i in 0u64..ctx.spans.len() {
+            let s = ctx.spans[i]
+            if (s.flags & FLAG_SETTLED) != 0u8 && mem_trace_id_of(ctx.scope_id, ctx.remote_traces.view_of(), s) == trace_id {
+                matched.push(i.to_u32())
+            }
+        }
+        if matched.is_empty() { return .None }
+        let n = matched.len()
+        mem_sort_span_range(ctx.spans.view_of(), mut matched, 0u64, n)
+        .Some(mem_materialize_trace(ctx, trace_id, matched.view_of()))
+    }
+
+    fn find_traces(ctx: InMemoryTelemetryContext, query: pi_telemetry.TraceQuery) -> pi_telemetry.TracePage {
+        let limit = match query.limit { .Some(n) => n, .None => DEFAULT_TRACE_LIMIT }
+        let after: Option<(f64, str)> = match query.cursor { .Some(raw) => mem_parse_trace_cursor(raw), .None => .None }
+        if ctx.spans.is_empty() || limit == 0u64 { return pi_telemetry.TracePage { traces: [], cursor: .None } }
+        mem_find_traces_page(ctx, query, after, limit)
+    }
+
+    fn find_metrics(ctx: InMemoryTelemetryContext, query: pi_telemetry.MetricQuery) -> Vec<pi_telemetry.StoredMetric> {
+        let out: Vec<pi_telemetry.StoredMetric> = []
+        for entry in ctx.measurements.view_of() {
+            let m = entry.measurement
+            if m.name != query.name { continue }
+            if query.start_min is .Some(lo) { if entry.interval_ms < lo { continue } }
+            if query.start_max is .Some(hi) { if entry.interval_ms > hi { continue } }
+            if !mem_attrs_match_all_map(m.attributes, query.attributes) { continue }
+            out.push(pi_telemetry.StoredMetric {
+                interval_ms: entry.interval_ms, name: m.name.clone(), kind: m.kind,
+                unit: pi_telemetry.clone_opt_str(m.unit), attributes: pi_telemetry.clone_attributes(m.attributes),
+                count: 1u64, sum: m.value, min: m.value, max: m.value,
+            })
+        }
+        out
+    }
+}
+
+fn mem_slab_append_map(mut attrs: Vec<AttrNode>, head_in: u32, tail_in: u32, map: Map<str, pi_telemetry.AttributeValue>) -> (u32, u32) {
+    let head = head_in
+    let tail = tail_in
+    if map.is_empty() { return (head, tail) }
+    attrs.reserve(map.len())
+    for k in map.keys_view() {
+        if map.get_view(k) is .Some(v) {
+            let idx = attrs.len().to_u32()
+            attrs.push(AttrNode { key: k.clone(), value: pi_telemetry.clone_attribute_value(v), next: MEM_NO_IDX })
+            if head == MEM_NO_IDX { head = idx } else { attrs[tail.to_u64()].next = idx }
+            tail = idx
+        }
+    }
+    (head, tail)
+}
+
+fn mem_slab_merge_map(mut attrs: Vec<AttrNode>, head_in: u32, tail_in: u32, map: Map<str, pi_telemetry.AttributeValue>) -> (u32, u32) {
+    let head = head_in
+    let tail = tail_in
+    if map.is_empty() { return (head, tail) }
+    if head == MEM_NO_IDX { return mem_slab_append_map(mut attrs, head, tail, map) }
+    for k in map.keys_view() {
+        if map.get_view(k) is .Some(v) {
+            let cur = head
+            let found = false
+            while cur != MEM_NO_IDX {
+                let ci = cur.to_u64()
+                if attrs[ci].key == k {
+                    attrs[ci].value = pi_telemetry.clone_attribute_value(v)
+                    found = true
+                    break
+                }
+                cur = attrs[ci].next
+            }
+            if !found {
+                let idx = attrs.len().to_u32()
+                attrs.push(AttrNode { key: k.clone(), value: pi_telemetry.clone_attribute_value(v), next: MEM_NO_IDX })
+                attrs[tail.to_u64()].next = idx
+                tail = idx
+            }
+        }
+    }
+    (head, tail)
+}
+
+fn mem_slab_push_link(mut links: Vec<LinkNode>, head: u32, tail: u32, remote_idx: u32, attr_head: u32, attr_tail: u32) -> (u32, u32) {
+    let idx = links.len().to_u32()
+    links.push(LinkNode { remote_idx: remote_idx, attr_head: attr_head, attr_tail: attr_tail, next: MEM_NO_IDX })
+    if head == MEM_NO_IDX { (idx, idx) } else { links[tail.to_u64()].next = idx; (head, idx) }
+}
+
+fn mem_materialize_attrs(attrs: [AttrNode], head: u32) -> Map<str, pi_telemetry.AttributeValue> {
+    if head == MEM_NO_IDX { return Map.new() }
+    let out: Map<str, pi_telemetry.AttributeValue> = Map.new()
+    let cur = head
+    while cur != MEM_NO_IDX {
+        let node = attrs[cur.to_u64()]
+        out.insert(node.key.clone(), pi_telemetry.clone_attribute_value(node.value))
+        cur = node.next
+    }
+    out
+}
+
+fn mem_attrs_match_all_slab(attrs: [AttrNode], head: u32, expected: Map<str, pi_telemetry.AttributeValue>) -> bool {
+    if expected.is_empty() { return true }
+    if head == MEM_NO_IDX { return false }
+    for k in expected.keys_view() {
+        let .Some(exp_v) = expected.get_view(k) else { return false }
+        let cur = head
+        let matched = false
+        while cur != MEM_NO_IDX {
+            let node = attrs[cur.to_u64()]
+            if node.key == k {
+                if !pi_telemetry.attr_scalar_eq(node.value, exp_v) { return false }
+                matched = true
+                break
+            }
+            cur = node.next
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+fn mem_find_traces_page(ctx: InMemoryTelemetryContext, query: pi_telemetry.TraceQuery, after: Option<(f64, str)>, limit: u64) -> pi_telemetry.TracePage {
+    let span_count = ctx.spans.len()
+    let (span_group, group_counts, settled_count) = mem_group_settled_spans(ctx, span_count)
+    if settled_count == 0u64 { return pi_telemetry.TracePage { traces: [], cursor: .None } }
+    let (offsets, flat) = mem_scatter_csr(span_group.view_of(), group_counts.view_of(), settled_count)
+    let matched_groups = mem_filter_and_sort_groups(ctx, offsets.view_of(), group_counts.view_of(), mut flat, query, after)
+    if matched_groups.is_empty() { return pi_telemetry.TracePage { traces: [], cursor: .None } }
+    mem_build_trace_page(ctx, offsets.view_of(), group_counts.view_of(), flat.view_of(), matched_groups.view_of(), limit)
+}
+
+fn mem_group_settled_spans(ctx: InMemoryTelemetryContext, span_count: u64) -> (Vec<u32>, Vec<u32>, u64) {
+    let local_map: Map<u64, u32> = Map.with_capacity(span_count)
+    // Remote trace IDs use a deterministic SipKey to avoid std.Map's wy_fold collisions while keeping needs {} (not defense against offline crafting against a known key).
+    let remote_map: std.SecureMap<str, u32> = std.SecureMap.with_key(mem_make_sip_key(ctx.scope_id, span_count, ctx.next_end_sequence))
+    let span_group: Vec<u32> = Vec.filled(span_count, MEM_NO_IDX)
+    let group_counts: Vec<u32> = []
+    let settled_count = 0u64
+    for i in 0u64..span_count {
+        let s = ctx.spans[i]
+        if (s.flags & FLAG_SETTLED) == 0u8 { continue }
+        settled_count += 1u64
+        if s.remote_trace_idx == MEM_NO_IDX {
+            let root_id = s.trace_root_id
+            match local_map.get_view(root_id) {
+                .Some(g) => { span_group[i] = g; let gu = g.to_u64(); group_counts[gu] = group_counts[gu] + 1u32 }
+                .None => { let gid = group_counts.len().to_u32(); span_group[i] = gid; group_counts.push(1u32); local_map.insert(root_id, gid) }
+            }
+        } else {
+            let tid = ctx.remote_traces[s.remote_trace_idx.to_u64()]
+            match remote_map.index_of_str_opt(tid) {
+                .Some(entry_idx) => { let g = remote_map.values_view()[entry_idx]; span_group[i] = g; let gu = g.to_u64(); group_counts[gu] = group_counts[gu] + 1u32 }
+                .None => { let gid = group_counts.len().to_u32(); span_group[i] = gid; group_counts.push(1u32); remote_map.insert(tid.clone(), gid) }
+            }
+        }
+    }
+    (span_group, group_counts, settled_count)
+}
+
+fn mem_scatter_csr(span_group: [u32], group_counts: [u32], settled_count: u64) -> (Vec<u32>, Vec<u32>) {
+    let num_groups = group_counts.len()
+    let offsets: Vec<u32> = Vec.with_capacity(num_groups)
+    let write_pos: Vec<u32> = Vec.with_capacity(num_groups)
+    let acc = 0u32
+    for g in 0u64..num_groups { offsets.push(acc); write_pos.push(acc); acc += group_counts[g] }
+    let flat: Vec<u32> = Vec.filled(settled_count, 0u32)
+    for i in 0u64..span_group.len() {
+        let g = span_group[i]
+        if g == MEM_NO_IDX { continue }
+        let gu = g.to_u64()
+        let pos = write_pos[gu].to_u64()
+        flat[pos] = i.to_u32()
+        write_pos[gu] = write_pos[gu] + 1u32
+    }
+    (offsets, flat)
+}
+
+fn mem_filter_and_sort_groups(ctx: InMemoryTelemetryContext, offsets: [u32], group_counts: [u32], mut flat: Vec<u32>, query: pi_telemetry.TraceQuery, after: Option<(f64, str)>) -> Vec<u32> {
+    let matched_groups: Vec<u32> = []
+    for g in 0u64..group_counts.len() {
+        let lo = offsets[g].to_u64()
+        let hi = lo + group_counts[g].to_u64()
+        mem_sort_span_range(ctx.spans.view_of(), mut flat, lo, hi)
+        if mem_group_matches(ctx.spans.view_of(), ctx.attrs.view_of(), ctx.scope_id, ctx.remote_traces.view_of(), flat.view_of()[lo..hi], query, after) {
+            matched_groups.push(g.to_u32())
+        }
+    }
+    if matched_groups.len() > 1u64 {
+        matched_groups.sort_by { ga, gb =>
+            mem_cmp_group_first(ctx.scope_id, ctx.remote_traces.view_of(), ctx.spans[flat[offsets[ga.to_u64()].to_u64()].to_u64()], ctx.spans[flat[offsets[gb.to_u64()].to_u64()].to_u64()])
+        }
+    }
+    matched_groups
+}
+
+fn mem_cmp_group_first(scope_id: str, remote_traces: [str], fa: MutableSpan, fb: MutableSpan) -> Ordering {
+    if fa.started_ms > fb.started_ms { return .Less }
+    if fa.started_ms < fb.started_ms { return .Greater }
+    if fa.remote_trace_idx == MEM_NO_IDX && fb.remote_trace_idx == MEM_NO_IDX {
+        return mem_u64_lex_cmp(fa.trace_root_id, fb.trace_root_id)
+    }
+    let ta = mem_trace_id_of(scope_id, remote_traces, fa)
+    let tb = mem_trace_id_of(scope_id, remote_traces, fb)
+    if ta < tb { .Less } else if ta > tb { .Greater } else { .Equal }
+}
+
+fn mem_build_trace_page(ctx: InMemoryTelemetryContext, offsets: [u32], group_counts: [u32], flat: [u32], matched_groups: [u32], limit: u64) -> pi_telemetry.TracePage {
+    let take = if matched_groups.len() < limit { matched_groups.len() } else { limit }
+    let traces: Vec<pi_telemetry.StoredTrace> = Vec.with_capacity(take)
+    for k in 0u64..take {
+        let g = matched_groups[k].to_u64()
+        let lo = offsets[g].to_u64()
+        let hi = lo + group_counts[g].to_u64()
+        let tid = mem_trace_id_of(ctx.scope_id, ctx.remote_traces.view_of(), ctx.spans[flat[lo].to_u64()])
+        traces.push(mem_materialize_trace(ctx, tid, flat[lo..hi]))
+    }
+    let next_cursor: Option<str> = if matched_groups.len() > limit {
+        let last_span = ctx.spans[flat[offsets[matched_groups[take - 1u64].to_u64()].to_u64()].to_u64()]
+        .Some(mem_format_trace_cursor(last_span.started_ms, mem_trace_id_of(ctx.scope_id, ctx.remote_traces.view_of(), last_span)))
+    } else {
+        .None
+    }
+    pi_telemetry.TracePage { traces: traces, cursor: next_cursor }
+}
+
+fn mem_local_id_of(own_scope: str, span: pi_telemetry.TelemetryContextHandle) -> u64 {
+    match span {
+        .Span(d) => if d.adapter_scope == own_scope { d.span_id } else { MEM_NO_ID },
+        _ => MEM_NO_ID,
+    }
+}
+
+fn mem_settle_local_id(mut ctx: InMemoryTelemetryContext, span_id: u64, failed: bool, error: Option<pi_telemetry.SpanError>) {
+    if span_id == MEM_NO_ID { return }
+    let .Some(slot) = mem_lookup_slot(ctx.entry_slot.view_of(), span_id) else { return }
+    let idx = slot.to_u64()
+    let flags = ctx.spans[idx].flags
+    if (flags & FLAG_SETTLED) != 0u8 { return }
+    let (_, mono_ms) = mem_current_times(ctx)
+    let end_seq = ctx.next_end_sequence
+    ctx.next_end_sequence += 1u64
+    if failed && (flags & FLAG_EXPLICIT_STATUS) == 0u8 {
+        match error {
+            .Some(e) => { ctx.spans[idx].flags = flags | FLAG_SETTLED | FLAG_ERROR | FLAG_HAS_ERROR_DETAIL; ctx.spans[idx].error_name = e.name.clone(); ctx.spans[idx].error_message = e.message.clone() }
+            .None => { ctx.spans[idx].flags = flags | FLAG_SETTLED | FLAG_ERROR }
+        }
+    } else {
+        ctx.spans[idx].flags = flags | FLAG_SETTLED
+    }
+    ctx.spans[idx].ended_ms = round_micros_ms(ctx.spans[idx].started_ms + (mono_ms - ctx.spans[idx].start_mono_ms))
+    ctx.spans[idx].end_sequence = end_seq
+}
+
+fn mem_trace_id_of(scope_id: str, remote_traces: [str], s: MutableSpan) -> str {
+    if s.remote_trace_idx != MEM_NO_IDX { remote_traces[s.remote_trace_idx.to_u64()].clone() }
+    else { pi_telemetry.join_colon(scope_id, std.text.show(s.trace_root_id)) }
+}
+
+fn mem_status_of(s: MutableSpan) -> pi_telemetry.SpanStatus {
+    if (s.flags & FLAG_ERROR) == 0u8 { .Ok }
+    else if (s.flags & FLAG_HAS_ERROR_DETAIL) != 0u8 { .Error { error: .Some(pi_telemetry.SpanError { name: s.error_name.clone(), message: s.error_message.clone() }) } }
+    else { .Error { error: .None } }
+}
+
+fn mem_intern_remote_carrier(mut remote_carriers: Vec<RemoteCarrier>, scope: str, span: str, trace: str) -> u32 {
+    if !remote_carriers.is_empty() {
+        let last_idx = remote_carriers.len() - 1u64
+        let last = remote_carriers[last_idx]
+        if last.scope == scope && last.span == span && last.trace == trace { return last_idx.to_u32() }
+    }
+    let idx = remote_carriers.len().to_u32()
+    remote_carriers.push(RemoteCarrier { scope: scope.clone(), span: span.clone(), trace: trace.clone() })
+    idx
+}
+
+fn mem_intern_remote_trace(mut remote_traces: Vec<str>, trace: str) -> u32 {
+    if !remote_traces.is_empty() {
+        let last_idx = remote_traces.len() - 1u64
+        if remote_traces[last_idx] == trace { return last_idx.to_u32() }
+    }
+    let idx = remote_traces.len().to_u32()
+    remote_traces.push(trace.clone())
+    idx
+}
+
+fn mem_intern_link_ctx(mut remote_carriers: Vec<RemoteCarrier>, link_ctx: pi_telemetry.TelemetryContextHandle) -> Option<u32> {
+    match link_ctx {
+        .Span(d) => {
+            let trace = match d.trace_remote {
+                .Some(t) => t.clone(),
+                .None => pi_telemetry.join_colon(d.adapter_scope, std.text.show(d.trace_root_id)),
+            }
+            .Some(mem_intern_remote_carrier(mut remote_carriers, d.adapter_scope, std.text.show(d.span_id), trace))
+        }
+        .Extracted(d) => .Some(mem_intern_remote_carrier(mut remote_carriers, d.scope, d.span, d.trace)),
+        _ => .None,
+    }
+}
+
+fn mem_resolve_parent(mut ctx: InMemoryTelemetryContext, parent: pi_telemetry.TelemetryContextHandle, self_id: u64) -> (u64, u32, u64, u32) {
+    match parent {
+        .Span(d) => {
+            if d.adapter_scope == ctx.scope_id {
+                return match mem_lookup_slot(ctx.entry_slot.view_of(), d.span_id) {
+                    .Some(slot) => { let p = ctx.spans[slot.to_u64()]; (d.span_id, MEM_NO_IDX, p.trace_root_id, p.remote_trace_idx) }
+                    .None => {
+                        let rt = match d.trace_remote { .Some(t) => mem_intern_remote_trace(mut ctx.remote_traces, t), .None => MEM_NO_IDX }
+                        (d.span_id, MEM_NO_IDX, d.trace_root_id, rt)
+                    }
+                }
+            }
+            let trace = match d.trace_remote {
+                .Some(t) => t.clone(),
+                .None => pi_telemetry.join_colon(d.adapter_scope, std.text.show(d.trace_root_id)),
+            }
+            let rparent = mem_intern_remote_carrier(mut ctx.remote_carriers, d.adapter_scope, std.text.show(d.span_id), trace)
+            let rtrace = mem_intern_remote_trace(mut ctx.remote_traces, trace)
+            (MEM_NO_ID, rparent, self_id, rtrace)
+        }
+        .Extracted(d) => {
+            let local_id: u64 = if d.scope == ctx.scope_id {
+                let parsed: Option<u64> = try std.num.parse_u64(d.span)
+                parsed ?? MEM_NO_ID
+            } else { MEM_NO_ID }
+            let rparent = mem_intern_remote_carrier(mut ctx.remote_carriers, d.scope, d.span, d.trace)
+            let rtrace = mem_intern_remote_trace(mut ctx.remote_traces, d.trace)
+            (local_id, rparent, self_id, rtrace)
+        }
+        _ => (MEM_NO_ID, MEM_NO_IDX, self_id, MEM_NO_IDX),
+    }
+}
+
+fn mem_apply_clock_sample(mut ctx: InMemoryTelemetryContext, mono_ms: f64, wall_ms: f64) {
+    if ctx.clock.override_wall_ms is .Some(_) { return }
+    ctx.last_mono_ms = mono_ms
+    ctx.last_wall_ms = wall_ms
+    ctx.last_anchored_ms = telemetry_now_ms(mut ctx.clock, mono_ms, wall_ms)
+}
+
+fn mem_refresh_clock(mut ctx: InMemoryTelemetryContext) needs { std.sys.Clock } {
+    let (mono_ms, wall_ms, anchored_ms) = sample_now(mut ctx.clock)
+    ctx.last_mono_ms = mono_ms
+    ctx.last_wall_ms = wall_ms
+    ctx.last_anchored_ms = anchored_ms
+}
+
+fn mem_current_times(ctx: InMemoryTelemetryContext) -> (f64, f64) {
+    if ctx.clock.override_wall_ms is .Some(w) {
+        let m = match ctx.clock.override_mono_ms { .Some(mv) => mv, .None => w }
+        return (round_micros_ms(w), round_micros_ms(m))
+    }
+    (ctx.last_anchored_ms, ctx.last_mono_ms)
+}
+
+fn mem_floor_10s_ms(wall_ms: f64) -> f64 {
+    let q = wall_ms / 10000.0
+    let qi = q.to_i64()
+    (if q < qi.to_f64() { qi - 1i64 } else { qi }).to_f64() * 10000.0
+}
+
+fn mem_clone_opt_f64_vec(xs: Option<Vec<f64>>) -> Option<Vec<f64>> {
+    match xs {
+        .None => .None,
+        .Some(v) => {
+            if v.is_empty() { return .Some([]) }
+            let out: Vec<f64> = Vec.with_capacity(v.len())
+            for x in v.view_of() { out.push(x) }
+            .Some(out)
+        }
+    }
+}
+
+fn mem_lookup_slot(entry_slot: [u32], span_id: u64) -> Option<u32> {
+    if span_id >= entry_slot.len() { return .None }
+    let slot = entry_slot[span_id]
+    if slot == MEM_NO_SLOT { .None } else { .Some(slot) }
+}
+
+fn mem_record_slot(mut entry_slot: Vec<u32>, span_id: u64, slot_idx: u32) {
+    if entry_slot.len() <= span_id {
+        entry_slot.reserve(span_id + 1u64 - entry_slot.len())
+        while entry_slot.len() <= span_id { entry_slot.push(MEM_NO_SLOT) }
+    }
+    entry_slot[span_id] = slot_idx
+}
+
+fn mem_active_local_slot(ctx: InMemoryTelemetryContext, span: pi_telemetry.TelemetryContextHandle) -> Option<u32> {
+    let local_id = mem_local_id_of(ctx.scope_id, span)
+    if local_id == MEM_NO_ID { return .None }
+    let .Some(slot) = mem_lookup_slot(ctx.entry_slot.view_of(), local_id) else { return .None }
+    if (ctx.spans[slot.to_u64()].flags & FLAG_SETTLED) != 0u8 { return .None }
+    .Some(slot)
+}
+
+fn mem_push_measurement(
+    mut ctx: InMemoryTelemetryContext,
+    kind: pi_telemetry.metrics.TelemetryMetricKind,
+    name: str,
+    description: Option<str>,
+    unit: Option<str>,
+    boundaries: Option<Vec<f64>>,
+    value: f64,
+    attributes: Map<str, pi_telemetry.AttributeValue>,
+    context: Option<pi_telemetry.TelemetryContextHandle>,
+) {
+    let exemplar: Option<Map<str, str>> = match context { .Some(c) => c.to_carrier(), .None => .None }
+    let wall_ms = match ctx.clock.override_wall_ms { .Some(w) => w, .None => ctx.last_wall_ms }
+    ctx.measurements.push(StoredMeasurementEntry {
+        interval_ms: mem_floor_10s_ms(wall_ms),
+        measurement: RecordedTelemetryMeasurement {
+            kind: kind, name: name.clone(),
+            description: pi_telemetry.clone_opt_str(description), unit: pi_telemetry.clone_opt_str(unit),
+            boundaries: match kind { .Histogram => mem_clone_opt_f64_vec(boundaries), _ => .None },
+            value: value, attributes: pi_telemetry.clone_attributes(attributes), context: exemplar,
+        },
+    })
+}
+
+fn mem_sort_span_range(spans: [MutableSpan], mut flat: Vec<u32>, lo: u64, hi: u64) {
+    if hi <= lo + 1u64 { return }
+    for i in (lo + 1u64)..hi {
+        let key_idx = flat[i]
+        let key_start = spans[key_idx.to_u64()].started_ms
+        let key_id = spans[key_idx.to_u64()].id
+        let j = i
+        while j > lo {
+            let prev_idx = flat[j - 1u64]
+            let prev_start = spans[prev_idx.to_u64()].started_ms
+            let prev_id = spans[prev_idx.to_u64()].id
+            if !(prev_start > key_start || (prev_start == key_start && (mem_u64_lex_cmp(prev_id, key_id) is .Greater))) { break }
+            flat[j] = prev_idx
+            j -= 1u64
+        }
+        flat[j] = key_idx
+    }
+}
+
+fn mem_u64_lex_cmp(a: u64, b: u64) -> Ordering {
+    if a == b { return .Equal }
+    let da: [u8; 20] = [0u8; 20]
+    let db: [u8; 20] = [0u8; 20]
+    let na = 0u64
+    let xa = a
+    if xa == 0u64 { da[0u64] = 0u8; na = 1u64 } else { while xa > 0u64 { da[na] = (xa % 10u64).to_u8(); xa = xa / 10u64; na += 1u64 } }
+    let nb = 0u64
+    let xb = b
+    if xb == 0u64 { db[0u64] = 0u8; nb = 1u64 } else { while xb > 0u64 { db[nb] = (xb % 10u64).to_u8(); xb = xb / 10u64; nb += 1u64 } }
+    let nmin = if na < nb { na } else { nb }
+    for k in 0u64..nmin {
+        let ca = da[na - 1u64 - k]
+        let cb = db[nb - 1u64 - k]
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+fn mem_attrs_match_all_map(actual: Map<str, pi_telemetry.AttributeValue>, expected: Map<str, pi_telemetry.AttributeValue>) -> bool {
+    if expected.is_empty() { return true }
+    for k in expected.keys_view() {
+        let .Some(exp_v) = expected.get_view(k) else { return false }
+        let .Some(act_v) = actual.get_view(k) else { return false }
+        if !pi_telemetry.attr_scalar_eq(act_v, exp_v) { return false }
+    }
+    true
+}
+
+fn mem_group_matches(spans: [MutableSpan], attrs: [AttrNode], scope_id: str, remote_traces: [str], idxs: [u32], query: pi_telemetry.TraceQuery, after: Option<(f64, str)>) -> bool {
+    if idxs.is_empty() { return false }
+    let first = spans[idxs[0u64].to_u64()]
+    if query.name is .Some(qname) { if first.name != qname { return false } }
+    if query.start_min is .Some(lo) { if first.started_ms < lo { return false } }
+    if query.start_max is .Some(hi) { if first.started_ms > hi { return false } }
+    if after is .Some((after_ms, after_tid)) {
+        if first.started_ms > after_ms { return false }
+        if first.started_ms == after_ms && mem_trace_id_of(scope_id, remote_traces, first) <= after_tid { return false }
+    }
+    if query.errors {
+        let has_err = for idx in idxs { if (spans[idx.to_u64()].flags & FLAG_ERROR) != 0u8 { break true } } else { false }
+        if !has_err { return false }
+    }
+    if !query.attributes.is_empty() {
+        let has_match = for idx in idxs { if mem_attrs_match_all_slab(attrs, spans[idx.to_u64()].attr_head, query.attributes) { break true } } else { false }
+        if !has_match { return false }
+    }
+    true
+}
+
+fn mem_materialize_trace(ctx: InMemoryTelemetryContext, trace_id: str, idxs: [u32]) -> pi_telemetry.StoredTrace {
+    let out: Vec<pi_telemetry.StoredSpan> = Vec.with_capacity(idxs.len())
+    for idx in idxs {
+        let s = ctx.spans[idx.to_u64()]
+        let events: Vec<pi_telemetry.StoredEvent> = []
+        let ec = s.event_head
+        while ec != MEM_NO_IDX {
+            let ev = ctx.events[ec.to_u64()]
+            events.push(pi_telemetry.StoredEvent { name: ev.name.clone(), time_ms: ev.time_ms, attributes: mem_materialize_attrs(ctx.attrs.view_of(), ev.attr_head) })
+            ec = ev.next
+        }
+        let links: Vec<pi_telemetry.StoredLink> = []
+        let lc = s.link_head
+        while lc != MEM_NO_IDX {
+            let lnk = ctx.links[lc.to_u64()]
+            let rc = ctx.remote_carriers[lnk.remote_idx.to_u64()]
+            links.push(pi_telemetry.StoredLink { trace_id: rc.trace.clone(), span_id: pi_telemetry.join_colon(rc.scope, rc.span), attributes: mem_materialize_attrs(ctx.attrs.view_of(), lnk.attr_head) })
+            lc = lnk.next
+        }
+        let pid: Option<str> = if s.remote_parent_idx != MEM_NO_IDX {
+            let rc = ctx.remote_carriers[s.remote_parent_idx.to_u64()]
+            .Some(pi_telemetry.join_colon(rc.scope, rc.span))
+        } else if s.parent_id != MEM_NO_ID {
+            .Some(pi_telemetry.join_colon(ctx.scope_id, std.text.show(s.parent_id)))
+        } else { .None }
+        out.push(pi_telemetry.StoredSpan {
+            id: pi_telemetry.join_colon(ctx.scope_id, std.text.show(s.id)), trace_id: trace_id.clone(), parent_id: pid,
+            name: s.name.clone(), started_ms: s.started_ms, ended_ms: s.ended_ms,
+            attributes: mem_materialize_attrs(ctx.attrs.view_of(), s.attr_head),
+            events: events, links: links, status: mem_status_of(s),
+        })
+    }
+    pi_telemetry.StoredTrace { trace_id: trace_id.clone(), spans: out }
+}
+
+// Streaming std.json.Cursor parser for `[number,"string"]` cursor JSON without DOM Value allocation.
+fn mem_parse_trace_cursor(cursor: str) -> Option<(f64, str)> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(cursor))
+    let k: Option<std.json.Kind> = try cur.kind()
+    if !(k is .Some(.Array)) { return .None }
+    let e0: Option<Option<std.json.Cursor>> = try cur.next_elem()
+    let .Some(.Some(c0)) = e0 else { return .None }
+    let ts_opt: Option<f64> = try c0.as_f64()
+    let .Some(ts) = ts_opt else { return .None }
+    if ts != ts || (ts - ts) != 0.0 { return .None }
+    let e1: Option<Option<std.json.Cursor>> = try cur.next_elem()
+    let .Some(.Some(c1)) = e1 else { return .None }
+    let tid_opt: Option<str> = try c1.as_str()
+    let .Some(tid) = tid_opt else { return .None }
+    let e2: Option<Option<std.json.Cursor>> = try cur.next_elem()
+    if !(e2 is .Some(.None)) || !cur.at_end() { return .None }
+    .Some((ts, tid))
+}
+
+fn mem_format_trace_cursor(started_ms: f64, trace_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(trace_id.len() + 32u64)
+    out.push_byte(0x5bu8)
+    pi_telemetry.push_js_f64(mut out, started_ms)
+    out.push_byte(0x2cu8)
+    std.json.push_str(mut out, trace_id)
+    out.push_byte(0x5du8)
+    match (try out.to_str()) { .Ok(s) => s, .Err(_) => "" }
+}
+
+@overflow(wrap)
+fn mem_mix_u64(x: u64) -> u64 {
+    let a = x + 0x9e3779b97f4a7c15u64
+    let b = (a ^ (a >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let c = (b ^ (b >> 27u64)) * 0x94d049bb133111ebu64
+    c ^ (c >> 31u64)
+}
+
+// Deterministic key derived from public metadata so lookups stay pure (needs {}); avoids wy_fold collisions, not offline SipHash crafting.
+@overflow(wrap)
+fn mem_make_sip_key(scope: str, span_count: u64, next_end_seq: u64) -> std.crypto.SipKey {
+    let seed0 = scope.len() ^ (span_count * 0x9e3779b97f4a7c15u64) ^ next_end_seq
+    let seed1 = if scope.is_empty() { 0x517cc1b727220a95u64 } else { scope.byte(0u64).to_u64() * 0x100000001b3u64 }
+    let k0 = mem_mix_u64(seed0)
+    let k1 = mem_mix_u64(seed0 ^ seed1 ^ (span_count << 17u64))
+    let bytes: [u8; 16] = [
+        (k0 & 255u64).to_u8(), ((k0 >> 8u64) & 255u64).to_u8(), ((k0 >> 16u64) & 255u64).to_u8(), ((k0 >> 24u64) & 255u64).to_u8(),
+        ((k0 >> 32u64) & 255u64).to_u8(), ((k0 >> 40u64) & 255u64).to_u8(), ((k0 >> 48u64) & 255u64).to_u8(), ((k0 >> 56u64) & 255u64).to_u8(),
+        (k1 & 255u64).to_u8(), ((k1 >> 8u64) & 255u64).to_u8(), ((k1 >> 16u64) & 255u64).to_u8(), ((k1 >> 24u64) & 255u64).to_u8(),
+        ((k1 >> 32u64) & 255u64).to_u8(), ((k1 >> 40u64) & 255u64).to_u8(), ((k1 >> 48u64) & 255u64).to_u8(), ((k1 >> 56u64) & 255u64).to_u8(),
+    ]
+    std.crypto.SipKey.from_bytes(bytes)
 }
