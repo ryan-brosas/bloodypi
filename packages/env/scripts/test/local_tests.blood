@@ -695,6 +695,7 @@ test "RemoteExecutionEnv loopback covers staged writes, pipelined reads, POSIX r
                 env.write_bytes("big.bin", original.view_of(), pi_env.remote_env.WriteOptions {}) catch { e => fail TestFail { msg: e.describe() } }
                 let roundtrip = env.read_bytes("big.bin") catch { e => fail TestFail { msg: e.describe() } }
                 assert roundtrip == original
+                assert env.retained_reply_count() == 0u64
 
                 let rh = env.open_reader("big.bin", true) catch { e => fail TestFail { msg: e.describe() } }
                 let fst_r = try env.fstat(rh)
@@ -1133,6 +1134,129 @@ test "nested open_http and connection_fetch bridge through parent process wire o
                 assert resp.status == 200u16
                 assert resp.header("x-proxy") == .Some("nested")
                 assert resp.body_text() == "nested-ok"
+                Result<(), TestFail>.Ok(())
+            } catch {
+                e => Result<(), TestFail>.Err(e)
+            }
+            server.join()?
+            assert client_res == .Ok(())
+        }
+    }
+}
+
+test "RemoteExecutionEnv forgets speculative pipelined request IDs on short read, EOF, and errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = "1122334455667788"
+        let (client_ep, daemon_ep) = pi_env.connection.create_loopback_pair()
+        defer daemon_ep.release()
+
+        // Large enough to saturate pipelined pread (256 KiB chunks, depth 8) and stageChunk (512 KiB chunks).
+        let read_len: u64 = 1_572_864u64
+        let write_buf = Vec.filled(2_621_440u64, 42u8)
+
+        scope {
+            let server = fork {
+                let dec = pi_env.connection.FrameDecoder.new_synced()
+                let _ = daemon_ep.send_bytes((pi_env.connection.encode_sync_line(token)?).view_of())
+                let active_handle: u64 = 0u64
+                let seen_pread: u64 = 0u64
+                let seen_stage: u64 = 0u64
+
+                loop {
+                    let f_opt = read_daemon_frame(daemon_ep, mut dec)?
+                    let .Some(f) = move f_opt else { break }
+                    if f.kind != .Request {
+                        continue
+                    }
+                    let json = f.parse_json()?
+                    let op = pi_env.connection.json_opt_str(json, "op") ?? ""
+                    match op {
+                        "hello" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, full_features_hello_json(), [])?).view_of())
+                        }
+                        "open" => {
+                            let p = pi_env.connection.json_opt_str(json, "path") ?? ""
+                            seen_pread = 0u64
+                            active_handle = match p {
+                                "/short.bin" => 101u64,
+                                "/eof.bin" => 102u64,
+                                _ => 103u64,
+                            }
+                            let reply = "{\"handle\":${active_handle},\"stat\":{\"name\":\"${p}\",\"kind\":\"file\",\"size\":${read_len},\"mtimeSec\":1,\"mtimeNsec\":0}}"
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, reply, [])?).view_of())
+                        }
+                        "pread" => {
+                            seen_pread += 1u64
+                            let req_len = pi_env.connection.json_opt_u64(json, "length") ?? 0u64
+                            if active_handle == 101u64 {
+                                let take = if seen_pread == 1u64 && req_len > 1024u64 { 1024u64 } else { req_len }
+                                let body = Vec.filled(take, 7u8)
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", body.view_of())?).view_of())
+                            } else if active_handle == 102u64 {
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                            } else if seen_pread == 1u64 {
+                                let _ = daemon_ep.send_bytes((encode_error_frame(f.id, "{\"code\":\"EIO\",\"message\":\"read failed\"}")?).view_of())
+                            } else {
+                                let body = Vec.filled(req_len, 9u8)
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", body.view_of())?).view_of())
+                            }
+                        }
+                        "write" => {
+                            seen_stage = 0u64
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"handle\":201}", [])?).view_of())
+                        }
+                        "stageChunk" => {
+                            seen_stage += 1u64
+                            if seen_stage == 1u64 {
+                                let _ = daemon_ep.send_bytes((encode_error_frame(f.id, "{\"code\":\"EIO\",\"message\":\"write failed\"}")?).view_of())
+                            } else {
+                                let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{}", [])?).view_of())
+                            }
+                        }
+                        "lstat" | "close" => {
+                            let _ = daemon_ep.send_bytes((encode_result_frame(f.id, "{\"name\":\"x\",\"kind\":\"file\",\"size\":0,\"mtimeSec\":1,\"mtimeNsec\":0}", [])?).view_of())
+                        }
+                        _ => {
+                            let _ = daemon_ep.send_bytes((encode_error_frame(f.id, "{\"code\":\"EINVAL\",\"message\":\"unexpected\"}")?).view_of())
+                        }
+                    }
+                }
+            }
+
+            let client_res: Result<(), TestFail> = try {
+                let conn = pi_env.connection.Connection.from_loopback(move client_ep, token) catch {
+                    err => fail TestFail { msg: err.describe() }
+                }
+                let env = pi_env.remote_env.RemoteExecutionEnv.new(
+                    move conn,
+                    pi_env.remote_env.RemoteExecutionEnvOptions { id: "pi-env:leak", cwd: "/" },
+                )
+                defer env.close()
+
+                // Short read discards speculative offsets; pump subsequent lstat to receive late replies.
+                let short_data = env.read_bytes("short.bin") catch { e => fail TestFail { msg: e.describe() } }
+                assert short_data.len() == read_len
+                let _ = env.exists("ping") catch { e => fail TestFail { msg: e.describe() } }
+                assert env.retained_reply_count() == 0u64
+
+                // Early EOF abandons remaining speculative pread requests.
+                let eof_data = env.read_bytes("eof.bin") catch { e => fail TestFail { msg: e.describe() } }
+                assert eof_data.is_empty()
+                let _ = env.exists("ping") catch { e => fail TestFail { msg: e.describe() } }
+                assert env.retained_reply_count() == 0u64
+
+                // Mid-pipeline pread error abandons remaining speculative pread requests.
+                let err_res = try env.read_bytes("err.bin")
+                assert err_res is .Err(_)
+                let _ = env.exists("ping") catch { e => fail TestFail { msg: e.describe() } }
+                assert env.retained_reply_count() == 0u64
+
+                // Mid-pipeline stageChunk error abandons remaining in-flight write requests.
+                let write_res = try env.write_bytes("fail.bin", write_buf.view_of(), pi_env.remote_env.WriteOptions {})
+                assert write_res is .Err(_)
+                let _ = env.exists("ping") catch { e => fail TestFail { msg: e.describe() } }
+                assert env.retained_reply_count() == 0u64
+
                 Result<(), TestFail>.Ok(())
             } catch {
                 e => Result<(), TestFail>.Err(e)

@@ -107,15 +107,101 @@ pub fn tls_error_failure(err: tls.Error) -> pi_env_daemon.frame.Failure {
     }
 }
 
-/// Resolve `host:port` (handling IP literals directly) into socket addresses; errors never repeat credentials.
-pub fn resolve(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { pi_env_daemon.frame.Failure } {
+const DNS_POLL_NS: u64 = 2_000_000u64
+
+/// Resolve `host:port` (IP literals fast-path) while honoring `deadline_ns` and `controls`/`req_id` cancellation.
+/// Invokes `on_early_err` immediately upon timeout or abort, before waiting for any blocked OS resolver task.
+pub fn resolve_with_deadline(
+    host: str,
+    port: u16,
+    deadline_ns: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+    on_early_err: |pi_env_daemon.frame.Failure| -> (),
+) -> Vec<std.sys.SocketAddr> needs { std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { pi_env_daemon.frame.Failure } {
+    if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+        fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+    }
+    if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+        fail pi_env_daemon.frame.Failure.new("ETIMEDOUT", "getaddrinfo ETIMEDOUT ${host_port(host, port)}")
+    }
     let ip_opt: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
     if ip_opt is .Some(ip) {
         return [std.sys.SocketAddr.from_ip(ip, port)]
     }
-    let resolved = std.sys.Dns.resolve(host) catch {
-        err => fail pi_env_daemon.frame.Failure.new("ENOTFOUND", "getaddrinfo ENOTFOUND ${host} (${err})")
+    let ch = std.sync.Channel.new<Result<Vec<str>, str>>(1u64)
+    let tx = ch.sink()
+    let early_err: Option<pi_env_daemon.frame.Failure> = .None
+    let dns_res: Option<Result<Vec<str>, str>> = .None
+    std.sync.Channel.with_receiver(ch) { rx =>
+        scope {
+            let host_c = host.clone()
+            let t_dns = fork {
+                let tx_w = tx.share()
+                let r: Result<Vec<str>, str> = try {
+                    Result<Vec<str>, str>.Ok(std.sys.Dns.resolve(host_c)?)
+                } catch {
+                    err => Result<Vec<str>, str>.Err("${err}")
+                }
+                let _ = tx_w.send(move r)
+                std.sync.Sink.release(move tx_w)
+            }
+            loop {
+                if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+                    let f = pi_env_daemon.frame.Failure.new("aborted", "aborted")
+                    on_early_err(f.clone())
+                    early_err = .Some(move f)
+                    break
+                }
+                let now_ns = std.sys.Clock.now()
+                if deadline_ns > 0u64 && now_ns >= deadline_ns {
+                    let f = pi_env_daemon.frame.Failure.new("ETIMEDOUT", "getaddrinfo ETIMEDOUT ${host_port(host, port)}")
+                    on_early_err(f.clone())
+                    early_err = .Some(move f)
+                    break
+                }
+                let wait_ns = if deadline_ns > 0u64 {
+                    let rem = deadline_ns - now_ns
+                    if rem < DNS_POLL_NS { rem } else { DNS_POLL_NS }
+                } else {
+                    DNS_POLL_NS
+                }
+                let rr = rx.recv_timeout(wait_ns)
+                match move rr {
+                    .Ok(r) => {
+                        dns_res = match r {
+                            .Ok(addrs) => .Some(.Ok(addrs.clone())),
+                            .Err(msg) => .Some(.Err(msg.clone())),
+                        }
+                        break
+                    }
+                    .Err(.Timeout) => {}
+                    .Err(.Closed) => {
+                        dns_res = .Some(.Err("resolver closed"))
+                        break
+                    }
+                }
+            }
+            let _ = std.tasks.Task.join_ok(move t_dns)
+        }
     }
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move ch)
+    if early_err is .Some(f) {
+        fail f
+    }
+    match move dns_res {
+        .Some(.Ok(resolved)) => parse_resolved_addrs(resolved.view_of(), host, port)?,
+        .Some(.Err(msg)) => fail pi_env_daemon.frame.Failure.new("ENOTFOUND", "getaddrinfo ENOTFOUND ${host} (${msg})"),
+        .None => fail pi_env_daemon.frame.Failure.new("ENOTFOUND", "getaddrinfo ENOTFOUND ${host}"),
+    }
+}
+
+fn parse_resolved_addrs(
+    resolved: [str],
+    host: str,
+    port: u16,
+) -> Vec<std.sys.SocketAddr> fails { pi_env_daemon.frame.Failure } {
     if resolved.is_empty() {
         fail pi_env_daemon.frame.Failure.new("ENOTFOUND", "getaddrinfo ENOTFOUND ${host}")
     }
