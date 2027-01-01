@@ -19,7 +19,9 @@ pub const UNKNOWN_FORWARD: str = "This port forward does not exist (any more).\n
 pub const INVALID_REQUEST: str = "This request cannot be passed on to the forwarded port.\n"
 
 const MAX_HEAD_BYTES: u64 = 65_536u64
-const POLL_SLEEP_MS: i64 = 1i64
+const IDLE_BACKOFF_INITIAL_NS: u64 = 100_000u64
+const IDLE_BACKOFF_MID_NS: u64 = 250_000u64
+const IDLE_BACKOFF_MAX_NS: u64 = 1_000_000u64
 
 /// How a forwarded HTTP request body is framed toward `localhost:<port>`.
 @derive(Copy, std.Eq, std.Show)
@@ -425,8 +427,9 @@ pub fn relay_http(
     host_tx: std.sync.Sink<HostEvent>,
     controls: pi_env_daemon.exec.Controls,
     req_id: u32,
+    timeout_ms: u64,
 ) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } {
-    let res = try run_http_relay(id, channel, request, target, host_tx, controls, req_id)
+    let res = try run_http_relay(id, channel, request, target, host_tx, controls, req_id, timeout_ms)
     match res {
         .Ok(()) => {
             host_tx.send(HostEvent.Data { id: id.clone(), kind: FRAME_END, payload: [] })
@@ -468,11 +471,16 @@ pub fn open_ws_local(
     request: RequestHead,
     controls: pi_env_daemon.exec.Controls,
     req_id: u32,
+    timeout_ms: u64,
 ) -> pi_env_daemon.agent.ws.Socket needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } fails { pi_env_daemon.agent.ws.ConnectError } {
-    let fd = connect_local(target.port, LOCAL_TIMEOUT_MS, controls, req_id) catch {
+    let fd = connect_local(target.port, timeout_ms, controls, req_id) catch {
         f => fail pi_env_daemon.agent.ws.ConnectError.Failed { message: f.message },
     }
-    let deadline_ns = std.sys.Clock.now() + LOCAL_TIMEOUT_MS * 1_000_000u64
+    let deadline_ns = if timeout_ms > 0u64 {
+        std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    } else {
+        0u64
+    }
     let proto_opt = first_ws_subprotocol(request.headers.view_of())
     let protos: Vec<str> = match proto_opt {
         .Some(p) => [p],
@@ -573,6 +581,7 @@ fn run_http_relay(
     host_tx: std.sync.Sink<HostEvent>,
     controls: pi_env_daemon.exec.Controls,
     req_id: u32,
+    timeout_ms: u64,
 ) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { RelayFailure } {
     if !request.valid() {
         fail RelayFailure.Invalid
@@ -580,7 +589,7 @@ fn run_http_relay(
     let .Some(framing) = request.framing() else {
         fail RelayFailure.Invalid
     }
-    let fd = connect_local(target.port, LOCAL_TIMEOUT_MS, controls, req_id) catch {
+    let fd = connect_local(target.port, timeout_ms, controls, req_id) catch {
         _ => fail RelayFailure.BeforeResponse,
     }
     let raw_fd = std.os.into_raw(move fd)
@@ -593,7 +602,11 @@ fn run_http_relay(
     let local_fd = std.os.from_raw(raw_fd)
     let head_bytes = build_local_request_head(request, target, framing)
     let conn = pi_env_daemon.net.ConnStream.plain(move local_fd)
-    let deadline_ns = std.sys.Clock.now() + LOCAL_TIMEOUT_MS * 1_000_000u64
+    let deadline_ns = if timeout_ms > 0u64 {
+        std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    } else {
+        0u64
+    }
     let (c1, hwr) = pi_env_daemon.net.ConnStream.write_all(move conn, head_bytes.view_of(), deadline_ns, controls, req_id)
     if hwr is .Err(_) {
         clear_and_close(channel, move c1)
@@ -611,6 +624,7 @@ fn run_http_relay(
     let dec = pi_env_daemon.http1.BodyDecoder.new(.Empty)
     let cur = move c1
     let body_out = std.bytes.Bytes.new()
+    let idle_step: u64 = 0u64
 
     loop {
         if channel.is_ended() {
@@ -685,23 +699,22 @@ fn run_http_relay(
         match head_opt {
             .None => {
                 if try_find_head_end(rx.view_of()) is .None {
-                    let poll_dl = std.sys.Clock.now() + 1_000_000u64
-                    let (nc, outcome) = pi_env_daemon.net.ConnStream.read_upto(move cur, mut rx, 4096u64, poll_dl, controls, req_id)
+                    let (nc, outcome_opt) = pi_env_daemon.net.ConnStream.read_once_nb(move cur, mut rx, 4096u64)
                     cur = move nc
-                    match move outcome {
-                        .Bytes { n: _ } => {
-                            did_work = true
-                            if rx.len() > MAX_HEAD_BYTES {
+                    if move outcome_opt is .Some(outcome) {
+                        match move outcome {
+                            .Bytes { n: _ } => {
+                                did_work = true
+                                if rx.len() > MAX_HEAD_BYTES {
+                                    clear_and_close(channel, move cur)
+                                    fail RelayFailure.BeforeResponse
+                                }
+                            }
+                            .Eof => {
                                 clear_and_close(channel, move cur)
                                 fail RelayFailure.BeforeResponse
                             }
-                        }
-                        .Eof => {
-                            clear_and_close(channel, move cur)
-                            fail RelayFailure.BeforeResponse
-                        }
-                        .Failed { err } => {
-                            if err.code != "ETIMEDOUT" {
+                            .Failed { err: _ } => {
                                 clear_and_close(channel, move cur)
                                 fail RelayFailure.BeforeResponse
                             }
@@ -787,12 +800,31 @@ fn run_http_relay(
             }
         }
 
-        if !did_work {
-            if (try std.tasks.sleep(std.time.millis(POLL_SLEEP_MS))) is .Err(_) {
+        if did_work {
+            idle_step = 0u64
+        } else if (head_opt is .None) && (req_done || idle_step >= 2u64) {
+            // Wake immediately on response head readiness without sleeping through a fixed interval.
+            let _ = pi_env_daemon.net.ConnStream.wait_ready(cur, std.os.POLLIN, 1i32)
+        } else {
+            let wait_ns = idle_backoff_ns(idle_step)
+            if (try std.tasks.sleep(std.time.nanos(wait_ns))) is .Err(_) {
                 clear_and_close(channel, move cur)
                 fail RelayFailure.AfterResponse
             }
+            if idle_step < 2u64 {
+                idle_step += 1u64
+            }
         }
+    }
+}
+
+fn idle_backoff_ns(step: u64) -> u64 {
+    if step == 0u64 {
+        IDLE_BACKOFF_INITIAL_NS
+    } else if step == 1u64 {
+        IDLE_BACKOFF_MID_NS
+    } else {
+        IDLE_BACKOFF_MAX_NS
     }
 }
 
