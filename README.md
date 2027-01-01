@@ -1,12 +1,12 @@
 # BloodyPi
 
-BloodyPi is a native Blood (`0.0.26`) port of [Pi](https://github.com/earendil-works/pi), a minimal, extensible coding agent.
+BloodyPi is a native Blood (`0.0.30`) port of [Pi](https://github.com/earendil-works/pi), a minimal, extensible coding agent.
 
 It compiles to a single native ELF binary of about `19.8 MiB` on Linux x86-64 (`./bloodypi`) spanning all 15 workspace packages with no JavaScript runtime. It separates cwd-bound services (`AgentServices`) from live session state (`SessionRuntime`) behind algebraic `layer` boundaries (`CredentialService`, `FileMutationQueue`, `ToolCatalog`, `ModelBridge`, `WorkerGate`, `McpBridge`, `CodemodeHostBridge`), keeps secrets in `std.Redacted<str>`, and handles images in pure Blood via `image`. It supports interactive TUI mode (OkHSL themes, LaTeX math, Mermaid diagrams, word-level diffs, Kitty/iTerm2 images, kill-ring/undo editing, scrollbar drag, overlays, and slash commands `/login` through `/quit`), print mode (`-p`), JSON event streaming (`--mode json`), typed 35-command NDJSON RPC (`--mode rpc`), JSONL v3 sessions with UUIDv4 filenames and live dark/light HTML export (`--export`), trust-gated persistent stdio and HTTP MCP servers, deferred `tool_search`, the four native Fabric Runtime subsystems (`bloodmode` Lua 5.1 codemode with `@options`, `tools.*`, `models.*`, branch-scoped `store`/`load`, `api(...)`, worker queue, CAS mesh, and SQLite WAL index; `jobs`; `map`; and `review`), multi-type (`chat`, `image`, `classifier`) model catalogs with remote refresh and virtual model fallback routing, all 10 OAuth PKCE/device-code providers, and 8 LLM wire protocols (OpenAI Completions, OpenAI Responses, Anthropic Messages, Google Gemini, AWS Bedrock Converse + SigV4, `pi-messages`, `google-interactions`, and `mistral-conversations`).
 
 ## Quickstart
 
-Requires the `blood` (`0.0.26`) toolchain.
+Requires the `blood` (`0.0.30`) toolchain.
 
 Build and install on Linux (installs to `~/.local/bin/bloodypi` and runs diagnostics):
 
@@ -146,7 +146,7 @@ BloodyPi runs with the OS permissions of the launching user and process. Blood's
 - [CHANGELOG.md](CHANGELOG.md): Release history and notable changes.
 - [CONTRIBUTING.md](CONTRIBUTING.md): Contributor guidelines and verification gates.
 - [SECURITY.md](SECURITY.md): Security policy, credential handling, and vulnerability reporting.
-- [AGENTS.md](AGENTS.md): Operational rules for Blood `0.0.26`, build/test commands, and git safety.
+- [AGENTS.md](AGENTS.md): Operational rules for Blood `0.0.30`, build/test commands, and git safety.
 - [docs/process.md](docs/process.md): Docs-with-code maintenance and API review rules.
 - [docs/slices.md](docs/slices.md): Vertical slice map and carry-over ledger.
 - [docs/benchmarks.md](docs/benchmarks.md): Reproducible benchmark methodology and results.

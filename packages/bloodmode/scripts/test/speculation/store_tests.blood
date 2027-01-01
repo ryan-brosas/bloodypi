@@ -1,0 +1,436 @@
+// Unit and real-FS integration tests for SpeculationStore, FreshnessStamp, SpeculationGate, and StreamSpeculator.
+namespace pi_bloodmode.speculation.store
+
+priv fn json_obj_path(p: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("path", .Str { value: p.clone() })
+    b.finish()
+}
+
+priv fn default_binding() -> SpeculationBindingToken {
+    SpeculationBindingToken.new(.Fabric, 1u64, "cap-digest-1", "scope-digest-1")
+}
+
+test "binding token isolates projection generation capability view and scope and redacts digest" {
+    let b_fabric = SpeculationBindingToken.new(.Fabric, 1u64, "cap-a", "scope-a")
+    let b_native = SpeculationBindingToken.new(.Native, 1u64, "cap-a", "scope-a")
+    let b_gen2 = SpeculationBindingToken.new(.Fabric, 2u64, "cap-a", "scope-a")
+    let b_cap_b = SpeculationBindingToken.new(.Fabric, 1u64, "cap-b", "scope-a")
+    let b_scope_b = SpeculationBindingToken.new(.Fabric, 1u64, "cap-a", "scope-b")
+
+    let d_fab = SpeculationBindingToken.digest(b_fabric)
+    let d_nat = SpeculationBindingToken.digest(b_native)
+    assert !d_fab.eq_str(d_nat.expose().to_owned())
+    assert !d_fab.eq_str(SpeculationBindingToken.digest(b_gen2).expose().to_owned())
+    assert !d_fab.eq_str(SpeculationBindingToken.digest(b_cap_b).expose().to_owned())
+    assert !d_fab.eq_str(SpeculationBindingToken.digest(b_scope_b).expose().to_owned())
+
+    // Redacted Show output never leaks the digest.
+    let shown = std.text.show(d_fab)
+    assert shown.contains("REDACTED")
+    assert !shown.contains(d_fab.expose().to_owned())
+
+    provide { std.sys.MemFs } {
+        let store = SpeculationStore.new()
+        let args = json_obj_path("a.blood")
+        let _ = store.put_ready("tc1", "pi.read", args, b_fabric, "{\"ok\":true}", .None, SpeculationReplay {}, 100u64)
+
+        // Different projection / generation / capability / scope must miss without consuming the fabric entry.
+        assert store.try_take("tc1", "pi.read", args, b_native, 110u64) is .Miss { reason: .Absent }
+        assert store.try_take("tc1", "pi.read", args, b_gen2, 110u64) is .Miss { reason: .Absent }
+        assert store.try_take("tc1", "pi.read", args, b_cap_b, 110u64) is .Miss { reason: .Absent }
+        assert store.try_take("tc1", "pi.read", args, b_scope_b, 110u64) is .Miss { reason: .Absent }
+
+        // Exact matching binding hits and consumes take-once.
+        let hit = store.try_take("tc1", "pi.read", args, b_fabric, 120u64)
+        assert hit is .Hit { result_json: "{\"ok\":true}", .. }
+        assert store.try_take("tc1", "pi.read", args, b_fabric, 130u64) is .Miss { reason: .Absent }
+    }
+}
+
+test "canonical key matching take-once deletion limits ttl and verified accounting" {
+    // Clamping defaults and hard caps: max_concurrent 1..=32, max_entries 1..=1024, default TTL 180_000.
+    let def_store = SpeculationStore.new()
+    assert def_store.max_concurrent() == 4u64
+    assert def_store.max_entries() == 64u64
+    assert def_store.entry_ttl_ms() == 180_000u64
+
+    let capped = SpeculationStore.new(SpeculationStoreConfig {
+        max_concurrent: 999u64,
+        max_entries: 9_999u64,
+        entry_ttl_ms: 9_999_999u64,
+    })
+    assert capped.max_concurrent() == 32u64
+    assert capped.max_entries() == 1_024u64
+    assert capped.entry_ttl_ms() == 1_800_000u64
+
+    provide { std.sys.MemFs } {
+        let store = SpeculationStore.new(SpeculationStoreConfig {
+            max_concurrent: 2u64,
+            max_entries: 3u64,
+            entry_ttl_ms: 1_000u64,
+        })
+        let binding = default_binding()
+
+        // Canonical key equivalence across different JSON object key orders.
+        let a1 = std.json.object()
+        a1.push("b", std.json.Value.from_i64(2i64))
+        a1.push("a", .Str { value: "x" })
+        let args1 = a1.finish()
+
+        let a2 = std.json.object()
+        a2.push("a", .Str { value: "x" })
+        a2.push("b", std.json.Value.from_i64(2i64))
+        let args2 = a2.finish()
+
+        let l1 = store.admit_and_launch("tc1", "pi.grep", args1, binding, .None, SpeculationReplay {}, 100u64)
+        let .Admitted { key: k1 } = l1 else { assert false; return }
+
+        // Duplicate canonical key is skipped by verified.speculation.speculation_admission.
+        assert store.admit_and_launch("tc1", "pi.grep", args2, binding, .None, SpeculationReplay {}, 100u64) == .Skipped
+
+        // 2nd in-flight entry admitted; 3rd skipped by max_concurrent == 2.
+        let l2 = store.admit_and_launch("tc1", "pi.read", json_obj_path("b.blood"), binding, .None, SpeculationReplay {}, 100u64)
+        assert l2 is .Admitted { .. }
+        assert store.admit_and_launch("tc1", "pi.read", json_obj_path("c.blood"), binding, .None, SpeculationReplay {}, 100u64) == .Skipped
+
+        // Once k1 settles, in_flight drops to 1 so a 3rd entry fits under max_entries == 3; 4th hits max_entries.
+        assert store.complete_entry(k1, "{\"lines\":4}", SpeculationReplay { preview_json: .Some("{\"ok\":1}") })
+        let l3 = store.admit_and_launch("tc1", "pi.read", json_obj_path("c.blood"), binding, .None, SpeculationReplay {}, 100u64)
+        assert l3 is .Admitted { .. }
+        assert store.admit_and_launch("tc1", "pi.read", json_obj_path("d.blood"), binding, .None, SpeculationReplay {}, 100u64) == .Skipped
+
+        // Serve k1 via differently ordered args2 (canonical key match + take-once).
+        let served = store.try_take("tc1", "pi.grep", args2, binding, 200u64)
+        match served {
+            .Hit { result_json, replay } => {
+                assert result_json == "{\"lines\":4}"
+                assert replay.preview_json == .Some("{\"ok\":1}")
+            },
+            .Miss { .. } => assert false,
+        }
+        // Take-once: second call misses.
+        assert store.try_take("tc1", "pi.grep", args1, binding, 205u64) is .Miss { reason: .Absent }
+
+        // Expire remaining 2 entries past TTL (created at 100, ttl 1000, now 1200 -> elapsed 1100 > 1000).
+        let swept = store.sweep_expired(1_200u64)
+        assert swept == 2u64
+
+        let m = store.metrics()
+        let acct = store.accounting()
+        assert m.launched == 3u64 && acct.launched == 3u64
+        assert m.hits == 1u64 && acct.served == 1u64
+        assert m.misses == 1u64
+        assert m.skipped == 3u64 && acct.skipped == 3u64
+        assert m.expired == 2u64
+        assert m.wasted == 2u64 && acct.wasted == 2u64
+        assert m.pending == 0u64
+    }
+}
+
+test "mutation epoch invalidation on non-none effects failure abort and invocation end" {
+    provide { std.sys.MemFs } {
+        let store = SpeculationStore.new()
+        let binding = default_binding()
+
+        let _ = store.put_ready("tc1", "pi.read", json_obj_path("a.blood"), binding, "\"a\"", .None, SpeculationReplay {}, 100u64)
+        let _ = store.put_ready("tc1", "pi.read", json_obj_path("b.blood"), binding, "\"b\"", .None, SpeculationReplay {}, 100u64)
+
+        // None effect does NOT bump epoch: entry `a` still hits.
+        assert !store.record_effect(.None)
+        assert store.mutation_epoch() == 0u64
+        assert store.try_take("tc1", "pi.read", json_obj_path("a.blood"), binding, 110u64) is .Hit { result_json: "\"a\"", .. }
+
+        // Non-none effect bumps epoch: entry `b` is invalidated with `.Epoch`.
+        assert store.record_effect(.Scoped)
+        assert store.mutation_epoch() == 1u64
+        assert store.try_take("tc1", "pi.read", json_obj_path("b.blood"), binding, 120u64) is .Miss { reason: .Epoch }
+
+        // Failed entry misses with `.Failed`.
+        let .Admitted { key: fk } = store.admit_and_launch("tc1", "pi.read", json_obj_path("fail.blood"), binding, .None, SpeculationReplay {}, 130u64) else {
+            assert false
+            return
+        }
+        assert store.fail_entry(fk, "ENOENT")
+        assert store.try_take("tc1", "pi.read", json_obj_path("fail.blood"), binding, 140u64) is .Miss { reason: .Failed }
+
+        // Invocation end drops remaining unserved entries and rejects late launches with `.Ended`.
+        let _ = store.put_ready("tc1", "pi.read", json_obj_path("waste.blood"), binding, "\"w\"", .None, SpeculationReplay {}, 150u64)
+        let dropped = store.on_invocation_end("tc1")
+        assert dropped == 1u64
+        assert store.admit_and_launch("tc1", "pi.read", json_obj_path("late.blood"), binding, .None, SpeculationReplay {}, 160u64) == .Ended
+
+        // Direct TTL expiry on try_take.
+        let ttl_store = SpeculationStore.new(SpeculationStoreConfig { max_concurrent: 4u64, max_entries: 8u64, entry_ttl_ms: 500u64 })
+        let _ = ttl_store.put_ready("tc2", "pi.read", json_obj_path("t.blood"), binding, "\"t\"", .None, SpeculationReplay {}, 100u64)
+        assert ttl_store.try_take("tc2", "pi.read", json_obj_path("t.blood"), binding, 700u64) is .Miss { reason: .Expired }
+        assert ttl_store.metrics().expired == 1u64
+
+        let m = store.metrics()
+        assert m.epoch_invalidated == 1u64
+        assert m.invalidated == 1u64
+        assert m.failed == 1u64
+        assert m.wasted == 1u64
+    }
+}
+
+test "real filesystem mtime size drift and symlink containment freshness rejection" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("blood-spec-fresh-")? } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let base = tmp.path()
+        let ws = std.path.join(base, "workspace")
+        let outside = std.path.join(base, "outside")
+        let ok_dirs = try {
+            std.sys.Fs.make_dir_all(ws)?
+            std.sys.Fs.make_dir_all(outside)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert ok_dirs
+
+        let target = std.path.join(ws, "sample.txt")
+        let secret = std.path.join(outside, "secret.txt")
+        let ok_write = try {
+            std.sys.Fs.write(target, std.bytes.of_str("hello"))?
+            std.sys.Fs.write(secret, std.bytes.of_str("top-secret"))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert ok_write
+
+        // 1. Unmodified file passes freshness and serves Hit.
+        let .Some(stamp1) = capture_file_freshness("sample.txt", .Some(ws.clone())) else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        assert stamp1.size_bytes == 5u64
+        assert check_file_freshness(stamp1)
+
+        let store = SpeculationStore.new()
+        let binding = default_binding()
+        let _ = store.put_ready(
+            "tc1",
+            "pi.read",
+            json_obj_path("sample.txt"),
+            binding,
+            "\"hello\"",
+            .File { stamp: stamp1.clone() },
+            SpeculationReplay {},
+            100u64,
+        )
+        assert store.try_take("tc1", "pi.read", json_obj_path("sample.txt"), binding, 110u64) is .Hit { result_json: "\"hello\"", .. }
+
+        // 2. Size drift rejects freshness and returns .Miss { reason: .Freshness }.
+        let _ = store.put_ready(
+            "tc1",
+            "pi.read",
+            json_obj_path("sample.txt"),
+            binding,
+            "\"hello\"",
+            .File { stamp: stamp1.clone() },
+            SpeculationReplay {},
+            120u64,
+        )
+        let ok_grow = try { std.sys.Fs.write(target, std.bytes.of_str("hello world!"))?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok_grow
+        assert !check_file_freshness(stamp1)
+        assert store.try_take("tc1", "pi.read", json_obj_path("sample.txt"), binding, 130u64) is .Miss { reason: .Freshness }
+
+        // 3. Same-size mtime drift rejects freshness deterministically.
+        let .Some(stamp2) = capture_file_freshness("sample.txt", .Some(ws.clone())) else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        assert check_file_freshness(stamp2)
+        let bumped_ts = std.time.Timestamp { ns: stamp2.mtime_ns + 5_000_000_000i64 }
+        let ok_time = try {
+            std.sys.Fs.set_times(target, .Omit, .At { value: bumped_ts })?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert ok_time
+        assert !check_file_freshness(stamp2)
+
+        // 4. Symlink containment: inside link allowed, escaping link & traversal rejected fail-closed.
+        let inside_link = std.path.join(ws, "link_in.txt")
+        let escape_link = std.path.join(ws, "link_out.txt")
+        let ok_links = try {
+            std.sys.Fs.symlink(target, inside_link)?
+            std.sys.Fs.symlink(secret, escape_link)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert ok_links
+
+        let .Some(in_stamp) = capture_file_freshness("link_in.txt", .Some(ws.clone())) else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        assert check_file_freshness(in_stamp)
+        assert capture_file_freshness("link_out.txt", .Some(ws.clone())).is_none()
+        assert capture_file_freshness("../outside/secret.txt", .Some(ws.clone())).is_none()
+        assert !check_file_freshness_in_root(
+            FreshnessStamp { path: escape_link, mtime_ns: 0i64, size_bytes: 10u64 },
+            ws,
+        )
+
+        assert store.metrics().freshness_invalidated == 1u64
+        tmp.close_quiet()
+    }
+}
+
+test "speculation gate tier-a tier-b mcp safe-bash and policy hooks disablement" {
+    let cfg = pi_bloodmode.config.default_config()
+    cfg.speculation.mcp_allowlist = ["exa.*", "github.get_file"]
+    cfg.speculation.safe_bash = true
+    let gate = pi_bloodmode.speculation.SpeculationGate.from_config(cfg)
+    assert gate.is_enabled()
+
+    // Tier-A allowlist (pi.* and tools.*)
+    assert gate.check_candidate("pi.read", json_obj_path("a.blood")) == .AllowTierA
+    assert gate.check_candidate("pi.grep", std.json.object().finish()) == .AllowTierA
+    assert gate.check_candidate("pi.find", std.json.object().finish()) == .AllowTierA
+    assert gate.check_candidate("pi.ls", std.json.object().finish()) == .AllowTierA
+    assert gate.check_candidate("tools.read", json_obj_path("a.blood")) == .AllowTierA
+    assert gate.check_candidate("tools.grep", std.json.object().finish()) == .AllowTierA
+    assert gate.check_candidate("tools.find", std.json.object().finish()) == .AllowTierA
+    assert gate.check_candidate("tools.ls", std.json.object().finish()) == .AllowTierA
+
+    // Mutating / excluded refs denied
+    assert gate.check_candidate("pi.edit", std.json.object().finish()) == .DenyIneligibleRef
+    assert gate.check_candidate("pi.write", std.json.object().finish()) == .DenyIneligibleRef
+    assert gate.check_candidate("compact.cancel", std.json.object().finish()) == .DenyIneligibleRef
+
+    // Tier-A descriptor drift denied by authoritative check_action
+    assert gate.check_action(
+        pi_bloodmode.speculation.SpeculationActionView {
+            ref_str: "pi.read",
+            provider: "pi",
+            risk: .Execute,
+            effect_kind: .Some(.None),
+        },
+        json_obj_path("a.blood"),
+    ) == .DenyRiskMismatch
+    assert gate.check_action(
+        pi_bloodmode.speculation.SpeculationActionView {
+            ref_str: "pi.read",
+            provider: "pi",
+            risk: .Read,
+            effect_kind: .Some(.Emission),
+        },
+        json_obj_path("a.blood"),
+    ) == .DenyEffectNotNone
+
+    // Opt-in safe_bash
+    let safe_cmd = std.json.object()
+    safe_cmd.push("command", .Str { value: "git status --short" })
+    assert gate.check_candidate("pi.bash", safe_cmd.finish()) == .AllowSafeBash
+    let unsafe_cmd = std.json.object()
+    unsafe_cmd.push("command", .Str { value: "rm -rf /tmp/x" })
+    assert gate.check_candidate("pi.bash", unsafe_cmd.finish()) == .DenyUnsafeBash
+
+    // Opt-in Tier-B MCP allowlist and destructive_hint exclusion
+    assert gate.check_action(
+        pi_bloodmode.speculation.SpeculationActionView {
+            ref_str: "mcp.exa.search",
+            provider: "mcp",
+            risk: .Network,
+            effect_kind: .Some(.None),
+        },
+        std.json.object().finish(),
+    ) == .AllowTierBMcp
+    assert gate.check_action(
+        pi_bloodmode.speculation.SpeculationActionView {
+            ref_str: "mcp.exa.delete_index",
+            provider: "mcp",
+            risk: .Network,
+            effect_kind: .Some(.None),
+            annotations: .Some(pi_bloodmode.protocol.ToolAnnotations { destructive_hint: .Some(true) }),
+        },
+        std.json.object().finish(),
+    ) == .DenyMcpAnnotation
+    assert gate.check_action(
+        pi_bloodmode.speculation.SpeculationActionView {
+            ref_str: "mcp.github.create_issue",
+            provider: "mcp",
+            risk: .Network,
+            effect_kind: .Some(.None),
+        },
+        std.json.object().finish(),
+    ) == .DenyMcpNotAllowlisted
+
+    // Always disabled when approvals.policy_hooks == true
+    let hooked_cfg = cfg.clone()
+    hooked_cfg.approvals.policy_hooks = true
+    let hooked_gate = pi_bloodmode.speculation.SpeculationGate.from_config(hooked_cfg)
+    assert !hooked_gate.is_enabled()
+    assert hooked_gate.check_candidate("pi.read", json_obj_path("a.blood")) == .DenyPolicyHooks
+
+    // Always disabled when speculation.enabled == false
+    let off_cfg = cfg.clone()
+    off_cfg.speculation.enabled = false
+    let off_gate = pi_bloodmode.speculation.SpeculationGate.from_config(off_cfg)
+    assert !off_gate.is_enabled()
+    assert off_gate.check_candidate("pi.read", json_obj_path("a.blood")) == .DenyDisabled
+}
+
+test "stream speculator wires partial json lua scanner gate and store end to end" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("blood-spec-e2e-")? } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let dir = tmp.path()
+        let target = std.path.join(dir, "notes.txt")
+        let ok_w = try { std.sys.Fs.write(target, std.bytes.of_str("alpha"))?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok_w
+
+        let cfg = pi_bloodmode.config.default_config()
+        cfg.speculation.mcp_allowlist = ["exa.*"]
+        let sp = pi_bloodmode.speculation.StreamSpeculator.from_config(cfg)
+        assert sp.start_stream("tc-e2e", "fabric_exec")
+
+        let binding = default_binding()
+        let p1 = sp.push_delta(
+            "tc-e2e",
+            "{\"code\": \"local a = pi.read({ path = \\\"notes.txt\\\" })\\nlocal b = pi.ed",
+            binding,
+            .Some(dir.clone()),
+            1_000u64,
+        )
+        assert p1.len() == 1u64
+        assert p1[0u64].call.ref_str == "pi.read"
+        assert p1[0u64].decision == .AllowTierA
+
+        // Complete the speculative result, then stream an ineligible write and an allowlisted MCP read.
+        assert sp.store.complete_entry(p1[0u64].store_key, "{\"text\":\"alpha\"}")
+
+        let p2 = sp.push_delta(
+            "tc-e2e",
+            "it({ path = \\\"notes.txt\\\" })\\nlocal c = mcp.exa.search({ query = \\\"hi\\\" })\"}",
+            binding,
+            .Some(dir.clone()),
+            1_050u64,
+        )
+        assert p2.len() == 1u64
+        assert p2[0u64].call.ref_str == "mcp.exa.search"
+        assert p2[0u64].decision == .AllowTierBMcp
+
+        // Serve the read hit via SpeculationStore.
+        let hit = sp.store.try_take("tc-e2e", "pi.read", json_obj_path("notes.txt"), binding, 1_100u64)
+        assert hit is .Hit { result_json: "{\"text\":\"alpha\"}", .. }
+
+        // Reloading config with policy_hooks = true clears active streams and resets store.
+        let hooked = cfg.clone()
+        hooked.approvals.policy_hooks = true
+        sp.update_config(hooked)
+        assert !sp.gate.is_enabled()
+        assert sp.store.pending_count() == 0u64
+
+        tmp.close_quiet()
+    }
+}

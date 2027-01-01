@@ -1,0 +1,252 @@
+// Tests for pi_bloodmode.daemon.ipc: constant-time SHA-256 auth gate, NDJSON framing, approval and UI-prompt statecharts.
+namespace pi_bloodmode.tests.daemon.ipc_tests
+
+test "constant-time SHA-256 token verification rejects wrong length empty and mismatched tokens" {
+    let secret = pi_bloodmode.daemon.ipc.DaemonAuthToken.new("daemon-secret-9f8e7d6c")
+    assert secret.digest_hex().len() == 64u64
+    assert secret.matches(std.Redacted.new("daemon-secret-9f8e7d6c"))
+    assert !secret.matches(std.Redacted.new("daemon-secret-9f8e7d6d"))
+    assert !secret.matches(std.Redacted.new("short"))
+    assert !secret.matches(std.Redacted.new(""))
+
+    let empty = pi_bloodmode.daemon.ipc.DaemonAuthToken.new("")
+    assert !empty.matches(std.Redacted.new(""))
+}
+
+test "NDJSON control framing roundtrips redacted hello requests responses events and enforces line cap" {
+    let hello_line = pi_bloodmode.daemon.ipc.encode_control_frame(.Hello {
+        id: 1u64,
+        protocol_version: 1u64,
+        token: std.Redacted.new("tok-abc-123"),
+    })
+    let req_line = pi_bloodmode.daemon.ipc.encode_control_frame(.Request {
+        id: 2u64,
+        method: "status",
+        params_json: "{}",
+    })
+    let res_line = pi_bloodmode.daemon.ipc.encode_control_frame(.Response {
+        id: 2u64,
+        ok: true,
+        result_json: .Some("{\"shards\":1}"),
+    })
+    let ev_line = pi_bloodmode.daemon.ipc.encode_control_frame(.Event {
+        subscription_id: "sub-1",
+        kind: "ui_prompt_request",
+        payload_json: "{\"requestId\":\"p1\"}",
+    })
+
+    let dec = pi_bloodmode.daemon.ipc.NdjsonFrameDecoder.new(4096u64)
+    let split_at = hello_line.len() / 2u64
+    let part1 = match dec.push(hello_line[0u64..split_at]) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert part1.len() == 0u64
+
+    let combined: str = hello_line[split_at..hello_line.len()].clone()
+    combined.push(req_line)
+    combined.push(res_line)
+    combined.push(ev_line)
+    let frames = match dec.push(combined) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert frames.len() == 4u64
+    match frames[0] {
+        .Hello { id, protocol_version, token } => {
+            assert id == 1u64
+            assert protocol_version == 1u64
+            assert token.eq_str("tok-abc-123")
+        },
+        _ => assert false,
+    }
+    match frames[1] {
+        .Request { id, method, .. } => {
+            assert id == 2u64
+            assert method == "status"
+        },
+        _ => assert false,
+    }
+    match frames[2] {
+        .Response { id, ok, .. } => {
+            assert id == 2u64
+            assert ok
+        },
+        _ => assert false,
+    }
+    match frames[3] {
+        .Event { subscription_id, kind, .. } => {
+            assert subscription_id == "sub-1"
+            assert kind == "ui_prompt_request"
+        },
+        _ => assert false,
+    }
+
+    // Oversized frame without newline is rejected.
+    let small_dec = pi_bloodmode.daemon.ipc.NdjsonFrameDecoder.new(16u64)
+    assert small_dec.push("0123456789abcdef_overflow").is_err()
+}
+
+test "daemon IPC gate wires verified daemon_auth_gate across unauthorized mismatch valid and shutdown paths" {
+    let gate = pi_bloodmode.daemon.ipc.DaemonIpcGate.new(
+        pi_bloodmode.daemon.ipc.DaemonAuthToken.new("super-secret-token"),
+    )
+    gate.connect("c1")
+    gate.connect("c2")
+    gate.connect("c3")
+
+    // Unauthenticated non-hello request is denied without closing prematurely.
+    let pre_auth = gate.admit_request("c1", 1u64, "status")
+    assert !pre_auth.allowed
+    assert !pre_auth.close_connection
+    assert pre_auth.error_code == .Some("UNAUTHORIZED")
+    assert !gate.is_authenticated("c1")
+
+    // Wrong token on hello is rejected and closes connection.
+    let bad_tok = gate.admit_hello("c2", 1u64, std.Redacted.new("wrong-token"))
+    assert !bad_tok.allowed
+    assert bad_tok.close_connection
+    assert bad_tok.error_code == .Some("UNAUTHORIZED")
+
+    // Protocol mismatch on hello is rejected and closes connection.
+    let bad_proto = gate.admit_hello("c3", 99u64, std.Redacted.new("super-secret-token"))
+    assert !bad_proto.allowed
+    assert bad_proto.close_connection
+    assert bad_proto.error_code == .Some("PROTOCOL_MISMATCH")
+
+    // Valid hello authenticates c1 and allows subsequent requests.
+    let ok_hello = gate.admit_hello("c1", 1u64, std.Redacted.new("super-secret-token"))
+    assert ok_hello.allowed
+    assert !ok_hello.close_connection
+    assert gate.is_authenticated("c1")
+    let ok_req = gate.admit_request("c1", 2u64, "conversation.list")
+    assert ok_req.allowed
+    assert !ok_req.close_connection
+
+    // Once shutting down, authenticated client is rejected and closed.
+    gate.begin_shutdown()
+    let during_close = gate.admit_request("c1", 3u64, "ping")
+    assert !during_close.allowed
+    assert during_close.close_connection
+    assert during_close.error_code == .Some("SHUTTING_DOWN")
+}
+
+test "approval coordinator wires verified daemon_approval_step across write deny nest park approve deny expire" {
+    let ap = pi_bloodmode.daemon.ipc.ApprovalCoordinator.new()
+
+    // Write denial immediately blocks.
+    let r_denied = ap.request(pi_bloodmode.daemon.ipc.ApprovalRequestSpec {
+        key: "k-deny",
+        conversation_id: "conv-1",
+        task_id: 1u64,
+        tool_name: "write",
+        reason: "outside root",
+        write_denied: true,
+        requires_approval: true,
+        is_nested: false,
+        now_ms: 1_000i64,
+    })
+    assert r_denied.phase == .Denied
+    assert r_denied.action == .Block
+    // Terminal Denied cannot be reopened by approve.
+    let reopen = ap.approve("k-deny")
+    assert reopen.phase == .Denied
+    assert reopen.action == .Noop
+
+    // Nested tool call auto-allows instead of deadlocking.
+    let r_nested = ap.request(pi_bloodmode.daemon.ipc.ApprovalRequestSpec {
+        key: "k-nested",
+        conversation_id: "conv-1",
+        task_id: 2u64,
+        tool_name: "bash",
+        reason: "nested call",
+        write_denied: false,
+        requires_approval: true,
+        is_nested: true,
+        now_ms: 1_000i64,
+    })
+    assert r_nested.phase == .Approved
+    assert r_nested.action == .Allow
+
+    // Top-level ask parks Pending, then approves cleanly.
+    let r_park = ap.request(pi_bloodmode.daemon.ipc.ApprovalRequestSpec {
+        key: "k-ask-ok",
+        conversation_id: "conv-1",
+        task_id: 3u64,
+        tool_name: "edit",
+        reason: "approve edit",
+        write_denied: false,
+        requires_approval: true,
+        is_nested: false,
+        now_ms: 1_000i64,
+        timeout_ms: .Some(5_000u64),
+    })
+    assert r_park.phase == .Pending
+    assert r_park.action == .Park
+    assert ap.pending_for_conversation("conv-1").len() == 1u64
+    let r_ok = ap.approve("k-ask-ok", .Some("user allowed"))
+    assert r_ok.phase == .Approved
+    assert r_ok.action == .Allow
+
+    // Overdue Pending approval transitions to Expired + Block.
+    let _ = ap.request(pi_bloodmode.daemon.ipc.ApprovalRequestSpec {
+        key: "k-timeout",
+        conversation_id: "conv-1",
+        task_id: 4u64,
+        tool_name: "bash",
+        reason: "approve bash",
+        write_denied: false,
+        requires_approval: true,
+        is_nested: false,
+        now_ms: 2_000i64,
+        timeout_ms: .Some(1_000u64),
+    })
+    assert ap.expire_overdue(2_999i64).len() == 0u64
+    let expired = ap.expire_overdue(3_000i64)
+    assert expired.len() == 1u64
+    assert expired[0] == "k-timeout"
+    assert ap.phase_of("k-timeout") == .Expired
+    assert ap.approve("k-timeout").action == .Noop
+}
+
+test "UI prompt coordinator wires verified daemon_ui_prompt_step across headless wrong-client answer disconnect timeout" {
+    let ui = pi_bloodmode.daemon.ipc.UiPromptCoordinator.new()
+
+    // No interactive client -> immediately Cancelled + Abort.
+    let headless = ui.request("p-headless", "conv-1", .None, .None, .Confirm, "Continue?", 1_000i64)
+    assert headless.phase == .Cancelled
+    assert headless.action == .Abort
+
+    // Interactive client -> Pending + Dispatch.
+    let disp = ui.request("p-1", "conv-1", .Some("client-a"), .Some("sub-a"), .Input, "Branch?", 1_000i64, .Some(5_000u64))
+    assert disp.phase == .Pending
+    assert disp.action == .Dispatch
+
+    // Wrong client answer and cancel are both Noop.
+    let wrong_ans = ui.answer("p-1", "client-b", pi_bloodmode.daemon.ipc.UiPromptAnswer { value: .Some("hijack") })
+    assert wrong_ans.phase == .Pending
+    assert wrong_ans.action == .Noop
+    let wrong_cancel = ui.answer("p-1", "client-b", pi_bloodmode.daemon.ipc.UiPromptAnswer { cancelled: true })
+    assert wrong_cancel.phase == .Pending
+    assert wrong_cancel.action == .Noop
+
+    // Owning client resolves prompt cleanly.
+    let right_ans = ui.answer("p-1", "client-a", pi_bloodmode.daemon.ipc.UiPromptAnswer { value: .Some("feat/x") })
+    assert right_ans.phase == .Resolved
+    assert right_ans.action == .Complete
+
+    // Client disconnect aborts only that client's pending prompts.
+    let _ = ui.request("p-disc-a", "conv-1", .Some("client-a"), .Some("sub-1"), .Select, "Pick", 2_000i64)
+    let _ = ui.request("p-stay-b", "conv-2", .Some("client-b"), .Some("sub-2"), .Confirm, "Keep", 2_000i64, .Some(3_000u64))
+    let aborted = ui.disconnect_client("client-a")
+    assert aborted.len() == 1u64
+    assert aborted[0] == "p-disc-a"
+    assert ui.phase_of("p-disc-a") == .Cancelled
+    assert ui.phase_of("p-stay-b") == .Pending
+
+    // Timeout aborts overdue pending prompt.
+    let timed_out = ui.expire_overdue(5_000i64)
+    assert timed_out.len() == 1u64
+    assert timed_out[0] == "p-stay-b"
+    assert ui.phase_of("p-stay-b") == .Cancelled
+}

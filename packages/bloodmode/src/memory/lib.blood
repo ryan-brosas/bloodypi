@@ -1,0 +1,854 @@
+// Owns PortableMemorySource service, FsMemorySource directory scanner layer, and authorization-enforcing MemoryEngine facade.
+namespace pi_bloodmode.memory
+
+pub const MEMORY_SOURCE_INTERFACE_VERSION: u64 = 1u64
+pub const DEFAULT_MAX_SESSIONS: u64 = 500u64
+pub const DEFAULT_MAX_SYNC_SESSIONS: u64 = 10_000u64
+pub const DEFAULT_SCAN_ENTRY_LIMIT: u64 = 100_000u64
+const MAX_SESSION_FILE_BYTES: u64 = 67_108_864u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MemorySourceAction {
+    List,
+    Recall,
+    Expand,
+}
+
+@derive(Eq, Show)
+pub struct MemorySourceCoverage {
+    pub complete: bool = true,
+    pub reason: Option<str> = .None,
+}
+
+pub struct SessionDescriptor {
+    pub session_key: str,
+    pub session_id: str,
+    pub revision: str,
+    pub cwd: str = "",
+    pub title: Option<str> = .None,
+    pub updated_at_ms: i64 = 0i64,
+    pub size_bytes: u64 = 0u64,
+}
+
+pub struct SessionListPage {
+    pub sessions: Vec<SessionDescriptor> = [],
+    pub coverage: MemorySourceCoverage = MemorySourceCoverage {},
+}
+
+pub struct SessionSnapshot {
+    pub descriptor: SessionDescriptor,
+    pub raw_jsonl: str,
+    pub selected_leaf_id: pi_bloodmode.memory.lineage.LeafSelection = .PersistedDefault,
+    pub coverage: MemorySourceCoverage = MemorySourceCoverage {},
+}
+
+/// Shareable effect service supplying authorized session snapshots to the memory engine.
+pub shareable service PortableMemorySource default EmptyMemorySource {
+    fn list_sessions(limit: u64) -> SessionListPage
+    fn load_session(session_key: str) -> Option<SessionSnapshot>
+    fn authorize(
+        action: MemorySourceAction,
+        session_key: Option<str>,
+        scope: Option<pi_bloodmode.protocol.scope.PrincipalScope>,
+    ) -> bool
+}
+
+/// Fail-closed default source returning no sessions and denying all access.
+pub layer EmptyMemorySource: PortableMemorySource {
+    fn list_sessions(_limit: u64) -> SessionListPage {
+        SessionListPage {}
+    }
+
+    fn load_session(_session_key: str) -> Option<SessionSnapshot> {
+        .None
+    }
+
+    fn authorize(
+        _action: MemorySourceAction,
+        _session_key: Option<str>,
+        _scope: Option<pi_bloodmode.protocol.scope.PrincipalScope>,
+    ) -> bool {
+        false
+    }
+}
+
+pub struct FsMemorySourceConfig {
+    pub source_id: str = "fs",
+    pub root_dir: str,
+    pub max_sessions: u64 = DEFAULT_MAX_SESSIONS,
+    pub max_sync_sessions: u64 = DEFAULT_MAX_SYNC_SESSIONS,
+    pub scan_entry_limit: u64 = DEFAULT_SCAN_ENTRY_LIMIT,
+    pub require_scope: bool = false,
+}
+
+/// Local filesystem `PortableMemorySource` layer scanning Pi session JSONL directories.
+/// Skips symlinks, rejects traversal keys, and enforces `max_sessions` and `max_sync_sessions`.
+pub layer FsMemorySource(config: FsMemorySourceConfig): PortableMemorySource needs { std.sys.Fs } {
+    fn list_sessions(limit: u64) -> SessionListPage {
+        let cap_sessions = if config.max_sessions == 0u64 { DEFAULT_MAX_SESSIONS } else { config.max_sessions }
+        let cap_sync = if config.max_sync_sessions == 0u64 { DEFAULT_MAX_SYNC_SESSIONS } else { config.max_sync_sessions }
+        let effective_limit = std.num.min(std.num.min(limit, cap_sessions), cap_sync)
+        let scan_limit = if config.scan_entry_limit == 0u64 { DEFAULT_SCAN_ENTRY_LIMIT } else { config.scan_entry_limit }
+
+        let discovered: Vec<DiscoveredFile> = []
+        let examined = 0u64
+        let scan_capped = false
+        let norm_root = std.path.normalize(config.root_dir)
+        scan_jsonl_dir(norm_root, norm_root, scan_limit, mut examined, mut scan_capped, mut discovered)
+        sort_discovered_recency(mut discovered)
+
+        let take = std.num.min(discovered.len(), effective_limit)
+        let descriptors: Vec<SessionDescriptor> = []
+        for i in 0u64..take {
+            let item = discovered[i]
+            let .Some(raw) = pi_bloodmode.storage.read_bounded_private(item.abs_path, MAX_SESSION_FILE_BYTES) else {
+                continue
+            }
+            descriptors.push(descriptor_from_raw(item.session_key, item.mtime_ms, item.size_bytes, raw))
+        }
+
+        let cov = if scan_capped {
+            MemorySourceCoverage { complete: false, reason: .Some("fs_source_scan_capped") }
+        } else if discovered.len() > effective_limit {
+            MemorySourceCoverage { complete: false, reason: .Some("fs_source_max_sessions") }
+        } else {
+            MemorySourceCoverage { complete: true, reason: .None }
+        }
+        SessionListPage {
+            sessions: move descriptors,
+            coverage: move cov,
+        }
+    }
+
+    fn load_session(session_key: str) -> Option<SessionSnapshot> {
+        let .Some(abs_path) = resolve_safe_session_path(config.root_dir, session_key) else {
+            return .None
+        }
+        let .Some(st) = pi_bloodmode.storage.owned_stat(abs_path) else {
+            return .None
+        }
+        if st.kind != .File || st.len > MAX_SESSION_FILE_BYTES {
+            return .None
+        }
+        let .Some(raw) = pi_bloodmode.storage.read_bounded_private(abs_path, MAX_SESSION_FILE_BYTES) else {
+            return .None
+        }
+        if !pi_bloodmode.storage.stat_unchanged(st, pi_bloodmode.storage.owned_stat(abs_path)) {
+            return .None
+        }
+        let mtime_ms = st.modified.ns / 1_000_000i64
+        let desc = descriptor_from_raw(session_key, mtime_ms, st.len, raw)
+        .Some(SessionSnapshot {
+            descriptor: move desc,
+            raw_jsonl: move raw,
+            selected_leaf_id: .PersistedDefault,
+            coverage: MemorySourceCoverage { complete: true, reason: .None },
+        })
+    }
+
+    fn authorize(
+        _action: MemorySourceAction,
+        session_key: Option<str>,
+        scope: Option<pi_bloodmode.protocol.scope.PrincipalScope>,
+    ) -> bool {
+        authorize_scope_for_source(config.source_id, config.require_scope, session_key, scope)
+    }
+}
+
+@derive(Eq, Show)
+pub enum MemoryEngineError {
+    Unauthorized { session_key: Option<str> },
+    SessionNotFound { session_key: str },
+    InvalidParentGraph,
+    StalePointer {
+        session_key: str,
+        expected_source_hash: Option<str>,
+        actual_source_hash: str,
+        expected_lineage_fingerprint: Option<str>,
+        actual_lineage_fingerprint: str,
+    },
+}
+
+pub struct RecallRequest {
+    pub query: Option<str> = .None,
+    pub query_mode: pi_bloodmode.memory.index.QueryMode = .Literal,
+    pub query_match: pi_bloodmode.memory.index.QueryMatch = .Any,
+    pub branches: pi_bloodmode.memory.lineage.BranchesMode = .Active,
+    pub session_key: Option<str> = .None,
+    pub expected_source_hash: Option<str> = .None,
+    pub expected_lineage_fingerprint: Option<str> = .None,
+    pub filters: pi_bloodmode.memory.index.SearchFilters = pi_bloodmode.memory.index.SearchFilters {},
+    pub offset: u64 = 0u64,
+    pub page_size: u64 = pi_bloodmode.memory.index.RECALL_DEFAULT_PAGE_SIZE,
+    pub snippet_chars: u64 = pi_bloodmode.memory.index.RECALL_DEFAULT_SNIPPET_CHARS,
+}
+
+/// High-level source-lossless memory engine facade over `PortableMemorySource` and Cache V6.
+/// Checks `PortableMemorySource.authorize` before loading or returning any session content.
+pub struct MemoryEngine {
+    pub config: pi_bloodmode.config.MemoryConfig = pi_bloodmode.config.MemoryConfig {},
+    pub cache_dir: Option<str> = .None,
+    pub scope: Option<pi_bloodmode.protocol.scope.PrincipalScope> = .None,
+}
+
+pub fn MemoryEngine.new(
+    config: pi_bloodmode.config.MemoryConfig,
+    cache_dir: Option<str>,
+    scope: Option<pi_bloodmode.protocol.scope.PrincipalScope>,
+) -> MemoryEngine {
+    MemoryEngine {
+        config: config.clone(),
+        cache_dir: cache_dir.clone(),
+        scope: scope.clone(),
+    }
+}
+
+/// Searches authorized sessions via Cache V6 hot shards + cold digests and BM25 lexical ranking.
+pub fn MemoryEngine.recall(
+    engine: MemoryEngine,
+    req: RecallRequest,
+) -> Result<pi_bloodmode.memory.index.RecallResponse, MemoryEngineError> needs { PortableMemorySource, std.sys.Fs } {
+    let norm_policy = normalize_policy_of(engine.config)
+    let cache = make_cache(engine)
+
+    // Single-session targeted recall (hydrates directly as a hot shard).
+    if req.session_key is .Some(sk) {
+        if !PortableMemorySource.authorize(.Recall, .Some(sk.clone()), engine.scope) {
+            return .Err(.Unauthorized { session_key: .Some(sk.clone()) })
+        }
+        let .Some(snap) = PortableMemorySource.load_session(sk) else {
+            return .Err(.SessionNotFound { session_key: sk.clone() })
+        }
+        let parsed = pi_bloodmode.memory.lineage.parse_session_jsonl(snap.raw_jsonl)
+        let lineage = match pi_bloodmode.memory.lineage.reconstruct_lineage(parsed, req.branches, snap.selected_leaf_id) {
+            .Ok(lin) => lin,
+            .Err(.InvalidParentGraph) => return .Err(.InvalidParentGraph),
+        }
+        let source_ok = match req.expected_source_hash {
+            .Some(want) => want == parsed.source_hash,
+            .None => true,
+        }
+        let lineage_ok = match req.expected_lineage_fingerprint {
+            .Some(want) => want == lineage.fingerprint,
+            .None => true,
+        }
+        if !pi_bloodmode.verified.policy.pointer_current(
+            pi_bloodmode.verified.policy.PointerCurrentInput {
+                source: source_ok,
+                lineage: lineage_ok,
+            },
+        ) {
+            return .Err(.StalePointer {
+                session_key: sk.clone(),
+                expected_source_hash: req.expected_source_hash.clone(),
+                actual_source_hash: parsed.source_hash.clone(),
+                expected_lineage_fingerprint: req.expected_lineage_fingerprint.clone(),
+                actual_lineage_fingerprint: lineage.fingerprint.clone(),
+            })
+        }
+
+        let shard = load_or_build_hot_shard(cache, snap, parsed, lineage, norm_policy)
+        let reasons = merge_coverage_reasons(snap.coverage, shard.coverage.reasons.view_of())
+        let complete = pi_bloodmode.verified.policy.coverage_complete(
+            pi_bloodmode.verified.policy.CoverageCompleteInput {
+                source_complete: snap.coverage.complete && shard.coverage.complete,
+                truncated: !reasons.is_empty(),
+            },
+        )
+        let incomplete_count = if complete { 0u64 } else { 1u64 }
+        let shards: Vec<pi_bloodmode.memory.index.HotSessionShard> = [move shard]
+        let empty_digests: Vec<pi_bloodmode.memory.index.ColdSessionDigest> = []
+        let sq = pi_bloodmode.memory.index.SearchQuery {
+            query: req.query.clone(),
+            query_mode: req.query_mode,
+            query_match: req.query_match,
+            filters: req.filters.clone(),
+            offset: req.offset,
+            page_size: req.page_size,
+            snippet_chars: req.snippet_chars,
+        }
+        let base_cov = pi_bloodmode.memory.index.MemoryCoverage {
+            complete: complete,
+            indexed_sessions: 1u64,
+            eligible_sessions: 1u64,
+            stale_sessions: 0u64,
+            incomplete_sessions: incomplete_count,
+            reasons: move reasons,
+        }
+        return .Ok(pi_bloodmode.memory.index.search_memory(shards.view_of(), empty_digests.view_of(), sq, base_cov))
+    }
+
+    // Multi-session recall: check list + recall authorization before enumerating or reading content.
+    if !PortableMemorySource.authorize(.List, .None, engine.scope)
+        || !PortableMemorySource.authorize(.Recall, .None, engine.scope)
+    {
+        return .Err(.Unauthorized { session_key: .None })
+    }
+
+    let list_limit = effective_session_limit(engine.config, engine.config.max_sessions)
+    let page = PortableMemorySource.list_sessions(list_limit)
+    let authorized: Vec<SessionDescriptor> = []
+    for desc in page.sessions {
+        if PortableMemorySource.authorize(.Recall, .Some(desc.session_key.clone()), engine.scope) {
+            authorized.push(desc.clone())
+        }
+    }
+
+    let tier_meta: Vec<pi_bloodmode.memory.index.TierSessionMeta> = []
+    for desc in authorized {
+        tier_meta.push(pi_bloodmode.memory.index.TierSessionMeta {
+            session_key: desc.session_key.clone(),
+            updated_at_ms: desc.updated_at_ms,
+        })
+    }
+    let tiers = pi_bloodmode.memory.index.classify_tiers(tier_meta.view_of(), engine.config.hot_sessions)
+
+    let shards: Vec<pi_bloodmode.memory.index.HotSessionShard> = []
+    let digests: Vec<pi_bloodmode.memory.index.ColdSessionDigest> = []
+    let reason_set: Set<str> = Set.new<str>()
+    if !page.coverage.complete {
+        if page.coverage.reason is .Some(r) { reason_set.insert(r.clone()) }
+    }
+    let indexed = 0u64
+    let incomplete = 0u64
+
+    for desc in authorized {
+        let .Some(snap) = PortableMemorySource.load_session(desc.session_key) else {
+            reason_set.insert("source_unavailable")
+            continue
+        }
+        let parsed = pi_bloodmode.memory.lineage.parse_session_jsonl(snap.raw_jsonl)
+        let lineage = match pi_bloodmode.memory.lineage.reconstruct_lineage(parsed, req.branches, snap.selected_leaf_id) {
+            .Ok(lin) => lin,
+            .Err(.InvalidParentGraph) => {
+                reason_set.insert("invalid_parent_graph")
+                incomplete += 1u64
+                continue
+            },
+        }
+        indexed += 1u64
+        let tier = tiers.lookup(desc.session_key) ?? .Cold
+        if tier == .Hot {
+            let shard = load_or_build_hot_shard(cache, snap, parsed, lineage, norm_policy)
+            if !shard.coverage.complete {
+                incomplete += 1u64
+                for r in shard.coverage.reasons { reason_set.insert(r.clone()) }
+            }
+            shards.push(move shard)
+        } else {
+            let digest = load_or_build_cold_digest(cache, engine.config, snap, parsed, lineage, norm_policy)
+            if !digest.coverage.complete {
+                incomplete += 1u64
+                for r in digest.coverage.reasons { reason_set.insert(r.clone()) }
+            }
+            digests.push(move digest)
+        }
+    }
+
+    let eligible = authorized.len()
+    let stale = if eligible > indexed { eligible - indexed } else { 0u64 }
+    let reasons = sorted_set(reason_set)
+    let complete = pi_bloodmode.verified.policy.coverage_complete(
+        pi_bloodmode.verified.policy.CoverageCompleteInput {
+            source_complete: page.coverage.complete && stale == 0u64 && incomplete == 0u64,
+            truncated: !reasons.is_empty(),
+        },
+    )
+    let base_cov = pi_bloodmode.memory.index.MemoryCoverage {
+        complete: complete,
+        indexed_sessions: indexed,
+        eligible_sessions: eligible,
+        stale_sessions: stale,
+        incomplete_sessions: incomplete,
+        reasons: move reasons,
+    }
+    let sq = pi_bloodmode.memory.index.SearchQuery {
+        query: req.query.clone(),
+        query_mode: req.query_mode,
+        query_match: req.query_match,
+        filters: req.filters.clone(),
+        offset: req.offset,
+        page_size: req.page_size,
+        snippet_chars: req.snippet_chars,
+    }
+    .Ok(pi_bloodmode.memory.index.search_memory(shards.view_of(), digests.view_of(), sq, base_cov))
+}
+
+/// Losslessly expands verified pages from an authorized session.
+pub fn MemoryEngine.expand(
+    engine: MemoryEngine,
+    req: pi_bloodmode.memory.expand.ExpandRequest,
+) -> Result<pi_bloodmode.memory.expand.ExpandPage, pi_bloodmode.memory.expand.ExpandError> needs { PortableMemorySource } {
+    if !PortableMemorySource.authorize(.Expand, .Some(req.session_key.clone()), engine.scope) {
+        return .Err(.Unauthorized { session_key: req.session_key.clone() })
+    }
+    let .Some(snap) = PortableMemorySource.load_session(req.session_key) else {
+        return .Err(.SessionNotFound { session_key: req.session_key.clone() })
+    }
+    pi_bloodmode.memory.expand.expand_session_jsonl(snap.raw_jsonl, req, snap.selected_leaf_id)
+}
+
+/// Returns a deterministic structural outline for an authorized session.
+pub fn MemoryEngine.outline(
+    engine: MemoryEngine,
+    req: pi_bloodmode.memory.expand.OutlineRequest,
+) -> Result<pi_bloodmode.memory.expand.SessionOutline, pi_bloodmode.memory.expand.ExpandError> needs { PortableMemorySource } {
+    if !PortableMemorySource.authorize(.Expand, .Some(req.session_key.clone()), engine.scope) {
+        return .Err(.Unauthorized { session_key: req.session_key.clone() })
+    }
+    let .Some(snap) = PortableMemorySource.load_session(req.session_key) else {
+        return .Err(.SessionNotFound { session_key: req.session_key.clone() })
+    }
+    pi_bloodmode.memory.expand.outline_session_jsonl(snap.raw_jsonl, req, snap.selected_leaf_id)
+}
+
+/// Lists authorized sessions with hot/cold tiers, entry counts, and lineage fingerprints.
+pub fn MemoryEngine.sessions(
+    engine: MemoryEngine,
+    branches: pi_bloodmode.memory.lineage.BranchesMode,
+    limit: u64,
+) -> Result<pi_bloodmode.memory.expand.SessionsList, MemoryEngineError> needs { PortableMemorySource, std.sys.Fs } {
+    if !PortableMemorySource.authorize(.List, .None, engine.scope) {
+        return .Err(.Unauthorized { session_key: .None })
+    }
+    let effective = effective_session_limit(engine.config, if limit == 0u64 { DEFAULT_MAX_SESSIONS } else { limit })
+    let page = PortableMemorySource.list_sessions(effective)
+    let authorized: Vec<SessionDescriptor> = []
+    for desc in page.sessions {
+        if PortableMemorySource.authorize(.List, .Some(desc.session_key.clone()), engine.scope) {
+            authorized.push(desc.clone())
+        }
+    }
+
+    let tier_meta: Vec<pi_bloodmode.memory.index.TierSessionMeta> = []
+    for desc in authorized {
+        tier_meta.push(pi_bloodmode.memory.index.TierSessionMeta {
+            session_key: desc.session_key.clone(),
+            updated_at_ms: desc.updated_at_ms,
+        })
+    }
+    let tiers = pi_bloodmode.memory.index.classify_tiers(tier_meta.view_of(), engine.config.hot_sessions)
+    let norm_policy = normalize_policy_of(engine.config)
+    let cache = make_cache(engine)
+
+    let summaries: Vec<pi_bloodmode.memory.expand.SessionSummary> = []
+    let reason_set: Set<str> = Set.new<str>()
+    if !page.coverage.complete {
+        if page.coverage.reason is .Some(r) { reason_set.insert(r.clone()) }
+    }
+    let indexed = 0u64
+    let incomplete = 0u64
+
+    for desc in authorized {
+        let tier = tiers.lookup(desc.session_key) ?? .Cold
+        let .Some(snap) = PortableMemorySource.load_session(desc.session_key) else {
+            reason_set.insert("source_unavailable")
+            continue
+        }
+        let parsed = pi_bloodmode.memory.lineage.parse_session_jsonl(snap.raw_jsonl)
+        let lineage = match pi_bloodmode.memory.lineage.reconstruct_lineage(parsed, branches, snap.selected_leaf_id) {
+            .Ok(lin) => lin,
+            .Err(.InvalidParentGraph) => {
+                reason_set.insert("invalid_parent_graph")
+                incomplete += 1u64
+                continue
+            },
+        }
+        indexed += 1u64
+        if tier == .Hot {
+            let shard = load_or_build_hot_shard(cache, snap, parsed, lineage, norm_policy)
+            if !shard.coverage.complete {
+                incomplete += 1u64
+                for r in shard.coverage.reasons { reason_set.insert(r.clone()) }
+            }
+            summaries.push(pi_bloodmode.memory.expand.SessionSummary {
+                session_key: desc.session_key.clone(),
+                session_id: shard.session_id,
+                cwd: shard.cwd,
+                updated_at_ms: desc.updated_at_ms,
+                entry_count: shard.entries.len(),
+                tier: .Hot,
+                branches: branches,
+                source_hash: shard.source_hash,
+                lineage_fingerprint: shard.lineage_fingerprint,
+            })
+        } else {
+            let digest = load_or_build_cold_digest(cache, engine.config, snap, parsed, lineage, norm_policy)
+            if !digest.coverage.complete {
+                incomplete += 1u64
+                for r in digest.coverage.reasons { reason_set.insert(r.clone()) }
+            }
+            summaries.push(pi_bloodmode.memory.expand.SessionSummary {
+                session_key: desc.session_key.clone(),
+                session_id: digest.session_id,
+                cwd: digest.cwd,
+                updated_at_ms: desc.updated_at_ms,
+                entry_count: digest.entry_count,
+                tier: .Cold,
+                branches: branches,
+                source_hash: digest.source_hash,
+                lineage_fingerprint: digest.lineage_fingerprint,
+            })
+        }
+    }
+
+    let eligible = authorized.len()
+    let stale = if eligible > indexed { eligible - indexed } else { 0u64 }
+    let reasons = sorted_set(reason_set)
+    let complete = pi_bloodmode.verified.policy.coverage_complete(
+        pi_bloodmode.verified.policy.CoverageCompleteInput {
+            source_complete: page.coverage.complete && stale == 0u64 && incomplete == 0u64,
+            truncated: !reasons.is_empty(),
+        },
+    )
+
+    .Ok(pi_bloodmode.memory.expand.SessionsList {
+        branches: branches,
+        sessions: move summaries,
+        coverage: pi_bloodmode.memory.index.MemoryCoverage {
+            complete: complete,
+            indexed_sessions: indexed,
+            eligible_sessions: eligible,
+            stale_sessions: stale,
+            incomplete_sessions: incomplete,
+            reasons: move reasons,
+        },
+    })
+}
+
+priv struct DiscoveredFile {
+    abs_path: str,
+    session_key: str,
+    mtime_ms: i64,
+    size_bytes: u64,
+}
+
+priv fn scan_jsonl_dir(
+    root: str,
+    current_dir: str,
+    scan_limit: u64,
+    mut examined: u64,
+    mut scan_capped: bool,
+    mut out: Vec<DiscoveredFile>,
+) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(current_dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if examined >= scan_limit {
+            scan_capped = true
+            return
+        }
+        examined += 1u64
+        let child = std.path.join(current_dir, entry.name)
+        let .Some(st) = pi_bloodmode.storage.owned_stat(child) else {
+            // Skip symlinks and unstatable paths so link cycles can never hang discovery.
+            continue
+        }
+        if st.kind == .Dir {
+            scan_jsonl_dir(root, child, scan_limit, mut examined, mut scan_capped, mut out)
+            if scan_capped { return }
+        } else if st.kind == .File && entry.name.ends_with(".jsonl") {
+            let rel = relative_key(root, child)
+            if !rel.is_empty() {
+                out.push(DiscoveredFile {
+                    abs_path: move child,
+                    session_key: move rel,
+                    mtime_ms: st.modified.ns / 1_000_000i64,
+                    size_bytes: st.len,
+                })
+            }
+        }
+    }
+}
+
+priv fn relative_key(root: str, abs_path: str) -> str {
+    let norm_root = std.path.normalize(root)
+    let norm_abs = std.path.normalize(abs_path)
+    let prefix = if norm_root.ends_with("/") { norm_root.clone() } else { "${norm_root}/" }
+    if norm_abs.starts_with(prefix) {
+        norm_abs[prefix.len()..norm_abs.len()].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn resolve_safe_session_path(root_dir: str, session_key: str) -> Option<str> needs { std.sys.Fs } {
+    if session_key.is_empty()
+        || !session_key.ends_with(".jsonl")
+        || session_key.starts_with("/")
+        || pi_bloodmode.storage.has_nul_byte(session_key)
+    {
+        return .None
+    }
+    let segments = session_key.split("/")
+    if segments.is_empty() {
+        return .None
+    }
+    for seg in segments {
+        if !pi_bloodmode.storage.safe_path_segment(seg) {
+            return .None
+        }
+    }
+    let norm_root = std.path.normalize(root_dir)
+    let joined = std.path.normalize(std.path.join(norm_root, session_key))
+    let prefix = if norm_root.ends_with("/") { norm_root.clone() } else { "${norm_root}/" }
+    if !joined.starts_with(prefix) {
+        return .None
+    }
+
+    // Refuse symlinks at every intermediate directory component under root_dir.
+    let cur = norm_root.clone()
+    let parent_count = segments.len() - 1u64
+    for i in 0u64..parent_count {
+        cur = std.path.join(cur, segments[i])
+        let .Some(dir_st) = pi_bloodmode.storage.owned_stat(cur) else {
+            return .None
+        }
+        if dir_st.kind != .Dir {
+            return .None
+        }
+    }
+
+    // Refuse leaf symlinks or hard-linked targets, then verify canonical path containment.
+    let .Some(file_st) = pi_bloodmode.storage.owned_stat(joined) else {
+        return .None
+    }
+    if file_st.kind != .File {
+        return .None
+    }
+    let resolved_root = try { std.sys.Fs.resolve(norm_root)? } catch { std.sys.IoError { .. } => return .None }
+    let resolved_file = try { std.sys.Fs.resolve(joined)? } catch { std.sys.IoError { .. } => return .None }
+    let resolved_prefix = if resolved_root.ends_with("/") { resolved_root.clone() } else { "${resolved_root}/" }
+    if !resolved_file.starts_with(resolved_prefix) {
+        return .None
+    }
+    .Some(move joined)
+}
+
+priv fn sort_discovered_recency(mut xs: Vec<DiscoveredFile>) {
+    let i = 1u64
+    while i < xs.len() {
+        let cur = xs[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev = xs[j - 1u64]
+            let before = cur.mtime_ms > prev.mtime_ms
+                || (cur.mtime_ms == prev.mtime_ms
+                    && pi_bloodmode.storage.compare_code_units(cur.session_key, prev.session_key) == .Less)
+            if before {
+                xs[j] = prev.clone()
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        xs[j] = move cur
+        i += 1u64
+    }
+}
+
+priv fn descriptor_from_raw(session_key: str, mtime_ms: i64, size_bytes: u64, raw: str) -> SessionDescriptor {
+    let header = pi_bloodmode.memory.lineage.parse_session_header_line(raw)
+    let sid = match header {
+        .Some(h) if !h.session_id.is_empty() => h.session_id.clone(),
+        _ => stem_of(session_key),
+    }
+    let cwd = match header {
+        .Some(h) => h.cwd.clone(),
+        .None => "",
+    }
+    SessionDescriptor {
+        session_key: session_key.clone(),
+        session_id: move sid,
+        revision: pi_bloodmode.memory.lineage.compute_source_hash(raw),
+        cwd: move cwd,
+        updated_at_ms: mtime_ms,
+        size_bytes: size_bytes,
+    }
+}
+
+priv fn stem_of(session_key: str) -> str {
+    let leaf = try { std.path.file_name_in(std.path.host_flavor(), session_key)? } catch {
+        std.NotFound { .. } => session_key.clone(),
+    }
+    if leaf.ends_with(".jsonl") && leaf.len() > 6u64 {
+        leaf[0u64..leaf.len() - 6u64].clone()
+    } else {
+        leaf
+    }
+}
+
+priv fn authorize_scope_for_source(
+    source_id: str,
+    require_scope: bool,
+    session_key: Option<str>,
+    scope: Option<pi_bloodmode.protocol.scope.PrincipalScope>,
+) -> bool {
+    let .Some(sc) = scope else {
+        return !require_scope
+    }
+    let sid = if source_id.is_empty() { "fs" } else { source_id }
+    match session_key {
+        .Some(sk) => {
+            if sk.is_empty() || sk.starts_with("/") || pi_bloodmode.storage.has_nul_byte(sk) {
+                return false
+            }
+            let resource = "memory:${sid}/${sk}"
+            match pi_bloodmode.protocol.scope.scope_allows_grant(sc, resource, .Read) {
+                .Ok(true) => true,
+                .Ok(false) | .Err(_) => false,
+            }
+        },
+        .None => {
+            match pi_bloodmode.protocol.scope.scope_allows_grant(sc, "memory:${sid}", .Read) {
+                .Err(_) => return false,
+                .Ok(true) => return true,
+                .Ok(false) => (),
+            }
+            match pi_bloodmode.protocol.scope.scope_allows_grant(sc, "memory:${sid}/*", .Read) {
+                .Err(_) => return false,
+                .Ok(true) => return true,
+                .Ok(false) => (),
+            }
+            let prefix = "memory:${sid}/"
+            for g in sc.grants {
+                if g.resource.starts_with(prefix) && g.actions.contains(.Read) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn normalize_policy_of(cfg: pi_bloodmode.config.MemoryConfig) -> pi_bloodmode.memory.index.NormalizePolicy {
+    pi_bloodmode.memory.index.NormalizePolicy {
+        max_entry_chars: if cfg.max_entry_chars == 0u64 {
+            pi_bloodmode.memory.index.DEFAULT_MAX_ENTRY_CHARS
+        } else {
+            cfg.max_entry_chars
+        },
+        index_thinking: cfg.index_thinking,
+        index_tool_output: cfg.index_tool_output,
+    }
+}
+
+priv fn make_cache(engine: MemoryEngine) -> Option<pi_bloodmode.memory.index.MemoryCacheV6> {
+    let dir_opt: Option<str> = match engine.cache_dir {
+        .Some(d) => .Some(d.clone()),
+        .None => engine.config.index_dir.clone(),
+    }
+    match dir_opt {
+        .Some(dir) if !dir.trim().is_empty() => .Some(pi_bloodmode.memory.index.MemoryCacheV6 {
+            cache_dir: move dir,
+            hot_sessions: engine.config.hot_sessions,
+            max_cold_vocabulary_bytes: engine.config.max_cold_vocabulary_bytes,
+            max_cold_cache_bytes: engine.config.max_cold_cache_bytes,
+        }),
+        _ => .None,
+    }
+}
+
+priv fn load_or_build_hot_shard(
+    cache_opt: Option<pi_bloodmode.memory.index.MemoryCacheV6>,
+    snap: SessionSnapshot,
+    parsed: pi_bloodmode.memory.lineage.ParsedSession,
+    lineage: pi_bloodmode.memory.lineage.SessionLineage,
+    policy: pi_bloodmode.memory.index.NormalizePolicy,
+) -> pi_bloodmode.memory.index.HotSessionShard needs { std.sys.Fs } {
+    let pkey = pi_bloodmode.memory.index.shard_policy_key(policy, lineage)
+    if cache_opt is .Some(cache) {
+        if cache.load_hot_shard(
+            snap.descriptor.session_key,
+            parsed.source_hash,
+            lineage.fingerprint,
+            lineage.branches,
+            pkey,
+        ) is .Some(hit) {
+            return hit
+        }
+    }
+    let norm = pi_bloodmode.memory.index.normalize_session(parsed, snap.descriptor.session_key, lineage, policy)
+    let shard = pi_bloodmode.memory.index.build_hot_shard(
+        norm,
+        snap.descriptor.updated_at_ms,
+        snap.descriptor.size_bytes,
+        policy,
+        lineage,
+    )
+    if cache_opt is .Some(cache) {
+        let _ = cache.publish_hot_shard(shard)
+    }
+    shard
+}
+
+priv fn load_or_build_cold_digest(
+    cache_opt: Option<pi_bloodmode.memory.index.MemoryCacheV6>,
+    cfg: pi_bloodmode.config.MemoryConfig,
+    snap: SessionSnapshot,
+    parsed: pi_bloodmode.memory.lineage.ParsedSession,
+    lineage: pi_bloodmode.memory.lineage.SessionLineage,
+    policy: pi_bloodmode.memory.index.NormalizePolicy,
+) -> pi_bloodmode.memory.index.ColdSessionDigest needs { std.sys.Fs } {
+    let pkey = pi_bloodmode.memory.index.digest_policy_key(
+        cfg.max_cold_vocabulary_bytes,
+        cfg.max_cold_cache_bytes,
+        policy,
+        lineage,
+    )
+    if cache_opt is .Some(cache) {
+        if cache.load_cold_digest(
+            snap.descriptor.session_key,
+            parsed.source_hash,
+            lineage.fingerprint,
+            lineage.branches,
+            pkey,
+        ) is .Some(hit) {
+            return hit
+        }
+    }
+    let full_policy = pi_bloodmode.memory.index.NormalizePolicy {
+        max_entry_chars: pi_bloodmode.verified.VERIFIED_NAT_MAX,
+        index_thinking: policy.index_thinking,
+        index_tool_output: policy.index_tool_output,
+    }
+    let norm = pi_bloodmode.memory.index.normalize_session(parsed, snap.descriptor.session_key, lineage, full_policy)
+    let digest = pi_bloodmode.memory.index.fold_cold_digest(
+        norm,
+        snap.descriptor.updated_at_ms,
+        snap.descriptor.size_bytes,
+        policy,
+        lineage,
+        cfg.max_cold_vocabulary_bytes,
+        cfg.max_cold_cache_bytes,
+    )
+    if cache_opt is .Some(cache) {
+        let _ = cache.publish_cold_digest(digest)
+    }
+    digest
+}
+
+priv fn effective_session_limit(cfg: pi_bloodmode.config.MemoryConfig, requested: u64) -> u64 {
+    let max_s = if cfg.max_sessions == 0u64 { DEFAULT_MAX_SESSIONS } else { cfg.max_sessions }
+    let max_sync = if cfg.max_sync_sessions == 0u64 { DEFAULT_MAX_SYNC_SESSIONS } else { cfg.max_sync_sessions }
+    std.num.min(std.num.min(requested, max_s), max_sync)
+}
+
+priv fn merge_coverage_reasons(src_cov: MemorySourceCoverage, norm_reasons: [str]) -> Vec<str> {
+    let set: Set<str> = Set.new<str>()
+    if !src_cov.complete {
+        if src_cov.reason is .Some(r) { set.insert(r.clone()) }
+    }
+    for i in 0u64..norm_reasons.len() {
+        set.insert(norm_reasons[i].clone())
+    }
+    sorted_set(set)
+}
+
+priv fn sorted_set(set: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in set.items_view() {
+        out.push(item.clone())
+    }
+    pi_bloodmode.storage.sort_strings_in_place(mut out)
+    out
+}

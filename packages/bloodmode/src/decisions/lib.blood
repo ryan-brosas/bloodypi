@@ -1,0 +1,1329 @@
+// Durable DecisionStore over mesh.cas with CAS retry, indexing, pruning, shutdown cancel, and host builders.
+namespace pi_bloodmode.decisions
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DecisionStatusFilter {
+    All,
+    Open,
+    Resolved,
+    Exact { status: pi_bloodmode.decisions.model.DecisionStatus },
+}
+
+@derive(Eq, Show)
+pub struct DecisionListFilter {
+    pub status: DecisionStatusFilter = .All,
+    pub holder: Option<pi_bloodmode.decisions.model.Holder> = .None,
+    pub limit: u64 = 50u64,
+}
+
+@derive(Eq, Show)
+pub struct DecisionMutation {
+    pub record: pi_bloodmode.decisions.model.DecisionRecord,
+    pub version: u64,
+    pub events: Vec<pi_bloodmode.decisions.model.DecisionWakeEvent> = [],
+}
+
+@derive(Eq, Show)
+pub struct DecisionLookup {
+    pub record: pi_bloodmode.decisions.model.DecisionRecord,
+    pub version: u64,
+    pub events: Vec<pi_bloodmode.decisions.model.DecisionWakeEvent> = [],
+}
+
+@derive(Eq, Show)
+pub struct DecisionListResult {
+    pub records: Vec<pi_bloodmode.decisions.model.DecisionRecord> = [],
+    pub events: Vec<pi_bloodmode.decisions.model.DecisionWakeEvent> = [],
+}
+
+@derive(Eq, Show)
+pub struct PruneReport {
+    pub pruned_ids: Vec<str> = [],
+    pub remaining_count: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct ShutdownCancelReport {
+    pub cancelled: Vec<DecisionMutation> = [],
+    pub events: Vec<pi_bloodmode.decisions.model.DecisionWakeEvent> = [],
+}
+
+@derive(Eq, Show)
+pub struct HeadlessApprovalSpec {
+    pub action_ref: str,
+    pub risk: str,
+    pub description: str,
+    pub reason: Option<str> = .None,
+    pub timeout_ms: Option<u64> = .None,
+    pub raised_by: pi_bloodmode.decisions.model.RaisedBy,
+}
+
+@derive(Eq, Show)
+pub struct ChildQuestionSpec {
+    pub child_name: str,
+    pub run_id: str,
+    pub actor_id: Option<str> = .None,
+    pub child_session_id: Option<str> = .None,
+    pub host_id: Option<str> = .None,
+    pub input: pi_bloodmode.decisions.model.DecisionInputKind,
+    pub title: str,
+    pub message: Option<str> = .None,
+    pub option_labels: Vec<str> = [],
+    pub timeout_ms: Option<u64> = .None,
+    pub hold_questions: bool = false,
+}
+
+pub struct DecisionStore {
+    pub state_path: str,
+    pub host_id: str,
+    pub actor_name: str,
+    pub max_open_decisions: u64 = pi_bloodmode.decisions.model.MAX_OPEN_DECISIONS,
+    pub prune_threshold: u64 = pi_bloodmode.decisions.model.PRUNE_THRESHOLD,
+    pub resolved_retention_ms: u64 = pi_bloodmode.decisions.model.RESOLVED_RETENTION_MS,
+    pub max_tombstones: u64 = pi_bloodmode.mesh.cas.MESH_DEFAULT_MAX_TOMBSTONES,
+    pub max_state_bytes: u64 = pi_bloodmode.mesh.cas.MESH_DEFAULT_MAX_STATE_BYTES,
+}
+
+priv struct IndexEntry {
+    id: str,
+    status: pi_bloodmode.decisions.model.DecisionStatus,
+    holder: pi_bloodmode.decisions.model.Holder,
+    created_at_ms: u64,
+    deadline_ms: Option<u64> = .None,
+    resolved_at_ms: Option<u64> = .None,
+    host_id: Option<str> = .None,
+    version: u64 = 0u64,
+}
+
+priv struct LoadedDecision {
+    record: pi_bloodmode.decisions.model.DecisionRecord,
+    version: u64,
+    updated_by_id: str,
+}
+
+priv const MAX_CAS_RETRIES: u64 = 8u64
+priv const MAX_INDEX_RETRIES: u64 = 16u64
+priv const MAX_LIST_LIMIT: u64 = 200u64
+
+pub fn DecisionStore.new(state_path: str, host_id: str, actor_name: str) -> DecisionStore {
+    DecisionStore {
+        state_path: state_path.clone(),
+        host_id: host_id.clone(),
+        actor_name: actor_name.clone(),
+    }
+}
+
+pub fn DecisionStore.raise(
+    store: DecisionStore,
+    req: pi_bloodmode.decisions.model.RaiseRequest,
+    now_ms: u64,
+) -> Result<DecisionMutation, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let normalized = req.clone()
+    if normalized.raised_by.host_id.is_none() && !store.host_id.trim().is_empty() {
+        normalized.raised_by.host_id = .Some(store.host_id.clone())
+    }
+
+    let events = Vec.new<pi_bloodmode.decisions.model.DecisionWakeEvent>()
+    let (index_entries, index_version) = load_and_refresh_due_index(store, now_ms, mut events)?
+    let open_count = count_open_index_entries(index_entries)
+    if open_count >= store.max_open_decisions {
+        // Re-verify open entries against authoritative records before rejecting.
+        index_entries = reconcile_open_index_entries(store, index_entries, now_ms, mut events)?
+        open_count = count_open_index_entries(index_entries)
+        if open_count >= store.max_open_decisions {
+            return .Err(.OpenLimitReached { limit: store.max_open_decisions })
+        }
+    }
+
+    if needs_prune(store, index_entries, now_ms, 1u64) {
+        let _ = prune_resolved_with_headroom(store, now_ms, 1u64)?
+    }
+
+    let explicit_id = normalized.id.clone()
+    for attempt in 0u64..MAX_CAS_RETRIES {
+        let candidate_id = match explicit_id {
+            .Some(id) => id.clone(),
+            .None => generate_decision_id(store.host_id, normalized.title, now_ms, index_version, index_entries.len(), attempt),
+        }
+        let record = pi_bloodmode.decisions.model.validate_raise_request(normalized, candidate_id, now_ms)?
+        let key = decision_key(record.id)
+        let outcome = cas_put(
+            store,
+            key,
+            0u64,
+            pi_bloodmode.decisions.model.DecisionRecord.to_json(record),
+            store.host_id,
+            store.actor_name,
+            now_ms,
+        )?
+        if outcome.ok {
+            let entry = index_entry_for_record(record, outcome.version)
+            update_index(store, now_ms, [entry], [])?
+            let wake = pi_bloodmode.decisions.model.DecisionWakeEvent.for_record(
+                .Raised,
+                record,
+                outcome.version,
+                now_ms,
+            )
+            events.push(wake)
+            return .Ok(DecisionMutation {
+                record: record,
+                version: outcome.version,
+                events: events,
+            })
+        }
+        if outcome.plan == "Conflict" {
+            if explicit_id.is_some() {
+                return .Err(.CasConflict { id: record.id.clone() })
+            }
+            continue
+        }
+        return .Err(.StorageError { message: "failed to persist decision ${record.id}: ${outcome.plan}" })
+    }
+    .Err(.CasConflict { id: explicit_id ?? "decisions/new" })
+}
+
+pub fn DecisionStore.get(
+    store: DecisionStore,
+    id: str,
+    now_ms: u64,
+) -> Result<Option<DecisionLookup>, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if !pi_bloodmode.decisions.model.valid_decision_id(id) {
+        return .Err(.InvalidInput { message: "invalid decision id: ${id}" })
+    }
+    let events = Vec.new<pi_bloodmode.decisions.model.DecisionWakeEvent>()
+    let .Some(loaded) = load_and_expire_decision(store, id, now_ms, mut events)? else {
+        return .Ok(.None)
+    }
+    .Ok(.Some(DecisionLookup {
+        record: loaded.record,
+        version: loaded.version,
+        events: events,
+    }))
+}
+
+pub fn DecisionStore.list(
+    store: DecisionStore,
+    filter: DecisionListFilter,
+    now_ms: u64,
+) -> Result<DecisionListResult, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let limit = clamp_list_limit(filter.limit)
+    let events = Vec.new<pi_bloodmode.decisions.model.DecisionWakeEvent>()
+    let (index_entries, _) = load_and_refresh_due_index(store, now_ms, mut events)?
+    let records = Vec.new<pi_bloodmode.decisions.model.DecisionRecord>()
+    for idx in index_entries {
+        if !index_matches_filter(idx, filter) {
+            continue
+        }
+        let .Some(loaded) = load_and_expire_decision(store, idx.id, now_ms, mut events)? else {
+            continue
+        }
+        if record_matches_filter(loaded.record, filter) {
+            records.push(loaded.record)
+        }
+    }
+    records.sort_by { left, right =>
+        if left.created_at_ms > right.created_at_ms {
+            Ordering.Less
+        } else if left.created_at_ms < right.created_at_ms {
+            Ordering.Greater
+        } else {
+            std.Ord.cmp(left.id, right.id)
+        }
+    }
+    if records.len() > limit {
+        let trimmed = Vec.new<pi_bloodmode.decisions.model.DecisionRecord>()
+        for i in 0u64..limit {
+            trimmed.push(records[i].clone())
+        }
+        records = trimmed
+    }
+    .Ok(DecisionListResult { records: records, events: events })
+}
+
+pub fn DecisionStore.answer(
+    store: DecisionStore,
+    req: pi_bloodmode.decisions.model.AnswerRequest,
+    caller: pi_bloodmode.decisions.authority.ActorCaller,
+    now_ms: u64,
+) -> Result<DecisionMutation, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if !pi_bloodmode.decisions.model.valid_decision_id(req.id) {
+        return .Err(.InvalidInput { message: "invalid decision id: ${req.id}" })
+    }
+    if caller.actor_id.trim().is_empty() {
+        return .Err(.InvalidInput { message: "caller actor_id must be non-empty" })
+    }
+    if req.via.trim().is_empty() {
+        return .Err(.InvalidInput { message: "answer via must be non-empty" })
+    }
+    let events = Vec.new<pi_bloodmode.decisions.model.DecisionWakeEvent>()
+    for _attempt in 0u64..MAX_CAS_RETRIES {
+        let .Some(loaded) = load_and_expire_decision(store, req.id, now_ms, mut events)? else {
+            return .Err(.NotFound { id: req.id.clone() })
+        }
+        pi_bloodmode.decisions.authority.authorize_answer(loaded.record, caller)?
+        pi_bloodmode.decisions.model.validate_answer_payload(loaded.record, req.option_id, req.text)?
+
+        let holder = pi_bloodmode.decisions.model.DecisionRecord.current_holder(loaded.record)
+        let answerer_kind: Option<pi_bloodmode.decisions.model.AnswererKind> = match req.answerer_kind {
+            .Some(k) => .Some(k),
+            .None => .Some(if caller.is_human_ui {
+                pi_bloodmode.decisions.model.AnswererKind.Person
+            } else {
+                pi_bloodmode.decisions.model.AnswererKind.Agent
+            }),
+        }
+        let answer = pi_bloodmode.decisions.model.DecisionAnswer {
+            option_id: req.option_id.clone(),
+            text: req.text.clone(),
+            answered_by: caller.actor_id.clone(),
+            via: req.via.clone(),
+            at_ms: now_ms,
+            answerer_kind: answerer_kind,
+        }
+        let history = loaded.record.history.clone()
+        history.push(pi_bloodmode.decisions.model.DecisionHistoryEntry {
+            kind: .Answered,
+            holder: holder,
+            at_ms: now_ms,
+            by: .Some(caller.actor_id.clone()),
+            via: .Some(req.via.clone()),
+            reason: .None,
+            from_hop: .None,
+            to_hop: .None,
+        })
+        let updated = pi_bloodmode.decisions.model.DecisionRecord {
+            id: loaded.record.id.clone(),
+            kind: loaded.record.kind,
+            title: loaded.record.title.clone(),
+            body: loaded.record.body.clone(),
+            input: loaded.record.input,
+            options: loaded.record.options.clone(),
+            raised_by: loaded.record.raised_by.clone(),
+            initial_holder: loaded.record.initial_holder.clone(),
+            created_at_ms: loaded.record.created_at_ms,
+            on_expire: loaded.record.on_expire,
+            default_option_id: loaded.record.default_option_id.clone(),
+            escalation: loaded.record.escalation.clone(),
+            history: history,
+            state: .Answered { answer: answer },
+        }
+        let outcome = cas_put(
+            store,
+            decision_key(req.id),
+            loaded.version,
+            pi_bloodmode.decisions.model.DecisionRecord.to_json(updated),
+            caller.actor_id,
+            caller.actor_id,
+            now_ms,
+        )?
+        if outcome.ok {
+            update_index(store, now_ms, [index_entry_for_record(updated, outcome.version)], [])?
+            events.push(pi_bloodmode.decisions.model.DecisionWakeEvent.for_record(
+                .Answered,
+                updated,
+                outcome.version,
+                now_ms,
+            ))
+            return .Ok(DecisionMutation {
+                record: updated,
+                version: outcome.version,
+                events: events,
+            })
+        }
+        if outcome.plan == "Conflict" {
+            continue
+        }
+        return .Err(.StorageError { message: "failed to persist answer for ${req.id}: ${outcome.plan}" })
+    }
+    .Err(.CasConflict { id: req.id.clone() })
+}
+
+pub fn DecisionStore.escalate(
+    store: DecisionStore,
+    req: pi_bloodmode.decisions.model.EscalateRequest,
+    caller: pi_bloodmode.decisions.authority.ActorCaller,
+    now_ms: u64,
+) -> Result<DecisionMutation, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if !pi_bloodmode.decisions.model.valid_decision_id(req.id) {
+        return .Err(.InvalidInput { message: "invalid decision id: ${req.id}" })
+    }
+    if caller.actor_id.trim().is_empty() {
+        return .Err(.InvalidInput { message: "caller actor_id must be non-empty" })
+    }
+    pi_bloodmode.decisions.model.validate_escalation_reason(req.reason)?
+
+    let events = Vec.new<pi_bloodmode.decisions.model.DecisionWakeEvent>()
+    for _attempt in 0u64..MAX_CAS_RETRIES {
+        let .Some(loaded) = load_and_expire_decision(store, req.id, now_ms, mut events)? else {
+            return .Err(.NotFound { id: req.id.clone() })
+        }
+        pi_bloodmode.decisions.authority.authorize_escalate(loaded.record, caller)?
+        let .Some(esc) = loaded.record.escalation else {
+            return .Err(.NoFurtherHop { id: req.id.clone() })
+        }
+        let prev_holder = pi_bloodmode.decisions.model.DecisionRecord.current_holder(loaded.record)
+        let next_hop = esc.hop + 1u64
+        let next_holder = esc.chain[next_hop].clone()
+        let next_deadline = now_ms + std.num.min(esc.hop_timeout_ms, std.u64.MAX - now_ms)
+        let next_esc = pi_bloodmode.decisions.model.EscalationChain {
+            chain: esc.chain.clone(),
+            hop: next_hop,
+            hop_timeout_ms: esc.hop_timeout_ms,
+            on_final: esc.on_final,
+        }
+        let history = loaded.record.history.clone()
+        history.push(pi_bloodmode.decisions.model.DecisionHistoryEntry {
+            kind: .Escalated,
+            holder: prev_holder,
+            at_ms: now_ms,
+            by: .Some(caller.actor_id.clone()),
+            via: .Some(req.via.clone()),
+            reason: req.reason.clone(),
+            from_hop: .Some(esc.hop),
+            to_hop: .Some(next_hop),
+        })
+        let updated = pi_bloodmode.decisions.model.DecisionRecord {
+            id: loaded.record.id.clone(),
+            kind: loaded.record.kind,
+            title: loaded.record.title.clone(),
+            body: loaded.record.body.clone(),
+            input: loaded.record.input,
+            options: loaded.record.options.clone(),
+            raised_by: loaded.record.raised_by.clone(),
+            initial_holder: loaded.record.initial_holder.clone(),
+            created_at_ms: loaded.record.created_at_ms,
+            on_expire: loaded.record.on_expire,
+            default_option_id: loaded.record.default_option_id.clone(),
+            escalation: .Some(next_esc),
+            history: history,
+            state: .Open {
+                holder: next_holder,
+                hop: next_hop,
+                deadline_ms: .Some(next_deadline),
+            },
+        }
+        let outcome = cas_put(
+            store,
+            decision_key(req.id),
+            loaded.version,
+            pi_bloodmode.decisions.model.DecisionRecord.to_json(updated),
+            caller.actor_id,
+            caller.actor_id,
+            now_ms,
+        )?
+        if outcome.ok {
+            update_index(store, now_ms, [index_entry_for_record(updated, outcome.version)], [])?
+            events.push(pi_bloodmode.decisions.model.DecisionWakeEvent.for_record(
+                .Escalated,
+                updated,
+                outcome.version,
+                now_ms,
+            ))
+            return .Ok(DecisionMutation {
+                record: updated,
+                version: outcome.version,
+                events: events,
+            })
+        }
+        if outcome.plan == "Conflict" {
+            continue
+        }
+        return .Err(.StorageError { message: "failed to persist escalation for ${req.id}: ${outcome.plan}" })
+    }
+    .Err(.CasConflict { id: req.id.clone() })
+}
+
+pub fn DecisionStore.cancel(
+    store: DecisionStore,
+    req: pi_bloodmode.decisions.model.CancelRequest,
+    caller: pi_bloodmode.decisions.authority.ActorCaller,
+    now_ms: u64,
+) -> Result<DecisionMutation, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if !pi_bloodmode.decisions.model.valid_decision_id(req.id) {
+        return .Err(.InvalidInput { message: "invalid decision id: ${req.id}" })
+    }
+    if caller.actor_id.trim().is_empty() {
+        return .Err(.InvalidInput { message: "caller actor_id must be non-empty" })
+    }
+    if req.via.trim().is_empty() {
+        return .Err(.InvalidInput { message: "cancel via must be non-empty" })
+    }
+    let events = Vec.new<pi_bloodmode.decisions.model.DecisionWakeEvent>()
+    for _attempt in 0u64..MAX_CAS_RETRIES {
+        let .Some(loaded) = load_and_expire_decision(store, req.id, now_ms, mut events)? else {
+            return .Err(.NotFound { id: req.id.clone() })
+        }
+        pi_bloodmode.decisions.authority.authorize_cancel(loaded.record, caller)?
+        let holder = pi_bloodmode.decisions.model.DecisionRecord.current_holder(loaded.record)
+        let history = loaded.record.history.clone()
+        history.push(pi_bloodmode.decisions.model.DecisionHistoryEntry {
+            kind: .Cancelled,
+            holder: holder,
+            at_ms: now_ms,
+            by: .Some(caller.actor_id.clone()),
+            via: .Some(req.via.clone()),
+            reason: req.reason.clone(),
+            from_hop: .None,
+            to_hop: .None,
+        })
+        let updated = pi_bloodmode.decisions.model.DecisionRecord {
+            id: loaded.record.id.clone(),
+            kind: loaded.record.kind,
+            title: loaded.record.title.clone(),
+            body: loaded.record.body.clone(),
+            input: loaded.record.input,
+            options: loaded.record.options.clone(),
+            raised_by: loaded.record.raised_by.clone(),
+            initial_holder: loaded.record.initial_holder.clone(),
+            created_at_ms: loaded.record.created_at_ms,
+            on_expire: loaded.record.on_expire,
+            default_option_id: loaded.record.default_option_id.clone(),
+            escalation: loaded.record.escalation.clone(),
+            history: history,
+            state: .Cancelled {
+                by: caller.actor_id.clone(),
+                via: req.via.clone(),
+                at_ms: now_ms,
+            },
+        }
+        let outcome = cas_put(
+            store,
+            decision_key(req.id),
+            loaded.version,
+            pi_bloodmode.decisions.model.DecisionRecord.to_json(updated),
+            caller.actor_id,
+            caller.actor_id,
+            now_ms,
+        )?
+        if outcome.ok {
+            update_index(store, now_ms, [index_entry_for_record(updated, outcome.version)], [])?
+            events.push(pi_bloodmode.decisions.model.DecisionWakeEvent.for_record(
+                .Cancelled,
+                updated,
+                outcome.version,
+                now_ms,
+            ))
+            return .Ok(DecisionMutation {
+                record: updated,
+                version: outcome.version,
+                events: events,
+            })
+        }
+        if outcome.plan == "Conflict" {
+            continue
+        }
+        return .Err(.StorageError { message: "failed to persist cancel for ${req.id}: ${outcome.plan}" })
+    }
+    .Err(.CasConflict { id: req.id.clone() })
+}
+
+pub fn DecisionStore.prune_resolved(
+    store: DecisionStore,
+    now_ms: u64,
+) -> Result<PruneReport, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    prune_resolved_with_headroom(store, now_ms, 0u64)
+}
+
+pub fn DecisionStore.cancel_open_for_shutdown(
+    store: DecisionStore,
+    host_id: str,
+    via: pi_bloodmode.decisions.model.ShutdownCancelVia,
+    now_ms: u64,
+) -> Result<ShutdownCancelReport, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    cancel_open_for_host(store, host_id, via, now_ms, false)
+}
+
+pub fn DecisionStore.cancel_open_for_shutdown_via_str(
+    store: DecisionStore,
+    host_id: str,
+    via: str,
+    now_ms: u64,
+) -> Result<ShutdownCancelReport, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let parsed_via = pi_bloodmode.decisions.model.ShutdownCancelVia.parse(via)?
+    cancel_open_for_host(store, host_id, parsed_via, now_ms, false)
+}
+
+pub fn DecisionStore.cancel_orphaned_child_questions(
+    store: DecisionStore,
+    host_id: str,
+    now_ms: u64,
+) -> Result<ShutdownCancelReport, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    cancel_open_for_host(store, host_id, .Restart, now_ms, true)
+}
+
+pub fn build_headless_approval_request(
+    spec: HeadlessApprovalSpec,
+) -> pi_bloodmode.decisions.model.RaiseRequest {
+    let title = pi_bloodmode.decisions.model.clip_utf16(
+        "${spec.action_ref} requests ${spec.risk} access",
+        pi_bloodmode.decisions.model.MAX_DECISION_TITLE_CHARS,
+    )
+    let raw_body: str = ""
+    let has_desc = !spec.description.trim().is_empty()
+    if has_desc {
+        raw_body.push(spec.description)
+    }
+    if spec.reason is .Some(reason) {
+        if !reason.trim().is_empty() {
+            if has_desc { raw_body.push("\n\n") }
+            raw_body.push(reason)
+        }
+    }
+    let body: Option<str> = if raw_body.is_empty() {
+        .None
+    } else {
+        .Some(pi_bloodmode.decisions.model.clip_utf16(
+            raw_body,
+            pi_bloodmode.decisions.model.MAX_DECISION_BODY_CHARS,
+        ))
+    }
+    pi_bloodmode.decisions.model.RaiseRequest {
+        kind: .Approval,
+        title: title,
+        body: body,
+        input: .Some(.Select),
+        options: [
+            pi_bloodmode.decisions.model.DecisionOption { id: "approve", label: "Approve once", description: .None },
+            pi_bloodmode.decisions.model.DecisionOption { id: "deny", label: "Deny", description: .None },
+        ],
+        holder: .User,
+        timeout_ms: .Some(spec.timeout_ms ?? pi_bloodmode.decisions.model.DEFAULT_HEADLESS_APPROVAL_TIMEOUT_MS),
+        on_expire: .Cancel,
+        raised_by: spec.raised_by.clone(),
+    }
+}
+
+pub fn is_headless_approval_granted(record: pi_bloodmode.decisions.model.DecisionRecord) -> bool {
+    match record.state {
+        .Answered { answer } => answer.option_id == .Some("approve"),
+        .Open { .. } | .Expired { .. } | .Cancelled { .. } => false,
+    }
+}
+
+pub fn build_routed_child_question(
+    spec: ChildQuestionSpec,
+) -> pi_bloodmode.decisions.model.RaiseRequest {
+    let raw_title = if spec.title.trim().is_empty() {
+        "${spec.child_name}: question"
+    } else {
+        "${spec.child_name}: ${spec.title}"
+    }
+    let title = pi_bloodmode.decisions.model.clip_utf16(
+        raw_title,
+        pi_bloodmode.decisions.model.MAX_DECISION_TITLE_CHARS,
+    )
+    let body: Option<str> = match spec.message {
+        .Some(msg) if !msg.is_empty() => .Some(pi_bloodmode.decisions.model.clip_utf16(
+            msg,
+            pi_bloodmode.decisions.model.MAX_DECISION_BODY_CHARS,
+        )),
+        _ => .None,
+    }
+    let options = Vec.new<pi_bloodmode.decisions.model.DecisionOption>()
+    if spec.input == .Select {
+        let count = std.num.min(spec.option_labels.len(), pi_bloodmode.decisions.model.MAX_DECISION_OPTIONS)
+        for i in 0u64..count {
+            let raw_label = spec.option_labels[i]
+            let idx = i + 1u64
+            let label_text = if raw_label.trim().is_empty() { "Option ${idx}" } else { raw_label }
+            options.push(pi_bloodmode.decisions.model.DecisionOption {
+                id: "o${idx}",
+                label: pi_bloodmode.decisions.model.clip_utf16(
+                    label_text,
+                    pi_bloodmode.decisions.model.MAX_DECISION_TITLE_CHARS,
+                ),
+                description: .None,
+            })
+        }
+    }
+    // Held child questions receive the 30-day store backstop so an unclean host crash cannot leak them forever.
+    let timeout = if spec.hold_questions {
+        pi_bloodmode.decisions.model.MAX_DECISION_DEADLINE_MS
+    } else {
+        let requested = spec.timeout_ms ?? pi_bloodmode.decisions.model.DEFAULT_CHILD_QUESTION_TIMEOUT_MS
+        std.num.clamp(
+            requested,
+            pi_bloodmode.decisions.model.MIN_DECISION_TIMEOUT_MS,
+            pi_bloodmode.decisions.model.MAX_DECISION_DEADLINE_MS,
+        )
+    }
+    let participant_id = match spec.actor_id {
+        .Some(aid) if !aid.trim().is_empty() => aid.clone(),
+        _ => spec.run_id.clone(),
+    }
+    pi_bloodmode.decisions.model.RaiseRequest {
+        kind: .Question,
+        title: title,
+        body: body,
+        input: .Some(spec.input),
+        options: options,
+        holder: .Root,
+        timeout_ms: .Some(timeout),
+        on_expire: .Cancel,
+        raised_by: pi_bloodmode.decisions.model.RaisedBy {
+            participant_id: participant_id,
+            run_id: .Some(spec.run_id.clone()),
+            session_id: spec.child_session_id.clone(),
+            exec_id: .None,
+            host_id: spec.host_id.clone(),
+        },
+    }
+}
+
+priv fn cancel_open_for_host(
+    store: DecisionStore,
+    host_id: str,
+    via: pi_bloodmode.decisions.model.ShutdownCancelVia,
+    now_ms: u64,
+    only_orphaned_child_questions: bool,
+) -> Result<ShutdownCancelReport, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if host_id.trim().is_empty() {
+        return .Err(.InvalidInput { message: "shutdown host_id must be non-empty" })
+    }
+    let events = Vec.new<pi_bloodmode.decisions.model.DecisionWakeEvent>()
+    let cancelled = Vec.new<DecisionMutation>()
+    let via_str = pi_bloodmode.decisions.model.ShutdownCancelVia.as_str(via)
+    let (index_entries, _) = load_and_refresh_due_index(store, now_ms, mut events)?
+    for idx in index_entries {
+        if idx.status != .Open {
+            continue
+        }
+        if idx.host_id is .Some(entry_host) {
+            if entry_host != host_id {
+                continue
+            }
+        }
+        for _attempt in 0u64..MAX_CAS_RETRIES {
+            let .Some(loaded) = load_and_expire_decision(store, idx.id, now_ms, mut events)? else {
+                break
+            }
+            if !pi_bloodmode.decisions.model.DecisionRecord.is_open(loaded.record) {
+                break
+            }
+            if !decision_owned_by_host(loaded, host_id) {
+                break
+            }
+            if only_orphaned_child_questions {
+                let is_routed_child = loaded.record.kind == .Question
+                    && pi_bloodmode.decisions.model.DecisionRecord.current_holder(loaded.record) == .Root
+                    && loaded.record.raised_by.run_id.is_some()
+                    && loaded.record.on_expire != .Escalate
+                if !is_routed_child {
+                    break
+                }
+            }
+            let holder = pi_bloodmode.decisions.model.DecisionRecord.current_holder(loaded.record)
+            let history = loaded.record.history.clone()
+            history.push(pi_bloodmode.decisions.model.DecisionHistoryEntry {
+                kind: .Cancelled,
+                holder: holder,
+                at_ms: now_ms,
+                by: .Some(host_id.clone()),
+                via: .Some(via_str.clone()),
+                reason: .Some("shutdown:${via_str}"),
+                from_hop: .None,
+                to_hop: .None,
+            })
+            let updated = pi_bloodmode.decisions.model.DecisionRecord {
+                id: loaded.record.id.clone(),
+                kind: loaded.record.kind,
+                title: loaded.record.title.clone(),
+                body: loaded.record.body.clone(),
+                input: loaded.record.input,
+                options: loaded.record.options.clone(),
+                raised_by: loaded.record.raised_by.clone(),
+                initial_holder: loaded.record.initial_holder.clone(),
+                created_at_ms: loaded.record.created_at_ms,
+                on_expire: loaded.record.on_expire,
+                default_option_id: loaded.record.default_option_id.clone(),
+                escalation: loaded.record.escalation.clone(),
+                history: history,
+                state: .Cancelled {
+                    by: host_id.clone(),
+                    via: via_str.clone(),
+                    at_ms: now_ms,
+                },
+            }
+            let outcome = cas_put(
+                store,
+                decision_key(idx.id),
+                loaded.version,
+                pi_bloodmode.decisions.model.DecisionRecord.to_json(updated),
+                host_id,
+                host_id,
+                now_ms,
+            )?
+            if outcome.ok {
+                update_index(store, now_ms, [index_entry_for_record(updated, outcome.version)], [])?
+                let wake = pi_bloodmode.decisions.model.DecisionWakeEvent.for_record(
+                    .Cancelled,
+                    updated,
+                    outcome.version,
+                    now_ms,
+                )
+                events.push(wake.clone())
+                cancelled.push(DecisionMutation {
+                    record: updated,
+                    version: outcome.version,
+                    events: [wake],
+                })
+                break
+            }
+            if outcome.plan == "Conflict" {
+                continue
+            }
+            return .Err(.StorageError { message: "failed to cancel decision ${idx.id} on shutdown: ${outcome.plan}" })
+        }
+    }
+    .Ok(ShutdownCancelReport { cancelled: cancelled, events: events })
+}
+
+priv fn decision_owned_by_host(loaded: LoadedDecision, host_id: str) -> bool {
+    if loaded.record.raised_by.host_id is .Some(hid) {
+        return hid == host_id
+    }
+    loaded.record.on_expire != .Escalate && loaded.updated_by_id == host_id
+}
+
+priv fn prune_resolved_with_headroom(
+    store: DecisionStore,
+    now_ms: u64,
+    headroom: u64,
+) -> Result<PruneReport, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let events = Vec.new<pi_bloodmode.decisions.model.DecisionWakeEvent>()
+    let (index_entries, _) = load_and_refresh_due_index(store, now_ms, mut events)?
+    let total = index_entries.len()
+    let resolved = Vec.new<IndexEntry>()
+    for entry in index_entries {
+        if entry.status != .Open {
+            resolved.push(entry.clone())
+        }
+    }
+    resolved.sort_by { left, right =>
+        let l_at = left.resolved_at_ms ?? left.created_at_ms
+        let r_at = right.resolved_at_ms ?? right.created_at_ms
+        if l_at < r_at {
+            Ordering.Less
+        } else if l_at > r_at {
+            Ordering.Greater
+        } else {
+            std.Ord.cmp(left.id, right.id)
+        }
+    }
+
+    let projected = total + headroom
+    let excess = if projected > store.prune_threshold { projected - store.prune_threshold } else { 0u64 }
+    let pruned_ids = Vec.new<str>()
+    for candidate in resolved {
+        let resolved_at = candidate.resolved_at_ms ?? candidate.created_at_ms
+        let old = now_ms > resolved_at && (now_ms - resolved_at) > store.resolved_retention_ms
+        if !old && excess == 0u64 {
+            break
+        }
+        let .Some(loaded) = load_raw_decision(store, candidate.id)? else {
+            // Already missing from CAS: clean up the stale index entry.
+            pruned_ids.push(candidate.id.clone())
+            if excess > 0u64 { excess = excess - 1u64 }
+            continue
+        }
+        if pi_bloodmode.decisions.model.DecisionRecord.is_open(loaded.record) {
+            continue
+        }
+        let outcome = cas_delete(store, decision_key(candidate.id), loaded.version)?
+        if outcome.ok || outcome.plan == "Unchanged" {
+            pruned_ids.push(candidate.id.clone())
+            if excess > 0u64 { excess = excess - 1u64 }
+        }
+    }
+    if !pruned_ids.is_empty() {
+        update_index(store, now_ms, [], pruned_ids)?
+    }
+    let remaining = if total >= pruned_ids.len() { total - pruned_ids.len() } else { 0u64 }
+    .Ok(PruneReport { pruned_ids: pruned_ids, remaining_count: remaining })
+}
+
+priv fn load_and_expire_decision(
+    store: DecisionStore,
+    id: str,
+    now_ms: u64,
+    mut events: Vec<pi_bloodmode.decisions.model.DecisionWakeEvent>,
+) -> Result<Option<LoadedDecision>, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    for _attempt in 0u64..MAX_CAS_RETRIES {
+        let .Some(loaded) = load_raw_decision(store, id)? else {
+            return .Ok(.None)
+        }
+        let advanced = pi_bloodmode.decisions.authority.advance_for_clock(loaded.record, now_ms)
+        if advanced.kind == .Unchanged {
+            return .Ok(.Some(loaded))
+        }
+        let outcome = cas_put(
+            store,
+            decision_key(id),
+            loaded.version,
+            pi_bloodmode.decisions.model.DecisionRecord.to_json(advanced.record),
+            "deadline",
+            "deadline",
+            now_ms,
+        )?
+        if outcome.ok {
+            update_index(store, now_ms, [index_entry_for_record(advanced.record, outcome.version)], [])?
+            let wake_kind: pi_bloodmode.decisions.model.DecisionWakeKind = match advanced.kind {
+                .Escalated => .Escalated,
+                .Expired | .Unchanged => .Expired,
+            }
+            events.push(pi_bloodmode.decisions.model.DecisionWakeEvent.for_record(
+                wake_kind,
+                advanced.record,
+                outcome.version,
+                now_ms,
+            ))
+            return .Ok(.Some(LoadedDecision {
+                record: advanced.record,
+                version: outcome.version,
+                updated_by_id: "deadline",
+            }))
+        }
+        if outcome.plan == "Conflict" {
+            continue
+        }
+        return .Err(.StorageError { message: "failed to persist expiry for ${id}: ${outcome.plan}" })
+    }
+    .Err(.CasConflict { id: id.clone() })
+}
+
+priv fn load_raw_decision(
+    store: DecisionStore,
+    id: str,
+) -> Result<Option<LoadedDecision>, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs } {
+    let entry = cas_get(store, decision_key(id))?
+    let .Some(mesh_entry) = entry else { return .Ok(.None) }
+    let record = pi_bloodmode.decisions.model.DecisionRecord.from_json(mesh_entry.value)?
+    .Ok(.Some(LoadedDecision {
+        record: record,
+        version: mesh_entry.version,
+        updated_by_id: mesh_entry.updated_by_id,
+    }))
+}
+
+priv fn load_and_refresh_due_index(
+    store: DecisionStore,
+    now_ms: u64,
+    mut events: Vec<pi_bloodmode.decisions.model.DecisionWakeEvent>,
+) -> Result<(Vec<IndexEntry>, u64), pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let (entries, index_version) = load_index(store)?
+    let out = Vec.new<IndexEntry>()
+    for entry in entries {
+        if entry.status == .Open {
+            if entry.deadline_ms is .Some(dl) {
+                if dl <= now_ms {
+                    let .Some(loaded) = load_and_expire_decision(store, entry.id, now_ms, mut events)? else {
+                        continue
+                    }
+                    out.push(index_entry_for_record(loaded.record, loaded.version))
+                    continue
+                }
+            }
+        }
+        out.push(entry.clone())
+    }
+    .Ok((out, index_version))
+}
+
+priv fn reconcile_open_index_entries(
+    store: DecisionStore,
+    entries: Vec<IndexEntry>,
+    now_ms: u64,
+    mut events: Vec<pi_bloodmode.decisions.model.DecisionWakeEvent>,
+) -> Result<Vec<IndexEntry>, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let out = Vec.new<IndexEntry>()
+    let updates = Vec.new<IndexEntry>()
+    let removals = Vec.new<str>()
+    for entry in entries {
+        if entry.status != .Open {
+            out.push(entry.clone())
+            continue
+        }
+        let .Some(loaded) = load_and_expire_decision(store, entry.id, now_ms, mut events)? else {
+            removals.push(entry.id.clone())
+            continue
+        }
+        let fresh = index_entry_for_record(loaded.record, loaded.version)
+        if fresh.status != entry.status || fresh.version > entry.version {
+            updates.push(fresh.clone())
+        }
+        out.push(fresh)
+    }
+    if !updates.is_empty() || !removals.is_empty() {
+        update_index(store, now_ms, updates, removals)?
+    }
+    .Ok(out)
+}
+
+priv fn count_open_index_entries(entries: Vec<IndexEntry>) -> u64 {
+    let count = 0u64
+    for entry in entries {
+        if entry.status == .Open {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn needs_prune(store: DecisionStore, entries: Vec<IndexEntry>, now_ms: u64, headroom: u64) -> bool {
+    if entries.len() + headroom > store.prune_threshold {
+        return true
+    }
+    for entry in entries {
+        if entry.status != .Open {
+            let resolved_at = entry.resolved_at_ms ?? entry.created_at_ms
+            if now_ms > resolved_at && (now_ms - resolved_at) > store.resolved_retention_ms {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn index_matches_filter(entry: IndexEntry, filter: DecisionListFilter) -> bool {
+    let status_ok = match filter.status {
+        .All => true,
+        .Open => entry.status == .Open,
+        .Resolved => entry.status != .Open,
+        .Exact { status } => entry.status == status,
+    }
+    if !status_ok {
+        return false
+    }
+    if filter.holder is .Some(want_holder) {
+        if entry.holder != want_holder {
+            return false
+        }
+    }
+    true
+}
+
+priv fn record_matches_filter(
+    record: pi_bloodmode.decisions.model.DecisionRecord,
+    filter: DecisionListFilter,
+) -> bool {
+    let status = pi_bloodmode.decisions.model.DecisionRecord.status(record)
+    let status_ok = match filter.status {
+        .All => true,
+        .Open => status == .Open,
+        .Resolved => status != .Open,
+        .Exact { status: want } => status == want,
+    }
+    if !status_ok {
+        return false
+    }
+    if filter.holder is .Some(want_holder) {
+        if pi_bloodmode.decisions.model.DecisionRecord.current_holder(record) != want_holder {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clamp_list_limit(limit: u64) -> u64 {
+    if limit == 0u64 { 1u64 } else if limit > MAX_LIST_LIMIT { MAX_LIST_LIMIT } else { limit }
+}
+
+priv fn index_entry_for_record(
+    record: pi_bloodmode.decisions.model.DecisionRecord,
+    version: u64,
+) -> IndexEntry {
+    IndexEntry {
+        id: record.id.clone(),
+        status: pi_bloodmode.decisions.model.DecisionRecord.status(record),
+        holder: pi_bloodmode.decisions.model.DecisionRecord.current_holder(record),
+        created_at_ms: record.created_at_ms,
+        deadline_ms: pi_bloodmode.decisions.model.DecisionRecord.deadline_ms(record),
+        resolved_at_ms: pi_bloodmode.decisions.model.DecisionRecord.resolved_at_ms(record),
+        host_id: record.raised_by.host_id.clone(),
+        version: version,
+    }
+}
+
+priv fn load_index(
+    store: DecisionStore,
+) -> Result<(Vec<IndexEntry>, u64), pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs } {
+    let .Some(mesh_entry) = cas_get(store, pi_bloodmode.decisions.model.DECISION_INDEX_KEY)? else {
+        return .Ok(([], 0u64))
+    }
+    let parsed = parse_index_json(mesh_entry.value)?
+    .Ok((parsed, mesh_entry.version))
+}
+
+priv fn update_index(
+    store: DecisionStore,
+    now_ms: u64,
+    upserts: Vec<IndexEntry>,
+    removals: Vec<str>,
+) -> Result<(), pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if upserts.is_empty() && removals.is_empty() {
+        return .Ok(())
+    }
+    let remove_set = Set.new<str>()
+    for rid in removals {
+        remove_set.insert(rid.clone())
+    }
+    for _attempt in 0u64..MAX_INDEX_RETRIES {
+        let (existing, expected_version) = load_index(store)?
+        let merged = merge_index_entries(existing, upserts, remove_set)
+        let encoded = encode_index_json(merged)
+        let outcome = cas_put(
+            store,
+            pi_bloodmode.decisions.model.DECISION_INDEX_KEY,
+            expected_version,
+            encoded,
+            store.host_id,
+            store.actor_name,
+            now_ms,
+        )?
+        if outcome.ok {
+            return .Ok(())
+        }
+        if outcome.plan == "Conflict" {
+            continue
+        }
+        return .Err(.StorageError { message: "failed to persist decisions index: ${outcome.plan}" })
+    }
+    .Err(.CasConflict { id: pi_bloodmode.decisions.model.DECISION_INDEX_KEY })
+}
+
+// Keep highest CAS version per id so out-of-order writers never regress a resolved entry back to open.
+priv fn merge_index_entries(
+    existing: Vec<IndexEntry>,
+    upserts: Vec<IndexEntry>,
+    remove_set: Set<str>,
+) -> Vec<IndexEntry> {
+    let by_id = Map.new<str, IndexEntry>()
+    let order = Vec.new<str>()
+    for entry in existing {
+        if remove_set.contains(entry.id) {
+            continue
+        }
+        if !by_id.contains(entry.id) {
+            order.push(entry.id.clone())
+        }
+        by_id.insert(entry.id.clone(), entry.clone())
+    }
+    for up in upserts {
+        if remove_set.contains(up.id) {
+            continue
+        }
+        if by_id.lookup(up.id) is .Some(prev) {
+            if up.version >= prev.version {
+                by_id.insert(up.id.clone(), up.clone())
+            }
+        } else {
+            order.push(up.id.clone())
+            by_id.insert(up.id.clone(), up.clone())
+        }
+    }
+    let out = Vec.new<IndexEntry>()
+    for id in order {
+        if by_id.lookup(id) is .Some(entry) {
+            out.push(entry)
+        }
+    }
+    out
+}
+
+priv fn encode_index_json(entries: Vec<IndexEntry>) -> str {
+    let out: str = "{\"version\":1,\"entries\":["
+    for i in 0u64..entries.len() {
+        if i > 0u64 { out.push(",") }
+        let e = entries[i]
+        out.push("{\"id\":")
+        out.push(encode_str(e.id))
+        out.push(",\"status\":")
+        out.push(encode_str(pi_bloodmode.decisions.model.DecisionStatus.as_str(e.status)))
+        out.push(",\"holder\":")
+        out.push(encode_str(pi_bloodmode.decisions.model.Holder.as_str(e.holder)))
+        out.push(",\"createdAt\":")
+        std.text.push_u64(mut out, e.created_at_ms)
+        if e.deadline_ms is .Some(dl) {
+            out.push(",\"deadline\":")
+            std.text.push_u64(mut out, dl)
+        }
+        if e.resolved_at_ms is .Some(ra) {
+            out.push(",\"resolvedAt\":")
+            std.text.push_u64(mut out, ra)
+        }
+        if e.host_id is .Some(hid) {
+            out.push(",\"hostId\":")
+            out.push(encode_str(hid))
+        }
+        out.push(",\"version\":")
+        std.text.push_u64(mut out, e.version)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn parse_index_json(raw: str) -> Result<Vec<IndexEntry>, pi_bloodmode.decisions.model.DecisionError> {
+    let root = match try { std.json.Value.parse(raw)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.StorageError { message: "malformed decisions index json" }),
+    }
+    let .Some(node) = root.get_view("entries") else {
+        return .Err(.StorageError { message: "decisions index missing entries array" })
+    }
+    let .List { items } = node else {
+        return .Err(.StorageError { message: "decisions index entries must be an array" })
+    }
+    let out = Vec.new<IndexEntry>()
+    for i in 0u64..items.len() {
+        let item = items.get(i).clone()
+        let .Some(id) = json_opt_str(item, "id") else {
+            return .Err(.StorageError { message: "decisions index entry missing id" })
+        }
+        let .Some(status_raw) = json_opt_str(item, "status") else {
+            return .Err(.StorageError { message: "decisions index entry missing status" })
+        }
+        let status = pi_bloodmode.decisions.model.DecisionStatus.parse(status_raw)?
+        let .Some(holder_raw) = json_opt_str(item, "holder") else {
+            return .Err(.StorageError { message: "decisions index entry missing holder" })
+        }
+        let holder = pi_bloodmode.decisions.model.Holder.parse(holder_raw)?
+        let created_at = json_opt_u64(item, "createdAt") ?? 0u64
+        out.push(IndexEntry {
+            id: id,
+            status: status,
+            holder: holder,
+            created_at_ms: created_at,
+            deadline_ms: json_opt_u64(item, "deadline"),
+            resolved_at_ms: json_opt_u64(item, "resolvedAt"),
+            host_id: json_opt_str(item, "hostId"),
+            version: json_opt_u64(item, "version") ?? 0u64,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn generate_decision_id(
+    host_id: str,
+    title: str,
+    now_ms: u64,
+    index_version: u64,
+    index_len: u64,
+    attempt: u64,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("dec")
+    let mono = std.sys.Clock.now()
+    let seed: str = "${pid}:${nonce}:${mono}:${now_ms}:${index_version}:${index_len}:${attempt}:${host_id}:${title}"
+    let digest = std.crypto.sha256(std.bytes.of_str(seed))
+    let raw12 = Vec.new<u8>()
+    for i in 0u64..12u64 {
+        raw12.push(digest[i])
+    }
+    let suffix = std.enc.base64_str(raw12.view_of(), std.enc.Base64.UrlNoPad)
+    "dec_${suffix}"
+}
+
+priv fn decision_key(id: str) -> str {
+    "${pi_bloodmode.decisions.model.DECISION_PREFIX}${id}"
+}
+
+priv fn cas_get(
+    store: DecisionStore,
+    key: str,
+) -> Result<Option<pi_bloodmode.mesh.cas.MeshEntry>, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs } {
+    try {
+        .Ok(pi_bloodmode.mesh.cas.get_with_max_state_bytes(store.state_path, key, store.max_state_bytes)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(.StorageError { message: "io error reading ${key}" }),
+        std.Malformed { .. } => .Err(.StorageError { message: "malformed mesh state reading ${key}" }),
+    }
+}
+
+priv fn cas_put(
+    store: DecisionStore,
+    key: str,
+    expected: u64,
+    value_json: str,
+    actor_id: str,
+    actor_name: str,
+    now_ms: u64,
+) -> Result<pi_bloodmode.mesh.cas.CasOutcome, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    try {
+        .Ok(pi_bloodmode.mesh.cas.put_with_max_state_bytes(
+            store.state_path,
+            key,
+            false,
+            expected,
+            value_json,
+            actor_id,
+            actor_name,
+            now_ms,
+            store.max_tombstones,
+            store.max_state_bytes,
+        )?)
+    } catch {
+        std.sys.IoError { .. } => .Err(.StorageError { message: "io error writing ${key}" }),
+        std.Malformed { .. } => .Err(.StorageError { message: "malformed mesh state writing ${key}" }),
+        std.json.Bad { .. } => .Err(.StorageError { message: "invalid json payload writing ${key}" }),
+    }
+}
+
+priv fn cas_delete(
+    store: DecisionStore,
+    key: str,
+    expected: u64,
+) -> Result<pi_bloodmode.mesh.cas.CasOutcome, pi_bloodmode.decisions.model.DecisionError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    try {
+        .Ok(pi_bloodmode.mesh.cas.delete_with_max_state_bytes(
+            store.state_path,
+            key,
+            false,
+            expected,
+            store.max_tombstones,
+            store.max_state_bytes,
+        )?)
+    } catch {
+        std.sys.IoError { .. } => .Err(.StorageError { message: "io error deleting ${key}" }),
+        std.Malformed { .. } => .Err(.StorageError { message: "malformed mesh state deleting ${key}" }),
+    }
+}
+
+priv fn encode_str(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn json_opt_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(node) => node.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn json_opt_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(node) => node.as_u64(),
+        .None => .None,
+    }
+}

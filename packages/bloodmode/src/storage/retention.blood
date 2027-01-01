@@ -1,0 +1,594 @@
+// Run artifact age retention policy (6h orphaned temp runs, 24h one-shot runs, 7d actor run archives).
+namespace pi_bloodmode.storage.retention
+
+pub const FABRIC_RUN_ROOT_PREFIX: str = "pi-fabric-runs-"
+pub const RUN_ROOT_OWNER_FILE: str = ".fabric-owner.json"
+pub const RUN_ROOT_HEARTBEAT_TTL_MS: u64 = 2_700_000u64
+
+pub const DEFAULT_ORPHANED_TEMP_RUN_MS: u64 = 21_600_000u64
+pub const DEFAULT_ONE_SHOT_RUN_MS: u64 = 86_400_000u64
+pub const DEFAULT_ACTOR_RUN_ARCHIVE_MS: u64 = 604_800_000u64
+
+priv const OWNER_FILE_MAX_BYTES: u64 = 1_048_576u64
+priv const MAX_TREE_DEPTH: u64 = 32u64
+
+pub struct RunRootOwner {
+    pub pid: u64,
+    pub started_at_ms: u64,
+    pub heartbeat_at_ms: u64,
+    pub orphaned_at_ms: Option<u64> = .None,
+    pub closed_at_ms: Option<u64> = .None,
+    pub children_stopped: bool = false,
+    pub pid_namespace: Option<str> = .None,
+}
+
+@derive(Copy)
+pub struct RetentionPolicy {
+    pub orphaned_temp_run_ms: u64 = DEFAULT_ORPHANED_TEMP_RUN_MS,
+    pub one_shot_run_ms: u64 = DEFAULT_ONE_SHOT_RUN_MS,
+    pub actor_run_archive_ms: u64 = DEFAULT_ACTOR_RUN_ARCHIVE_MS,
+    pub heartbeat_ttl_ms: u64 = RUN_ROOT_HEARTBEAT_TTL_MS,
+}
+
+pub struct RetentionPlan {
+    pub temp_root: Option<str> = .None,
+    pub current_root: Option<str> = .None,
+    pub actor_runs_dir: Option<str> = .None,
+    pub latest_actor_run_id: Option<str> = .None,
+    pub policy: RetentionPolicy = RetentionPolicy {},
+    pub now_ms: u64,
+    pub dry_run: bool = false,
+    pub liveness: pi_bloodmode.storage.LivenessMode = .Host,
+    pub local_pid_namespace: Option<str> = .None,
+}
+
+pub struct RetentionSweepResult {
+    pub removed_roots: Vec<str> = [],
+    pub removed_runs: Vec<str> = [],
+    pub orphaned_roots: Vec<str> = [],
+}
+
+priv struct RunRecordSummary {
+    status: Option<str>,
+    actor_id: Option<str>,
+    finished_at_ms: Option<u64>,
+    updated_at_ms: Option<u64>,
+    transport: Option<str>,
+    session_id: Option<str>,
+}
+
+priv fn saturating_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn is_terminal_status(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "stopped" || status == "timed_out"
+}
+
+priv fn is_known_run_file(name: str) -> bool {
+    name == "task.txt"
+        || name == "status.json"
+        || name == "events.jsonl"
+        || name == "lifecycle.jsonl"
+        || name == "steer.jsonl"
+        || name == "schema.json"
+        || name == "images.json"
+        || name == "oversized-event-prefix.txt"
+        || (name.starts_with("status.json.") && name.ends_with(".tmp"))
+}
+
+priv fn valid_run_root_name(name: str) -> bool {
+    if !name.starts_with(FABRIC_RUN_ROOT_PREFIX) { return false }
+    let suffix = name[FABRIC_RUN_ROOT_PREFIX.len()..name.len()]
+    if suffix.is_empty() { return false }
+    for i in 0u64..suffix.len() {
+        let b = suffix.byte(i)
+        let ok = pi_bloodmode.storage.is_alnum_ascii(b) || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_opt_u64(v: std.json.Value, key: str) -> Result<Option<u64>, ()> {
+    match v.get_view(key) {
+        .None => .Ok(.None),
+        .Some(node) => match node.as_u64() {
+            .Some(n) => .Ok(.Some(n)),
+            .None => .Err(()),
+        },
+    }
+}
+
+priv fn parse_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(node) => node.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn encode_run_root_owner(owner: RunRootOwner) -> str {
+    let stopped_s = if owner.children_stopped { "true" } else { "false" }
+    let out = "{\"pid\":${owner.pid},\"startedAt\":${owner.started_at_ms},\"heartbeatAt\":${owner.heartbeat_at_ms},\"childrenStopped\":${stopped_s}"
+    if owner.orphaned_at_ms is .Some(ts) {
+        out.push(",\"orphanedAt\":${ts}")
+    }
+    if owner.closed_at_ms is .Some(ts) {
+        out.push(",\"closedAt\":${ts}")
+    }
+    if owner.pid_namespace is .Some(ns) {
+        out.push(",\"pidNamespace\":${std.json.encode(ns)}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn decode_run_root_owner(raw: str) -> Option<RunRootOwner> {
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    if !parsed.is_object() { return .None }
+    let .Some(pid_node) = parsed.get_view("pid") else { return .None }
+    let .Some(pid) = pid_node.as_u64() else { return .None }
+    if pid == 0u64 { return .None }
+    let .Some(started_node) = parsed.get_view("startedAt") else { return .None }
+    let .Some(started_at) = started_node.as_u64() else { return .None }
+    let .Some(hb_node) = parsed.get_view("heartbeatAt") else { return .None }
+    let .Some(heartbeat_at) = hb_node.as_u64() else { return .None }
+    let .Ok(orphaned_at) = parse_opt_u64(parsed, "orphanedAt") else { return .None }
+    let .Ok(closed_at) = parse_opt_u64(parsed, "closedAt") else { return .None }
+    let children_stopped = match parsed.get_view("childrenStopped") {
+        .None => false,
+        .Some(node) => match node.as_bool() {
+            .Some(b) => b,
+            .None => return .None,
+        },
+    }
+    .Some(RunRootOwner {
+        pid: pid,
+        started_at_ms: started_at,
+        heartbeat_at_ms: heartbeat_at,
+        orphaned_at_ms: orphaned_at,
+        closed_at_ms: closed_at,
+        children_stopped: children_stopped,
+        pid_namespace: parse_opt_str(parsed, "pidNamespace"),
+    })
+}
+
+priv fn read_owner(root: str) -> Option<RunRootOwner> needs { std.sys.Fs } {
+    let file = std.path.join(root, RUN_ROOT_OWNER_FILE)
+    let .Some(raw) = pi_bloodmode.storage.read_bounded_private(file, OWNER_FILE_MAX_BYTES) else {
+        return .None
+    }
+    decode_run_root_owner(raw)
+}
+
+priv fn write_owner(root: str, owner: RunRootOwner) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(root)? {
+        let .Some(st) = pi_bloodmode.storage.owned_stat(root) else {
+            fail std.sys.IoError { kind: .Invalid, path: root.clone() }
+        }
+        if st.kind != .Dir {
+            fail std.sys.IoError { kind: .NotDir, path: root.clone() }
+        }
+    } else {
+        pi_bloodmode.storage.ensure_private_dir(root)?
+    }
+    let file = std.path.join(root, RUN_ROOT_OWNER_FILE)
+    if std.sys.Fs.exists(file)? {
+        let .Some(existing) = read_owner(root) else {
+            fail std.sys.IoError { kind: .Invalid, path: file }
+        }
+        if existing.pid != owner.pid {
+            fail std.sys.IoError { kind: .NotPermitted, path: file }
+        }
+    }
+    pi_bloodmode.storage.write_text_atomic_private(file, encode_run_root_owner(owner))?
+}
+
+pub fn mark_run_root_active(root: str, now_ms: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pid = pi_bloodmode.storage.current_pid()
+    let started_at = match read_owner(root) {
+        .Some(existing) => existing.started_at_ms,
+        .None => now_ms,
+    }
+    write_owner(root, RunRootOwner {
+        pid: pid,
+        started_at_ms: started_at,
+        heartbeat_at_ms: now_ms,
+    })?
+}
+
+pub fn heartbeat_run_root(root: str, now_ms: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    mark_run_root_active(root, now_ms)?
+}
+
+pub fn mark_run_root_closed(
+    root: str,
+    now_ms: u64,
+    children_stopped: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pid = pi_bloodmode.storage.current_pid()
+    let started_at = match read_owner(root) {
+        .Some(existing) => existing.started_at_ms,
+        .None => now_ms,
+    }
+    write_owner(root, RunRootOwner {
+        pid: pid,
+        started_at_ms: started_at,
+        heartbeat_at_ms: now_ms,
+        closed_at_ms: .Some(now_ms),
+        children_stopped: children_stopped,
+    })?
+}
+
+priv fn read_run_record(run_dir: str) -> Option<RunRecordSummary> needs { std.sys.Fs } {
+    let path = std.path.join(run_dir, "status.json")
+    let .Some(raw) = pi_bloodmode.storage.read_bounded_private(path, OWNER_FILE_MAX_BYTES) else {
+        return .None
+    }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    if !parsed.is_object() { return .None }
+    .Some(RunRecordSummary {
+        status: parse_opt_str(parsed, "status"),
+        actor_id: parse_opt_str(parsed, "actorId"),
+        finished_at_ms: match parse_opt_u64(parsed, "finishedAt") { .Ok(v) => v, .Err(_) => .None },
+        updated_at_ms: match parse_opt_u64(parsed, "updatedAt") { .Ok(v) => v, .Err(_) => .None },
+        transport: parse_opt_str(parsed, "transport"),
+        session_id: parse_opt_str(parsed, "sessionId"),
+    })
+}
+
+priv fn is_foreign_ns(ns: Option<str>, local_ns: Option<str>) -> bool {
+    let .Some(owner_ns) = ns else { return false }
+    match local_ns {
+        .Some(local) => owner_ns != local,
+        .None => true,
+    }
+}
+
+priv fn is_run_owner_alive(
+    owner: RunRootOwner,
+    now_ms: u64,
+    heartbeat_ttl_ms: u64,
+    liveness: pi_bloodmode.storage.LivenessMode,
+    local_ns: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    let foreign = is_foreign_ns(owner.pid_namespace, local_ns)
+    if foreign {
+        // Across PID namespaces, missed heartbeats past TTL prove the owner dead.
+        return saturating_sub(now_ms, owner.heartbeat_at_ms) < heartbeat_ttl_ms
+    }
+    pi_bloodmode.storage.is_pid_alive(owner.pid, false, liveness)
+}
+
+priv fn parse_digits_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn owned_tree(directory: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > MAX_TREE_DEPTH { return false }
+    let entries = try { std.sys.Fs.list(directory)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if e.name.starts_with("hosted.json") { return false }
+        let p = std.path.join(directory, e.name)
+        let .Some(st) = pi_bloodmode.storage.owned_stat(p) else { return false }
+        if st.kind == .File { continue }
+        if st.kind == .Dir {
+            if !owned_tree(p, depth + 1u64) { return false }
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn only_owned_jsonl(directory: str) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(directory)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if !e.name.ends_with(".jsonl") { return false }
+        let p = std.path.join(directory, e.name)
+        let .Some(st) = pi_bloodmode.storage.owned_stat(p) else { return false }
+        if st.kind != .File { return false }
+    }
+    true
+}
+
+priv fn safe_run_tree(
+    run_dir: str,
+    children_stopped: bool,
+    owner: Option<RunRootOwner>,
+    depth: u64,
+    any_contents: bool,
+    liveness: pi_bloodmode.storage.LivenessMode,
+    local_ns: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    if depth > MAX_TREE_DEPTH { return false }
+    let .Some(st) = pi_bloodmode.storage.owned_stat(run_dir) else { return false }
+    if st.kind != .Dir { return false }
+
+    let record = read_run_record(run_dir)
+    let child_pid: Option<u64> = match record {
+        .Some(rec) => match (rec.transport, rec.session_id) {
+            (.Some("process"), .Some(sid)) => parse_digits_u64(sid),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    if child_pid is .Some(pid) {
+        let foreign = match owner {
+            .Some(o) => is_foreign_ns(o.pid_namespace, local_ns),
+            .None => false,
+        }
+        if pi_bloodmode.storage.is_pid_alive(pid, foreign, liveness) {
+            return false
+        }
+    }
+
+    let terminal = match record {
+        .Some(rec) => match rec.status {
+            .Some(s) => is_terminal_status(s),
+            .None => false,
+        },
+        .None => false,
+    }
+    if !terminal {
+        if !children_stopped && child_pid.is_none() { return false }
+        let task_path = std.path.join(run_dir, "task.txt")
+        let .Some(tst) = pi_bloodmode.storage.owned_stat(task_path) else { return false }
+        if tst.kind != .File { return false }
+    }
+
+    let entries = try { std.sys.Fs.list(run_dir)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        // Hosted-run locators always veto deletion because remote work liveness is unknown.
+        if e.name.starts_with("hosted.json") { return false }
+        let child = std.path.join(run_dir, e.name)
+        let .Some(cst) = pi_bloodmode.storage.owned_stat(child) else { return false }
+        if cst.kind == .File && is_known_run_file(e.name) { continue }
+        if any_contents && e.name != "nested" {
+            if cst.kind == .File { continue }
+            if cst.kind == .Dir && owned_tree(child, depth + 1u64) { continue }
+            return false
+        }
+        if cst.kind == .Dir && (e.name == "fork-session" || e.name == "handoff-session" || e.name == "durable-session") {
+            if !only_owned_jsonl(child) { return false }
+            continue
+        }
+        if cst.kind == .Dir && e.name == "durable" {
+            if !owned_tree(child, depth + 1u64) { return false }
+            continue
+        }
+        if cst.kind == .Dir && e.name == "nested" {
+            let nested = try { std.sys.Fs.list(child)? } catch { std.sys.IoError { .. } => return false }
+            for n in nested {
+                let np = std.path.join(child, n.name)
+                if !safe_run_tree(np, false, owner, depth + 1u64, any_contents, liveness, local_ns) {
+                    return false
+                }
+            }
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn safe_root_contents(
+    root: str,
+    children_stopped: bool,
+    owner: Option<RunRootOwner>,
+    any_contents: bool,
+    liveness: pi_bloodmode.storage.LivenessMode,
+    local_ns: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if e.name == RUN_ROOT_OWNER_FILE { continue }
+        let child = std.path.join(root, e.name)
+        if !safe_run_tree(child, children_stopped, owner, 0u64, any_contents, liveness, local_ns) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn can_remove_managed_run_root(root: str) -> bool needs { std.sys.Fs } {
+    let .Some(st) = pi_bloodmode.storage.owned_stat(root) else { return false }
+    if st.kind != .Dir { return false }
+    let .Some(owner) = read_owner(root) else { return false }
+    if owner.pid != pi_bloodmode.storage.current_pid() { return false }
+    safe_root_contents(root, true, .Some(owner), false, .Host, .None)
+}
+
+pub fn remove_empty_run_root(root: str, dry_run: bool) -> bool needs { std.sys.Fs } {
+    let .Some(st) = pi_bloodmode.storage.owned_stat(root) else { return false }
+    if st.kind != .Dir { return false }
+    if read_owner(root).is_none() { return false }
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if e.name != RUN_ROOT_OWNER_FILE { return false }
+    }
+    if dry_run { return true }
+    try {
+        std.sys.Fs.remove_tree(root)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn stat_mtime_ms(st: std.sys.Stat, fallback: u64) -> u64 {
+    if st.modified.ns > 0i64 {
+        (st.modified.ns / 1_000_000i64).to_u64()
+    } else {
+        fallback
+    }
+}
+
+priv fn record_age_ref(rec: RunRecordSummary, fallback_ms: u64) -> u64 {
+    match rec.finished_at_ms {
+        .Some(ts) => ts,
+        .None => match rec.updated_at_ms {
+            .Some(ts) => ts,
+            .None => fallback_ms,
+        },
+    }
+}
+
+priv fn prune_closed_run_root(
+    root: str,
+    owner: RunRootOwner,
+    policy: RetentionPolicy,
+    now_ms: u64,
+    dry_run: bool,
+    liveness: pi_bloodmode.storage.LivenessMode,
+    local_ns: Option<str>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let removed: Vec<str> = []
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return removed }
+    let closed_at = match owner.closed_at_ms { .Some(ts) => ts, .None => now_ms }
+    for e in entries {
+        if e.kind != .Dir { continue }
+        let dir = std.path.join(root, e.name)
+        if !safe_run_tree(dir, owner.children_stopped, .Some(owner.clone()), 0u64, false, liveness, local_ns) {
+            continue
+        }
+        let rec = read_run_record(dir)
+        let dir_mtime = match pi_bloodmode.storage.owned_stat(dir) {
+            .Some(st) => stat_mtime_ms(st, now_ms),
+            .None => now_ms,
+        }
+        let (terminal, is_actor, ref_ts) = match rec {
+            .Some(r) => {
+                let term = match r.status { .Some(s) => is_terminal_status(s), .None => false }
+                let act = r.actor_id.is_some()
+                let ts = if term { record_age_ref(r, dir_mtime) } else { closed_at }
+                (term, act, ts)
+            },
+            .None => (false, false, closed_at),
+        }
+        let retention = if terminal && !is_actor { policy.one_shot_run_ms } else { policy.orphaned_temp_run_ms }
+        if saturating_sub(now_ms, ref_ts) < retention { continue }
+        if dry_run {
+            removed.push(dir)
+            continue
+        }
+        let ok = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { removed.push(dir) }
+    }
+    removed
+}
+
+/// Sweeps expired temporary run roots and one-shot run directories under `temp_root`.
+pub fn sweep_temp_run_roots(plan: RetentionPlan) -> RetentionSweepResult needs { std.sys.Fs } {
+    let result = RetentionSweepResult {}
+    let .Some(temp_root) = plan.temp_root else { return result }
+    let entries = try { std.sys.Fs.list(temp_root)? } catch { std.sys.IoError { .. } => return result }
+    let norm_current: Option<str> = match plan.current_root {
+        .Some(c) => .Some(std.path.normalize(c)),
+        .None => .None,
+    }
+    for e in entries {
+        if e.kind != .Dir || !valid_run_root_name(e.name) { continue }
+        let root = std.path.join(temp_root, e.name)
+        if norm_current is .Some(cur) && std.path.normalize(root) == cur { continue }
+        let .Some(st) = pi_bloodmode.storage.owned_stat(root) else { continue }
+        if st.kind != .Dir { continue }
+        let .Some(owner) = read_owner(root) else { continue }
+        if owner.closed_at_ms.is_some() {
+            let pruned = prune_closed_run_root(
+                root, owner, plan.policy, plan.now_ms, plan.dry_run, plan.liveness, plan.local_pid_namespace,
+            )
+            for p in pruned { result.removed_runs.push(p.clone()) }
+            if remove_empty_run_root(root, plan.dry_run) {
+                result.removed_roots.push(root)
+            }
+            continue
+        }
+        if is_run_owner_alive(owner, plan.now_ms, plan.policy.heartbeat_ttl_ms, plan.liveness, plan.local_pid_namespace) {
+            continue
+        }
+        match owner.orphaned_at_ms {
+            .None => {
+                result.orphaned_roots.push(root.clone())
+                if !plan.dry_run {
+                    let marked = RunRootOwner {
+                        pid: owner.pid,
+                        started_at_ms: owner.started_at_ms,
+                        heartbeat_at_ms: owner.heartbeat_at_ms,
+                        orphaned_at_ms: .Some(plan.now_ms),
+                        closed_at_ms: owner.closed_at_ms,
+                        children_stopped: owner.children_stopped,
+                        pid_namespace: owner.pid_namespace,
+                    }
+                    let _ = try { write_owner(root, marked)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                continue
+            },
+            .Some(orphaned_at) => {
+                if saturating_sub(plan.now_ms, orphaned_at) < plan.policy.orphaned_temp_run_ms {
+                    continue
+                }
+                if !safe_root_contents(root, false, .Some(owner), true, plan.liveness, plan.local_pid_namespace) {
+                    continue
+                }
+                if plan.dry_run {
+                    result.removed_roots.push(root)
+                    continue
+                }
+                let ok = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+                if ok { result.removed_roots.push(root) }
+            },
+        }
+    }
+    result
+}
+
+/// Prunes terminal actor run archives older than `actor_run_archive_ms` (default 7d), preserving `latest_actor_run_id`.
+pub fn prune_actor_run_archives(plan: RetentionPlan) -> Vec<str> needs { std.sys.Fs } {
+    let removed: Vec<str> = []
+    let .Some(runs_dir) = plan.actor_runs_dir else { return removed }
+    let .Some(st) = pi_bloodmode.storage.owned_stat(runs_dir) else { return removed }
+    if st.kind != .Dir { return removed }
+    let entries = try { std.sys.Fs.list(runs_dir)? } catch { std.sys.IoError { .. } => return removed }
+    for e in entries {
+        if e.kind != .Dir { continue }
+        if plan.latest_actor_run_id is .Some(latest) && e.name == latest { continue }
+        let dir = std.path.join(runs_dir, e.name)
+        let .Some(rec) = read_run_record(dir) else { continue }
+        let .Some(status) = rec.status else { continue }
+        if !is_terminal_status(status) { continue }
+        if !safe_run_tree(dir, false, .None, 0u64, false, plan.liveness, plan.local_pid_namespace) {
+            continue
+        }
+        let dir_mtime = match pi_bloodmode.storage.owned_stat(dir) {
+            .Some(dst) => stat_mtime_ms(dst, plan.now_ms),
+            .None => plan.now_ms,
+        }
+        let ref_ts = record_age_ref(rec, dir_mtime)
+        if saturating_sub(plan.now_ms, ref_ts) < plan.policy.actor_run_archive_ms {
+            continue
+        }
+        if plan.dry_run {
+            removed.push(dir)
+            continue
+        }
+        let ok = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { removed.push(dir) }
+    }
+    removed
+}
+
+/// Runs both temporary run root sweeps and actor run archive pruning under one RetentionPlan.
+pub fn sweep_expired_runs(plan: RetentionPlan) -> RetentionSweepResult needs { std.sys.Fs } {
+    let res = sweep_temp_run_roots(plan)
+    let archived = prune_actor_run_archives(plan)
+    for p in archived { res.removed_runs.push(p.clone()) }
+    res
+}

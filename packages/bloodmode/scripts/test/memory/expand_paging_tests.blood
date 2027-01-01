@@ -1,0 +1,493 @@
+// Tests for pi_bloodmode.memory.expand verified paging, stale pointer rejection, outline, HistoryPager, and PortableMemorySource authorization.
+namespace pi_bloodmode.memory.expand_paging_tests
+
+priv fn make_long_session_jsonl() -> str {
+    let long_body = "Header: 日本語マルチバイトテスト — "
+    for _ in 0u64..40u64 {
+        long_body.push("chunk-segment-alpha-beta-gamma ")
+    }
+    let lines: Vec<str> = [
+        "{\"type\":\"session\",\"version\":3,\"id\":\"sess-exp\",\"cwd\":\"/repo/exp\"}",
+        "{\"type\":\"message\",\"id\":\"m0\",\"parentId\":null,\"timestamp\":1000,\"message\":{\"role\":\"user\",\"content\":\"first question\"}}",
+        "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":\"m0\",\"timestamp\":2000,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(long_body)}}]}}",
+        "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"timestamp\":3000,\"message\":{\"role\":\"toolResult\",\"toolName\":\"bash\",\"content\":[{\"type\":\"text\",\"text\":\"exit ok\"}]}}",
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "lossless multi-page expansion reassembles exact UTF-8 text and passes verified.policy checks" {
+    let raw = make_long_session_jsonl()
+    let parsed = pi_bloodmode.memory.lineage.parse_session_jsonl(raw)
+    let .Ok(lin) = pi_bloodmode.memory.lineage.reconstruct_lineage(parsed, .Active, .PersistedDefault) else {
+        assert false
+    }
+    let lossless = pi_bloodmode.memory.index.normalize_session(
+        parsed,
+        "exp.jsonl",
+        lin,
+        pi_bloodmode.memory.index.NormalizePolicy {
+            max_entry_chars: pi_bloodmode.verified.VERIFIED_NAT_MAX,
+            index_thinking: true,
+            index_tool_output: true,
+        },
+    )
+    let expected_full = lossless.entries[1u64].text.clone()
+
+    // Expand entry #1 with a tiny page budget (120 bytes) to force multiple verified pages across UTF-8 chars.
+    let req = pi_bloodmode.memory.expand.ExpandRequest {
+        session_key: "exp.jsonl",
+        branches: .Active,
+        expected_source_hash: .Some(parsed.source_hash.clone()),
+        expected_lineage_fingerprint: .Some(lin.fingerprint.clone()),
+        indices: [1u64],
+        max_chars: 120u64,
+        max_entries: 1u64,
+    }
+
+    let reassembled = ""
+    let page_count = 0u64
+    let cur_req = move req
+    loop {
+        let .Ok(page) = pi_bloodmode.memory.expand.expand_session_jsonl(raw, cur_req, .PersistedDefault) else {
+            assert false
+        }
+        page_count += 1u64
+        assert page.entries.len() == 1u64
+        reassembled.push(page.entries[0u64].text)
+        match page.next {
+            .Some(cont) => {
+                assert !page.coverage_complete
+                cur_req = cont.to_request()
+            },
+            .None => {
+                assert page.coverage_complete
+                break
+            },
+        }
+        assert page_count < 100u64
+    }
+
+    assert page_count > 5u64
+    assert reassembled == expected_full
+}
+
+test "expansion rejects stale source_hash and stale lineage_fingerprint via verified.policy.pointer_current" {
+    let raw = make_long_session_jsonl()
+    let parsed = pi_bloodmode.memory.lineage.parse_session_jsonl(raw)
+    let .Ok(lin) = pi_bloodmode.memory.lineage.reconstruct_lineage(parsed, .Active, .PersistedDefault) else {
+        assert false
+    }
+
+    let stale_source = pi_bloodmode.memory.expand.ExpandRequest {
+        session_key: "exp.jsonl",
+        expected_source_hash: .Some(pi_bloodmode.memory.lineage.compute_source_hash("old content")),
+        expected_lineage_fingerprint: .Some(lin.fingerprint.clone()),
+        indices: [0u64],
+    }
+    assert pi_bloodmode.memory.expand.expand_session_jsonl(raw, stale_source, .PersistedDefault)
+        is .Err(.StalePointer { .. })
+
+    let stale_lineage = pi_bloodmode.memory.expand.ExpandRequest {
+        session_key: "exp.jsonl",
+        expected_source_hash: .Some(parsed.source_hash.clone()),
+        expected_lineage_fingerprint: .Some(pi_bloodmode.memory.lineage.compute_source_hash("old lineage")),
+        indices: [0u64],
+    }
+    assert pi_bloodmode.memory.expand.expand_session_jsonl(raw, stale_lineage, .PersistedDefault)
+        is .Err(.StalePointer { .. })
+
+    // Missing entry_id returns AddressNotFound.
+    let missing = pi_bloodmode.memory.expand.ExpandRequest {
+        session_key: "exp.jsonl",
+        entry_ids: ["does-not-exist"],
+    }
+    assert pi_bloodmode.memory.expand.expand_session_jsonl(raw, missing, .PersistedDefault)
+        is .Err(.AddressNotFound { .. })
+}
+
+test "outline produces compact bounded timeline with role filtering and coverage_complete" {
+    let raw = make_long_session_jsonl()
+    let .Ok(outline) = pi_bloodmode.memory.expand.outline_session_jsonl(
+        raw,
+        pi_bloodmode.memory.expand.OutlineRequest {
+            session_key: "exp.jsonl",
+            max_entries: 2u64,
+        },
+        .PersistedDefault,
+    ) else {
+        assert false
+    }
+    assert outline.entry_count == 3u64
+    assert outline.total == 3u64
+    assert outline.entries.len() == 2u64
+    assert outline.truncated
+    assert !outline.coverage_complete
+    assert outline.entries[1u64].size > 500u64
+    assert outline.entries[1u64].preview.ends_with("…")
+
+    let .Ok(user_only) = pi_bloodmode.memory.expand.outline_session_jsonl(
+        raw,
+        pi_bloodmode.memory.expand.OutlineRequest {
+            session_key: "exp.jsonl",
+            role_filter: .Some("user"),
+        },
+        .PersistedDefault,
+    ) else {
+        assert false
+    }
+    assert user_only.entries.len() == 1u64
+    assert !user_only.truncated
+    assert user_only.coverage_complete
+}
+
+test "HistoryPager pages large inactive payloads to mode-0600 scratch and losslessly re-hydrates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bm-history-pager-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let pager = pi_bloodmode.memory.expand.HistoryPager.create(dir.path(), 64u64, 160u64)?
+        defer pager.close()
+
+        let big_1 = "inactive-payload-one-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-unicode-αβγδε"
+        let big_2 = "inactive-payload-two-9876543210ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba-second-archive"
+        let active_big = "active-payload-must-stay-resident-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let small = "tiny"
+
+        let entries: Vec<pi_bloodmode.memory.expand.PagedHistoryEntry> = [
+            pi_bloodmode.memory.expand.PagedHistoryEntry {
+                id: "h1",
+                parent_id: .None,
+                role: .Some("assistant"),
+                timestamp: .Some(100i64),
+                body: .Resident { payload: big_1.clone() },
+            },
+            pi_bloodmode.memory.expand.PagedHistoryEntry {
+                id: "h2",
+                parent_id: .Some("h1"),
+                role: .Some("toolResult"),
+                timestamp: .Some(200i64),
+                body: .Resident { payload: big_2.clone() },
+            },
+            pi_bloodmode.memory.expand.PagedHistoryEntry {
+                id: "h3",
+                parent_id: .Some("h2"),
+                role: .Some("user"),
+                timestamp: .Some(300i64),
+                body: .Resident { payload: small.clone() },
+            },
+            pi_bloodmode.memory.expand.PagedHistoryEntry {
+                id: "h4",
+                parent_id: .Some("h3"),
+                role: .Some("assistant"),
+                timestamp: .Some(400i64),
+                body: .Resident { payload: active_big.clone() },
+            },
+        ]
+        let active_ids: Set<str> = Set.new<str>()
+        active_ids.insert("h4")
+
+        let stats = pager.page_inactive(mut entries, active_ids)?
+        assert stats.entries_paged == 2u64
+        assert stats.active_kept == 1u64
+        assert stats.small_kept == 1u64
+        assert stats.bytes_paged == big_1.len() + big_2.len()
+
+        // h1 and h2 were paged out (and rotated into 2 archives because max_archive_bytes = 160).
+        assert entries[0u64].body is .Paged { .. }
+        assert entries[1u64].body is .Paged { .. }
+        assert entries[2u64].body is .Resident { .. }
+        assert entries[3u64].body is .Resident { .. }
+
+        // Verify archive permissions are 0600 and rotation happened.
+        if entries[0u64].body is .Paged { handle: h1 } {
+            let st1 = std.sys.Fs.stat(h1.archive_path)?
+            assert (st1.mode & 0o777u16) == 0o600u16
+            if entries[1u64].body is .Paged { handle: h2 } {
+                assert h1.archive_path != h2.archive_path
+            }
+        }
+
+        // Lossless round-trip re-hydration.
+        assert pager.read_entry_body(entries[0u64])? == big_1
+        assert pager.read_entry_body(entries[1u64])? == big_2
+        assert pager.read_entry_body(entries[2u64])? == small
+        assert pager.read_entry_body(entries[3u64])? == active_big
+    }
+}
+
+priv layer AlwaysDenySource: pi_bloodmode.memory.PortableMemorySource {
+    fn list_sessions(_limit: u64) -> pi_bloodmode.memory.SessionListPage {
+        pi_bloodmode.memory.SessionListPage {}
+    }
+    fn load_session(_session_key: str) -> Option<pi_bloodmode.memory.SessionSnapshot> {
+        .None
+    }
+    fn authorize(
+        _action: pi_bloodmode.memory.MemorySourceAction,
+        _session_key: Option<str>,
+        _scope: Option<pi_bloodmode.protocol.scope.PrincipalScope>,
+    ) -> bool {
+        false
+    }
+}
+
+test "MemoryEngine enforces PortableMemorySource authorization denial and FsMemorySource end-to-end recall/expand" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bm-engine-auth-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let sessions_dir = std.path.join(dir.path(), "sessions")
+        let cache_dir = std.path.join(dir.path(), "cache")
+        std.sys.Fs.make_dir_all(sessions_dir)?
+        let s1_path = std.path.join(sessions_dir, "allowed.jsonl")
+        let s2_path = std.path.join(sessions_dir, "secret.jsonl")
+
+        let s1_raw = "{\"type\":\"session\",\"version\":3,\"id\":\"s-allowed\",\"cwd\":\"/app\"}\n{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"timestamp\":1000,\"message\":{\"role\":\"user\",\"content\":\"public deployment token checklist\"}}\n"
+        let s2_raw = "{\"type\":\"session\",\"version\":3,\"id\":\"s-secret\",\"cwd\":\"/secret\"}\n{\"type\":\"message\",\"id\":\"x1\",\"parentId\":null,\"timestamp\":2000,\"message\":{\"role\":\"user\",\"content\":\"classified deployment token vault\"}}\n"
+        std.sys.Fs.write(s1_path, std.bytes.of_str(s1_raw))?
+        std.sys.Fs.write(s2_path, std.bytes.of_str(s2_raw))?
+
+        // 1. Default EmptyMemorySource and custom AlwaysDenySource deny every operation.
+        let engine_unscoped = pi_bloodmode.memory.MemoryEngine.new(
+            pi_bloodmode.config.MemoryConfig {},
+            .Some(cache_dir.clone()),
+            .None,
+        )
+        provide { AlwaysDenySource } {
+            assert engine_unscoped.sessions(.Active, 10u64) is .Err(.Unauthorized { .. })
+            assert engine_unscoped.recall(pi_bloodmode.memory.RecallRequest { query: .Some("deployment") })
+                is .Err(.Unauthorized { .. })
+            assert engine_unscoped.expand(pi_bloodmode.memory.expand.ExpandRequest { session_key: "allowed.jsonl", indices: [0u64] })
+                is .Err(.Unauthorized { .. })
+            assert engine_unscoped.outline(pi_bloodmode.memory.expand.OutlineRequest { session_key: "allowed.jsonl" })
+                is .Err(.Unauthorized { .. })
+        }
+
+        // 2. Scoped FsMemorySource grants ONLY allowed.jsonl and denies secret.jsonl!
+        let .Ok(narrow_scope) = pi_bloodmode.protocol.scope.normalize_scope(
+            "worker-1",
+            [pi_bloodmode.protocol.scope.ScopeGrant {
+                resource: "memory:fs/allowed.jsonl",
+                actions: [.Read],
+            }],
+            .None,
+            .None,
+        ) else {
+            assert false
+        }
+        let fs_cfg = pi_bloodmode.memory.FsMemorySourceConfig {
+            source_id: "fs",
+            root_dir: sessions_dir.clone(),
+            max_sessions: 500u64,
+            max_sync_sessions: 10_000u64,
+            require_scope: true,
+        }
+        let scoped_engine = pi_bloodmode.memory.MemoryEngine.new(
+            pi_bloodmode.config.MemoryConfig {},
+            .Some(cache_dir.clone()),
+            .Some(narrow_scope),
+        )
+
+        provide { pi_bloodmode.memory.FsMemorySource(fs_cfg) } {
+            // Unscoped call denied when require_scope = true.
+            assert engine_unscoped.sessions(.Active, 10u64) is .Err(.Unauthorized { .. })
+
+            // Scoped recall sees ONLY allowed.jsonl, never secret.jsonl.
+            let .Ok(rec) = scoped_engine.recall(pi_bloodmode.memory.RecallRequest {
+                query: .Some("deployment"),
+            }) else {
+                assert false
+            }
+            assert rec.total == 1u64
+            assert rec.hits[0u64].session_key == "allowed.jsonl"
+
+            // Expanding allowed.jsonl via the recall follow cursor succeeds!
+            let follow_req = pi_bloodmode.memory.expand.ExpandRequest.from_follow(rec.hits[0u64].follow)
+            let .Ok(exp_page) = scoped_engine.expand(follow_req) else {
+                assert false
+            }
+            assert exp_page.entries.len() == 1u64
+            assert exp_page.entries[0u64].text == "public deployment token checklist"
+
+            // Expanding or recalling secret.jsonl is explicitly denied!
+            assert scoped_engine.expand(pi_bloodmode.memory.expand.ExpandRequest {
+                session_key: "secret.jsonl",
+                indices: [0u64],
+            }) is .Err(.Unauthorized { .. })
+            assert scoped_engine.recall(pi_bloodmode.memory.RecallRequest {
+                session_key: .Some("secret.jsonl"),
+                query: .Some("classified"),
+            }) is .Err(.Unauthorized { .. })
+            assert scoped_engine.outline(pi_bloodmode.memory.expand.OutlineRequest {
+                session_key: "secret.jsonl",
+            }) is .Err(.Unauthorized { .. })
+        }
+
+        // 3. FsMemorySource enforces max_sessions cap and rejects path traversal.
+        let capped_cfg = pi_bloodmode.memory.FsMemorySourceConfig {
+            source_id: "fs",
+            root_dir: sessions_dir.clone(),
+            max_sessions: 1u64,
+            max_sync_sessions: 10_000u64,
+            require_scope: false,
+        }
+        provide { pi_bloodmode.memory.FsMemorySource(capped_cfg) } {
+            let page = pi_bloodmode.memory.PortableMemorySource.list_sessions(500u64)
+            assert page.sessions.len() == 1u64
+            assert !page.coverage.complete
+            assert page.coverage.reason == .Some("fs_source_max_sessions")
+            assert pi_bloodmode.memory.PortableMemorySource.load_session("../outside.jsonl") is .None
+            assert pi_bloodmode.memory.PortableMemorySource.load_session("/etc/passwd") is .None
+        }
+    }
+}
+
+test "expansion supports entry_id anchor with before/after context and rejects cycles" {
+    let raw = make_long_session_jsonl()
+    let .Ok(page) = pi_bloodmode.memory.expand.expand_session_jsonl(
+        raw,
+        pi_bloodmode.memory.expand.ExpandRequest {
+            session_key: "exp.jsonl",
+            entry_ids: ["m1"],
+            before: 1u64,
+            after: 1u64,
+        },
+        .PersistedDefault,
+    ) else {
+        assert false
+    }
+    assert page.entries.len() == 3u64
+    assert !page.entries[0u64].anchor
+    assert page.entries[1u64].anchor
+    assert !page.entries[2u64].anchor
+
+    let cycle_jsonl = "{\"type\":\"message\",\"id\":\"c1\",\"parentId\":\"c2\",\"message\":{\"role\":\"user\",\"content\":\"a\"}}\n{\"type\":\"message\",\"id\":\"c2\",\"parentId\":\"c1\",\"message\":{\"role\":\"assistant\",\"content\":\"b\"}}\n"
+    assert pi_bloodmode.memory.expand.expand_session_jsonl(
+        cycle_jsonl,
+        pi_bloodmode.memory.expand.ExpandRequest {
+            session_key: "cyc.jsonl",
+            indices: [0u64],
+        },
+        .PersistedDefault,
+    ) is .Err(.InvalidParentGraph)
+}
+
+test "FsMemorySource blocks symlinked parent-directory escape and non-jsonl files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bm-fs-symlink-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let root_dir = std.path.join(dir.path(), "root")
+        let outside_dir = std.path.join(dir.path(), "outside")
+        let nested_dir = std.path.join(root_dir, "real_sub")
+        std.sys.Fs.make_dir_all(nested_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        let valid_raw = "{\"type\":\"session\",\"version\":3,\"id\":\"s-ok\",\"cwd\":\"/app\"}\n{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"legit\"}}\n"
+        let outside_raw = "{\"type\":\"session\",\"version\":3,\"id\":\"s-out\",\"cwd\":\"/etc\"}\n{\"type\":\"message\",\"id\":\"o1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"escaped\"}}\n"
+        std.sys.Fs.write(std.path.join(nested_dir, "ok.jsonl"), std.bytes.of_str(valid_raw))?
+        std.sys.Fs.write(std.path.join(root_dir, "notes.txt"), std.bytes.of_str("plain text"))?
+        let outside_file = std.path.join(outside_dir, "secret.jsonl")
+        std.sys.Fs.write(outside_file, std.bytes.of_str(outside_raw))?
+
+        // Symlinked parent dir (<root>/sub -> <outside>) and symlinked leaf (<root>/leaf.jsonl -> <outside>/secret.jsonl).
+        std.sys.Fs.symlink(outside_dir, std.path.join(root_dir, "sub"))?
+        std.sys.Fs.symlink(outside_file, std.path.join(root_dir, "leaf.jsonl"))?
+
+        let cfg = pi_bloodmode.memory.FsMemorySourceConfig {
+            source_id: "fs",
+            root_dir: root_dir.clone(),
+        }
+        provide { pi_bloodmode.memory.FsMemorySource(cfg) } {
+            // Regular nested .jsonl file succeeds.
+            assert pi_bloodmode.memory.PortableMemorySource.load_session("real_sub/ok.jsonl") is .Some(snap)
+                && snap.descriptor.session_id == "s-ok"
+            // Symlinked parent dir escape is blocked!
+            assert pi_bloodmode.memory.PortableMemorySource.load_session("sub/secret.jsonl") is .None
+            // Leaf symlink escape is blocked!
+            assert pi_bloodmode.memory.PortableMemorySource.load_session("leaf.jsonl") is .None
+            // Non-.jsonl file inside root is rejected!
+            assert pi_bloodmode.memory.PortableMemorySource.load_session("notes.txt") is .None
+        }
+    }
+}
+
+test "MemoryEngine rejects forged or tampered PrincipalScope on sessions and multi-session recall" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bm-tampered-scope-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let sessions_dir = std.path.join(dir.path(), "sessions")
+        std.sys.Fs.make_dir_all(sessions_dir)?
+        let s1_raw = "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"cwd\":\"/app\"}\n{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"secret content\"}}\n"
+        std.sys.Fs.write(std.path.join(sessions_dir, "s1.jsonl"), std.bytes.of_str(s1_raw))?
+
+        let .Ok(valid_scope) = pi_bloodmode.protocol.scope.normalize_scope(
+            "worker-1",
+            [pi_bloodmode.protocol.scope.ScopeGrant {
+                resource: "memory:fs/s1.jsonl",
+                actions: [.Read],
+            }],
+            .None,
+            .None,
+        ) else {
+            assert false
+        }
+
+        // Tamper digest while leaving a matching memory:fs/s1.jsonl grant in place.
+        let forged_digest = pi_bloodmode.protocol.scope.PrincipalScope {
+            version: valid_scope.version,
+            principal_id: valid_scope.principal_id.clone(),
+            issuer: valid_scope.issuer,
+            grants: valid_scope.grants.clone(),
+            digest: "0000000000000000000000000000000000000000000000000000000000000000",
+            parent_digest: .None,
+        }
+        // Tamper version as well.
+        let forged_version = pi_bloodmode.protocol.scope.PrincipalScope {
+            version: 99u64,
+            principal_id: valid_scope.principal_id.clone(),
+            issuer: valid_scope.issuer,
+            grants: valid_scope.grants.clone(),
+            digest: valid_scope.digest.clone(),
+            parent_digest: .None,
+        }
+
+        let cfg = pi_bloodmode.memory.FsMemorySourceConfig {
+            source_id: "fs",
+            root_dir: sessions_dir.clone(),
+            require_scope: true,
+        }
+        let eng_bad_digest = pi_bloodmode.memory.MemoryEngine.new(
+            pi_bloodmode.config.MemoryConfig {},
+            .None,
+            .Some(forged_digest),
+        )
+        let eng_bad_version = pi_bloodmode.memory.MemoryEngine.new(
+            pi_bloodmode.config.MemoryConfig {},
+            .None,
+            .Some(forged_version),
+        )
+
+        provide { pi_bloodmode.memory.FsMemorySource(cfg) } {
+            assert eng_bad_digest.sessions(.Active, 10u64) is .Err(.Unauthorized { .. })
+            assert eng_bad_digest.recall(pi_bloodmode.memory.RecallRequest { query: .Some("secret") })
+                is .Err(.Unauthorized { .. })
+            assert eng_bad_digest.recall(pi_bloodmode.memory.RecallRequest {
+                session_key: .Some("s1.jsonl"),
+                query: .Some("secret"),
+            }) is .Err(.Unauthorized { .. })
+            assert eng_bad_digest.expand(pi_bloodmode.memory.expand.ExpandRequest {
+                session_key: "s1.jsonl",
+                indices: [0u64],
+            }) is .Err(.Unauthorized { .. })
+            assert eng_bad_digest.outline(pi_bloodmode.memory.expand.OutlineRequest {
+                session_key: "s1.jsonl",
+            }) is .Err(.Unauthorized { .. })
+
+            assert eng_bad_version.sessions(.Active, 10u64) is .Err(.Unauthorized { .. })
+            assert eng_bad_version.recall(pi_bloodmode.memory.RecallRequest { query: .Some("secret") })
+                is .Err(.Unauthorized { .. })
+        }
+    }
+}

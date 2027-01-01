@@ -1,0 +1,176 @@
+// Tests for pi_bloodmode.state.head: Protocol-v2 pending -> committed head CAS proofs via verified.policy.head_readable.
+namespace pi_bloodmode.state.head
+
+priv fn sample_head(tid: str, seq: Option<u64>, proof: Option<HeadCommitProof>, to: str) -> StateHeadValue {
+    StateHeadValue {
+        protocol_version: DURABLE_HEAD_PROTOCOL_VERSION,
+        commit_proof: proof,
+        transition_sequence: seq,
+        label: "step-${to}",
+        from: .None,
+        to: to.clone(),
+        summary: "advance to ${to}",
+        transition_id: tid.clone(),
+        ts_ms: 1_000u64,
+    }
+}
+
+test "is_head_readable enforces verified.policy.head_readable for pending committed stale and rejected heads" {
+    let empty = Set.new<str>()
+    let committed = Set.new<str>()
+    committed.insert("t-1")
+    let rejected = Set.new<str>()
+    rejected.insert("t-1")
+
+    let pending_proof: Option<HeadCommitProof> = .Some(HeadCommitProof { version: HEAD_COMMIT_PROOF_VERSION, status: .Pending })
+    let committed_proof: Option<HeadCommitProof> = .Some(HeadCommitProof { version: HEAD_COMMIT_PROOF_VERSION, status: .Committed })
+    let bad_ver_proof: Option<HeadCommitProof> = .Some(HeadCommitProof { version: 99u64, status: .Committed })
+
+    // Pending without commit marker is NEVER readable.
+    let pending_head = sample_head("t-1", .Some(1u64), pending_proof, "draft")
+    assert !is_head_readable(pending_head, empty, empty)
+
+    // Pending WITH commit marker (and not rejected) IS readable.
+    assert is_head_readable(pending_head, committed, empty)
+
+    // Pending WITH rejected marker is NEVER readable even if commit marker also appeared.
+    assert !is_head_readable(pending_head, committed, rejected)
+
+    // Committed proof with valid sequence + proof version is readable even when event log markers aged out!
+    let committed_head = sample_head("t-1", .Some(1u64), committed_proof, "draft")
+    assert is_head_readable(committed_head, empty, empty)
+
+    // Committed proof with rejected marker is refused.
+    assert !is_head_readable(committed_head, empty, rejected)
+
+    // Missing or zero transition_sequence is refused by head_readable.
+    assert !is_head_readable(sample_head("t-1", .None, committed_proof, "draft"), committed, empty)
+    assert !is_head_readable(sample_head("t-1", .Some(0u64), committed_proof, "draft"), committed, empty)
+
+    // Wrong commitProof version or missing commitProof is refused.
+    assert !is_head_readable(sample_head("t-1", .Some(1u64), bad_ver_proof, "draft"), committed, empty)
+    assert !is_head_readable(sample_head("t-1", .Some(1u64), .None, "draft"), committed, empty)
+}
+
+test "advance_pending_head and mark_head_committed perform CAS two-phase commit under state/current" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("head-test")
+        let state_path = "/mesh-head/state.json"
+        let empty = Set.new<str>()
+
+        // Phase 1: write pending head under reserved state/current key.
+        let payload = sample_head("tx-1", .Some(1u64), .None, "drafted")
+        let adv = advance_pending_head(
+            state_path,
+            payload,
+            .None,
+            false,
+            0u64,
+            "session:1",
+            "main",
+            1_000u64,
+        )?
+        assert adv.head.version == 1u64
+        assert adv.head.value.commit_proof == .Some(HeadCommitProof { version: 1u64, status: .Pending })
+        assert adv.before_json.is_none()
+
+        // Pending head without commit marker is hidden from committed readers.
+        assert read_raw_head(state_path)?.is_some()
+        assert read_committed_head(state_path, empty, empty)?.is_none()
+
+        // With commit marker, pending head becomes readable via verified.policy.head_readable.
+        let markers = Set.new<str>()
+        markers.insert("tx-1")
+        let visible_pending = read_committed_head(state_path, markers, empty)?
+        assert visible_pending.is_some()
+
+        // Phase 2: promote pending -> committed via CAS at version 1 -> version 2.
+        let committed = mark_head_committed(state_path, adv.head, "session:1", "main", 1_001u64)?
+        assert committed.version == 2u64
+        assert committed.value.commit_proof == .Some(HeadCommitProof { version: 1u64, status: .Committed })
+
+        // Committed head stays readable even with empty marker set (retention survival).
+        let read_back = read_committed_head(state_path, empty, empty)?
+        assert read_back is .Some(h) && h.version == 2u64 && h.value.to == "drafted"
+    }
+}
+
+test "advance_pending_head retries compatible CAS contention and rejects incompatible chain" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("head-cas")
+        let state_path = "/mesh-head-cas/state.json"
+
+        let first = advance_pending_head(
+            state_path,
+            sample_head("tx-1", .Some(1u64), .None, "drafted"),
+            .None,
+            false,
+            0u64,
+            "s1",
+            "main",
+            100u64,
+        )?
+        let committed = mark_head_committed(state_path, first.head, "s1", "main", 101u64)?
+        assert committed.version == 2u64
+
+        // Concurrent writer updates head to version 3 at the SAME logical `to: "drafted"`.
+        let concurrent = advance_pending_head(
+            state_path,
+            sample_head("tx-concurrent", .Some(2u64), .None, "drafted"),
+            .Some("drafted"),
+            false,
+            2u64,
+            "s2",
+            "peer",
+            102u64,
+        )?
+        assert concurrent.head.version == 3u64
+
+        // Stale caller passing expected_version=2 with compatible from="drafted" retries and wins version 4!
+        let retried = advance_pending_head(
+            state_path,
+            sample_head("tx-2", .Some(3u64), .None, "reviewed"),
+            .Some("drafted"),
+            false,
+            2u64,
+            "s1",
+            "main",
+            103u64,
+        )?
+        assert retried.head.version == 4u64
+        assert retried.head.value.to == "reviewed"
+
+        // Stale caller with broken chain from="drafted" (head is now "reviewed") is rejected!
+        let broken = try {
+            let _ = advance_pending_head(
+                state_path,
+                sample_head("tx-3", .Some(4u64), .None, "shipped"),
+                .Some("drafted"),
+                false,
+                2u64,
+                "s1",
+                "main",
+                104u64,
+            )?
+            false
+        } catch {
+            HeadError.Contention { .. } => true,
+            _ => ?,
+        }
+        assert broken
+
+        // Force overrides broken chain contention.
+        let forced = advance_pending_head(
+            state_path,
+            sample_head("tx-4", .Some(5u64), .None, "forced"),
+            .Some("drafted"),
+            true,
+            2u64,
+            "s1",
+            "main",
+            105u64,
+        )?
+        assert forced.head.version == 5u64
+        assert forced.head.value.to == "forced"
+    }
+}

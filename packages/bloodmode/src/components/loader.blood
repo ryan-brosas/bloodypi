@@ -1,0 +1,1780 @@
+// Owns declarative ComponentPlan, PlanDiff, session overlays, revision CAS, max-256 config validation, and ComponentLoader transactions.
+namespace pi_bloodmode.components.loader
+
+pub const MAX_COMPONENT_ENTRIES: u64 = 256u64
+pub const MAX_SESSION_OVERRIDES: u64 = 256u64
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1_048_576u64
+pub const RESERVED_PROVIDER_PREFIX: str = "fabric.provider."
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ComponentConfigScope {
+    Session,
+    Global,
+    Project,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PlanOperation {
+    Add,
+    Replace,
+    Remove,
+}
+
+@derive(Eq, Show)
+pub struct PlanDiff {
+    pub id: str,
+    pub operation: PlanOperation,
+    pub component: str,
+    pub requirements: Vec<str> = [],
+    pub provisions: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct ConfigSourceStatus {
+    pub scope: ComponentConfigScope,
+    pub path: str,
+    pub trusted: bool,
+    pub present: bool,
+    pub selected: bool,
+}
+
+pub struct ComponentChangeRequest {
+    pub scope: ComponentConfigScope = .Session,
+    pub entries: Vec<pi_bloodmode.components.ComponentEntry> = [],
+    pub remove: Vec<str> = [],
+    pub reset: Vec<str> = [],
+}
+
+pub struct ComponentPlan {
+    pub revision: str,
+    pub request: ComponentChangeRequest,
+    pub diffs: Vec<PlanDiff> = [],
+    pub warnings: Vec<str> = [],
+    pub sources: Vec<ConfigSourceStatus> = [],
+}
+
+@derive(Eq, Show)
+pub struct ConfigurationStatus {
+    pub session_overrides: Vec<str> = [],
+    pub sources: Vec<ConfigSourceStatus> = [],
+    pub warnings: Vec<str> = [],
+    pub error: Option<str> = .None,
+    pub removal_policy: str = "drain",
+}
+
+pub struct ApplyOutcome {
+    pub components: Vec<pi_bloodmode.components.ComponentInfo> = [],
+    pub configuration: ConfigurationStatus,
+    pub scope: ComponentConfigScope,
+    pub revision: str,
+}
+
+pub struct ConfigLayers {
+    pub persistent_enabled: bool = false,
+    pub global_entries: Vec<pi_bloodmode.components.ComponentEntry> = [],
+    pub project_entries: Option<Vec<pi_bloodmode.components.ComponentEntry>> = .None,
+    pub project_trusted: bool = false,
+    pub project_present: bool = false,
+    pub global_present: bool = false,
+    pub global_path: Option<str> = .None,
+    pub project_path: Option<str> = .None,
+    pub source_revision: str = "",
+    pub warnings: Vec<str> = [],
+}
+
+pub enum SessionOverride {
+    Upsert { entry: pi_bloodmode.components.ComponentEntry },
+    RemoveMask,
+}
+
+priv struct LoadedRecord {
+    entry: pi_bloodmode.components.ComponentEntry,
+    definition_revision: u64,
+    entry_hash: str,
+}
+
+priv struct PreparedPlan {
+    plan: ComponentPlan,
+    next_base: Vec<pi_bloodmode.components.ComponentEntry>,
+    next_overrides: Map<str, SessionOverride>,
+    effective: Vec<pi_bloodmode.components.ComponentEntry>,
+    persisted: Option<Vec<pi_bloodmode.components.ComponentEntry>>,
+    snapshot_revision: str,
+}
+
+pub struct ComponentLoader {
+    pub supervisor: pi_bloodmode.components.ComponentSupervisor = pi_bloodmode.components.ComponentSupervisor.new(),
+    pub layers: ConfigLayers = ConfigLayers {},
+    priv base_entries: Vec<pi_bloodmode.components.ComponentEntry> = [],
+    priv pinned_entries: Vec<pi_bloodmode.components.ComponentEntry> = [],
+    priv session_overrides: Map<str, SessionOverride> = Map.new(),
+    priv loaded: Map<str, LoadedRecord> = Map.new(),
+    priv errors: Map<str, str> = Map.new(),
+    priv first_seen: Map<str, u64> = Map.new(),
+    pub epoch: u64 = 0u64,
+    pub last_error: Option<str> = .None,
+    pub closed: bool = false,
+}
+
+pub fn ComponentConfigScope.as_str(s: ComponentConfigScope) -> str {
+    match s {
+        .Session => "session",
+        .Global => "global",
+        .Project => "project",
+    }
+}
+
+pub fn ComponentConfigScope.parse(raw: str) -> Result<ComponentConfigScope, str> {
+    match raw {
+        "session" => .Ok(.Session),
+        "global" => .Ok(.Global),
+        "project" => .Ok(.Project),
+        _ => .Err("Invalid component configuration scope '${raw}'"),
+    }
+}
+
+pub fn PlanOperation.as_str(op: PlanOperation) -> str {
+    match op {
+        .Add => "add",
+        .Replace => "replace",
+        .Remove => "remove",
+    }
+}
+
+/// Strictly validates up to 256 component config entries (valid IDs, definition names, and unique IDs).
+pub fn validate_component_entries(
+    entries: [pi_bloodmode.components.ComponentEntry],
+) -> Result<Vec<pi_bloodmode.components.ComponentEntry>, str> {
+    if entries.len() > MAX_COMPONENT_ENTRIES {
+        return .Err("Fabric components must be an array of at most ${MAX_COMPONENT_ENTRIES} entries")
+    }
+    let seen = std.Set.new<str>()
+    let out: Vec<pi_bloodmode.components.ComponentEntry> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if !pi_bloodmode.components.is_valid_component_id(e.id) {
+            return .Err("Invalid Fabric component id: ${e.id}")
+        }
+        if !pi_bloodmode.components.is_valid_component_id(e.component) {
+            return .Err("Invalid component definition name for ${e.id}: ${e.component}")
+        }
+        if !seen.insert(e.id.clone()) {
+            return .Err("Duplicate Fabric component entry id: ${e.id}")
+        }
+        out.push(clone_entry(e))
+    }
+    .Ok(move out)
+}
+
+/// Strictly parses a JSON `components` array (<= 256 entries, no unknown fields, no duplicate IDs).
+pub fn parse_component_entries_json(
+    val: std.json.Value,
+) -> Result<Vec<pi_bloodmode.components.ComponentEntry>, str> {
+    let .List { items } = val else {
+        return .Err("Fabric components must be an array of at most ${MAX_COMPONENT_ENTRIES} entries")
+    }
+    if items.len() > MAX_COMPONENT_ENTRIES {
+        return .Err("Fabric components must be an array of at most ${MAX_COMPONENT_ENTRIES} entries")
+    }
+    let parsed: Vec<pi_bloodmode.components.ComponentEntry> = []
+    for i in 0u64..items.len() {
+        let raw = items.get(i)
+        let .Object { keys, values } = raw else {
+            return .Err("Invalid Fabric component entry")
+        }
+        let id: Option<str> = .None
+        let component: Option<str> = .None
+        let config: Option<std.json.Value> = .None
+        let disabled = false
+        for j in 0u64..keys.len() {
+            let k = keys.get(j)
+            let v = values.get(j)
+            if k == "id" {
+                match v {
+                    .Str { value } => id = .Some(value.clone()),
+                    _ => return .Err("Invalid Fabric component id"),
+                }
+            } else if k == "component" {
+                match v {
+                    .Str { value } => component = .Some(value.clone()),
+                    _ => return .Err("Invalid component definition name"),
+                }
+            } else if k == "config" {
+                config = .Some(v.clone())
+            } else if k == "disabled" {
+                match v {
+                    .Bool { value } => disabled = value,
+                    _ => return .Err("Invalid disabled flag for component entry"),
+                }
+            } else {
+                return .Err("Unknown component entry field: ${k}")
+            }
+        }
+        let .Some(eid) = id else {
+            return .Err("Invalid Fabric component id")
+        }
+        let .Some(comp) = component else {
+            return .Err("Invalid component definition name for ${eid}")
+        }
+        parsed.push(pi_bloodmode.components.ComponentEntry {
+            id: move eid,
+            component: move comp,
+            config: move config,
+            disabled,
+        })
+    }
+    validate_component_entries(parsed.view_of())
+}
+
+pub fn encode_component_entries_json(
+    entries: [pi_bloodmode.components.ComponentEntry],
+) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for i in 0u64..entries.len() {
+        items.push(entry_to_json(entries[i]))
+    }
+    .List { items }
+}
+
+/// Loads global and (when trusted) project component layers from disk without repairing malformed files.
+pub fn load_config_layers(
+    global_path: str,
+    project_path: Option<str>,
+    project_trusted: bool,
+) -> Result<ConfigLayers, str> needs { std.sys.Fs } {
+    let global_doc = read_live_json_file(global_path)?
+    let global_entries = extract_components_field(global_doc.doc)?
+    let project_entries: Option<Vec<pi_bloodmode.components.ComponentEntry>> = .None
+    let project_source: Option<str> = .None
+    let project_present = false
+    let warnings: Vec<str> = []
+
+    if project_path is .Some(pp) {
+        if project_trusted {
+            let proj_doc = read_live_json_file(pp)?
+            project_present = proj_doc.present
+            project_source = proj_doc.source
+            if obj_has_key(proj_doc.doc, "components") {
+                project_entries = .Some(extract_components_field(proj_doc.doc)?)
+            }
+        } else {
+            project_present = file_exists_quiet(pp)
+            if project_present {
+                warnings.push("Project configuration ${pp} is ignored because the project is not trusted; use session scope or explicitly select global scope.")
+            }
+        }
+    }
+
+    let source_revision = compute_sources_revision(
+        global_doc.source,
+        project_source,
+        project_trusted,
+    )
+    .Ok(ConfigLayers {
+        persistent_enabled: true,
+        global_entries: move global_entries,
+        project_entries: move project_entries,
+        project_trusted,
+        project_present,
+        global_present: global_doc.present,
+        global_path: .Some(global_path.clone()),
+        project_path: project_path.clone(),
+        source_revision: move source_revision,
+        warnings: move warnings,
+    })
+}
+
+/// Atomically updates only the `components` key in `file_path`, preserving all unrelated JSON settings.
+pub fn write_config_layer_atomic(
+    file_path: str,
+    entries: [pi_bloodmode.components.ComponentEntry],
+) -> Result<(), str> needs { std.sys.Fs } {
+    let validated = validate_component_entries(entries)?
+    let existing = read_live_json_file(file_path)?
+    let updated = set_json_object_field(
+        existing.doc,
+        "components",
+        encode_component_entries_json(validated.view_of()),
+    )
+    let compact = std.json.Value.encode(updated)
+    let formatted = try { std.json.format_pretty(compact)? } catch {
+        std.json.Bad { .. } => compact.clone(),
+    }
+    let payload = "${formatted}\n"
+    if payload.len() > MAX_CONFIG_FILE_BYTES {
+        return .Err("Fabric configuration exceeds 1 MiB")
+    }
+    pi_bloodmode.config.persistence.write_json_atomic(file_path, payload)
+}
+
+pub fn ConfigLayers.in_memory(
+    global_entries: Vec<pi_bloodmode.components.ComponentEntry>,
+    project_entries: Option<Vec<pi_bloodmode.components.ComponentEntry>>,
+    project_trusted: bool,
+) -> Result<ConfigLayers, str> {
+    let valid_global = validate_component_entries(global_entries.view_of())?
+    let valid_project: Option<Vec<pi_bloodmode.components.ComponentEntry>> = match project_entries {
+        .Some(pe) => .Some(validate_component_entries(pe.view_of())?),
+        .None => .None,
+    }
+    let warnings: Vec<str> = []
+    if !project_trusted && valid_project.is_some() {
+        warnings.push("Project configuration is ignored because the project is not trusted; use session scope or explicitly select global scope.")
+    }
+    let selected_project: Option<Vec<pi_bloodmode.components.ComponentEntry>> = if project_trusted { valid_project.clone() } else { .None }
+    let rev = compute_in_memory_layers_revision(valid_global.view_of(), selected_project, project_trusted)
+    .Ok(ConfigLayers {
+        persistent_enabled: true,
+        global_entries: move valid_global,
+        project_entries: move selected_project,
+        project_trusted,
+        project_present: valid_project.is_some(),
+        global_present: true,
+        global_path: .None,
+        project_path: .None,
+        source_revision: move rev,
+        warnings: move warnings,
+    })
+}
+
+pub fn ComponentLoader.new() -> ComponentLoader {
+    ComponentLoader {}
+}
+
+pub fn ComponentLoader.with_layers(layers: ConfigLayers) -> ComponentLoader {
+    let initial_base = selected_layer_entries(layers)
+    ComponentLoader {
+        supervisor: pi_bloodmode.components.ComponentSupervisor.new(),
+        layers: clone_layers(layers),
+        base_entries: move initial_base,
+    }
+}
+
+pub fn ComponentLoader.register_definition(
+    mut loader: ComponentLoader,
+    desc: pi_bloodmode.components.ComponentDescriptor,
+    overwrite: bool,
+) -> Result<u64, str> {
+    loader.supervisor.register_descriptor(desc, overwrite)
+}
+
+pub fn ComponentLoader.unregister_definition(
+    mut loader: ComponentLoader,
+    name: str,
+) -> bool {
+    loader.supervisor.unregister_descriptor(name)
+}
+
+pub fn ComponentLoader.entries(
+    loader: ComponentLoader,
+) -> Vec<pi_bloodmode.components.ComponentEntry> {
+    compute_effective_entries(loader.base_entries, loader.session_overrides)
+}
+
+pub fn ComponentLoader.pinned_entries(
+    loader: ComponentLoader,
+) -> Vec<pi_bloodmode.components.ComponentEntry> {
+    clone_entry_vec(loader.pinned_entries)
+}
+
+pub fn ComponentLoader.configuration(loader: ComponentLoader) -> ConfigurationStatus {
+    let override_keys = loader.session_overrides.keys_view()
+    let session_overrides: Vec<str> = []
+    for i in 0u64..override_keys.len() {
+        session_overrides.push(override_keys[i].clone())
+    }
+    session_overrides.sort()
+    ConfigurationStatus {
+        session_overrides: move session_overrides,
+        sources: build_sources_status(loader.layers),
+        warnings: clone_str_vec(loader.layers.warnings),
+        error: loader.last_error.clone(),
+        removal_policy: "drain",
+    }
+}
+
+pub fn ComponentLoader.list(
+    loader: ComponentLoader,
+) -> Vec<pi_bloodmode.components.ComponentInfo> {
+    let live_map = Map.new<str, pi_bloodmode.components.ComponentInfo>()
+    let sup_list = loader.supervisor.list()
+    for i in 0u64..sup_list.len() {
+        let info = sup_list[i].clone()
+        if loader.errors.lookup(info.id) is .Some(err) {
+            info.error = .Some(err)
+        }
+        live_map.insert(info.id.clone(), move info)
+    }
+
+    let targets = all_target_entries(loader)
+    for i in 0u64..targets.len() {
+        let entry = targets[i]
+        if entry.disabled || live_map.contains(entry.id) {
+            continue
+        }
+        if loader.supervisor.get_descriptor(entry.component).is_some() {
+            continue
+        }
+        let ts = loader.first_seen.lookup(entry.id) ?? 0u64
+        live_map.insert(entry.id.clone(), pi_bloodmode.components.ComponentInfo {
+            id: entry.id.clone(),
+            component: entry.component.clone(),
+            state: .Waiting,
+            guarantee: .Managed,
+            missing: ["component:${entry.component}"],
+            error: .Some("Fabric component definition is unavailable: ${entry.component}"),
+            revision: 0u64,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+        })
+    }
+
+    let keys = live_map.keys_view()
+    let sorted: Vec<str> = []
+    for i in 0u64..keys.len() {
+        sorted.push(keys[i].clone())
+    }
+    sorted.sort()
+    let out: Vec<pi_bloodmode.components.ComponentInfo> = []
+    for i in 0u64..sorted.len() {
+        if live_map.get_view(sorted[i]) is .Some(iv) {
+            out.push(iv.to_owned())
+        }
+    }
+    out
+}
+
+pub fn ComponentLoader.status(
+    loader: ComponentLoader,
+    id: str,
+) -> Result<pi_bloodmode.components.ComponentInfo, str> {
+    let all = loader.list()
+    for i in 0u64..all.len() {
+        if all[i].id == id {
+            return .Ok(all[i].clone())
+        }
+    }
+    .Err("Unknown Fabric component: ${id}")
+}
+
+pub fn ComponentLoader.describe(
+    loader: ComponentLoader,
+    name: str,
+) -> Result<pi_bloodmode.components.ComponentDescription, str> {
+    let desc = loader.supervisor.describe(name)?
+    let all = loader.list()
+    let instances: Vec<pi_bloodmode.components.ComponentInfo> = []
+    for i in 0u64..all.len() {
+        if all[i].component == name {
+            instances.push(all[i].clone())
+        }
+    }
+    desc.instances = move instances
+    .Ok(move desc)
+}
+
+pub fn ComponentLoader.graph(
+    loader: ComponentLoader,
+) -> pi_bloodmode.components.ComponentGraph {
+    let g = loader.supervisor.graph()
+    let present = std.Set.new<str>()
+    for i in 0u64..g.components.len() {
+        let _ = present.insert(g.components[i].id.clone())
+    }
+    let all = loader.list()
+    for i in 0u64..all.len() {
+        if !present.contains(all[i].id) {
+            g.components.push(all[i].clone())
+        }
+    }
+    g.components.sort_by { left, right => std.Ord.cmp(left.id, right.id) }
+    g
+}
+
+pub fn ComponentLoader.unavailable_provider_message(
+    loader: ComponentLoader,
+    provider: str,
+) -> Option<str> {
+    let names = loader.supervisor.list_descriptor_names()
+    let matching_defs: Vec<str> = []
+    for i in 0u64..names.len() {
+        if loader.supervisor.get_descriptor(names[i]) is .Some(d) {
+            if d.provides.contains(provider) {
+                matching_defs.push(d.name.clone())
+            }
+        }
+    }
+    if matching_defs.is_empty() {
+        return .None
+    }
+    let targets = all_target_entries(loader)
+    let matching_ids: Vec<str> = []
+    for i in 0u64..targets.len() {
+        if matching_defs.contains(targets[i].component) {
+            matching_ids.push(targets[i].id.clone())
+        }
+    }
+    if !matching_ids.is_empty() {
+        let joined = std.text.join(matching_ids, ", ")
+        return .Some("Component instances ${joined} provide ${provider}, but none is active. Inspect components.status and components.list configuration diagnostics; use components.reconcile after correcting configuration.")
+    }
+    let def_name = matching_defs[0u64]
+    .Some("Component definition ${def_name} is registered, but no instance provides ${provider}. Call components.describe and components.plan/apply to configure it.")
+}
+
+/// Validates a change request without activating components or writing files.
+/// Returns a deterministic `ComponentPlan` carrying `diffs`, `warnings`, `sources`, and CAS `revision`.
+pub fn ComponentLoader.plan(
+    loader: ComponentLoader,
+    request: ComponentChangeRequest,
+) -> Result<ComponentPlan, str> {
+    let prepared = prepare_change(loader, request)?
+    .Ok(move prepared.plan)
+}
+
+/// Applies a planned change after checking `expected_revision` CAS against the current state.
+/// Rolls back live activations on failure and never mutates session/persistent state on error.
+pub fn ComponentLoader.apply(
+    mut loader: ComponentLoader,
+    request: ComponentChangeRequest,
+    expected_revision: str,
+    now_ms: u64,
+) -> Result<ApplyOutcome, str> {
+    loader.apply_with(request, expected_revision, now_ms) { mut s, mut st, d, _ =>
+        pi_bloodmode.components.stage_descriptor_defaults(mut s, mut st, d)
+    }
+}
+
+pub fn ComponentLoader.apply_with(
+    mut loader: ComponentLoader,
+    request: ComponentChangeRequest,
+    expected_revision: str,
+    now_ms: u64,
+    activate: (mut pi_bloodmode.components.ComponentSupervisor, mut pi_bloodmode.components.StagedActivation, pi_bloodmode.components.ComponentDescriptor, Option<std.json.Value>) -> Result<(), str>,
+) -> Result<ApplyOutcome, str> {
+    if loader.closed {
+        return .Err("Component loader is closed")
+    }
+    let prepared = match prepare_change(loader, request) {
+        .Ok(p) => p,
+        .Err(err) => {
+            loader.last_error = .Some(err.clone())
+            return .Err(err)
+        },
+    }
+    if expected_revision != prepared.plan.revision {
+        let err = "Component plan is stale; call components.plan again"
+        loader.last_error = .Some(err.clone())
+        return .Err(err)
+    }
+
+    if apply_desired_entries_with(mut loader, prepared.effective.view_of(), now_ms, activate) is .Err(err) {
+        loader.last_error = .Some(err.clone())
+        return .Err(err)
+    }
+
+    // Commit in-memory layer changes for Global/Project scopes.
+    if prepared.persisted is .Some(persisted_entries) {
+        match prepared.plan.request.scope {
+            .Global => {
+                loader.layers.global_entries = clone_entry_vec(persisted_entries)
+                loader.layers.global_present = true
+            },
+            .Project => {
+                loader.layers.project_entries = .Some(clone_entry_vec(persisted_entries))
+                loader.layers.project_present = true
+            },
+            .Session => {},
+        }
+        loader.layers.source_revision = compute_in_memory_layers_revision(
+            loader.layers.global_entries.view_of(),
+            loader.layers.project_entries,
+            loader.layers.project_trusted,
+        )
+    }
+
+    loader.base_entries = move prepared.next_base
+    loader.session_overrides = move prepared.next_overrides
+    loader.epoch += 1u64
+    loader.last_error = .None
+    let next_rev = compute_loader_revision(loader)
+
+    .Ok(ApplyOutcome {
+        components: loader.list(),
+        configuration: loader.configuration(),
+        scope: prepared.plan.request.scope,
+        revision: move next_rev,
+    })
+}
+
+/// Applies a planned change and atomically persists `Global`/`Project` scopes to disk with CAS verification.
+pub fn ComponentLoader.apply_persistent(
+    mut loader: ComponentLoader,
+    request: ComponentChangeRequest,
+    expected_revision: str,
+    now_ms: u64,
+) -> Result<ApplyOutcome, str> needs { std.sys.Fs } {
+    if loader.closed {
+        return .Err("Component loader is closed")
+    }
+    // Refresh layers from disk before verifying expected_revision so external edits invalidate stale plans.
+    if loader.layers.global_path is .Some(gp) {
+        let fresh = match load_config_layers(gp, loader.layers.project_path, loader.layers.project_trusted) {
+            .Ok(l) => l,
+            .Err(err) => {
+                loader.last_error = .Some(err.clone())
+                return .Err(err)
+            },
+        }
+        loader.layers = move fresh
+    }
+
+    let prepared = match prepare_change(loader, request) {
+        .Ok(p) => p,
+        .Err(err) => {
+            loader.last_error = .Some(err.clone())
+            return .Err(err)
+        },
+    }
+    if expected_revision != prepared.plan.revision {
+        let err = "Component plan is stale; call components.plan again"
+        loader.last_error = .Some(err.clone())
+        return .Err(err)
+    }
+
+    let previous_effective = loader.entries()
+    let apply_res = apply_desired_entries_with(mut loader, prepared.effective.view_of(), now_ms) { mut s, mut st, d, _ =>
+        pi_bloodmode.components.stage_descriptor_defaults(mut s, mut st, d)
+    }
+    if apply_res is .Err(err) {
+        loader.last_error = .Some(err.clone())
+        return .Err(err)
+    }
+
+    // Re-check disk revision before atomic write; compensate runtime if disk changed concurrently.
+    if loader.layers.global_path is .Some(gp) {
+        let write_result: Result<ConfigLayers, str> = match load_config_layers(
+            gp,
+            loader.layers.project_path.clone(),
+            loader.layers.project_trusted,
+        ) {
+            .Err(read_err) => .Err(read_err),
+            .Ok(current_layers) => {
+                if current_layers.source_revision != prepared.snapshot_revision {
+                    .Err("Component configuration changed during activation; plan again")
+                } else if prepared.persisted is .Some(persisted_entries) {
+                    let target_path: Result<str, str> = match prepared.plan.request.scope {
+                        .Global => .Ok(gp.clone()),
+                        .Project => match loader.layers.project_path {
+                            .Some(pp) => .Ok(pp.clone()),
+                            .None => .Err("Project configuration path is unavailable"),
+                        },
+                        .Session => .Ok(gp.clone()),
+                    }
+                    match target_path {
+                        .Err(pe) => .Err(pe),
+                        .Ok(path) => match write_config_layer_atomic(path, persisted_entries.view_of()) {
+                            .Err(we) => .Err(we),
+                            .Ok(_) => load_config_layers(
+                                gp,
+                                loader.layers.project_path.clone(),
+                                loader.layers.project_trusted,
+                            ),
+                        },
+                    }
+                } else {
+                    .Ok(move current_layers)
+                }
+            },
+        }
+        match write_result {
+            .Ok(updated_layers) => {
+                loader.layers = move updated_layers
+            },
+            .Err(persist_err) => {
+                // Compensate runtime back to previous_effective without clobbering disk.
+                let comp = apply_desired_entries_with(mut loader, previous_effective.view_of(), now_ms, { mut s, mut st, d, _ =>
+                    pi_bloodmode.components.stage_descriptor_defaults(mut s, mut st, d)
+                })
+                let final_err = match comp {
+                    .Ok(_) => persist_err,
+                    .Err(rb_err) => "Component apply and rollback failed: ${persist_err}; rollback: ${rb_err}",
+                }
+                loader.last_error = .Some(final_err.clone())
+                return .Err(final_err)
+            },
+        }
+    }
+
+    loader.base_entries = move prepared.next_base
+    loader.session_overrides = move prepared.next_overrides
+    loader.epoch += 1u64
+    loader.last_error = .None
+    let next_rev = compute_loader_revision(loader)
+
+    .Ok(ApplyOutcome {
+        components: loader.list(),
+        configuration: loader.configuration(),
+        scope: prepared.plan.request.scope,
+        revision: move next_rev,
+    })
+}
+
+/// Reconciles declarative base entries (preserving active session overlays) transactionally.
+pub fn ComponentLoader.reconcile(
+    mut loader: ComponentLoader,
+    entries: Option<Vec<pi_bloodmode.components.ComponentEntry>>,
+    now_ms: u64,
+) -> Result<ApplyOutcome, str> {
+    loader.reconcile_with(entries, now_ms) { mut s, mut st, d, _ =>
+        pi_bloodmode.components.stage_descriptor_defaults(mut s, mut st, d)
+    }
+}
+
+pub fn ComponentLoader.reconcile_with(
+    mut loader: ComponentLoader,
+    entries: Option<Vec<pi_bloodmode.components.ComponentEntry>>,
+    now_ms: u64,
+    activate: (mut pi_bloodmode.components.ComponentSupervisor, mut pi_bloodmode.components.StagedActivation, pi_bloodmode.components.ComponentDescriptor, Option<std.json.Value>) -> Result<(), str>,
+) -> Result<ApplyOutcome, str> {
+    if loader.closed {
+        return .Err("Component loader is closed")
+    }
+    let next_base = match entries {
+        .Some(raw) => validate_component_entries(raw.view_of())?,
+        .None => {
+            if !loader.layers.persistent_enabled {
+                return .Err("No host configuration source is available for components.reconcile")
+            }
+            selected_layer_entries(loader.layers)
+        },
+    }
+    let effective = compute_effective_entries(next_base, loader.session_overrides)
+    if validate_entries_against_catalog_and_pins(loader, effective.view_of()) is .Err(err) {
+        loader.last_error = .Some(err.clone())
+        return .Err(err)
+    }
+    if apply_desired_entries_with(mut loader, effective.view_of(), now_ms, activate) is .Err(err) {
+        loader.last_error = .Some(err.clone())
+        return .Err(err)
+    }
+    loader.base_entries = move next_base
+    loader.epoch += 1u64
+    loader.last_error = .None
+    let rev = compute_loader_revision(loader)
+    .Ok(ApplyOutcome {
+        components: loader.list(),
+        configuration: loader.configuration(),
+        scope: .Session,
+        revision: move rev,
+    })
+}
+
+/// Re-reads trusted config files from disk and reconciles while retaining active session overlays.
+/// Malformed live files fail closed without losing the last applied runtime state.
+pub fn ComponentLoader.reconcile_from_disk(
+    mut loader: ComponentLoader,
+    now_ms: u64,
+) -> Result<ApplyOutcome, str> needs { std.sys.Fs } {
+    let .Some(gp) = loader.layers.global_path else {
+        return .Err("No host configuration source is available for components.reconcile")
+    }
+    let fresh = match load_config_layers(gp, loader.layers.project_path, loader.layers.project_trusted) {
+        .Ok(l) => l,
+        .Err(err) => {
+            loader.last_error = .Some(err.clone())
+            return .Err(err)
+        },
+    }
+    let fresh_entries = selected_layer_entries(fresh)
+    if fresh.source_revision == loader.layers.source_revision
+        && entries_hash(fresh_entries.view_of()) == entries_hash(loader.base_entries.view_of())
+    {
+        loader.layers = move fresh
+        loader.last_error = .None
+        return .Ok(ApplyOutcome {
+            components: loader.list(),
+            configuration: loader.configuration(),
+            scope: .Session,
+            revision: compute_loader_revision(loader),
+        })
+    }
+    let effective = compute_effective_entries(fresh_entries, loader.session_overrides)
+    if validate_entries_against_catalog_and_pins(loader, effective.view_of()) is .Err(err) {
+        loader.last_error = .Some(err.clone())
+        return .Err(err)
+    }
+    let disk_apply = apply_desired_entries_with(mut loader, effective.view_of(), now_ms) { mut s, mut st, d, _ =>
+        pi_bloodmode.components.stage_descriptor_defaults(mut s, mut st, d)
+    }
+    if disk_apply is .Err(err) {
+        loader.last_error = .Some(err.clone())
+        return .Err(err)
+    }
+    loader.layers = move fresh
+    loader.base_entries = move fresh_entries
+    loader.epoch += 1u64
+    loader.last_error = .None
+    .Ok(ApplyOutcome {
+        components: loader.list(),
+        configuration: loader.configuration(),
+        scope: .Session,
+        revision: compute_loader_revision(loader),
+    })
+}
+
+/// Installs pinned built-in component entries (max 256) that user `plan`/`apply` calls cannot alter.
+pub fn ComponentLoader.install_pinned(
+    mut loader: ComponentLoader,
+    entries: Vec<pi_bloodmode.components.ComponentEntry>,
+    now_ms: u64,
+) -> Result<Vec<pi_bloodmode.components.ComponentInfo>, str> {
+    if loader.closed {
+        return .Err("Component loader is closed")
+    }
+    if entries.len() > MAX_COMPONENT_ENTRIES {
+        return .Err("Fabric supports at most ${MAX_COMPONENT_ENTRIES} pinned components")
+    }
+    let validated = validate_component_entries(entries.view_of())?
+    let current_eff = loader.entries()
+    for i in 0u64..validated.len() {
+        for j in 0u64..current_eff.len() {
+            if validated[i].id == current_eff[j].id {
+                return .Err("Pinned Fabric component id conflicts with configured entry: ${validated[i].id}")
+            }
+        }
+    }
+    let previous_pinned = clone_entry_vec(loader.pinned_entries)
+    loader.pinned_entries = move validated
+    let pin_apply = apply_desired_entries_with(mut loader, current_eff.view_of(), now_ms) { mut s, mut st, d, _ =>
+        pi_bloodmode.components.stage_descriptor_defaults(mut s, mut st, d)
+    }
+    if pin_apply is .Err(err) {
+        loader.pinned_entries = move previous_pinned
+        loader.last_error = .Some(err.clone())
+        return .Err(err)
+    }
+    loader.epoch += 1u64
+    loader.last_error = .None
+    .Ok(loader.list())
+}
+
+/// Reloads one component (by `id`) or all loaded components through rolling replacement,
+/// bumping `epoch` so any earlier pending plans become stale.
+pub fn ComponentLoader.reload(
+    mut loader: ComponentLoader,
+    id: Option<str>,
+    now_ms: u64,
+) -> Result<Vec<pi_bloodmode.components.ComponentInfo>, str> {
+    loader.reload_with(id, now_ms) { mut s, mut st, d, _ =>
+        pi_bloodmode.components.stage_descriptor_defaults(mut s, mut st, d)
+    }
+}
+
+pub fn ComponentLoader.reload_with(
+    mut loader: ComponentLoader,
+    id: Option<str>,
+    now_ms: u64,
+    activate: (mut pi_bloodmode.components.ComponentSupervisor, mut pi_bloodmode.components.StagedActivation, pi_bloodmode.components.ComponentDescriptor, Option<std.json.Value>) -> Result<(), str>,
+) -> Result<Vec<pi_bloodmode.components.ComponentInfo>, str> {
+    if loader.closed {
+        return .Err("Component loader is closed")
+    }
+    let target_ids: Vec<str> = match id {
+        .Some(cid) => {
+            if !loader.loaded.contains(cid) {
+                let all_targets = all_target_entries(loader)
+                for i in 0u64..all_targets.len() {
+                    if all_targets[i].id == cid && loader.supervisor.get_descriptor(all_targets[i].component).is_none() {
+                        return .Err("Fabric component definition is unavailable: ${all_targets[i].component}")
+                    }
+                }
+                return .Err("Unknown Fabric component: ${cid}")
+            }
+            [cid.clone()]
+        },
+        .None => sorted_loaded_ids(loader),
+    }
+
+    for i in 0u64..target_ids.len() {
+        let cid = target_ids[i]
+        let .Some(lv) = loader.loaded.get_view(cid) else { continue }
+        let entry = clone_entry(lv.entry)
+        let .Some(desc) = loader.supervisor.get_descriptor(entry.component) else {
+            return .Err("Fabric component definition is unavailable: ${entry.component}")
+        }
+        let def_rev = loader.supervisor.descriptor_revision(entry.component) ?? lv.definition_revision
+        match loader.supervisor.replace_with(cid, entry, desc, now_ms, activate) {
+            .Ok(_) => {
+                let _ = loader.errors.remove(cid)
+                loader.loaded.insert(cid.clone(), LoadedRecord {
+                    entry: clone_entry(entry),
+                    definition_revision: def_rev,
+                    entry_hash: single_entry_hash(entry),
+                })
+            },
+            .Err(err) => {
+                loader.errors.insert(cid.clone(), err.clone())
+                loader.last_error = .Some(err.clone())
+                return .Err(err)
+            },
+        }
+    }
+
+    loader.epoch += 1u64
+    loader.last_error = .None
+    match id {
+        .Some(cid) => .Ok([loader.status(cid)?]),
+        .None => .Ok(loader.list()),
+    }
+}
+
+pub fn ComponentLoader.close(mut loader: ComponentLoader, now_ms: u64) {
+    if loader.closed {
+        return
+    }
+    loader.closed = true
+    loader.supervisor.close(now_ms)
+    loader.loaded = Map.new()
+    loader.pinned_entries = []
+}
+
+priv fn prepare_change(
+    loader: ComponentLoader,
+    request: ComponentChangeRequest,
+) -> Result<PreparedPlan, str> {
+    let entries = validate_component_entries(request.entries.view_of())?
+    let remove = validate_id_list(request.remove.view_of(), "remove")?
+    let reset = validate_id_list(request.reset.view_of(), "reset")?
+
+    let changed: Vec<str> = []
+    for i in 0u64..entries.len() {
+        changed.push(entries[i].id.clone())
+    }
+    for i in 0u64..remove.len() {
+        changed.push(remove[i].clone())
+    }
+    for i in 0u64..reset.len() {
+        changed.push(reset[i].clone())
+    }
+    if changed.is_empty() {
+        return .Err("Component plan needs entries, remove, or reset")
+    }
+    let uniq = std.Set.new<str>()
+    for i in 0u64..changed.len() {
+        if !uniq.insert(changed[i].clone()) {
+            return .Err("A component may appear only once in a change request: ${changed[i]}")
+        }
+    }
+
+    let pinned_set = std.Set.new<str>()
+    for i in 0u64..loader.pinned_entries.len() {
+        let _ = pinned_set.insert(loader.pinned_entries[i].id.clone())
+    }
+    for i in 0u64..changed.len() {
+        if pinned_set.contains(changed[i]) || changed[i].starts_with(RESERVED_PROVIDER_PREFIX) {
+            return .Err("Live component changes cannot modify reserved built-in components: ${changed[i]}")
+        }
+    }
+    for i in 0u64..entries.len() {
+        if entries[i].component.starts_with(RESERVED_PROVIDER_PREFIX) {
+            return .Err("Live component changes cannot modify reserved built-in components: ${entries[i].component}")
+        }
+    }
+
+    if request.scope != .Session && !reset.is_empty() {
+        return .Err("reset is available only for session overrides")
+    }
+    if request.scope != .Session && !loader.layers.persistent_enabled {
+        return .Err("Persistent component configuration is unavailable in this host")
+    }
+    if request.scope == .Project && !loader.layers.project_trusted {
+        return .Err("Cannot write project components in an untrusted project")
+    }
+
+    let current_base = if loader.layers.persistent_enabled {
+        selected_layer_entries(loader.layers)
+    } else {
+        clone_entry_vec(loader.base_entries)
+    }
+    let next_overrides = clone_overrides(loader.session_overrides)
+    let next_base = clone_entry_vec(current_base)
+    let persisted: Option<Vec<pi_bloodmode.components.ComponentEntry>> = .None
+
+    match request.scope {
+        .Session => {
+            for i in 0u64..entries.len() {
+                next_overrides.insert(entries[i].id.clone(), .Upsert { entry: clone_entry(entries[i]) })
+            }
+            for i in 0u64..remove.len() {
+                next_overrides.insert(remove[i].clone(), .RemoveMask)
+            }
+            for i in 0u64..reset.len() {
+                let _ = next_overrides.remove(reset[i])
+            }
+        },
+        .Global => {
+            let patched = patch_layer_entries(loader.layers.global_entries, entries.view_of(), remove.view_of())?
+            validate_entries_against_catalog_and_pins(loader, patched.view_of())?
+            next_base = match loader.layers.project_entries {
+                .Some(proj) => clone_entry_vec(proj),
+                .None => clone_entry_vec(patched),
+            }
+            persisted = .Some(move patched)
+        },
+        .Project => {
+            let base_layer = match loader.layers.project_entries {
+                .Some(proj) => clone_entry_vec(proj),
+                .None => clone_entry_vec(loader.layers.global_entries),
+            }
+            let patched = patch_layer_entries(base_layer, entries.view_of(), remove.view_of())?
+            validate_entries_against_catalog_and_pins(loader, patched.view_of())?
+            next_base = clone_entry_vec(patched)
+            persisted = .Some(move patched)
+        },
+    }
+
+    if next_overrides.len() > MAX_SESSION_OVERRIDES {
+        return .Err("Fabric supports at most ${MAX_SESSION_OVERRIDES} session component overrides, including removal masks")
+    }
+    let effective = compute_effective_entries(next_base, next_overrides)
+    validate_entries_against_catalog_and_pins(loader, effective.view_of())?
+
+    // Build deterministic sorted diffs comparing current effective vs proposed effective.
+    let before_map = entry_vec_to_map(loader.entries())
+    let after_map = entry_vec_to_map(effective)
+    let all_ids = union_sorted_keys(before_map, after_map)
+    let diffs: Vec<PlanDiff> = []
+    for i in 0u64..all_ids.len() {
+        let id = all_ids[i]
+        let old_opt = map_get_entry(before_map, id)
+        let new_opt = map_get_entry(after_map, id)
+        let old_hash = match old_opt {
+            .Some(e) => single_entry_hash(e),
+            .None => "",
+        }
+        let new_hash = match new_opt {
+            .Some(e) => single_entry_hash(e),
+            .None => "",
+        }
+        if old_hash == new_hash {
+            continue
+        }
+        let op: PlanOperation = match new_opt {
+            .None => .Remove,
+            .Some(_) => if old_opt.is_some() { .Replace } else { .Add },
+        }
+        let chosen = match new_opt {
+            .Some(e) => e,
+            .None => match old_opt {
+                .Some(e) => e,
+                .None => continue,
+            },
+        }
+        let (reqs, provs) = descriptor_summary_lists(loader, chosen.component)
+        diffs.push(PlanDiff {
+            id: id.clone(),
+            operation: op,
+            component: chosen.component.clone(),
+            requirements: move reqs,
+            provisions: move provs,
+        })
+    }
+
+    let warnings = clone_str_vec(loader.layers.warnings)
+    if request.scope == .Global && loader.layers.project_entries.is_some() {
+        warnings.push("The project's components array shadows the global array; this write may not change live instances.")
+    }
+    if request.scope != .Session {
+        for i in 0u64..changed.len() {
+            if loader.session_overrides.contains(changed[i]) {
+                warnings.push("Session overrides remain in effect; reset those IDs in session scope to use persisted values.")
+                break
+            }
+        }
+    }
+    for i in 0u64..effective.len() {
+        let e = effective[i]
+        if !e.disabled && loader.supervisor.get_descriptor(e.component).is_none() {
+            warnings.push("Definition ${e.component} is unavailable; ${e.id} will wait for registration.")
+        }
+    }
+    for i in 0u64..diffs.len() {
+        if diffs[i].operation != .Add {
+            warnings.push("Replacement/removal retires the old generation; existing committed views may drain. This is not immediate revocation or rollback of issued effects.")
+            break
+        }
+    }
+
+    let revision = compute_loader_revision(loader)
+    let plan = ComponentPlan {
+        revision: move revision,
+        request: ComponentChangeRequest {
+            scope: request.scope,
+            entries: move entries,
+            remove: move remove,
+            reset: move reset,
+        },
+        diffs: move diffs,
+        warnings: move warnings,
+        sources: build_sources_status(loader.layers),
+    }
+
+    .Ok(PreparedPlan {
+        plan: move plan,
+        next_base: move next_base,
+        next_overrides: move next_overrides,
+        effective: move effective,
+        persisted: move persisted,
+        snapshot_revision: loader.layers.source_revision.clone(),
+    })
+}
+
+priv fn apply_desired_entries_with(
+    mut loader: ComponentLoader,
+    effective: [pi_bloodmode.components.ComponentEntry],
+    now_ms: u64,
+    activate: (mut pi_bloodmode.components.ComponentSupervisor, mut pi_bloodmode.components.StagedActivation, pi_bloodmode.components.ComponentDescriptor, Option<std.json.Value>) -> Result<(), str>,
+) -> Result<(), str> {
+    let combined: Vec<pi_bloodmode.components.ComponentEntry> = []
+    for i in 0u64..loader.pinned_entries.len() {
+        combined.push(clone_entry(loader.pinned_entries[i]))
+    }
+    for i in 0u64..effective.len() {
+        combined.push(clone_entry(effective[i]))
+    }
+
+    let targets = Map.new<str, LoadedRecord>()
+    let target_order: Vec<str> = []
+    for i in 0u64..combined.len() {
+        let entry = combined[i]
+        if entry.disabled {
+            continue
+        }
+        let .Some(desc) = loader.supervisor.get_descriptor(entry.component) else {
+            if !loader.first_seen.contains(entry.id) {
+                loader.first_seen.insert(entry.id.clone(), now_ms)
+            }
+            continue
+        }
+        pi_bloodmode.components.validate_component_config(entry, desc)?
+        let def_rev = loader.supervisor.descriptor_revision(entry.component) ?? 1u64
+        target_order.push(entry.id.clone())
+        targets.insert(entry.id.clone(), LoadedRecord {
+            entry: clone_entry(entry),
+            definition_revision: def_rev,
+            entry_hash: single_entry_hash(entry),
+        })
+    }
+
+    let added: Vec<str> = []
+    let changed_ids: Vec<str> = []
+    let changed_prev: Vec<LoadedRecord> = []
+    let removed_prev: Vec<LoadedRecord> = []
+    let tx_error: Option<str> = .None
+
+    // 1. Add new and replace changed components.
+    for i in 0u64..target_order.len() {
+        let id = target_order[i]
+        let .Some(tv) = targets.get_view(id) else { continue }
+        let target = clone_loaded_view(tv)
+        let .Some(desc) = loader.supervisor.get_descriptor(target.entry.component) else { continue }
+        match loader.loaded.get_view(id) {
+            .None => {
+                match loader.supervisor.start_with(target.entry, desc, now_ms, activate) {
+                    .Ok(_) => {
+                        loader.loaded.insert(id.clone(), move target)
+                        added.push(id.clone())
+                    },
+                    .Err(err) => {
+                        let _ = loader.supervisor.stop(id, true, now_ms)
+                        tx_error = .Some(err)
+                        break
+                    },
+                }
+            },
+            .Some(cur_v) => {
+                let current = clone_loaded_view(cur_v)
+                if current.entry_hash == target.entry_hash
+                    && current.definition_revision == target.definition_revision
+                {
+                    continue
+                }
+                match loader.supervisor.replace_with(id, target.entry, desc, now_ms, activate) {
+                    .Ok(_) => {
+                        changed_ids.push(id.clone())
+                        changed_prev.push(move current)
+                        loader.loaded.insert(id.clone(), move target)
+                    },
+                    .Err(err) => {
+                        tx_error = .Some(err)
+                        break
+                    },
+                }
+            },
+        }
+    }
+
+    // 2. Stop components removed from targets.
+    if tx_error.is_none() {
+        let existing_ids = sorted_loaded_ids(loader)
+        for i in 0u64..existing_ids.len() {
+            let id = existing_ids[i]
+            if targets.contains(id) {
+                continue
+            }
+            let .Some(cur_v) = loader.loaded.get_view(id) else { continue }
+            let current = clone_loaded_view(cur_v)
+            match loader.supervisor.stop(id, false, now_ms) {
+                .Ok(_) => {
+                    let _ = loader.loaded.remove(id)
+                    removed_prev.push(move current)
+                },
+                .Err(err) => {
+                    tx_error = .Some(err)
+                    break
+                },
+            }
+        }
+    }
+
+    if tx_error is .Some(err) {
+        let rollback_errors: Vec<str> = []
+        // Roll back removals in reverse order.
+        let ri = removed_prev.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let prev = clone_loaded(removed_prev[ri])
+            if loader.supervisor.get_descriptor(prev.entry.component) is .Some(d) {
+                match loader.supervisor.start_simple(prev.entry, d, now_ms) {
+                    .Ok(_) => loader.loaded.insert(prev.entry.id.clone(), move prev),
+                    .Err(re) => rollback_errors.push(re),
+                }
+            }
+        }
+        // Roll back replacements in reverse order.
+        let ci = changed_ids.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            let cid = changed_ids[ci]
+            let prev = clone_loaded(changed_prev[ci])
+            if loader.supervisor.get_descriptor(prev.entry.component) is .Some(d) {
+                match loader.supervisor.replace_simple(cid, prev.entry, d, now_ms) {
+                    .Ok(_) => loader.loaded.insert(cid.clone(), move prev),
+                    .Err(re) => rollback_errors.push(re),
+                }
+            }
+        }
+        // Roll back additions in reverse order.
+        let ai = added.len()
+        while ai > 0u64 {
+            ai -= 1u64
+            let aid = added[ai]
+            match loader.supervisor.stop(aid, true, now_ms) {
+                .Ok(_) => {
+                    let _ = loader.loaded.remove(aid)
+                },
+                .Err(re) => rollback_errors.push(re),
+            }
+        }
+        for i in 0u64..target_order.len() {
+            loader.errors.insert(target_order[i].clone(), err.clone())
+        }
+        if !rollback_errors.is_empty() {
+            let joined = std.text.join(rollback_errors, "; ")
+            return .Err("Fabric component transaction and rollback failed: ${err}; rollback: ${joined}")
+        }
+        return .Err(err)
+    }
+
+    for i in 0u64..target_order.len() {
+        let _ = loader.errors.remove(target_order[i])
+        let _ = loader.first_seen.remove(target_order[i])
+    }
+    .Ok(())
+}
+
+priv fn validate_entries_against_catalog_and_pins(
+    loader: ComponentLoader,
+    entries: [pi_bloodmode.components.ComponentEntry],
+) -> Result<(), str> {
+    let valid = validate_component_entries(entries)?
+    let pinned_set = std.Set.new<str>()
+    for i in 0u64..loader.pinned_entries.len() {
+        let _ = pinned_set.insert(loader.pinned_entries[i].id.clone())
+    }
+    for i in 0u64..valid.len() {
+        if pinned_set.contains(valid[i].id) {
+            return .Err("Fabric component entry id is reserved by a pinned component: ${valid[i].id}")
+        }
+    }
+    let providers = Map.new<str, str>()
+    for i in 0u64..loader.pinned_entries.len() {
+        check_entry_schema_and_provisions(loader, loader.pinned_entries[i], mut providers)?
+    }
+    for i in 0u64..valid.len() {
+        check_entry_schema_and_provisions(loader, valid[i], mut providers)?
+    }
+    .Ok(())
+}
+
+priv fn check_entry_schema_and_provisions(
+    loader: ComponentLoader,
+    entry: pi_bloodmode.components.ComponentEntry,
+    mut providers: Map<str, str>,
+) -> Result<(), str> {
+    if entry.disabled {
+        return .Ok(())
+    }
+    let .Some(desc) = loader.supervisor.get_descriptor(entry.component) else {
+        return .Ok(())
+    }
+    pi_bloodmode.components.validate_component_config(entry, desc)?
+    for i in 0u64..desc.provides.len() {
+        let pname = desc.provides[i]
+        if providers.lookup(pname) is .Some(owner) {
+            return .Err("Fabric components ${owner} and ${entry.id} declare the same provider: ${pname}")
+        }
+        providers.insert(pname.clone(), entry.id.clone())
+    }
+    .Ok(())
+}
+
+priv fn compute_effective_entries(
+    base: Vec<pi_bloodmode.components.ComponentEntry>,
+    overrides: Map<str, SessionOverride>,
+) -> Vec<pi_bloodmode.components.ComponentEntry> {
+    let map = entry_vec_to_map(base)
+    let keys = overrides.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if overrides.get_view(k) is .Some(ov) {
+            match ov {
+                .Upsert { entry } => map.insert(k.clone(), clone_entry(entry)),
+                .RemoveMask => {
+                    let _ = map.remove(k)
+                },
+            }
+        }
+    }
+    let out: Vec<pi_bloodmode.components.ComponentEntry> = []
+    let out_keys = map.keys_view()
+    for i in 0u64..out_keys.len() {
+        if map.get_view(out_keys[i]) is .Some(ev) {
+            out.push(clone_entry(ev))
+        }
+    }
+    out
+}
+
+priv fn patch_layer_entries(
+    layer: Vec<pi_bloodmode.components.ComponentEntry>,
+    upserts: [pi_bloodmode.components.ComponentEntry],
+    removals: [str],
+) -> Result<Vec<pi_bloodmode.components.ComponentEntry>, str> {
+    let map = entry_vec_to_map(layer)
+    for i in 0u64..upserts.len() {
+        map.insert(upserts[i].id.clone(), clone_entry(upserts[i]))
+    }
+    for i in 0u64..removals.len() {
+        let _ = map.remove(removals[i])
+    }
+    let out: Vec<pi_bloodmode.components.ComponentEntry> = []
+    let keys = map.keys_view()
+    for i in 0u64..keys.len() {
+        if map.get_view(keys[i]) is .Some(ev) {
+            out.push(clone_entry(ev))
+        }
+    }
+    validate_component_entries(out.view_of())
+}
+
+priv fn validate_id_list(ids: [str], field: str) -> Result<Vec<str>, str> {
+    if ids.len() > MAX_COMPONENT_ENTRIES {
+        return .Err("Invalid component change IDs in ${field}: exceeds ${MAX_COMPONENT_ENTRIES}")
+    }
+    let out: Vec<str> = []
+    for i in 0u64..ids.len() {
+        if !pi_bloodmode.components.is_valid_component_id(ids[i]) {
+            return .Err("Invalid component change ID in ${field}: ${ids[i]}")
+        }
+        out.push(ids[i].clone())
+    }
+    .Ok(move out)
+}
+
+priv fn compute_loader_revision(loader: ComponentLoader) -> str {
+    let b = std.json.object()
+    b.push("epoch", std.json.Value.from_u64(loader.epoch))
+    b.push("source", .Str { value: loader.layers.source_revision.clone() })
+    b.push("entries", encode_component_entries_json(loader.entries().view_of()))
+
+    let defs_items = std.buf.new<std.json.Value>()
+    let def_names = loader.supervisor.list_descriptor_names()
+    for i in 0u64..def_names.len() {
+        let name = def_names[i]
+        let rev = loader.supervisor.descriptor_revision(name) ?? 0u64
+        let dobj = std.json.object()
+        dobj.push("name", .Str { value: name.clone() })
+        dobj.push("revision", std.json.Value.from_u64(rev))
+        defs_items.push(dobj.finish())
+    }
+    b.push("definitions", .List { items: defs_items })
+
+    let inst_items = std.buf.new<std.json.Value>()
+    let infos = loader.list()
+    for i in 0u64..infos.len() {
+        let iobj = std.json.object()
+        iobj.push("id", .Str { value: infos[i].id.clone() })
+        iobj.push("revision", std.json.Value.from_u64(infos[i].revision))
+        inst_items.push(iobj.finish())
+    }
+    b.push("instances", .List { items: inst_items })
+    pi_bloodmode.components.canonical_json_hash(b.finish())
+}
+
+priv fn all_target_entries(
+    loader: ComponentLoader,
+) -> Vec<pi_bloodmode.components.ComponentEntry> {
+    let map = entry_vec_to_map(loader.pinned_entries)
+    let eff = loader.entries()
+    for i in 0u64..eff.len() {
+        map.insert(eff[i].id.clone(), clone_entry(eff[i]))
+    }
+    let out: Vec<pi_bloodmode.components.ComponentEntry> = []
+    let keys = map.keys_view()
+    for i in 0u64..keys.len() {
+        if map.get_view(keys[i]) is .Some(ev) {
+            out.push(clone_entry(ev))
+        }
+    }
+    out
+}
+
+priv fn selected_layer_entries(
+    layers: ConfigLayers,
+) -> Vec<pi_bloodmode.components.ComponentEntry> {
+    if layers.project_trusted {
+        if layers.project_entries is .Some(pe) {
+            return clone_entry_vec(pe)
+        }
+    }
+    clone_entry_vec(layers.global_entries)
+}
+
+priv fn build_sources_status(layers: ConfigLayers) -> Vec<ConfigSourceStatus> {
+    if !layers.persistent_enabled {
+        return []
+    }
+    let proj_selected = layers.project_trusted && layers.project_entries.is_some()
+    [
+        ConfigSourceStatus {
+            scope: .Global,
+            path: layers.global_path.clone() ?? "<memory:global>",
+            trusted: true,
+            present: layers.global_present,
+            selected: !proj_selected,
+        },
+        ConfigSourceStatus {
+            scope: .Project,
+            path: layers.project_path.clone() ?? "<memory:project>",
+            trusted: layers.project_trusted,
+            present: layers.project_present,
+            selected: proj_selected,
+        },
+    ]
+}
+
+priv fn descriptor_summary_lists(
+    loader: ComponentLoader,
+    component_name: str,
+) -> (Vec<str>, Vec<str>) {
+    let .Some(desc) = loader.supervisor.get_descriptor(component_name) else {
+        return ([], [])
+    }
+    let reqs: Vec<str> = []
+    for i in 0u64..desc.requirements.len() {
+        reqs.push(pi_bloodmode.protocol.ActionRef.format(desc.requirements[i].action_ref))
+    }
+    reqs.sort()
+    let provs = clone_str_vec(desc.provides)
+    provs.sort()
+    (move reqs, move provs)
+}
+
+priv struct LiveJsonDoc {
+    present: bool,
+    source: Option<str>,
+    doc: std.json.Value,
+}
+
+priv fn read_live_json_file(file_path: str) -> Result<LiveJsonDoc, str> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_text(file_path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            return .Ok(LiveJsonDoc {
+                present: false,
+                source: .None,
+                doc: std.json.object().finish(),
+            })
+        },
+        std.sys.IoError { .. } => return .Err("Failed to read Fabric configuration ${file_path}"),
+        std.Malformed { .. } => return .Err("Invalid UTF-8 in ${file_path}; live components were not changed"),
+    }
+    if raw.len() > MAX_CONFIG_FILE_BYTES {
+        return .Err("Fabric configuration exceeds 1 MiB: ${file_path}")
+    }
+    let parsed = match try { std.json.Value.parse(raw)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err("Invalid JSON in ${file_path}; live components were not changed"),
+    }
+    if !(parsed is .Object { .. }) {
+        return .Err("Expected an object in ${file_path}")
+    }
+    .Ok(LiveJsonDoc {
+        present: true,
+        source: .Some(move raw),
+        doc: move parsed,
+    })
+}
+
+priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn extract_components_field(
+    doc: std.json.Value,
+) -> Result<Vec<pi_bloodmode.components.ComponentEntry>, str> {
+    let .Object { keys, values } = doc else {
+        return .Ok([])
+    }
+    for i in 0u64..keys.len() {
+        if keys.get(i) == "components" {
+            return parse_component_entries_json(values.get(i).clone())
+        }
+    }
+    .Ok([])
+}
+
+priv fn obj_has_key(doc: std.json.Value, key: str) -> bool {
+    let .Object { keys, .. } = doc else {
+        return false
+    }
+    for i in 0u64..keys.len() {
+        if keys.get(i) == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn set_json_object_field(
+    doc: std.json.Value,
+    key: str,
+    val: std.json.Value,
+) -> std.json.Value {
+    let b = std.json.object()
+    let replaced = false
+    if doc is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys.get(i)
+            if k == key {
+                if !replaced {
+                    b.push(key, val)
+                    replaced = true
+                }
+            } else {
+                b.push(k, values.get(i))
+            }
+        }
+    }
+    if !replaced {
+        b.push(key, val)
+    }
+    b.finish()
+}
+
+priv fn entry_to_json(e: pi_bloodmode.components.ComponentEntry) -> std.json.Value {
+    let b = std.json.object()
+    b.push("id", .Str { value: e.id.clone() })
+    b.push("component", .Str { value: e.component.clone() })
+    if e.config is .Some(cfg) {
+        b.push("config", cfg)
+    }
+    if e.disabled {
+        b.push("disabled", .Bool { value: true })
+    }
+    b.finish()
+}
+
+priv fn single_entry_hash(e: pi_bloodmode.components.ComponentEntry) -> str {
+    pi_bloodmode.components.canonical_json_hash(entry_to_json(e))
+}
+
+priv fn entries_hash(entries: [pi_bloodmode.components.ComponentEntry]) -> str {
+    pi_bloodmode.components.canonical_json_hash(encode_component_entries_json(entries))
+}
+
+priv fn compute_sources_revision(
+    global_source: Option<str>,
+    project_source: Option<str>,
+    trusted: bool,
+) -> str {
+    let b = std.json.object()
+    b.push("global", match global_source {
+        .Some(s) => .Str { value: s.clone() },
+        .None => .Null,
+    })
+    b.push("project", match project_source {
+        .Some(s) => .Str { value: s.clone() },
+        .None => .Null,
+    })
+    b.push("trusted", .Bool { value: trusted })
+    pi_bloodmode.components.canonical_json_hash(b.finish())
+}
+
+priv fn compute_in_memory_layers_revision(
+    global_entries: [pi_bloodmode.components.ComponentEntry],
+    project_entries: Option<Vec<pi_bloodmode.components.ComponentEntry>>,
+    trusted: bool,
+) -> str {
+    let b = std.json.object()
+    b.push("global", encode_component_entries_json(global_entries))
+    b.push("project", match project_entries {
+        .Some(pe) => encode_component_entries_json(pe.view_of()),
+        .None => .Null,
+    })
+    b.push("trusted", .Bool { value: trusted })
+    pi_bloodmode.components.canonical_json_hash(b.finish())
+}
+
+priv fn entry_vec_to_map(
+    entries: Vec<pi_bloodmode.components.ComponentEntry>,
+) -> Map<str, pi_bloodmode.components.ComponentEntry> {
+    let map = Map.new<str, pi_bloodmode.components.ComponentEntry>()
+    for i in 0u64..entries.len() {
+        map.insert(entries[i].id.clone(), clone_entry(entries[i]))
+    }
+    map
+}
+
+priv fn map_get_entry(
+    map: Map<str, pi_bloodmode.components.ComponentEntry>,
+    id: str,
+) -> Option<pi_bloodmode.components.ComponentEntry> {
+    match map.get_view(id) {
+        .Some(ev) => .Some(clone_entry(ev)),
+        .None => .None,
+    }
+}
+
+priv fn union_sorted_keys(
+    a: Map<str, pi_bloodmode.components.ComponentEntry>,
+    b: Map<str, pi_bloodmode.components.ComponentEntry>,
+) -> Vec<str> {
+    let seen = std.Set.new<str>()
+    let out: Vec<str> = []
+    let ak = a.keys_view()
+    for i in 0u64..ak.len() {
+        if seen.insert(ak[i].clone()) {
+            out.push(ak[i].clone())
+        }
+    }
+    let bk = b.keys_view()
+    for i in 0u64..bk.len() {
+        if seen.insert(bk[i].clone()) {
+            out.push(bk[i].clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn sorted_loaded_ids(loader: ComponentLoader) -> Vec<str> {
+    let keys = loader.loaded.keys_view()
+    let out: Vec<str> = []
+    for i in 0u64..keys.len() {
+        out.push(keys[i].clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn clone_entry(e: pi_bloodmode.components.ComponentEntry) -> pi_bloodmode.components.ComponentEntry {
+    pi_bloodmode.components.ComponentEntry {
+        id: e.id.clone(),
+        component: e.component.clone(),
+        config: e.config.clone(),
+        disabled: e.disabled,
+    }
+}
+
+priv fn clone_entry_vec(
+    v: Vec<pi_bloodmode.components.ComponentEntry>,
+) -> Vec<pi_bloodmode.components.ComponentEntry> {
+    let out: Vec<pi_bloodmode.components.ComponentEntry> = []
+    for i in 0u64..v.len() {
+        out.push(clone_entry(v[i]))
+    }
+    out
+}
+
+priv fn clone_str_vec(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..v.len() {
+        out.push(v[i].clone())
+    }
+    out
+}
+
+priv fn clone_overrides(m: Map<str, SessionOverride>) -> Map<str, SessionOverride> {
+    let out = Map.new<str, SessionOverride>()
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if m.get_view(k) is .Some(ov) {
+            match ov {
+                .Upsert { entry } => out.insert(k.clone(), .Upsert { entry: clone_entry(entry) }),
+                .RemoveMask => out.insert(k.clone(), .RemoveMask),
+            }
+        }
+    }
+    out
+}
+
+priv fn clone_layers(l: ConfigLayers) -> ConfigLayers {
+    ConfigLayers {
+        persistent_enabled: l.persistent_enabled,
+        global_entries: clone_entry_vec(l.global_entries),
+        project_entries: match l.project_entries {
+            .Some(pe) => .Some(clone_entry_vec(pe)),
+            .None => .None,
+        },
+        project_trusted: l.project_trusted,
+        project_present: l.project_present,
+        global_present: l.global_present,
+        global_path: l.global_path.clone(),
+        project_path: l.project_path.clone(),
+        source_revision: l.source_revision.clone(),
+        warnings: clone_str_vec(l.warnings),
+    }
+}
+
+priv fn clone_loaded(r: LoadedRecord) -> LoadedRecord {
+    LoadedRecord {
+        entry: clone_entry(r.entry),
+        definition_revision: r.definition_revision,
+        entry_hash: r.entry_hash.clone(),
+    }
+}
+
+priv fn clone_loaded_view(r: view LoadedRecord) -> LoadedRecord {
+    LoadedRecord {
+        entry: clone_entry(r.entry),
+        definition_revision: r.definition_revision,
+        entry_hash: r.entry_hash.clone(),
+    }
+}

@@ -1,0 +1,378 @@
+// Execution deadline precedence calculator, orchestration detection, verified output ceiling, and HumanWaitDeadlinePause state machine.
+namespace pi_bloodmode.exec.deadline
+
+pub const MAX_FAILURE_OUTPUT_CHARS: u64 = pi_bloodmode.exec.budget.MAX_FAILURE_MODEL_OUTPUT_CHARS
+pub const DEFAULT_NORMAL_OUTPUT_CHARS: u64 = pi_bloodmode.config.DEFAULT_OUTPUT_CHARS
+
+/// Input parameters for computing an effective execution deadline.
+pub struct DeadlineSpec {
+    pub executor_timeout_ms: u64 = pi_bloodmode.config.DEFAULT_EXECUTOR_TIMEOUT_MS,
+    pub max_timeout_ms: u64 = pi_bloodmode.config.DEFAULT_EXECUTOR_MAX_TIMEOUT_MS,
+    pub agent_timeout_ms: u64 = pi_bloodmode.config.DEFAULT_AGENT_TIMEOUT_MS,
+    pub host_call_timeouts: Map<str, u64> = Map.new(),
+    pub requested_timeout_ms: Option<u64> = .None,
+    pub hard_timeout_ms: Option<u64> = .None,
+    pub human_wait_refs: Vec<str> = ["extensions.ask", "decisions.wait"],
+}
+
+/// Resolved execution deadline, hard-deadline flag, verified human-wait admission, and clamped timer delay.
+@derive(Copy, Eq, Show)
+pub struct EffectiveDeadline {
+    pub timeout_ms: u64,
+    pub hard_deadline: bool,
+    pub allow_human_wait_pause: bool,
+    pub timer_delay_ms: u64,
+}
+
+/// Explicit state machine for pausing a program deadline while human-wait host calls are active.
+@derive(Copy, Eq, Show)
+pub enum PauseState {
+    Running { deadline_at_ms: u64 },
+    Paused { remaining_ms: u64, depth: u64 },
+    Expired,
+}
+
+/// Re-entrant deadline pause controller driven by `verified.execution.{human_wait_admission,deadline_delay}`.
+@derive(Copy)
+pub struct HumanWaitDeadlinePause {
+    pub state: PauseState,
+    pub hard_deadline: bool,
+    pub max_timeout_ms: u64,
+    pub total_paused_ms: u64 = 0u64,
+    priv paused_since_ms: Option<u64> = .None,
+}
+
+/// Returns true for blocking orchestration actions that warrant the longer agent deadline floor.
+pub fn is_blocking_orchestration_ref(action_ref: str) -> bool {
+    match action_ref {
+        "agents.run"
+        | "agents.wait"
+        | "agents.join"
+        | "agents.ask"
+        | "jev.run"
+        | "jev.wait"
+        | "jev.join"
+        | "programs.run" => true,
+        _ => false,
+    }
+}
+
+/// Detects static orchestration call sites in guest Lua code so orchestration programs start with the longer deadline.
+pub fn code_uses_orchestration(code: str) -> bool {
+    let patterns: Vec<str> = [
+        "workflow.agent",
+        "agents.run",
+        "agents.wait",
+        "agents.join",
+        "agents.ask",
+        "jev.run",
+        "jev.wait",
+        "jev.join",
+        "programs.run",
+        "council.run",
+        "rlm.query",
+    ]
+    for p in patterns {
+        if has_call_site(code, p) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if `action_ref` is configured as a human-wait ref (e.g. `extensions.ask`, `decisions.wait`).
+pub fn is_human_wait_ref(spec: DeadlineSpec, action_ref: str) -> bool {
+    spec.human_wait_refs.contains(action_ref)
+}
+
+/// Computes the effective deadline following exact Fabric precedence:
+/// - If `hard_timeout_ms` is present, it wins and disables human-wait pausing (`verified.execution.human_wait_admission`).
+/// - Otherwise `effective = min(max_timeout_ms, max(executor.timeout_ms, host_call_timeouts[ref], requested_timeout_ms))`.
+pub fn resolve_effective_deadline(
+    spec: DeadlineSpec,
+    host_call_ref: Option<str>,
+) -> EffectiveDeadline {
+    resolve_effective_deadline_with_orchestration(spec, host_call_ref, false)
+}
+
+/// Same precedence as `resolve_effective_deadline`, additionally elevating the floor to `agent_timeout_ms`
+/// when `uses_orchestration` is true or `host_call_ref` is a blocking orchestration ref (still bounded by `max_timeout_ms`).
+pub fn resolve_effective_deadline_with_orchestration(
+    spec: DeadlineSpec,
+    host_call_ref: Option<str>,
+    uses_orchestration: bool,
+) -> EffectiveDeadline {
+    let cap = if spec.max_timeout_ms == 0u64 {
+        pi_bloodmode.config.DEFAULT_EXECUTOR_MAX_TIMEOUT_MS
+    } else {
+        spec.max_timeout_ms
+    }
+
+    if spec.hard_timeout_ms is .Some(hard_raw) {
+        let clamped_hard = if hard_raw == 0u64 { 1u64 } else { std.num.min(hard_raw, cap) }
+        let allow_pause = pi_bloodmode.verified.execution.human_wait_admission(
+            pi_bloodmode.verified.execution.HumanWaitInput {
+                available: true,
+                hard_deadline: true,
+            },
+        )
+        let delay = clamp_delay_u64(clamped_hard)
+        return EffectiveDeadline {
+            timeout_ms: clamped_hard,
+            hard_deadline: true,
+            allow_human_wait_pause: allow_pause,
+            timer_delay_ms: delay,
+        }
+    }
+
+    let candidate = spec.executor_timeout_ms
+    if uses_orchestration {
+        candidate = std.num.max(candidate, spec.agent_timeout_ms)
+    }
+    if host_call_ref is .Some(ref_str) {
+        if spec.host_call_timeouts.lookup(ref_str) is .Some(ref_timeout) {
+            candidate = std.num.max(candidate, ref_timeout)
+        }
+        if is_blocking_orchestration_ref(ref_str) {
+            candidate = std.num.max(candidate, spec.agent_timeout_ms)
+        }
+    }
+    if spec.requested_timeout_ms is .Some(req_ms) && req_ms > 0u64 {
+        candidate = std.num.max(candidate, req_ms)
+    }
+
+    let effective = std.num.min(cap, candidate)
+    let bounded = if effective == 0u64 { 1u64 } else { effective }
+    let allow_pause = pi_bloodmode.verified.execution.human_wait_admission(
+        pi_bloodmode.verified.execution.HumanWaitInput {
+            available: !spec.human_wait_refs.is_empty(),
+            hard_deadline: false,
+        },
+    )
+    EffectiveDeadline {
+        timeout_ms: bounded,
+        hard_deadline: false,
+        allow_human_wait_pause: allow_pause,
+        timer_delay_ms: clamp_delay_u64(bounded),
+    }
+}
+
+/// Computes the validated host output ceiling directly through `pi_bloodmode.verified.execution.output_ceiling`,
+/// enforcing the 50k normal default and 20k failure ceiling.
+pub fn resolve_output_ceiling(
+    requested_override: Option<u64>,
+    fallback: u64,
+    success: bool,
+) -> Result<u64, str> {
+    let base = if fallback == 0u64 { DEFAULT_NORMAL_OUTPUT_CHARS } else { fallback }
+    let (present, valid, req_val): (bool, bool, u64) = match requested_override {
+        .None => (false, false, 0u64),
+        .Some(v) if v > 0u64 && pi_bloodmode.verified.is_verified_nat(v) => (true, true, v),
+        .Some(_) => (true, false, 0u64),
+    }
+    let out = pi_bloodmode.verified.execution.output_ceiling(
+        pi_bloodmode.verified.execution.OutputCeilingInput {
+            present: present,
+            valid: valid,
+            requested: req_val,
+            fallback: base,
+        },
+    )
+    if !out.accepted {
+        return .Err("Output ceiling override rejected: expected a positive safe integer")
+    }
+    if success {
+        .Ok(out.limit)
+    } else {
+        .Ok(std.num.min(out.limit, MAX_FAILURE_OUTPUT_CHARS))
+    }
+}
+
+/// Constructs a running `HumanWaitDeadlinePause` starting at `now_ms` with `eff`.
+pub fn HumanWaitDeadlinePause.new(
+    now_ms: u64,
+    eff: EffectiveDeadline,
+    max_timeout_ms: u64,
+) -> HumanWaitDeadlinePause {
+    let cap = if max_timeout_ms == 0u64 {
+        pi_bloodmode.config.DEFAULT_EXECUTOR_MAX_TIMEOUT_MS
+    } else {
+        max_timeout_ms
+    }
+    let dl = saturating_add(now_ms, eff.timeout_ms)
+    HumanWaitDeadlinePause {
+        state: .Running { deadline_at_ms: dl },
+        hard_deadline: eff.hard_deadline,
+        max_timeout_ms: cap,
+        total_paused_ms: 0u64,
+        paused_since_ms: .None,
+    }
+}
+
+pub fn HumanWaitDeadlinePause.is_paused(p: HumanWaitDeadlinePause) -> bool {
+    p.state is .Paused { .. }
+}
+
+pub fn HumanWaitDeadlinePause.can_pause(p: HumanWaitDeadlinePause, runtime_available: bool) -> bool {
+    pi_bloodmode.verified.execution.human_wait_admission(
+        pi_bloodmode.verified.execution.HumanWaitInput {
+            available: runtime_available,
+            hard_deadline: p.hard_deadline,
+        },
+    )
+}
+
+/// Returns the clamped millisecond delay left before deadline expiration via `verified.execution.deadline_delay`.
+pub fn HumanWaitDeadlinePause.remaining_ms(p: HumanWaitDeadlinePause, now_ms: u64) -> u64 {
+    match p.state {
+        .Running { deadline_at_ms } => signed_diff_delay(deadline_at_ms, now_ms),
+        .Paused { remaining_ms, .. } => clamp_delay_u64(remaining_ms),
+        .Expired => 0u64,
+    }
+}
+
+/// Returns the next timer delay (clamped to `[0, 2^31-1]`), or `.None` while paused for human wait.
+pub fn HumanWaitDeadlinePause.timer_delay_ms(p: HumanWaitDeadlinePause, now_ms: u64) -> Option<u64> {
+    match p.state {
+        .Running { deadline_at_ms } => .Some(signed_diff_delay(deadline_at_ms, now_ms)),
+        .Paused { .. } => .None,
+        .Expired => .Some(0u64),
+    }
+}
+
+/// Returns true iff the deadline has expired at `now_ms`. A paused deadline never expires while human wait is open.
+pub fn HumanWaitDeadlinePause.is_expired(p: HumanWaitDeadlinePause, now_ms: u64) -> bool {
+    match p.state {
+        .Running { deadline_at_ms } => now_ms >= deadline_at_ms,
+        .Paused { .. } => false,
+        .Expired => true,
+    }
+}
+
+/// Enters a human-wait pause if admitted by `verified.execution.human_wait_admission`.
+/// Nested calls increment pause depth without mutating saved remaining budget.
+pub fn HumanWaitDeadlinePause.enter(
+    mut p: HumanWaitDeadlinePause,
+    now_ms: u64,
+    runtime_available: bool,
+) -> bool {
+    if !p.can_pause(runtime_available) {
+        return false
+    }
+    match p.state {
+        .Running { deadline_at_ms } => {
+            if now_ms >= deadline_at_ms {
+                p.state = .Expired
+                return false
+            }
+            let rem = deadline_at_ms - now_ms
+            p.state = .Paused { remaining_ms: rem, depth: 1u64 }
+            p.paused_since_ms = .Some(now_ms)
+            true
+        },
+        .Paused { remaining_ms, depth } => {
+            p.state = .Paused { remaining_ms: remaining_ms, depth: depth + 1u64 }
+            true
+        },
+        .Expired => false,
+    }
+}
+
+/// Leaves one human-wait scope. When depth reaches 0, resumes the running deadline with the preserved budget.
+/// Returns true iff the pause fully resumed back to `.Running`.
+pub fn HumanWaitDeadlinePause.leave(mut p: HumanWaitDeadlinePause, now_ms: u64) -> bool {
+    match p.state {
+        .Paused { remaining_ms, depth } => {
+            if depth > 1u64 {
+                p.state = .Paused { remaining_ms: remaining_ms, depth: depth - 1u64 }
+                return false
+            }
+            if p.paused_since_ms is .Some(since) && now_ms >= since {
+                p.total_paused_ms += now_ms - since
+            }
+            p.paused_since_ms = .None
+            p.state = .Running { deadline_at_ms: saturating_add(now_ms, remaining_ms) }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Raises the deadline floor for a long-running host call (no-op and returns false under a hard deadline).
+pub fn HumanWaitDeadlinePause.raise_floor(
+    mut p: HumanWaitDeadlinePause,
+    floor_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if p.hard_deadline {
+        return false
+    }
+    let bounded = if floor_ms == 0u64 { 1u64 } else { std.num.min(floor_ms, p.max_timeout_ms) }
+    match p.state {
+        .Running { deadline_at_ms } => {
+            let target = saturating_add(now_ms, bounded)
+            if target > deadline_at_ms {
+                p.state = .Running { deadline_at_ms: target }
+            }
+            true
+        },
+        .Paused { remaining_ms, depth } => {
+            let next_rem = std.num.max(remaining_ms, bounded)
+            p.state = .Paused { remaining_ms: next_rem, depth: depth }
+            true
+        },
+        .Expired => false,
+    }
+}
+
+priv fn clamp_delay_u64(ms: u64) -> u64 {
+    let as_i64 = if ms > std.i64.MAX.to_u64() { std.i64.MAX } else { ms.to_i64() }
+    pi_bloodmode.verified.execution.deadline_delay(as_i64)
+}
+
+priv fn signed_diff_delay(deadline_at_ms: u64, now_ms: u64) -> u64 {
+    if deadline_at_ms <= now_ms {
+        return pi_bloodmode.verified.execution.deadline_delay(0i64)
+    }
+    clamp_delay_u64(deadline_at_ms - now_ms)
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn has_call_site(code: str, pattern: str) -> bool {
+    let n = code.len()
+    let pn = pattern.len()
+    if pn == 0u64 || n < pn + 1u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + pn <= n {
+        let matched = for k in 0u64..pn {
+            if code.byte(i + k) != pattern.byte(k) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            let prev_ok = i == 0u64 || (!is_ident_byte(code.byte(i - 1u64)) && code.byte(i - 1u64) != '.')
+            if prev_ok {
+                let j = i + pn
+                while j < n && (code.byte(j) == ' ' || code.byte(j) == '\t') {
+                    j += 1u64
+                }
+                if j < n && code.byte(j) == '(' {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}

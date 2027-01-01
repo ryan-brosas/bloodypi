@@ -1,6 +1,6 @@
 # Structural review (`pi_review`, `review` tool, `bloodypi review`)
 
-`packages/review` (`pi_review`) provides native Blood 0.0.26 structural diff review, verified policy gating, and multiscale graph diffusion exposure on top of `pi_repomap.substrate`. It compiles directly into `./bloodypi` with no external runtime.
+`packages/review` (`pi_review`) provides native Blood 0.0.30 structural diff review, verified policy gating, and multiscale graph diffusion exposure on top of `pi_repomap.substrate`. It compiles directly into `./bloodypi` with no external runtime.
 
 ## Architecture (`packages/review`)
 

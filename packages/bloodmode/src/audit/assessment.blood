@@ -1,0 +1,620 @@
+// Opt-in FabricAssessmentTraceV1 carrying non-deterministic timings, models, and token/cost usage separately from Trace V1.
+namespace pi_bloodmode.audit.assessment
+
+pub const FABRIC_ASSESSMENT_TRACE_KIND: str = "pi-fabric.assessment"
+pub const FABRIC_ASSESSMENT_TRACE_VERSION: u64 = 1u64
+pub const FABRIC_ASSESSMENT_TRACE_MAX_BYTES: u64 = 131_072u64
+pub const MAX_ASSESSMENT_OPERATIONS: u64 = 1_024u64
+pub const MAX_ASSESSMENT_REF_CHARS: u64 = 256u64
+pub const MAX_ASSESSMENT_MODEL_CHARS: u64 = 128u64
+pub const MAX_ASSESSMENT_USAGE_ENTRIES: u64 = 64u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AssessmentSource {
+    Agent,
+    Jev,
+    Classifier,
+    Provider,
+}
+
+pub fn AssessmentSource.as_str(s: AssessmentSource) -> str {
+    match s {
+        .Agent => "agent",
+        .Jev => "jev",
+        .Classifier => "classifier",
+        .Provider => "provider",
+    }
+}
+
+pub fn AssessmentSource.from_str(s: str) -> Option<AssessmentSource> {
+    match s {
+        "agent" => .Some(.Agent),
+        "jev" => .Some(.Jev),
+        "classifier" => .Some(.Classifier),
+        "provider" => .Some(.Provider),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AssessmentUsage {
+    pub input: u64 = 0u64,
+    pub output: u64 = 0u64,
+    pub cache_read: u64 = 0u64,
+    pub cache_write: u64 = 0u64,
+    pub total_tokens: u64 = 0u64,
+    pub cost: Option<f64> = .None,
+}
+
+pub struct AssessmentAttribution {
+    pub source: Option<AssessmentSource> = .None,
+    pub model: Option<str> = .None,
+    pub usage: Option<AssessmentUsage> = .None,
+}
+
+pub struct AssessmentOperationV1 {
+    pub sequence: u64,
+    pub ref_name: str,
+    pub outcome: pi_bloodmode.audit.ExecutionOutcome,
+    pub duration_ms: f64,
+    pub source: Option<AssessmentSource> = .None,
+    pub model: Option<str> = .None,
+    pub usage: Option<AssessmentUsage> = .None,
+}
+
+pub struct AssessmentTotalsV1 {
+    pub operations: u64 = 0u64,
+    pub succeeded: u64 = 0u64,
+    pub failed: u64 = 0u64,
+    pub usage: AssessmentUsage = AssessmentUsage {},
+}
+
+/// Bounded opt-in assessment companion (<= 1,024 rows / 128 KiB). Never holds arguments, results, source, or error prose.
+pub struct FabricAssessmentTraceV1 {
+    pub kind: str = FABRIC_ASSESSMENT_TRACE_KIND,
+    pub version: u64 = FABRIC_ASSESSMENT_TRACE_VERSION,
+    pub outcome: pi_bloodmode.audit.ExecutionOutcome = .Succeeded,
+    pub duration_ms: f64 = 0.0f64,
+    pub operations: Vec<AssessmentOperationV1> = [],
+    pub totals: AssessmentTotalsV1 = AssessmentTotalsV1 {},
+    pub dropped_operations: u64 = 0u64,
+}
+
+priv struct PendingAssessmentOp {
+    sequence: u64,
+    ref_name: str,
+    started_at_ms: f64,
+    ended_at_ms: Option<f64>,
+    outcome: Option<pi_bloodmode.audit.ExecutionOutcome>,
+    attribution: Option<AssessmentAttribution>,
+}
+
+pub struct AssessmentRecorder {
+    priv operations: Map<u64, PendingAssessmentOp>,
+    priv overflow: Map<u64, PendingAssessmentOp>,
+    priv overflow_succeeded: u64 = 0u64,
+    priv overflow_failed: u64 = 0u64,
+    priv overflow_usage: AssessmentUsage = AssessmentUsage {},
+    priv started_at_ms: f64,
+    priv observed: u64 = 0u64,
+    pub sealed: bool = false,
+}
+
+pub fn AssessmentRecorder.new(started_at_ms: f64) -> AssessmentRecorder {
+    AssessmentRecorder {
+        operations: Map.new<u64, PendingAssessmentOp>(),
+        overflow: Map.new<u64, PendingAssessmentOp>(),
+        started_at_ms: started_at_ms,
+    }
+}
+
+priv fn round_ms(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v <= 0.0f64 { return 0.0f64 }
+    let r = std.f64.round(v * 1_000.0f64) / 1_000.0f64
+    if r == 0.0f64 { 0.0f64 } else { r }
+}
+
+priv fn clip_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let b = std.text.floor_char_boundary(s, max_bytes)
+    s[0u64..b].clone()
+}
+
+priv fn bounded_model(raw: Option<str>) -> Option<str> {
+    let .Some(m) = raw else { return .None }
+    let trimmed = m.trim()
+    if trimmed.is_empty() { return .None }
+    .Some(clip_str(trimmed, MAX_ASSESSMENT_MODEL_CHARS))
+}
+
+priv fn nonneg_u64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(node) => match node.as_u64() {
+            .Some(n) => n,
+            .None => match node.as_f64() {
+                .Some(f) if std.f64.is_finite(f) && f > 0.0f64 => f.to_u64(),
+                _ => 0u64,
+            },
+        },
+        .None => 0u64,
+    }
+}
+
+/// Parses Pi (`cost.total`), agent (`cost` number), and Jev (`input_tokens`/`output_tokens`) usage shapes.
+pub fn read_assessment_usage(value: std.json.Value) -> Option<AssessmentUsage> {
+    if !value.is_object() { return .None }
+    let jev = value.get_view("input_tokens").is_some() || value.get_view("output_tokens").is_some()
+    if !jev && value.get_view("input").is_none() && value.get_view("output").is_none() {
+        return .None
+    }
+    let input = nonneg_u64(value, if jev { "input_tokens" } else { "input" })
+    let output = nonneg_u64(value, if jev { "output_tokens" } else { "output" })
+    let cache_read = if jev { 0u64 } else { nonneg_u64(value, "cacheRead") }
+    let cache_write = if jev { 0u64 } else { nonneg_u64(value, "cacheWrite") }
+    let reported_total = if jev { 0u64 } else { nonneg_u64(value, "totalTokens") }
+    let cost_opt: Option<f64> = match value.get_view("cost") {
+        .Some(cv) => match cv.as_f64() {
+            .Some(c) if std.f64.is_finite(c) && c >= 0.0f64 => .Some(c),
+            _ => match cv.to_owned().get_view("total") {
+                .Some(tv) => match tv.as_f64() {
+                    .Some(c) if std.f64.is_finite(c) && c >= 0.0f64 => .Some(c),
+                    _ => .None,
+                },
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+    let sum_tokens = input + output + cache_read + cache_write
+    .Some(AssessmentUsage {
+        input: input,
+        output: output,
+        cache_read: cache_read,
+        cache_write: cache_write,
+        total_tokens: if reported_total > 0u64 { reported_total } else { sum_tokens },
+        cost: cost_opt,
+    })
+}
+
+pub fn add_usage(mut total: AssessmentUsage, u: AssessmentUsage) {
+    total.input += u.input
+    total.output += u.output
+    total.cache_read += u.cache_read
+    total.cache_write += u.cache_write
+    total.total_tokens += u.total_tokens
+    if u.cost is .Some(c) {
+        let prev = match total.cost { .Some(p) => p, .None => 0.0f64 }
+        total.cost = .Some(prev + c)
+    }
+}
+
+priv fn source_for_ref(ref_name: str) -> AssessmentSource {
+    if ref_name.starts_with("agents.") { .Agent }
+    else if ref_name.starts_with("jev.") { .Jev }
+    else { .Provider }
+}
+
+/// Extracts model and token/cost attribution from top-level result, `result.agent`, or bounded result array.
+pub fn attribution_from_result(ref_name: str, result: std.json.Value) -> Option<AssessmentAttribution> {
+    let entries: Vec<std.json.Value> = []
+    match result {
+        .List { items } => {
+            let keep = std.num.min(items.len(), MAX_ASSESSMENT_USAGE_ENTRIES)
+            for i in 0u64..keep { entries.push(items.get(i).clone()) }
+        },
+        .Object { .. } => {
+            match result.get_view("agent") {
+                .Some(av) if av.is_object() => entries.push(av.to_owned()),
+                _ => entries.push(result.clone()),
+            }
+        },
+        _ => return .None,
+    }
+    let found_usage = false
+    let acc_usage = AssessmentUsage {}
+    let models: Set<str> = Set.new<str>()
+    for entry in entries {
+        if !entry.is_object() { continue }
+        let .Some(uv) = entry.get_view("usage") else { continue }
+        let .Some(reported) = read_assessment_usage(uv.to_owned()) else { continue }
+        found_usage = true
+        add_usage(mut acc_usage, reported)
+        if entry.get_view("model") is .Some(mv) {
+            if bounded_model(mv.as_str()) is .Some(m) {
+                let _ = models.insert(m)
+            }
+        }
+    }
+    if !found_usage { return .None }
+    let single_model: Option<str> = if models.len() == 1u64 {
+        .Some(models.items_view()[0u64].clone())
+    } else {
+        .None
+    }
+    .Some(AssessmentAttribution {
+        source: .Some(source_for_ref(ref_name)),
+        model: single_model,
+        usage: .Some(acc_usage),
+    })
+}
+
+priv fn fold_overflow(
+    mut rec: AssessmentRecorder,
+    op: PendingAssessmentOp,
+    outcome: pi_bloodmode.audit.ExecutionOutcome,
+) {
+    if outcome == .Succeeded {
+        rec.overflow_succeeded += 1u64
+    } else {
+        rec.overflow_failed += 1u64
+    }
+    if op.attribution is .Some(attr) {
+        if attr.usage is .Some(u) {
+            add_usage(mut rec.overflow_usage, u)
+        }
+    }
+}
+
+pub fn AssessmentRecorder.issued(
+    mut rec: AssessmentRecorder,
+    sequence: u64,
+    ref_name: str,
+    now_ms: f64,
+) {
+    if rec.sealed { return }
+    rec.observed += 1u64
+    let op = PendingAssessmentOp {
+        sequence: sequence,
+        ref_name: clip_str(ref_name, MAX_ASSESSMENT_REF_CHARS),
+        started_at_ms: now_ms,
+        ended_at_ms: .None,
+        outcome: .None,
+        attribution: .None,
+    }
+    if rec.operations.len() < MAX_ASSESSMENT_OPERATIONS {
+        rec.operations.insert(sequence, op)
+    } else {
+        rec.overflow.insert(sequence, op)
+    }
+}
+
+pub fn AssessmentRecorder.settled(
+    mut rec: AssessmentRecorder,
+    sequence: u64,
+    outcome: pi_bloodmode.audit.ExecutionOutcome,
+    result: Option<std.json.Value>,
+    now_ms: f64,
+) {
+    if rec.sealed { return }
+    if rec.operations.lookup(sequence) is .Some(op) {
+        op.outcome = .Some(outcome)
+        op.ended_at_ms = .Some(now_ms)
+        if result is .Some(res_val) && op.attribution.is_none() {
+            op.attribution = attribution_from_result(op.ref_name, res_val)
+        }
+        rec.operations.insert(sequence, op)
+        return
+    }
+    if rec.overflow.remove(sequence) is .Some(op) {
+        op.outcome = .Some(outcome)
+        op.ended_at_ms = .Some(now_ms)
+        if result is .Some(res_val) && op.attribution.is_none() {
+            op.attribution = attribution_from_result(op.ref_name, res_val)
+        }
+        fold_overflow(mut rec, op, outcome)
+    }
+}
+
+/// Explicit attribution for usage outside operation results (for example, auto-approval classifiers).
+pub fn AssessmentRecorder.attribute(
+    mut rec: AssessmentRecorder,
+    sequence: u64,
+    attr: AssessmentAttribution,
+) {
+    if rec.sealed { return }
+    match rec.operations.lookup(sequence) {
+        .Some(op) => {
+            op.attribution = .Some(AssessmentAttribution {
+                source: attr.source,
+                model: bounded_model(attr.model),
+                usage: attr.usage,
+            })
+            rec.operations.insert(sequence, op)
+        },
+        .None => {
+            if attr.usage is .Some(u) {
+                add_usage(mut rec.overflow_usage, u)
+            }
+        },
+    }
+}
+
+priv fn outcome_str(o: pi_bloodmode.audit.ExecutionOutcome) -> str {
+    match o {
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+        .Aborted => "aborted",
+        .TimedOut => "timed_out",
+    }
+}
+
+priv fn parse_outcome(s: str) -> Option<pi_bloodmode.audit.ExecutionOutcome> {
+    match s {
+        "succeeded" => .Some(.Succeeded),
+        "failed" => .Some(.Failed),
+        "aborted" => .Some(.Aborted),
+        "timed_out" => .Some(.TimedOut),
+        _ => .None,
+    }
+}
+
+priv fn encode_usage(u: AssessmentUsage) -> str {
+    let out = "{\"input\":${u.input},\"output\":${u.output},\"cacheRead\":${u.cache_read},\"cacheWrite\":${u.cache_write},\"totalTokens\":${u.total_tokens}"
+    if u.cost is .Some(c) && std.f64.is_finite(c) {
+        out.push(",\"cost\":${std.json.Value.encode(std.json.Value.from_f64(c))}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn encode_assessment_operation_v1(op: AssessmentOperationV1) -> str {
+    let out = "{\"sequence\":${op.sequence},\"ref\":${std.json.encode(op.ref_name)},\"outcome\":${std.json.encode(outcome_str(op.outcome))},\"durationMs\":${std.json.Value.encode(std.json.Value.from_f64(op.duration_ms))}"
+    if op.source is .Some(s) {
+        out.push(",\"source\":${std.json.encode(s.as_str())}")
+    }
+    if op.model is .Some(m) {
+        out.push(",\"model\":${std.json.encode(m)}")
+    }
+    if op.usage is .Some(u) {
+        out.push(",\"usage\":${encode_usage(u)}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn encode_assessment_v1(trace: FabricAssessmentTraceV1) -> str {
+    let out = "{\"kind\":${std.json.encode(trace.kind)},\"version\":${trace.version},\"outcome\":${std.json.encode(outcome_str(trace.outcome))},\"durationMs\":${std.json.Value.encode(std.json.Value.from_f64(trace.duration_ms))},\"operations\":["
+    for i in 0u64..trace.operations.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(encode_assessment_operation_v1(trace.operations[i]))
+    }
+    out.push("],\"totals\":{\"operations\":${trace.totals.operations},\"succeeded\":${trace.totals.succeeded},\"failed\":${trace.totals.failed},\"usage\":${encode_usage(trace.totals.usage)}},\"counts\":{\"droppedOperations\":${trace.dropped_operations}}}")
+    out
+}
+
+/// Drops trailing operation rows (never totals) in place until the encoded assessment fits in `max_bytes`.
+pub fn trim_assessment_trace(mut trace: FabricAssessmentTraceV1, max_bytes: u64) {
+    let bytes = encode_assessment_v1(trace).len()
+    while bytes > max_bytes && !trace.operations.is_empty() {
+        match try trace.operations.pop() {
+            .Ok(_) => trace.dropped_operations += 1u64,
+            .Err(_) => break,
+        }
+        bytes = encode_assessment_v1(trace).len()
+    }
+}
+
+priv fn sort_u64_vec(mut xs: Vec<u64>) {
+    let i = 1u64
+    while i < xs.len() {
+        let cur = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > cur {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = cur
+        i += 1u64
+    }
+}
+
+pub fn AssessmentRecorder.seal(
+    mut rec: AssessmentRecorder,
+    outcome: pi_bloodmode.audit.ExecutionOutcome,
+    end_ms: f64,
+) -> FabricAssessmentTraceV1 {
+    let fallback: pi_bloodmode.audit.ExecutionOutcome = match outcome {
+        .TimedOut => .TimedOut,
+        .Aborted => .Aborted,
+        .Succeeded | .Failed => .Failed,
+    }
+    let ov_keys_view = rec.overflow.keys_view()
+    let ov_keys: Vec<u64> = []
+    for i in 0u64..ov_keys_view.len() { ov_keys.push(ov_keys_view[i]) }
+    for k in ov_keys {
+        if rec.overflow.remove(k) is .Some(op) {
+            let eff = match op.outcome { .Some(o) => o, .None => fallback }
+            fold_overflow(mut rec, op, eff)
+        }
+    }
+    rec.sealed = true
+
+    let usage = rec.overflow_usage
+    let succeeded = rec.overflow_succeeded
+    let failed = rec.overflow_failed
+
+    let op_keys_view = rec.operations.keys_view()
+    let sorted_seqs: Vec<u64> = []
+    for i in 0u64..op_keys_view.len() { sorted_seqs.push(op_keys_view[i]) }
+    sort_u64_vec(mut sorted_seqs)
+
+    let operations: Vec<AssessmentOperationV1> = []
+    for seq in sorted_seqs {
+        let .Some(op) = rec.operations.lookup(seq) else { continue }
+        let op_outcome = match op.outcome {
+            .Some(.Aborted) if outcome == .TimedOut => pi_bloodmode.audit.ExecutionOutcome.TimedOut,
+            .Some(o) => o,
+            .None => fallback,
+        }
+        if op_outcome == .Succeeded { succeeded += 1u64 } else { failed += 1u64 }
+        let src: Option<AssessmentSource> = .None
+        let mdl: Option<str> = .None
+        let usg: Option<AssessmentUsage> = .None
+        if op.attribution is .Some(attr) {
+            src = attr.source
+            mdl = attr.model
+            usg = attr.usage
+            if attr.usage is .Some(u) { add_usage(mut usage, u) }
+        }
+        let ended = match op.ended_at_ms { .Some(t) => t, .None => end_ms }
+        operations.push(AssessmentOperationV1 {
+            sequence: op.sequence,
+            ref_name: op.ref_name,
+            outcome: op_outcome,
+            duration_ms: round_ms(ended - op.started_at_ms),
+            source: src,
+            model: mdl,
+            usage: usg,
+        })
+    }
+
+    let dropped = if rec.observed > operations.len() { rec.observed - operations.len() } else { 0u64 }
+    let trace = FabricAssessmentTraceV1 {
+        kind: FABRIC_ASSESSMENT_TRACE_KIND,
+        version: FABRIC_ASSESSMENT_TRACE_VERSION,
+        outcome: outcome,
+        duration_ms: round_ms(end_ms - rec.started_at_ms),
+        operations: move operations,
+        totals: AssessmentTotalsV1 {
+            operations: rec.observed,
+            succeeded: succeeded,
+            failed: failed,
+            usage: usage,
+        },
+        dropped_operations: dropped,
+    }
+    trim_assessment_trace(mut trace, FABRIC_ASSESSMENT_TRACE_MAX_BYTES)
+    trace
+}
+
+priv fn decode_usage(v: std.json.Value) -> Option<AssessmentUsage> {
+    if !v.is_object() { return .None }
+    let .Some(iv) = v.get_view("input") else { return .None }
+    let .Some(input) = iv.as_u64() else { return .None }
+    let .Some(ov) = v.get_view("output") else { return .None }
+    let .Some(output) = ov.as_u64() else { return .None }
+    let .Some(crv) = v.get_view("cacheRead") else { return .None }
+    let .Some(cache_read) = crv.as_u64() else { return .None }
+    let .Some(cwv) = v.get_view("cacheWrite") else { return .None }
+    let .Some(cache_write) = cwv.as_u64() else { return .None }
+    let .Some(tv) = v.get_view("totalTokens") else { return .None }
+    let .Some(total_tokens) = tv.as_u64() else { return .None }
+    let cost: Option<f64> = match v.get_view("cost") {
+        .None => .None,
+        .Some(cv) => match cv.as_f64() {
+            .Some(c) if std.f64.is_finite(c) && c >= 0.0f64 => .Some(c),
+            _ => return .None,
+        },
+    }
+    .Some(AssessmentUsage {
+        input: input,
+        output: output,
+        cache_read: cache_read,
+        cache_write: cache_write,
+        total_tokens: total_tokens,
+        cost: cost,
+    })
+}
+
+pub fn decode_assessment_v1(raw: str) -> Result<FabricAssessmentTraceV1, str> {
+    if raw.len() > FABRIC_ASSESSMENT_TRACE_MAX_BYTES {
+        return .Err("assessment exceeds 128 KiB limit")
+    }
+    let parsed = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => return .Err("assessment is malformed JSON"),
+    }
+    if !parsed.is_object() { return .Err("assessment must be object") }
+    let .Some(kv) = parsed.get_view("kind") else { return .Err("assessment missing kind") }
+    if kv.as_str() != .Some(FABRIC_ASSESSMENT_TRACE_KIND) { return .Err("assessment invalid kind") }
+    let .Some(vv) = parsed.get_view("version") else { return .Err("assessment missing version") }
+    if vv.as_u64() != .Some(FABRIC_ASSESSMENT_TRACE_VERSION) { return .Err("assessment invalid version") }
+    let .Some(ov) = parsed.get_view("outcome") else { return .Err("assessment missing outcome") }
+    let .Some(os) = ov.as_str() else { return .Err("assessment invalid outcome") }
+    let .Some(outcome) = parse_outcome(os) else { return .Err("assessment unknown outcome") }
+    let .Some(dv) = parsed.get_view("durationMs") else { return .Err("assessment missing durationMs") }
+    let .Some(duration_ms) = dv.as_f64() else { return .Err("assessment invalid durationMs") }
+    if !std.f64.is_finite(duration_ms) { return .Err("assessment non-finite durationMs") }
+
+    let .Some(tv) = parsed.get_view("totals") else { return .Err("assessment missing totals") }
+    let t_obj = tv.to_owned()
+    let .Some(t_ops_v) = t_obj.get_view("operations") else { return .Err("totals missing operations") }
+    let .Some(t_ops) = t_ops_v.as_u64() else { return .Err("totals invalid operations") }
+    let .Some(t_ok_v) = t_obj.get_view("succeeded") else { return .Err("totals missing succeeded") }
+    let .Some(t_ok) = t_ok_v.as_u64() else { return .Err("totals invalid succeeded") }
+    let .Some(t_fail_v) = t_obj.get_view("failed") else { return .Err("totals missing failed") }
+    let .Some(t_fail) = t_fail_v.as_u64() else { return .Err("totals invalid failed") }
+    let .Some(t_usg_v) = t_obj.get_view("usage") else { return .Err("totals missing usage") }
+    let .Some(t_usg) = decode_usage(t_usg_v.to_owned()) else { return .Err("totals invalid usage") }
+
+    let .Some(cv) = parsed.get_view("counts") else { return .Err("assessment missing counts") }
+    let .Some(drop_v) = cv.to_owned().get_view("droppedOperations") else { return .Err("counts missing droppedOperations") }
+    let .Some(dropped_ops) = drop_v.as_u64() else { return .Err("counts invalid droppedOperations") }
+
+    let .Some(opsv) = parsed.get_view("operations") else { return .Err("assessment missing operations") }
+    let ops: Vec<AssessmentOperationV1> = []
+    match opsv.to_owned() {
+        .List { items } => {
+            if items.len() > MAX_ASSESSMENT_OPERATIONS { return .Err("assessment exceeds 1,024 operations") }
+            for i in 0u64..items.len() {
+                let item = items.get(i).clone()
+                if !item.is_object() { return .Err("assessment op must be object") }
+                let .Some(sv) = item.get_view("sequence") else { return .Err("op missing sequence") }
+                let .Some(seq) = sv.as_u64() else { return .Err("op invalid sequence") }
+                let .Some(rv) = item.get_view("ref") else { return .Err("op missing ref") }
+                let .Some(ref_name) = rv.as_str() else { return .Err("op invalid ref") }
+                let .Some(oov) = item.get_view("outcome") else { return .Err("op missing outcome") }
+                let .Some(oos) = oov.as_str() else { return .Err("op invalid outcome") }
+                let .Some(op_out) = parse_outcome(oos) else { return .Err("op unknown outcome") }
+                let .Some(dmv) = item.get_view("durationMs") else { return .Err("op missing durationMs") }
+                let .Some(op_dur) = dmv.as_f64() else { return .Err("op invalid durationMs") }
+                if !std.f64.is_finite(op_dur) { return .Err("op non-finite durationMs") }
+                let src: Option<AssessmentSource> = match item.get_view("source") {
+                    .None => .None,
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => match AssessmentSource.from_str(s) {
+                            .Some(parsed_s) => .Some(parsed_s),
+                            .None => return .Err("op invalid source"),
+                        },
+                        .None => return .Err("op invalid source"),
+                    },
+                }
+                let mdl: Option<str> = match item.get_view("model") {
+                    .None => .None,
+                    .Some(v) => match v.as_str() { .Some(s) => .Some(s), .None => return .Err("op invalid model") },
+                }
+                let usg: Option<AssessmentUsage> = match item.get_view("usage") {
+                    .None => .None,
+                    .Some(v) => match decode_usage(v.to_owned()) {
+                        .Some(u) => .Some(u),
+                        .None => return .Err("op invalid usage"),
+                    },
+                }
+                ops.push(AssessmentOperationV1 {
+                    sequence: seq,
+                    ref_name: ref_name,
+                    outcome: op_out,
+                    duration_ms: op_dur,
+                    source: src,
+                    model: mdl,
+                    usage: usg,
+                })
+            }
+        },
+        _ => return .Err("assessment operations must be array"),
+    }
+
+    .Ok(FabricAssessmentTraceV1 {
+        kind: FABRIC_ASSESSMENT_TRACE_KIND,
+        version: FABRIC_ASSESSMENT_TRACE_VERSION,
+        outcome: outcome,
+        duration_ms: duration_ms,
+        operations: move ops,
+        totals: AssessmentTotalsV1 {
+            operations: t_ops,
+            succeeded: t_ok,
+            failed: t_fail,
+            usage: t_usg,
+        },
+        dropped_operations: dropped_ops,
+    })
+}

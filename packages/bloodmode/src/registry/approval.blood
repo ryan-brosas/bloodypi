@@ -1,0 +1,1142 @@
+// ApprovalBridge service, ApprovalController (exact hook/action/wildcard/risk/default precedence), PermissionQueue, headless decision helpers, and ForegroundTools validation.
+namespace pi_bloodmode.registry.approval
+
+pub const PERMISSION_QUEUE_TTL_MS: u64 = 1_800_000u64
+pub const PERMISSION_QUEUE_MAX_RECORDS: u64 = 200u64
+pub const MAX_FOREGROUND_TOOLS: u64 = pi_bloodmode.config.MAX_FOREGROUND_TOOLS
+pub const MAX_POLICY_HOOK_NAME_CHARS: u64 = 64u64
+pub const MAX_POLICY_HOOK_REASON_CHARS: u64 = 500u64
+pub const MAX_PERMISSION_REASON_CHARS: u64 = 2_000u64
+pub const MAX_PERMISSION_PREVIEW_CHARS: u64 = 16_000u64
+
+// ============================================================================
+// ApprovalBridge effect service
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ApprovalOutcome {
+    AllowOnce,
+    AllowSession,
+    Deny,
+    Cancelled,
+    Unavailable,
+}
+
+@derive(Eq, Show)
+pub struct ApprovalRequest {
+    pub action_ref: str,
+    pub provider: str,
+    pub action_name: str,
+    pub risk: pi_bloodmode.protocol.RiskTier,
+    pub description: str,
+    pub args_preview_json: str = "{}",
+    pub reason: Option<str> = .None,
+    pub cwd: str = "",
+    pub interactive: bool = true,
+}
+
+/// Shareable effect service bridging interactive or headless approval prompts to the host UI/decision surface.
+pub shareable service ApprovalBridge default DenyApprovalBridge {
+    fn request_approval(req: ApprovalRequest, cancel: std.tasks.CancelToken) -> ApprovalOutcome
+}
+
+/// Fail-closed default approval bridge denying all prompted actions.
+pub layer DenyApprovalBridge: ApprovalBridge {
+    fn request_approval(_req: ApprovalRequest, _cancel: std.tasks.CancelToken) -> ApprovalOutcome {
+        .Deny
+    }
+}
+
+// ============================================================================
+// Action policy hooks (Deny > Hold > Allow, fail-closed)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PolicyCaller {
+    Program,
+    Jev,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PolicyVerdictKind {
+    Allow,
+    Hold,
+    Deny,
+}
+
+@derive(Eq, Show)
+pub enum PolicyHookRawDecision {
+    NoOpinion,
+    Allow,
+    Hold { reason: str },
+    Deny { reason: str },
+    Malformed,
+    Failed { error: str },
+    TimedOut { timeout_ms: u64 },
+}
+
+@derive(Eq, Show)
+pub struct PolicyHookObservation {
+    pub hook: str,
+    pub decision: PolicyHookRawDecision,
+}
+
+@derive(Eq, Show)
+pub struct ActionPolicyVerdict {
+    pub decision: PolicyVerdictKind,
+    pub hook: str,
+    pub reason: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct PolicyHookInput {
+    pub action_ref: str,
+    pub provider: str,
+    pub action_name: str,
+    pub risk: pi_bloodmode.protocol.RiskTier,
+    pub args_json: str,
+    pub caller: PolicyCaller = .Program,
+}
+
+/// Optional effect service allowing dynamic extension policy hooks to evaluate actions at the approve stage.
+pub shareable service ActionPolicyHookService default NoopPolicyHookService {
+    fn evaluate_hooks(input: PolicyHookInput, cancel: std.tasks.CancelToken) -> Vec<PolicyHookObservation>
+}
+
+pub layer NoopPolicyHookService: ActionPolicyHookService {
+    fn evaluate_hooks(_input: PolicyHookInput, _cancel: std.tasks.CancelToken) -> Vec<PolicyHookObservation> {
+        []
+    }
+}
+
+@derive(Eq, Show)
+pub enum PolicyHookMatcher {
+    Any,
+    ExactRef { action_ref: str },
+    ProviderWildcard { provider: str },
+    RiskTier { risk: pi_bloodmode.protocol.RiskTier },
+}
+
+@derive(Eq, Show)
+pub struct ActionPolicyHookRule {
+    pub name: str,
+    pub matcher: PolicyHookMatcher,
+    pub decision: PolicyHookRawDecision,
+}
+
+/// Validates an extension policy hook name against `[A-Za-z0-9@][A-Za-z0-9@._/-]{0,63}`.
+pub fn is_valid_policy_hook_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > MAX_POLICY_HOOK_NAME_CHARS {
+        return false
+    }
+    for i in 0u64..n {
+        let b = name.byte(i)
+        let alnum = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        if alnum || b == '@' { continue }
+        if i > 0u64 && (b == '.' || b == '_' || b == '/' || b == '-') { continue }
+        return false
+    }
+    true
+}
+
+/// Strips control characters and caps policy hook prose at 500 bytes.
+pub fn sanitize_hook_reason(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), MAX_POLICY_HOOK_REASON_CHARS))
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let clean = out.to_str() catch { std.Malformed { .. } => "malformed policy hook reason" }
+    if clean.len() <= MAX_POLICY_HOOK_REASON_CHARS {
+        clean
+    } else {
+        let cut = std.text.floor_char_boundary(clean, MAX_POLICY_HOOK_REASON_CHARS)
+        "${clean[0u64..cut]}…"
+    }
+}
+
+priv fn verdict_rank(kind: PolicyVerdictKind) -> u8 {
+    match kind {
+        .Allow => 1u8,
+        .Hold => 2u8,
+        .Deny => 3u8,
+    }
+}
+
+priv fn normalize_hook_observation(obs: PolicyHookObservation) -> Option<ActionPolicyVerdict> {
+    match obs.decision {
+        .NoOpinion => .None,
+        .Allow => .Some(ActionPolicyVerdict {
+            decision: .Allow,
+            hook: obs.hook.clone(),
+            reason: .None,
+        }),
+        .Hold { reason } => {
+            if reason.trim().is_empty() {
+                .Some(ActionPolicyVerdict {
+                    decision: .Deny,
+                    hook: obs.hook.clone(),
+                    reason: .Some("the hook returned a malformed decision"),
+                })
+            } else {
+                .Some(ActionPolicyVerdict {
+                    decision: .Hold,
+                    hook: obs.hook.clone(),
+                    reason: .Some(sanitize_hook_reason(reason)),
+                })
+            }
+        },
+        .Deny { reason } => {
+            if reason.trim().is_empty() {
+                .Some(ActionPolicyVerdict {
+                    decision: .Deny,
+                    hook: obs.hook.clone(),
+                    reason: .Some("the hook returned a malformed decision"),
+                })
+            } else {
+                .Some(ActionPolicyVerdict {
+                    decision: .Deny,
+                    hook: obs.hook.clone(),
+                    reason: .Some(sanitize_hook_reason(reason)),
+                })
+            }
+        },
+        .Malformed => .Some(ActionPolicyVerdict {
+            decision: .Deny,
+            hook: obs.hook.clone(),
+            reason: .Some("the hook returned a malformed decision"),
+        }),
+        .Failed { error } => .Some(ActionPolicyVerdict {
+            decision: .Deny,
+            hook: obs.hook.clone(),
+            reason: .Some("the hook failed: ${sanitize_hook_reason(error)}"),
+        }),
+        .TimedOut { timeout_ms } => .Some(ActionPolicyVerdict {
+            decision: .Deny,
+            hook: obs.hook.clone(),
+            reason: .Some("the hook failed: timed out after ${timeout_ms} ms"),
+        }),
+    }
+}
+
+/// Combines hook observations fail-closed: `Deny` > `Hold` > `Allow`, earliest hook breaks ties.
+pub fn combine_policy_hook_observations(
+    observations: [PolicyHookObservation],
+) -> Option<ActionPolicyVerdict> {
+    let best: Option<ActionPolicyVerdict> = .None
+    for i in 0u64..observations.len() {
+        let .Some(cand) = normalize_hook_observation(observations[i]) else { continue }
+        let replace = match best {
+            .None => true,
+            .Some(prev) => verdict_rank(cand.decision) > verdict_rank(prev.decision),
+        }
+        if replace {
+            best = .Some(move cand)
+        }
+    }
+    best
+}
+
+priv fn rule_matches(matcher: PolicyHookMatcher, input: PolicyHookInput) -> bool {
+    match matcher {
+        .Any => true,
+        .ExactRef { action_ref } => input.action_ref == action_ref,
+        .ProviderWildcard { provider } => input.provider == provider,
+        .RiskTier { risk } => input.risk == risk,
+    }
+}
+
+/// Ordered registry of declarative action policy hooks (re-registering a name replaces in place).
+pub struct ActionPolicyHooks {
+    priv rules: Vec<ActionPolicyHookRule> = [],
+}
+
+pub fn ActionPolicyHooks.new() -> ActionPolicyHooks {
+    ActionPolicyHooks {}
+}
+
+pub fn ActionPolicyHooks.len(hooks: ActionPolicyHooks) -> u64 {
+    hooks.rules.len()
+}
+
+pub fn ActionPolicyHooks.register(
+    mut hooks: ActionPolicyHooks,
+    rule: ActionPolicyHookRule,
+) -> Result<(), str> {
+    if !is_valid_policy_hook_name(rule.name) {
+        return .Err("Action policy hook name must match [A-Za-z0-9@][A-Za-z0-9@._/-]{0,63}")
+    }
+    for i in 0u64..hooks.rules.len() {
+        if hooks.rules[i].name == rule.name {
+            hooks.rules[i] = rule.clone()
+            return .Ok(())
+        }
+    }
+    hooks.rules.push(rule.clone())
+    .Ok(())
+}
+
+pub fn ActionPolicyHooks.unregister(mut hooks: ActionPolicyHooks, name: str) -> bool {
+    let next: Vec<ActionPolicyHookRule> = []
+    let removed = false
+    for r in hooks.rules {
+        if r.name == name {
+            removed = true
+        } else {
+            next.push(r.clone())
+        }
+    }
+    hooks.rules = move next
+    removed
+}
+
+pub fn ActionPolicyHooks.clear(mut hooks: ActionPolicyHooks) {
+    hooks.rules = []
+}
+
+pub fn ActionPolicyHooks.collect_observations(
+    hooks: ActionPolicyHooks,
+    input: PolicyHookInput,
+) -> Vec<PolicyHookObservation> {
+    let out: Vec<PolicyHookObservation> = []
+    for r in hooks.rules {
+        if rule_matches(r.matcher, input) {
+            out.push(PolicyHookObservation {
+                hook: r.name.clone(),
+                decision: r.decision.clone(),
+            })
+        }
+    }
+    out
+}
+
+// ============================================================================
+// PermissionQueue (30m expiry, single-call exact retry matching ref+args digest)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PermissionStatus {
+    Pending,
+    Allowed,
+    Denied,
+    Used,
+    Expired,
+}
+
+@derive(Eq, Show)
+pub struct PermissionRecord {
+    pub id: str,
+    pub action_ref: str,
+    pub risk: pi_bloodmode.protocol.RiskTier,
+    pub cwd: str,
+    pub digest: str,
+    pub preview: str,
+    pub reason: str,
+    pub status: PermissionStatus,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+@derive(Eq, Show)
+pub enum PermissionTakeResult {
+    NoEntry,
+    Allowed { record_id: str },
+    Blocked { record: PermissionRecord, message: str },
+}
+
+priv struct PermissionEntry {
+    record: PermissionRecord,
+    epoch: u64,
+}
+
+/// Session-local single-call retry queue keyed by canonical SHA-256 `(ref, descriptor_hash, canonical_args, cwd)`.
+pub struct PermissionQueue {
+    priv entries: Map<str, PermissionEntry> = Map.new(),
+    priv order: Vec<str> = [],
+    priv by_digest: Map<str, str> = Map.new(),
+    priv epoch: u64 = 0u64,
+    priv next_seq: u64 = 1u64,
+    pub ttl_ms: u64 = PERMISSION_QUEUE_TTL_MS,
+    pub max_records: u64 = PERMISSION_QUEUE_MAX_RECORDS,
+}
+
+pub fn PermissionQueue.new() -> PermissionQueue {
+    PermissionQueue {}
+}
+
+@derive(Eq, Show)
+pub struct PermissionKey {
+    pub action_ref: str,
+    pub descriptor_hash: str,
+    pub args_json: str,
+    pub cwd: str,
+}
+
+/// Computes the canonical exact-match digest over `(action_ref, descriptor_hash, args_json, cwd)`.
+pub fn permission_request_digest(key: PermissionKey) -> Result<str, str> {
+    let parsed = match try { std.json.Value.parse(key.args_json)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err("permission queue arguments must be valid JSON"),
+    }
+    let ks = std.buf.new<str>()
+    let vs = std.buf.new<std.json.Value>()
+    ks.push("action")
+    vs.push(.Str { value: key.action_ref.clone() })
+    ks.push("args")
+    vs.push(parsed)
+    ks.push("cwd")
+    vs.push(.Str { value: key.cwd.clone() })
+    ks.push("descriptorHash")
+    vs.push(.Str { value: key.descriptor_hash.clone() })
+    .Ok(pi_bloodmode.storage.stable_json_hash(.Object { keys: ks, values: vs }))
+}
+
+pub fn permission_record_message(record: PermissionRecord) -> str {
+    if record.status == .Denied {
+        "Permission ${record.id} denied for ${record.action_ref}; the call did not run."
+    } else {
+        "Permission ${record.id} pending for ${record.action_ref}; the call did not run. Continue independent work. The user can review /fabric permissions; after approval, retry only this call with identical arguments."
+    }
+}
+
+pub fn PermissionQueue.expire(mut q: PermissionQueue, now_ms: u64) {
+    let ids = q.order.clone()
+    for id in ids {
+        let .Some(entry) = q.entries.lookup(id) else { continue }
+        let expirable = entry.record.status == .Pending
+            || entry.record.status == .Allowed
+            || entry.record.status == .Denied
+        if expirable && now_ms >= entry.record.expires_at_ms {
+            let updated = entry.clone()
+            updated.record.status = .Expired
+            q.entries.insert(id.clone(), updated)
+            if q.by_digest.lookup(entry.record.digest) == .Some(id.clone()) {
+                let _ = q.by_digest.remove(entry.record.digest)
+            }
+        }
+    }
+}
+
+pub fn PermissionQueue.list(mut q: PermissionQueue, now_ms: u64) -> Vec<PermissionRecord> {
+    q.expire(now_ms)
+    let out: Vec<PermissionRecord> = []
+    let i = q.order.len()
+    while i > 0u64 {
+        i -= 1u64
+        if q.entries.lookup(q.order[i]) is .Some(e) {
+            out.push(e.record.clone())
+        }
+    }
+    out
+}
+
+pub fn PermissionQueue.pending_count(mut q: PermissionQueue, now_ms: u64) -> u64 {
+    q.expire(now_ms)
+    let count = 0u64
+    for id in q.order {
+        if q.entries.lookup(id) is .Some(e) {
+            if e.record.status == .Pending {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+/// Checks for an existing queue entry matching the exact `(action_ref, descriptor_hash, args, cwd)` digest.
+/// An `.Allowed` entry is atomically consumed via `verified.policy.consume` (single-call retry only).
+pub fn PermissionQueue.take(
+    mut q: PermissionQueue,
+    key: PermissionKey,
+    now_ms: u64,
+) -> Result<PermissionTakeResult, str> {
+    q.expire(now_ms)
+    let digest = permission_request_digest(key)?
+    let .Some(id) = q.by_digest.lookup(digest) else {
+        return .Ok(.NoEntry)
+    }
+    let .Some(entry) = q.entries.lookup(id) else {
+        return .Ok(.NoEntry)
+    }
+    if entry.epoch != q.epoch {
+        return .Ok(.NoEntry)
+    }
+    if entry.record.status == .Allowed {
+        let token = pi_bloodmode.verified.policy.consume(true)
+        if !token.released || token.active {
+            return .Err("Permission token could not be consumed")
+        }
+        let updated = entry.clone()
+        updated.record.status = .Used
+        q.entries.insert(id.clone(), updated)
+        let _ = q.by_digest.remove(digest)
+        return .Ok(.Allowed { record_id: id })
+    }
+    .Ok(.Blocked {
+        record: entry.record.clone(),
+        message: permission_record_message(entry.record),
+    })
+}
+
+/// Enqueues a pending permission record for exact-match retry with `ttl_ms` (default 30m) expiry.
+pub fn PermissionQueue.block(
+    mut q: PermissionQueue,
+    key: PermissionKey,
+    risk: pi_bloodmode.protocol.RiskTier,
+    reason: str,
+    now_ms: u64,
+) -> Result<PermissionRecord, str> {
+    q.expire(now_ms)
+    let digest = permission_request_digest(key)?
+    if q.by_digest.lookup(digest) is .Some(existing_id) {
+        if q.entries.lookup(existing_id) is .Some(existing) {
+            return .Ok(existing.record.clone())
+        }
+    }
+    if q.entries.len() >= q.max_records {
+        evict_terminal_entries(mut q)
+    }
+    if q.entries.len() >= q.max_records {
+        return .Err("Permission queue is full; triage with /fabric permissions")
+    }
+    let seq = q.next_seq
+    q.next_seq += 1u64
+    let id = "perm_${seq}"
+    let bounded_reason = clip_str(reason, MAX_PERMISSION_REASON_CHARS)
+    let bounded_preview = clip_str(key.args_json, MAX_PERMISSION_PREVIEW_CHARS)
+    let expires_at_ms = if now_ms <= std.u64.MAX - q.ttl_ms { now_ms + q.ttl_ms } else { std.u64.MAX }
+    let record = PermissionRecord {
+        id: id.clone(),
+        action_ref: key.action_ref.clone(),
+        risk,
+        cwd: key.cwd.clone(),
+        digest: digest.clone(),
+        preview: move bounded_preview,
+        reason: move bounded_reason,
+        status: .Pending,
+        created_at_ms: now_ms,
+        expires_at_ms,
+    }
+    q.entries.insert(id.clone(), PermissionEntry {
+        record: record.clone(),
+        epoch: q.epoch,
+    })
+    q.order.push(id.clone())
+    q.by_digest.insert(move digest, move id)
+    .Ok(record)
+}
+
+/// Decides a pending permission record (`allowed` or `denied`), enforced by `verified.policy.transition_current`.
+pub fn PermissionQueue.decide(
+    mut q: PermissionQueue,
+    id: str,
+    allow: bool,
+    now_ms: u64,
+) -> Result<PermissionRecord, str> {
+    q.expire(now_ms)
+    let .Some(entry) = q.entries.lookup(id) else {
+        return .Err("Permission is no longer pending")
+    }
+    let ok = pi_bloodmode.verified.policy.transition_current(
+        pi_bloodmode.verified.policy.TransitionCurrentInput {
+            retired: false,
+            same_epoch: entry.epoch == q.epoch,
+            same_owner: true,
+            closed: entry.record.status != .Pending,
+        },
+    )
+    if !ok {
+        return .Err("Permission is no longer pending")
+    }
+    let updated = entry.clone()
+    updated.record.status = if allow { .Allowed } else { .Denied }
+    q.entries.insert(id.clone(), updated.clone())
+    .Ok(updated.record)
+}
+
+pub fn PermissionQueue.clear(mut q: PermissionQueue) {
+    q.epoch += 1u64
+    q.entries = Map.new()
+    q.order = []
+    q.by_digest = Map.new()
+}
+
+priv fn evict_terminal_entries(mut q: PermissionQueue) {
+    let ids = q.order.clone()
+    let keep: Vec<str> = []
+    for id in ids {
+        if q.entries.len() < q.max_records {
+            keep.push(id.clone())
+            continue
+        }
+        if q.entries.lookup(id) is .Some(entry) {
+            if entry.record.status == .Used || entry.record.status == .Expired {
+                let _ = q.entries.remove(id)
+                continue
+            }
+        }
+        keep.push(id.clone())
+    }
+    q.order = move keep
+}
+
+// ============================================================================
+// ApprovalController (exact upstream precedence + session cache + queue + headless)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ApprovalEvalInput {
+    pub action_ref: str,
+    pub provider: str,
+    pub action_name: str,
+    pub risk: pi_bloodmode.protocol.RiskTier,
+    pub description: str,
+    pub descriptor_hash: str,
+    pub args_json: str = "{}",
+    pub cwd: str = "",
+    pub now_ms: u64 = 0u64,
+    pub interactive: bool = true,
+    pub caller: PolicyCaller = .Program,
+    pub brokered_network: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum ApprovalDecisionResult {
+    Allowed {
+        via_policy_hook: Option<str> = .None,
+        via_permission_ticket: Option<str> = .None,
+    },
+    Denied {
+        reason: str,
+        permission_record_id: Option<str> = .None,
+    },
+    Cancelled {
+        reason: str,
+    },
+}
+
+/// Evaluates action approvals using exact upstream precedence:
+/// 1) ActionPolicyHook (`Deny` > `Hold` > `Allow`, fail-closed)
+/// 2) Exact `approvals.actions[ref]`
+/// 3) Wildcard `approvals.actions[provider.*]`
+/// 4) Per-risk override (`Read`, `Write`, `Execute`, `Network`, `Agent`)
+/// 5) `approvals.default`
+pub struct ApprovalController {
+    pub config: pi_bloodmode.config.ApprovalConfig,
+    pub hooks: ActionPolicyHooks = ActionPolicyHooks {},
+    pub permission_queue: PermissionQueue = PermissionQueue {},
+    priv session_approved_risks: Set<pi_bloodmode.protocol.RiskTier> = Set.new(),
+    priv inherited_risks: Set<pi_bloodmode.protocol.RiskTier> = Set.new(),
+    priv session_generation: u64 = 0u64,
+}
+
+pub fn ApprovalController.new(config: pi_bloodmode.config.ApprovalConfig) -> ApprovalController {
+    ApprovalController { config: config.clone() }
+}
+
+pub fn ApprovalController.grant_inherited_risk(
+    mut ctrl: ApprovalController,
+    risk: pi_bloodmode.protocol.RiskTier,
+) {
+    let _ = ctrl.inherited_risks.insert(risk)
+}
+
+pub fn ApprovalController.grant_session_risk(
+    mut ctrl: ApprovalController,
+    risk: pi_bloodmode.protocol.RiskTier,
+) {
+    let _ = ctrl.session_approved_risks.insert(risk)
+}
+
+pub fn ApprovalController.has_session_grant(
+    ctrl: ApprovalController,
+    risk: pi_bloodmode.protocol.RiskTier,
+) -> bool {
+    ctrl.session_approved_risks.contains(risk)
+}
+
+pub fn ApprovalController.clear_session(mut ctrl: ApprovalController) {
+    ctrl.session_generation += 1u64
+    ctrl.session_approved_risks = Set.new()
+    ctrl.permission_queue.clear()
+}
+
+/// Resolves an exact `approvals.actions[ref]` override, falling back to `provider.*`, or `.None`.
+pub fn action_approval_override(
+    overrides: Map<str, pi_bloodmode.config.ActionApprovalMode>,
+    action_ref: str,
+) -> Option<pi_bloodmode.config.ActionApprovalMode> {
+    if overrides.lookup(action_ref) is .Some(exact) {
+        return .Some(exact)
+    }
+    if try { action_ref.find(".")? } is .Ok(dot) {
+        if dot > 0u64 {
+            let wildcard = "${action_ref[0u64..dot]}.*"
+            if overrides.lookup(wildcard) is .Some(wc) {
+                return .Some(wc)
+            }
+        }
+    }
+    .None
+}
+
+/// Computes the configured approval decision across tiers 2 -> 3 -> 4 -> 5 without invoking hooks or prompts.
+pub fn resolve_configured_mode(
+    cfg: pi_bloodmode.config.ApprovalConfig,
+    action_ref: str,
+    risk: pi_bloodmode.protocol.RiskTier,
+) -> pi_bloodmode.config.ApprovalDecision {
+    if action_approval_override(cfg.actions, action_ref) is .Some(over) {
+        return pi_bloodmode.config.ActionApprovalMode.to_decision(over)
+    }
+    let risk_override = match risk {
+        .Read => cfg.read,
+        .Write => cfg.write,
+        .Execute => cfg.execute,
+        .Network => cfg.network,
+        .Agent => cfg.agent,
+    }
+    risk_override ?? cfg.default_decision
+}
+
+@derive(Copy, Eq)
+priv enum PolicyOutcome {
+    Allow,
+    DenyAction,
+    DenyRisk,
+    Interactive,
+}
+
+priv fn evaluate_policy(
+    ctrl: ApprovalController,
+    action_ref: str,
+    risk: pi_bloodmode.protocol.RiskTier,
+    brokered_network: bool,
+) -> (PolicyOutcome, pi_bloodmode.config.ApprovalDecision) {
+    let override_opt = action_approval_override(ctrl.config.actions, action_ref)
+    if override_opt == .Some(.Deny) {
+        return (.DenyAction, .Deny)
+    }
+    let mode = resolve_configured_mode(ctrl.config, action_ref, risk)
+    if risk == .Network && brokered_network {
+        return (.Allow, mode)
+    }
+    if mode == .Allow
+        || (!brokered_network
+            && (ctrl.inherited_risks.contains(risk) || ctrl.session_approved_risks.contains(risk)))
+    {
+        return (.Allow, mode)
+    }
+    if mode == .Deny {
+        (.DenyRisk, mode)
+    } else {
+        (.Interactive, mode)
+    }
+}
+
+/// Runs the full upstream approval pipeline using `ApprovalBridge` and `ActionPolicyHookService`.
+pub fn ApprovalController.approve(
+    mut ctrl: ApprovalController,
+    input: ApprovalEvalInput,
+    cancel: std.tasks.CancelToken,
+) -> ApprovalDecisionResult needs { ApprovalBridge, ActionPolicyHookService, std.tasks.Tasks } {
+    if cancel.is_cancelled() {
+        return .Cancelled { reason: "Approval cancelled before evaluation" }
+    }
+    let gen = ctrl.session_generation
+
+    // 1) ActionPolicyHook evaluation (active when `approvals.policy_hooks` is true).
+    let hook_verdict: Option<ActionPolicyVerdict> = if ctrl.config.policy_hooks {
+        let hook_input = PolicyHookInput {
+            action_ref: input.action_ref.clone(),
+            provider: input.provider.clone(),
+            action_name: input.action_name.clone(),
+            risk: input.risk,
+            args_json: input.args_json.clone(),
+            caller: input.caller,
+        }
+        let obs = ctrl.hooks.collect_observations(hook_input)
+        let dynamic_obs = ActionPolicyHookService.evaluate_hooks(hook_input, cancel)
+        for d in dynamic_obs { obs.push(d.clone()) }
+        if cancel.is_cancelled() {
+            return .Cancelled { reason: "Approval cancelled during policy hooks" }
+        }
+        combine_policy_hook_observations(obs.view_of())
+    } else {
+        .None
+    }
+
+    if hook_verdict is .Some(v) {
+        if v.decision == .Deny {
+            let reason_text = v.reason ?? "no reason given"
+            return .Denied {
+                reason: "${input.action_ref} is denied by the Fabric action policy hook ${v.hook}: ${reason_text}",
+            }
+        }
+    }
+
+    // 2-5) Configured precedence: exact action -> provider.* -> per-risk -> default.
+    let (policy, mode) = evaluate_policy(ctrl, input.action_ref, input.risk, input.brokered_network)
+    match policy {
+        .DenyAction => return .Denied {
+            reason: "${input.action_ref} is denied by the Fabric approvals.actions policy",
+        },
+        .DenyRisk => return .Denied {
+            reason: "${input.action_ref} is denied by the Fabric ${pi_bloodmode.protocol.RiskTier.as_str(input.risk)} policy",
+        },
+        _ => (),
+    }
+
+    // Check PermissionQueue in interactive auto mode for single-call exact retry authorization.
+    let use_queue = input.interactive && mode == .Auto
+    if use_queue {
+        let perm_key = PermissionKey {
+            action_ref: input.action_ref.clone(),
+            descriptor_hash: input.descriptor_hash.clone(),
+            args_json: input.args_json.clone(),
+            cwd: input.cwd.clone(),
+        }
+        match ctrl.permission_queue.take(perm_key, input.now_ms) {
+            .Ok(.Allowed { record_id }) => return .Allowed {
+                via_permission_ticket: .Some(record_id),
+            },
+            .Ok(.Blocked { record, message }) => return .Denied {
+                reason: message,
+                permission_record_id: .Some(record.id),
+            },
+            .Ok(.NoEntry) => (),
+            .Err(err) => return .Denied { reason: err },
+        }
+    }
+
+    // Hook Hold forces human/queue approval even when config or session grants would allow.
+    if hook_verdict is .Some(v) {
+        if v.decision == .Hold {
+            let hold_reason = "Held by policy hook ${v.hook}: ${v.reason ?? "no reason given"}"
+            if use_queue {
+                return queue_escalation(mut ctrl, input, hold_reason)
+            }
+            return prompt_or_headless(mut ctrl, input, .Some(hold_reason), gen, cancel)
+        }
+    }
+
+    if policy == .Allow {
+        return .Allowed {}
+    }
+
+    // Hook Allow settles an Ask or Auto prompt (configured Denies were already rejected above).
+    if hook_verdict is .Some(v) {
+        if v.decision == .Allow {
+            return .Allowed { via_policy_hook: .Some(v.hook) }
+        }
+    }
+
+    if mode == .Auto {
+        let auto_reason = "Auto mode requires explicit approval for ${input.action_ref}"
+        if use_queue {
+            return queue_escalation(mut ctrl, input, auto_reason)
+        }
+        return prompt_or_headless(mut ctrl, input, .Some(auto_reason), gen, cancel)
+    }
+
+    prompt_or_headless(mut ctrl, input, .None, gen, cancel)
+}
+
+priv fn queue_escalation(
+    mut ctrl: ApprovalController,
+    input: ApprovalEvalInput,
+    reason: str,
+) -> ApprovalDecisionResult {
+    let perm_key = PermissionKey {
+        action_ref: input.action_ref.clone(),
+        descriptor_hash: input.descriptor_hash.clone(),
+        args_json: input.args_json.clone(),
+        cwd: input.cwd.clone(),
+    }
+    match ctrl.permission_queue.block(
+        perm_key,
+        input.risk,
+        reason,
+        input.now_ms,
+    ) {
+        .Ok(rec) => .Denied {
+            reason: permission_record_message(rec),
+            permission_record_id: .Some(rec.id),
+        },
+        .Err(err) => .Denied { reason: err },
+    }
+}
+
+priv fn prompt_or_headless(
+    mut ctrl: ApprovalController,
+    input: ApprovalEvalInput,
+    escalation_reason: Option<str>,
+    expected_gen: u64,
+    cancel: std.tasks.CancelToken,
+) -> ApprovalDecisionResult needs { ApprovalBridge, std.tasks.Tasks } {
+    if cancel.is_cancelled() {
+        return .Cancelled { reason: "Approval cancelled" }
+    }
+    if !input.interactive && ctrl.config.headless == .Deny {
+        return .Denied {
+            reason: "${input.action_ref} requires approval, but no interactive UI is available",
+        }
+    }
+    let req = ApprovalRequest {
+        action_ref: input.action_ref.clone(),
+        provider: input.provider.clone(),
+        action_name: input.action_name.clone(),
+        risk: input.risk,
+        description: input.description.clone(),
+        args_preview_json: clip_str(input.args_json, MAX_PERMISSION_PREVIEW_CHARS),
+        reason: escalation_reason.clone(),
+        cwd: input.cwd.clone(),
+        interactive: input.interactive,
+    }
+    let outcome = ApprovalBridge.request_approval(req, cancel)
+    if cancel.is_cancelled() || outcome == .Cancelled {
+        return .Cancelled { reason: "Approval cancelled for ${input.action_ref}" }
+    }
+    if ctrl.session_generation != expected_gen {
+        return .Cancelled { reason: "Permission request cancelled: session changed" }
+    }
+    match outcome {
+        .AllowOnce => .Allowed {},
+        .AllowSession => {
+            let _ = ctrl.session_approved_risks.insert(input.risk)
+            .Allowed {}
+        },
+        .Deny | .Unavailable => {
+            if !input.interactive {
+                .Denied { reason: "${input.action_ref} approval was denied, cancelled, or expired" }
+            } else {
+                .Denied {
+                    reason: "User denied ${pi_bloodmode.protocol.RiskTier.as_str(input.risk)} access for ${input.action_ref}",
+                }
+            }
+        },
+        .Cancelled => .Cancelled { reason: "Approval cancelled for ${input.action_ref}" },
+    }
+}
+
+// ============================================================================
+// Headless decision fallback helpers (`ApprovalsConfig.headless == .Decision`)
+// ============================================================================
+
+/// Builds a durable `decisions.model.RaiseRequest` when `ApprovalConfig.headless == .Decision`.
+pub fn build_headless_approval_decision(
+    cfg: pi_bloodmode.config.ApprovalConfig,
+    req: ApprovalRequest,
+    raised_by: pi_bloodmode.decisions.model.RaisedBy,
+) -> Result<pi_bloodmode.decisions.model.RaiseRequest, str> {
+    if cfg.headless != .Decision {
+        return .Err("headless approval mode is deny; decision fallback is disabled")
+    }
+    .Ok(pi_bloodmode.decisions.build_headless_approval_request(
+        pi_bloodmode.decisions.HeadlessApprovalSpec {
+            action_ref: req.action_ref.clone(),
+            risk: pi_bloodmode.protocol.RiskTier.as_str(req.risk),
+            description: req.description.clone(),
+            reason: req.reason.clone(),
+            timeout_ms: .Some(cfg.headless_timeout_ms),
+            raised_by: raised_by.clone(),
+        },
+    ))
+}
+
+pub fn is_headless_approval_granted(
+    record: pi_bloodmode.decisions.model.DecisionRecord,
+) -> bool {
+    pi_bloodmode.decisions.is_headless_approval_granted(record)
+}
+
+// ============================================================================
+// ForegroundTools validator (`validate_foreground_tools`)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ForegroundRefusalReason {
+    Enforce,
+    ManagedHost,
+    Core,
+    Builtin,
+    Unknown,
+    Inactive,
+    NotAllowed,
+    Duplicate,
+    Cap,
+}
+
+pub fn ForegroundRefusalReason.as_str(r: ForegroundRefusalReason) -> str {
+    match r {
+        .Enforce => "enforce",
+        .ManagedHost => "managed-host",
+        .Core => "core",
+        .Builtin => "builtin",
+        .Unknown => "unknown",
+        .Inactive => "inactive",
+        .NotAllowed => "not-allowed",
+        .Duplicate => "duplicate",
+        .Cap => "cap",
+    }
+}
+
+@derive(Eq, Show)
+pub struct ForegroundRefusal {
+    pub name: str,
+    pub reason: ForegroundRefusalReason,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ToolExposure {
+    Visible,
+    Hidden,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ToolSourceKind {
+    Builtin,
+    Extension,
+    Plugin,
+    Custom,
+}
+
+@derive(Eq, Show)
+pub struct RegisteredForegroundTool {
+    pub name: str,
+    pub exposure: ToolExposure = .Visible,
+    pub source: ToolSourceKind = .Extension,
+}
+
+pub struct ForegroundValidationInput {
+    pub policy: pi_bloodmode.config.ForegroundConfig,
+    pub mode: pi_bloodmode.config.LoadoutMode,
+    pub managed_host: bool = false,
+    pub managed_foreground: Option<Vec<str>> = .None,
+    pub registered: Vec<RegisteredForegroundTool> = [],
+    pub active_tools: Set<str> = Set.new(),
+    pub allowlist: Option<Set<str>> = .None,
+}
+
+@derive(Eq, Show)
+pub struct ForegroundResolution {
+    pub tools: Vec<str> = [],
+    pub refused: Vec<ForegroundRefusal> = [],
+}
+
+/// Returns `true` for Pi core tools that may never be foregrounded beside `fabric_exec`.
+pub fn is_core_tool_name(name: str) -> bool {
+    match name {
+        "read" | "bash" | "powershell" | "edit" | "write" | "grep" | "find" | "ls" => true,
+        _ => false,
+    }
+}
+
+/// Validates and resolves foreground tools in policy order:
+/// caps at `min(foreground.max_tools, 8)`, rejects core/builtin/hidden/inactive/duplicate/not-allowed tools,
+/// and refuses all foreground tools in `LoadoutMode.Enforce`.
+pub fn validate_foreground_tools(input: ForegroundValidationInput) -> ForegroundResolution {
+    let requested_names: Vec<str> = []
+    let cap: u64 = if input.managed_host && input.managed_foreground is .Some(mfg) {
+        for name in mfg { requested_names.push(name.clone()) }
+        MAX_FOREGROUND_TOOLS
+    } else {
+        for entry in input.policy.tools { requested_names.push(entry.name.clone()) }
+        std.num.min(input.policy.max_tools, MAX_FOREGROUND_TOOLS)
+    }
+
+    if requested_names.is_empty() || input.mode == .Orchestration {
+        return ForegroundResolution {}
+    }
+
+    if input.mode == .Enforce {
+        let refused: Vec<ForegroundRefusal> = []
+        for name in requested_names {
+            refused.push(ForegroundRefusal { name: name.clone(), reason: .Enforce })
+        }
+        return ForegroundResolution { tools: [], refused: move refused }
+    }
+
+    if input.managed_host && input.managed_foreground.is_none() {
+        let refused: Vec<ForegroundRefusal> = []
+        for name in requested_names {
+            refused.push(ForegroundRefusal { name: name.clone(), reason: .ManagedHost })
+        }
+        return ForegroundResolution { tools: [], refused: move refused }
+    }
+
+    let reg_map = Map.new<str, RegisteredForegroundTool>()
+    for tool in input.registered {
+        reg_map.insert(tool.name.clone(), tool.clone())
+    }
+
+    let tools: Vec<str> = []
+    let refused: Vec<ForegroundRefusal> = []
+    let seen = Set.new<str>()
+
+    for name in requested_names {
+        let reason: Option<ForegroundRefusalReason> = if is_core_tool_name(name) {
+            .Some(.Core)
+        } else if seen.contains(name) {
+            .Some(.Duplicate)
+        } else {
+            match reg_map.lookup(name) {
+                .None => .Some(.Unknown),
+                .Some(tool) => if tool.exposure == .Hidden {
+                    .Some(.Unknown)
+                } else if tool.source == .Builtin {
+                    .Some(.Builtin)
+                } else if input.allowlist is .Some(al) && !al.contains(name) {
+                    .Some(.NotAllowed)
+                } else if !input.active_tools.contains(name) {
+                    .Some(.Inactive)
+                } else if tools.len() >= cap {
+                    .Some(.Cap)
+                } else {
+                    .None
+                },
+            }
+        }
+        let _ = seen.insert(name.clone())
+        match reason {
+            .Some(r) => refused.push(ForegroundRefusal { name: name.clone(), reason: r }),
+            .None => tools.push(name.clone()),
+        }
+    }
+
+    ForegroundResolution {
+        tools: move tools,
+        refused: move refused,
+    }
+}
+
+pub fn format_foreground_resolution(res: ForegroundResolution) -> str {
+    let prefix = if res.refused.is_empty() {
+        ""
+    } else {
+        let parts: Vec<str> = []
+        for r in res.refused {
+            parts.push("${r.name} (${r.reason.as_str()})")
+        }
+        "refused ${std.text.join(parts, ", ")}; "
+    }
+    let declared = if res.tools.is_empty() {
+        "fabric_exec only"
+    } else {
+        std.text.join(res.tools, ", ")
+    }
+    "${prefix}declared ${declared}"
+}
+
+priv fn clip_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = std.text.floor_char_boundary(s, max_bytes)
+    s[0u64..cut].clone()
+}

@@ -1,0 +1,1397 @@
+// Deterministic LLM-free compaction controller, calibrated token budgeting, pressure bands, and verified closure-safe cut selection.
+namespace pi_bloodmode.compaction
+
+pub const DEFAULT_RESERVE_TOKENS: u64 = 16_384u64
+pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000u64
+pub const SUMMARY_RAW_TOKEN_BUDGET: u64 = 8_192u64
+pub const HARD_CEILING_SAFETY_RATIO: f64 = 0.9
+pub const MAX_NORMAL_REDUCTION_RATIO: f64 = 0.95
+pub const MAX_OVERFLOW_REDUCTION_RATIO: f64 = 0.90
+pub const OVERFLOW_WINDOW_EVIDENCE_RATIO: f64 = 0.90
+pub const MIN_TARGET_CONTEXT_RATIO: f64 = 0.25
+pub const MAX_TARGET_CONTEXT_RATIO: f64 = 0.85
+
+pub const MAX_COMPACTION_INSTRUCTIONS_BYTES: u64 = 8_192u64
+pub const MAX_COMPACTION_SEED_BYTES: u64 = 8_192u64
+pub const MAX_COMPACTION_REASON_BYTES: u64 = 1_024u64
+pub const MAX_PRESERVE_ITEMS: u64 = 16u64
+pub const MAX_PRESERVE_ITEM_BYTES: u64 = 2_048u64
+
+const COMPACTION_SEED_LABEL: str = "A Fabric program requested this continuation when it compacted the context. It is not a message from the user."
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PressureBand {
+    Normal,
+    Warn,
+    Urgent,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompactionReason {
+    Manual,
+    Threshold,
+    Overflow,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AutoCompactionTrigger {
+    Headroom,
+    Tokens,
+    Ratio,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BindingConstraint {
+    Continuity,
+    Occupancy,
+    Reserve,
+    Reduction,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompactionCommitState {
+    Committed,
+    Cancelled,
+    Deferred,
+    Failed,
+}
+
+/// Advisory compaction request recorded by `CompactionController.request`.
+pub struct CompactionRequest {
+    pub reason: Option<str> = .None,
+    pub instructions: Option<str> = .None,
+    pub preserve: Vec<str> = [],
+    pub requested_by: str = "model",
+    pub seed: Option<str> = .None,
+}
+
+/// Single-slot pending compaction intent waiting to be committed or cancelled.
+pub struct PendingCompaction {
+    pub request: CompactionRequest,
+    pub requested_seq: u64,
+}
+
+/// Outcome of the most recent compaction attempt.
+pub struct LastCompactionRecord {
+    pub seq: u64,
+    pub requested_by: str,
+    pub state: CompactionCommitState,
+    pub summary_bytes: u64 = 0u64,
+    pub tokens_before: u64 = 0u64,
+    pub projected_tokens_after: Option<u64> = .None,
+    pub first_kept_entry_id: str = "",
+    pub seeded: bool = false,
+    pub reason: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AutoTriggerRecord {
+    pub seq: u64,
+    pub trigger: AutoCompactionTrigger,
+    pub committed: bool,
+}
+
+/// Snapshot of controller state returned by `CompactionController.status`.
+pub struct CompactionStatus {
+    pub pending: Option<PendingCompaction> = .None,
+    pub last: Option<LastCompactionRecord> = .None,
+    pub last_auto: Option<AutoTriggerRecord> = .None,
+    pub carry_items: Vec<str> = [],
+    pub output_reserve_tokens: u64 = 0u64,
+    pub engine: pi_bloodmode.config.CompactionEngine = .Fabric,
+}
+
+/// Read-only host context usage sample used by `CompactionController.pressure`.
+@derive(Eq, Show)
+pub struct ContextUsage {
+    pub tokens: Option<u64> = .None,
+    pub context_window: Option<u64> = .None,
+    pub model_key: Option<str> = .None,
+}
+
+/// Read-only context pressure projection.
+pub struct PressureReport {
+    pub tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    pub fraction: Option<f64>,
+    pub headroom_tokens: Option<u64>,
+    pub known: bool,
+    pub band: PressureBand,
+    pub output_reserve_tokens: u64,
+    pub output_reserve_breached: bool,
+    pub threshold_ratio: Option<f64>,
+    pub threshold_tokens: Option<u64>,
+    pub trigger: Option<AutoCompactionTrigger>,
+}
+
+/// Parameters for calibrated token-budget planning.
+@derive(Copy)
+pub struct CompactionBudgetInput {
+    pub context_window: Option<u64> = .None,
+    pub target_context_ratio: Option<f64> = .None,
+    pub reserve_tokens: u64 = DEFAULT_RESERVE_TOKENS,
+    pub output_reserve_tokens: u64 = 0u64,
+    pub keep_recent_tokens: u64 = DEFAULT_KEEP_RECENT_TOKENS,
+    pub reason: CompactionReason = .Manual,
+    pub calibrate_usage: bool = true,
+}
+
+/// Calibrated continuity budget details computed against `tokens_before`.
+pub struct CompactionBudgetDetails {
+    pub context_window: u64,
+    pub target_context_ratio: f64,
+    pub target_context_tokens: u64,
+    pub reserve_tokens: u64,
+    pub keep_recent_tokens: u64,
+    pub raw_tokens_before: u64,
+    pub token_scale: f64,
+    pub fixed_overhead_tokens: u64,
+    pub retained_raw_tokens: u64,
+    pub projected_tokens_after: u64,
+    pub continuity_target_tokens: u64,
+    pub occupancy_ceiling_tokens: u64,
+    pub safe_ceiling_tokens: u64,
+    pub reduction_ceiling_tokens: u64,
+    pub raw_tail_token_budget: u64,
+    pub binding_constraint: BindingConstraint,
+}
+
+/// Verified closure-safe compaction cut proposal.
+pub enum CutProposal {
+    Ok {
+        summarized_count: u64,
+        first_kept_entry_id: str,
+        first_summarized_entry_id: str,
+        last_summarized_entry_id: str,
+        last_timestamp: str,
+        boundary_index: u64,
+        retained_raw_tokens: u64,
+        budget: Option<CompactionBudgetDetails>,
+    },
+    Empty,
+    Rejected { reason: str },
+}
+
+/// Input to `CompactionController.run_compaction`.
+pub struct CompactionRunInput {
+    pub entries: Vec<pi_bloodmode.compaction.normalize.CompactionEntry>,
+    pub tokens_before: u64,
+    pub context_window: Option<u64> = .None,
+    pub model_key: Option<str> = .None,
+    pub reason: CompactionReason = .Manual,
+    pub reserve_tokens: u64 = DEFAULT_RESERVE_TOKENS,
+    pub keep_recent_tokens: u64 = DEFAULT_KEEP_RECENT_TOKENS,
+    pub calibrate_usage: bool = true,
+    pub custom_instructions: Option<str> = .None,
+}
+
+/// Result returned by `CompactionController.run_compaction`.
+pub enum CompactionResult {
+    Compacted {
+        summary: str,
+        summary_bytes: u64,
+        first_kept_entry_id: str,
+        first_summarized_entry_id: str,
+        last_summarized_entry_id: str,
+        tokens_before: u64,
+        projected_tokens_after: Option<u64>,
+        sections: Vec<str>,
+        erased_thinking_blocks: u64,
+        repaired_dropped: u64,
+        repaired_inserted: u64,
+        failure_ledger: pi_bloodmode.verified.context.FailureLedgerState,
+        user_staleness: Option<pi_bloodmode.verified.context.UserStaleness>,
+        budget: Option<CompactionBudgetDetails>,
+        seed_message: Option<str>,
+        carry_count: u64,
+    },
+    Cancelled { reason: str },
+    Deferred { reason: str },
+}
+
+/// Stateful host-session compaction controller exposing `request`, `status`, `pressure`, `carry`, `cancel`, and `run_compaction`.
+pub struct CompactionController {
+    pub config: pi_bloodmode.config.CompactionConfig,
+    priv pending: Option<PendingCompaction> = .None,
+    priv last: Option<LastCompactionRecord> = .None,
+    priv last_auto: Option<AutoTriggerRecord> = .None,
+    priv carry_state: pi_bloodmode.compaction.projections.CarryForwardState = pi_bloodmode.compaction.projections.CarryForwardState {},
+    priv seq: u64 = 0u64,
+}
+
+priv struct LiveEntry {
+    branch_index: u64,
+    entry_id: str,
+    timestamp: str,
+    turn_boundary: bool,
+    cut_point: bool,
+    estimated_tokens: u64,
+}
+
+priv struct LastCompactionMarker {
+    index: u64,
+    first_kept_entry_id: str,
+}
+
+@derive(Copy)
+priv struct UsageCheckpoint {
+    raw_tokens: u64,
+    context_tokens: u64,
+}
+
+pub fn CompactionController.new(move config: pi_bloodmode.config.CompactionConfig) -> CompactionController {
+    CompactionController {
+        config: move config,
+    }
+}
+
+pub fn CompactionController.default() -> CompactionController {
+    CompactionController {
+        config: pi_bloodmode.config.CompactionConfig {},
+    }
+}
+
+/// True when remaining headroom in `context_window` falls strictly below `output_reserve_tokens`.
+pub fn output_reserve_breached(tokens: u64, context_window: u64, output_reserve_tokens: u64) -> bool {
+    if output_reserve_tokens == 0u64 || context_window == 0u64 {
+        return false
+    }
+    if tokens >= context_window {
+        return true
+    }
+    (context_window - tokens) < output_reserve_tokens
+}
+
+/// Evaluates read-only context pressure bands, per-model thresholds, and auto-compaction trigger priority.
+pub fn evaluate_pressure(
+    usage: ContextUsage,
+    config: pi_bloodmode.config.CompactionConfig,
+) -> PressureReport {
+    let threshold_tokens: Option<u64> = match usage.model_key {
+        .Some(mk) => config.token_thresholds.lookup(mk),
+        .None => .None,
+    }
+    // Token threshold takes precedence over ratio threshold for the same model.
+    let threshold_ratio: Option<f64> = match (usage.model_key, threshold_tokens) {
+        (.Some(mk), .None) => config.thresholds.lookup(mk),
+        _ => .None,
+    }
+    let positive_window: Option<u64> = match usage.context_window {
+        .Some(w) if w > 0u64 => .Some(w),
+        _ => .None,
+    }
+
+    match (usage.tokens, positive_window) {
+        (.Some(toks), .Some(win)) => {
+            let fraction = toks.to_f64() / win.to_f64()
+            let headroom = if win >= toks { win - toks } else { 0u64 }
+            let breached = output_reserve_breached(toks, win, config.output_reserve_tokens)
+            let band = if breached || fraction >= config.pressure_bands.urgent {
+                PressureBand.Urgent
+            } else if fraction >= config.pressure_bands.warn {
+                PressureBand.Warn
+            } else {
+                PressureBand.Normal
+            }
+            let trigger: Option<AutoCompactionTrigger> = if breached {
+                .Some(.Headroom)
+            } else if threshold_tokens is .Some(tt) {
+                if toks >= tt { .Some(.Tokens) } else { .None }
+            } else if threshold_ratio is .Some(tr) {
+                if fraction >= tr { .Some(.Ratio) } else { .None }
+            } else {
+                .None
+            }
+            PressureReport {
+                tokens: .Some(toks),
+                context_window: .Some(win),
+                fraction: .Some(fraction),
+                headroom_tokens: .Some(headroom),
+                known: true,
+                band: band,
+                output_reserve_tokens: config.output_reserve_tokens,
+                output_reserve_breached: breached,
+                threshold_ratio: threshold_ratio,
+                threshold_tokens: threshold_tokens,
+                trigger: trigger,
+            }
+        },
+        _ => PressureReport {
+            tokens: usage.tokens,
+            context_window: positive_window,
+            fraction: .None,
+            headroom_tokens: .None,
+            known: false,
+            band: .Normal,
+            output_reserve_tokens: config.output_reserve_tokens,
+            output_reserve_breached: false,
+            threshold_ratio: threshold_ratio,
+            threshold_tokens: threshold_tokens,
+            trigger: .None,
+        },
+    }
+}
+
+/// Validates advisory compaction request bounds (instructions, preserve items, reason, seed).
+pub fn validate_compaction_request(req: CompactionRequest) -> Result<(), str> {
+    if req.reason is .Some(r) {
+        if r.len() > MAX_COMPACTION_REASON_BYTES {
+            return .Err("compaction reason exceeds ${MAX_COMPACTION_REASON_BYTES} UTF-8 bytes")
+        }
+    }
+    if req.instructions is .Some(inst) {
+        if inst.len() > MAX_COMPACTION_INSTRUCTIONS_BYTES {
+            return .Err("compaction instructions exceed ${MAX_COMPACTION_INSTRUCTIONS_BYTES} UTF-8 bytes")
+        }
+    }
+    if req.preserve.len() > MAX_PRESERVE_ITEMS {
+        return .Err("compaction preserve exceeds ${MAX_PRESERVE_ITEMS} items")
+    }
+    for i in 0u64..req.preserve.len() {
+        if req.preserve[i].len() > MAX_PRESERVE_ITEM_BYTES {
+            return .Err("compaction preserve item exceeds ${MAX_PRESERVE_ITEM_BYTES} UTF-8 bytes")
+        }
+    }
+    if req.seed is .Some(s) {
+        if s.trim().is_empty() || s.len() > MAX_COMPACTION_SEED_BYTES {
+            return .Err("compaction seed must be non-empty and at most ${MAX_COMPACTION_SEED_BYTES} UTF-8 bytes")
+        }
+    }
+    .Ok(())
+}
+
+/// Formats a labelled continuation seed message escaping XML delimiters so it cannot close its wrapper.
+pub fn format_seed_message(seed: str) -> str {
+    let escaped = escape_xml_text(seed)
+    "${COMPACTION_SEED_LABEL}\n<fabric-compaction-seed>\n${escaped}\n</fabric-compaction-seed>"
+}
+
+/// Plans a calibrated token budget against `tokens_before`, clamped by `target_context_ratio`,
+/// `output_reserve_tokens`, and the 95% normal / 90% overflow cap.
+pub fn plan_calibrated_budget(
+    entries: [pi_bloodmode.compaction.normalize.CompactionEntry],
+    tokens_before: u64,
+    input: CompactionBudgetInput,
+) -> Option<CompactionBudgetDetails> {
+    let evidence_window: Option<u64> = if input.reason == .Overflow && tokens_before > 0u64 {
+        .Some(std.num.max<u64>(1u64, floor_u64(tokens_before.to_f64() * OVERFLOW_WINDOW_EVIDENCE_RATIO)))
+    } else {
+        .None
+    }
+    let advertised_window: Option<u64> = match input.context_window {
+        .Some(w) if w > 0u64 => .Some(w),
+        _ => .None,
+    }
+    let effective_window_opt: Option<u64> = match (advertised_window, evidence_window) {
+        (.Some(a), .Some(e)) => .Some(std.num.min<u64>(a, e)),
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(e)) => .Some(e),
+        (.None, .None) => .None,
+    }
+    let .Some(context_window) = effective_window_opt else {
+        return .None
+    }
+    let raw_ratio = input.target_context_ratio ?? 0.65
+    if !std.f64.is_finite(raw_ratio) {
+        return .None
+    }
+    let target_ratio = clamp_f64(raw_ratio, MIN_TARGET_CONTEXT_RATIO, MAX_TARGET_CONTEXT_RATIO)
+    let effective_reserve = std.num.max<u64>(input.reserve_tokens, input.output_reserve_tokens)
+    let keep_recent = input.keep_recent_tokens
+    let raw_tokens_before = raw_context_tokens(entries)
+
+    let (token_scale, fixed_overhead_f64): (f64, f64) = if input.calibrate_usage {
+        calibrate_tokens(entries, tokens_before, raw_tokens_before)
+    } else {
+        (1.0f64, 0.0f64)
+    }
+    let fixed_overhead_tokens = ceil_u64(fixed_overhead_f64)
+
+    let continuity_target = std.num.max<u64>(
+        1u64,
+        ceil_u64(fixed_overhead_f64 + ((keep_recent + SUMMARY_RAW_TOKEN_BUDGET).to_f64() * token_scale)),
+    )
+    let occupancy_ceiling = std.num.max<u64>(1u64, floor_u64(context_window.to_f64() * target_ratio))
+    let hard_ceiling = if context_window > effective_reserve { context_window - effective_reserve } else { 1u64 }
+    let safe_ceiling = std.num.max<u64>(1u64, floor_u64(hard_ceiling.to_f64() * HARD_CEILING_SAFETY_RATIO))
+
+    let reduction_ratio = if input.reason == .Overflow {
+        MAX_OVERFLOW_REDUCTION_RATIO
+    } else {
+        MAX_NORMAL_REDUCTION_RATIO
+    }
+    let reduction_ceiling = if tokens_before > 0u64 {
+        std.num.max<u64>(1u64, floor_u64(tokens_before.to_f64() * reduction_ratio))
+    } else {
+        std.num.max<u64>(occupancy_ceiling, safe_ceiling)
+    }
+
+    let target_tokens = continuity_target
+    let binding = BindingConstraint.Continuity
+    if occupancy_ceiling < target_tokens {
+        target_tokens = occupancy_ceiling
+        binding = .Occupancy
+    }
+    if safe_ceiling < target_tokens {
+        target_tokens = safe_ceiling
+        binding = .Reserve
+    }
+    if reduction_ceiling < target_tokens {
+        target_tokens = reduction_ceiling
+        binding = .Reduction
+    }
+
+    let raw_post_budget = if target_tokens > fixed_overhead_tokens {
+        floor_u64((target_tokens - fixed_overhead_tokens).to_f64() / token_scale)
+    } else {
+        0u64
+    }
+    while raw_post_budget > 0u64
+        && ceil_u64(fixed_overhead_tokens.to_f64() + (raw_post_budget.to_f64() * token_scale)) > target_tokens
+    {
+        raw_post_budget -= 1u64
+    }
+    let raw_tail_budget = if raw_post_budget > SUMMARY_RAW_TOKEN_BUDGET {
+        raw_post_budget - SUMMARY_RAW_TOKEN_BUDGET
+    } else {
+        0u64
+    }
+
+    .Some(CompactionBudgetDetails {
+        context_window: context_window,
+        target_context_ratio: target_ratio,
+        target_context_tokens: target_tokens,
+        reserve_tokens: effective_reserve,
+        keep_recent_tokens: keep_recent,
+        raw_tokens_before: raw_tokens_before,
+        token_scale: token_scale,
+        fixed_overhead_tokens: fixed_overhead_tokens,
+        retained_raw_tokens: 0u64,
+        projected_tokens_after: 0u64,
+        continuity_target_tokens: continuity_target,
+        occupancy_ceiling_tokens: occupancy_ceiling,
+        safe_ceiling_tokens: safe_ceiling,
+        reduction_ceiling_tokens: reduction_ceiling,
+        raw_tail_token_budget: raw_tail_budget,
+        binding_constraint: binding,
+    })
+}
+
+/// Computes a closure-safe compaction cut and validates it directly with `pi_bloodmode.verified.compaction.compaction_cut`.
+/// Guarantees that no paired `tool_call_id` call/result span is ever split and the kept boundary stays strictly after
+/// any previous compaction marker.
+pub fn compute_cut(
+    entries: [pi_bloodmode.compaction.normalize.CompactionEntry],
+    tokens_before: u64,
+    budget_input: Option<CompactionBudgetInput>,
+) -> CutProposal {
+    let live = collect_live_entries(entries)
+    if live.is_empty() {
+        return .Empty
+    }
+
+    let tool_spans = pi_bloodmode.compaction.normalize.extract_tool_spans(entries)
+    let cut_spans: Vec<pi_bloodmode.verified.compaction.CutSpan> = []
+    for i in 0u64..tool_spans.len() {
+        cut_spans.push(pi_bloodmode.compaction.normalize.ToolSpan.to_cut_span(tool_spans[i]))
+    }
+    let prev_marker = find_last_compaction(entries)
+    let prev_compaction_idx: Option<u64> = match prev_marker {
+        .Some(m) => .Some(m.index),
+        .None => .None,
+    }
+
+    let plan: Option<CompactionBudgetDetails> = match budget_input {
+        .Some(bi) => plan_calibrated_budget(entries, tokens_before, bi),
+        .None => .None,
+    }
+    let fallback_keep = match budget_input {
+        .Some(bi) => bi.keep_recent_tokens,
+        .None => DEFAULT_KEEP_RECENT_TOKENS,
+    }
+
+    let (kept_live_index, effective_tail_budget) = match plan {
+        .Some(p) => (
+            select_continuity_cut_index(live.view_of(), cut_spans.view_of(), prev_compaction_idx, p.raw_tail_token_budget),
+            p.raw_tail_token_budget,
+        ),
+        .None => {
+            let last_b = last_turn_boundary_index(live.view_of())
+            let closed = if last_b is .Some(lb) && lb > 0u64 {
+                close_cut_around_spans(live.view_of(), cut_spans.view_of(), lb)
+            } else {
+                0u64
+            }
+            let tail_toks = sum_live_tokens(live.view_of(), closed)
+            if tail_toks > fallback_keep {
+                (
+                    select_continuity_cut_index(live.view_of(), cut_spans.view_of(), prev_compaction_idx, fallback_keep),
+                    fallback_keep,
+                )
+            } else if closed == 0u64 || !is_after_previous(live[closed].branch_index, prev_compaction_idx) {
+                (live.len(), fallback_keep)
+            } else {
+                (closed, fallback_keep)
+            }
+        },
+    }
+
+    if kept_live_index == 0u64 {
+        return .Empty
+    }
+
+    let boundary_index = if kept_live_index < live.len() {
+        live[kept_live_index].branch_index
+    } else {
+        entries.len()
+    }
+    let retained_tokens = sum_live_tokens(live.view_of(), kept_live_index)
+    let eligible = kept_live_index == live.len() || live[kept_live_index].cut_point
+    let after_prev = is_after_previous(boundary_index, prev_compaction_idx)
+
+    // Mandatory verified acceptance gate: rejects any split call/result span, boundary <= prev marker, or over-budget tail.
+    let verified_ok = pi_bloodmode.verified.compaction.compaction_cut(
+        pi_bloodmode.verified.compaction.CutCandidate {
+            eligible: eligible,
+            after_previous: after_prev,
+            retained: retained_tokens,
+            budget: effective_tail_budget,
+            boundary: boundary_index,
+        },
+        cut_spans.view_of(),
+    )
+    if !verified_ok {
+        return .Rejected { reason: "verified compaction_cut gate rejected candidate boundary" }
+    }
+
+    let first_kept_id = if kept_live_index < live.len() {
+        live[kept_live_index].entry_id.clone()
+    } else {
+        ""
+    }
+    let first_sum_id = live[0u64].entry_id.clone()
+    let last_sum_item = live[kept_live_index - 1u64]
+    let final_budget: Option<CompactionBudgetDetails> = match move plan {
+        .Some(p) => {
+            let b = move p
+            b.retained_raw_tokens = retained_tokens
+            .Some(move b)
+        },
+        .None => .None,
+    }
+
+    .Ok {
+        summarized_count: kept_live_index,
+        first_kept_entry_id: move first_kept_id,
+        first_summarized_entry_id: move first_sum_id,
+        last_summarized_entry_id: last_sum_item.entry_id.clone(),
+        last_timestamp: last_sum_item.timestamp.clone(),
+        boundary_index: boundary_index,
+        retained_raw_tokens: retained_tokens,
+        budget: move final_budget,
+    }
+}
+
+/// Records an advisory compaction request in the single replaceable slot.
+pub fn CompactionController.request(
+    mut ctrl: CompactionController,
+    req: CompactionRequest,
+) -> Result<PendingCompaction, str> {
+    validate_compaction_request(req)?
+    ctrl.seq += 1u64
+    let normalized_req = CompactionRequest {
+        reason: req.reason.clone(),
+        instructions: req.instructions.clone(),
+        preserve: clone_str_vec(req.preserve.view_of()),
+        requested_by: if req.requested_by.trim().is_empty() { "model" } else { req.requested_by.clone() },
+        seed: req.seed.clone(),
+    }
+    let pending = PendingCompaction {
+        request: clone_request(normalized_req),
+        requested_seq: ctrl.seq,
+    }
+    ctrl.pending = .Some(PendingCompaction {
+        request: move normalized_req,
+        requested_seq: ctrl.seq,
+    })
+    .Ok(move pending)
+}
+
+/// Returns a snapshot of the controller's pending intent, last commit, auto-trigger, and carry-forward list.
+pub fn CompactionController.status(ctrl: CompactionController) -> CompactionStatus {
+    CompactionStatus {
+        pending: match ctrl.pending {
+            .Some(p) => .Some(PendingCompaction {
+                request: clone_request(p.request),
+                requested_seq: p.requested_seq,
+            }),
+            .None => .None,
+        },
+        last: match ctrl.last {
+            .Some(l) => .Some(LastCompactionRecord {
+                seq: l.seq,
+                requested_by: l.requested_by.clone(),
+                state: l.state,
+                summary_bytes: l.summary_bytes,
+                tokens_before: l.tokens_before,
+                projected_tokens_after: l.projected_tokens_after,
+                first_kept_entry_id: l.first_kept_entry_id.clone(),
+                seeded: l.seeded,
+                reason: l.reason.clone(),
+            }),
+            .None => .None,
+        },
+        last_auto: ctrl.last_auto,
+        carry_items: clone_str_vec(ctrl.carry_state.items.view_of()),
+        output_reserve_tokens: ctrl.config.output_reserve_tokens,
+        engine: ctrl.config.engine,
+    }
+}
+
+/// Evaluates read-only host context pressure using this controller's configuration.
+pub fn CompactionController.pressure(
+    ctrl: CompactionController,
+    usage: ContextUsage,
+) -> PressureReport {
+    evaluate_pressure(usage, ctrl.config)
+}
+
+/// Reads or updates the persistent `[Carry Forward]` focus note list.
+pub fn CompactionController.carry(
+    mut ctrl: CompactionController,
+    update: pi_bloodmode.compaction.projections.CarryUpdate,
+) -> Result<Vec<str>, str> {
+    if !pi_bloodmode.compaction.projections.CarryForwardState.is_update(update) {
+        return .Ok(clone_str_vec(ctrl.carry_state.items.view_of()))
+    }
+    ctrl.carry_state.apply(update)
+}
+
+/// Clears any pending advisory compaction request without committing. Returns true if one was cleared.
+pub fn CompactionController.cancel(mut ctrl: CompactionController) -> bool {
+    let had_pending = ctrl.pending.is_some()
+    ctrl.pending = .None
+    had_pending
+}
+
+/// Executes deterministic LLM-free compaction against a session branch snapshot.
+pub fn CompactionController.run_compaction(
+    mut ctrl: CompactionController,
+    input: CompactionRunInput,
+) -> CompactionResult {
+    // 1. Threshold deferral check (output reserve headroom always overrides per-model thresholds).
+    let pressure_report = evaluate_pressure(
+        ContextUsage {
+            tokens: .Some(input.tokens_before),
+            context_window: input.context_window,
+            model_key: input.model_key.clone(),
+        },
+        ctrl.config,
+    )
+    if input.reason == .Threshold && !pressure_report.output_reserve_breached {
+        if pressure_report.threshold_tokens is .Some(tt) {
+            if input.tokens_before < tt {
+                return .Deferred { reason: "below configured model token threshold" }
+            }
+        } else if pressure_report.threshold_ratio is .Some(tr) {
+            if pressure_report.fraction is .Some(frac) {
+                if frac < tr {
+                    return .Deferred { reason: "below configured model ratio threshold" }
+                }
+            }
+        }
+    }
+
+    if ctrl.config.engine != .Fabric {
+        return .Deferred { reason: "compaction engine is set to pi" }
+    }
+
+    // 2. Consume pending request (if any) and validate instruction lines.
+    let pending_req: Option<PendingCompaction> = std.mem.replace(mut ctrl.pending, .None)
+    let requested_by = match pending_req {
+        .Some(p) => p.request.requested_by.clone(),
+        .None => match input.reason {
+            .Manual => "manual",
+            .Threshold => "threshold",
+            .Overflow => "overflow",
+        },
+    }
+    let request_lines = build_request_lines(pending_req, input.custom_instructions)
+    let seed_opt: Option<str> = match pending_req {
+        .Some(p) => p.request.seed.clone(),
+        .None => .None,
+    }
+
+    // 3. Repair orphaned tool results and missing results for non-final calls when enabled.
+    let working_entries: Vec<pi_bloodmode.compaction.normalize.CompactionEntry> = []
+    let repaired_dropped: u64 = 0u64
+    let repaired_inserted: u64 = 0u64
+    if ctrl.config.repair_orphans {
+        let rep = pi_bloodmode.compaction.normalize.repair_orphans(input.entries.view_of())
+        working_entries = move rep.entries
+        repaired_dropped = rep.dropped
+        repaired_inserted = rep.inserted
+    } else {
+        for i in 0u64..input.entries.len() {
+            working_entries.push(pi_bloodmode.compaction.normalize.clone_entry(input.entries[i]))
+        }
+    }
+
+    // 4. Compute verified closure-safe cut boundary.
+    let budget_input = CompactionBudgetInput {
+        context_window: input.context_window,
+        target_context_ratio: .Some(ctrl.config.target_context_ratio),
+        reserve_tokens: input.reserve_tokens,
+        output_reserve_tokens: ctrl.config.output_reserve_tokens,
+        keep_recent_tokens: input.keep_recent_tokens,
+        reason: input.reason,
+        calibrate_usage: input.calibrate_usage,
+    }
+    let cut = compute_cut(working_entries.view_of(), input.tokens_before, .Some(budget_input))
+    let .Ok {
+        first_kept_entry_id: cut_kept_id,
+        first_summarized_entry_id: cut_first_sum_id,
+        last_summarized_entry_id: cut_last_sum_id,
+        boundary_index,
+        budget,
+        ..
+    } = cut else {
+        let cancel_reason = match cut {
+            .Rejected { reason } => reason.clone(),
+            _ => "fabric: nothing to compact",
+        }
+        record_outcome(
+            mut ctrl,
+            requested_by,
+            .Cancelled,
+            0u64,
+            input.tokens_before,
+            .None,
+            "",
+            false,
+            .Some(cancel_reason.clone()),
+            input.reason,
+            pressure_report.trigger,
+        )
+        return .Cancelled { reason: move cancel_reason }
+    }
+    let first_kept_entry_id = cut_kept_id.clone()
+    let first_summarized_entry_id = cut_first_sum_id.clone()
+    let last_summarized_entry_id = cut_last_sum_id.clone()
+
+    // 5. Normalize cumulative raw source prefix up to boundary_index, plus retained dialogue tail.
+    let prefix_entries = slice_entries(working_entries.view_of(), 0u64, boundary_index)
+    let source_stream = pi_bloodmode.compaction.normalize.normalize_entries(prefix_entries.view_of())
+    if source_stream.events.is_empty() {
+        let cancel_reason = "fabric: no raw cumulative source"
+        record_outcome(
+            mut ctrl,
+            requested_by,
+            .Cancelled,
+            0u64,
+            input.tokens_before,
+            .None,
+            "",
+            false,
+            .Some(cancel_reason.clone()),
+            input.reason,
+            pressure_report.trigger,
+        )
+        return .Cancelled { reason: move cancel_reason }
+    }
+
+    let retained_tail_events = extract_retained_dialogue_events(working_entries.view_of(), boundary_index)
+
+    // 6. Fresh-entry boundary for failure ledger aging (strictly after previous compaction marker).
+    let fresh_ids: Option<Set<str>> = match find_last_compaction(working_entries.view_of()) {
+        .Some(marker) => {
+            let s = Set.new<str>()
+            for i in (marker.index + 1u64)..working_entries.len() {
+                let _ = s.insert(working_entries[i].id.clone())
+            }
+            .Some(move s)
+        },
+        .None => .None,
+    }
+
+    let erased_thinking = source_stream.erased_thinking_blocks
+    let projected = pi_bloodmode.compaction.projections.project_with_metadata(
+        source_stream,
+        retained_tail_events.view_of(),
+        fresh_ids,
+    )
+
+    let activity_opt = pi_bloodmode.compaction.projections.compute_user_activity(working_entries.view_of())
+    let staleness_opt: Option<pi_bloodmode.verified.context.UserStaleness> = match activity_opt {
+        .Some(act) => .Some(act.staleness),
+        .None => .None,
+    }
+    let activity_line_opt: Option<str> = match activity_opt {
+        .Some(act) => .Some(pi_bloodmode.compaction.projections.user_activity_line(act)),
+        .None => .None,
+    }
+
+    // 7. Carry-forward lines: controller's live carry list takes precedence, falling back to branch log.
+    let carry_state = if !ctrl.carry_state.items.is_empty() {
+        pi_bloodmode.compaction.projections.CarryForwardState {
+            items: clone_str_vec(ctrl.carry_state.items.view_of()),
+        }
+    } else {
+        pi_bloodmode.compaction.projections.CarryForwardState.from_entries(working_entries.view_of())
+    }
+    let carry_lines = carry_state.render_lines()
+    let carry_count = carry_lines.len()
+
+    let (source_first_id, source_last_id, source_ts) = source_range_metadata(prefix_entries.view_of())
+
+    // 8. Render byte-identical UTF-8 summary strictly <= 32 KiB.
+    let rendered = pi_bloodmode.compaction.render.render_summary_with_metadata(
+        projected.sections,
+        pi_bloodmode.compaction.render.RenderOptions {
+            first_entry_id: if !source_first_id.is_empty() { source_first_id } else { first_summarized_entry_id.clone() },
+            last_entry_id: if !source_last_id.is_empty() { source_last_id } else { last_summarized_entry_id.clone() },
+            last_timestamp: source_ts,
+            request_lines: move request_lines,
+            carry_lines: move carry_lines,
+            user_activity: move activity_line_opt,
+            summary_kind: .Compaction,
+            byte_limit: pi_bloodmode.compaction.render.MAX_COMPACTION_SUMMARY_BYTES,
+            projected_tokens: 0u64,
+            target_tokens: 0u64,
+        },
+    )
+
+    // 9. Verify final summary byte ceiling AND calibrated projected-token ceiling via `summary_within`.
+    let final_budget: Option<CompactionBudgetDetails> = match budget {
+        .Some(b) => {
+            let summary_toks = if rendered.byte_len == 0u64 { 0u64 } else { (rendered.byte_len + 3u64) / 4u64 }
+            let projected_after = ceil_u64(
+                b.fixed_overhead_tokens.to_f64() + ((b.retained_raw_tokens + summary_toks).to_f64() * b.token_scale),
+            )
+            let updated = b.clone()
+            updated.projected_tokens_after = projected_after
+            .Some(move updated)
+        },
+        .None => .None,
+    }
+    let (proj_check, target_check) = match final_budget {
+        .Some(b) => (b.projected_tokens_after, b.target_context_tokens),
+        .None => (0u64, 0u64),
+    }
+    let bounds_ok = pi_bloodmode.verified.policy.summary_within(
+        rendered.summary.len(),
+        pi_bloodmode.compaction.render.MAX_COMPACTION_SUMMARY_BYTES,
+        proj_check,
+        target_check,
+    )
+    if !bounds_ok {
+        let cancel_reason = "fabric: no deterministic summary fits the continuity context target"
+        record_outcome(
+            mut ctrl,
+            requested_by,
+            .Cancelled,
+            rendered.byte_len,
+            input.tokens_before,
+            match final_budget { .Some(b) => .Some(b.projected_tokens_after), .None => .None },
+            "",
+            false,
+            .Some(cancel_reason.clone()),
+            input.reason,
+            pressure_report.trigger,
+        )
+        return .Cancelled { reason: move cancel_reason }
+    }
+
+    let seed_message: Option<str> = match seed_opt {
+        .Some(s) => .Some(format_seed_message(s)),
+        .None => .None,
+    }
+    let projected_after_opt: Option<u64> = match final_budget {
+        .Some(b) => .Some(b.projected_tokens_after),
+        .None => .None,
+    }
+
+    record_outcome(
+        mut ctrl,
+        requested_by,
+        .Committed,
+        rendered.byte_len,
+        input.tokens_before,
+        projected_after_opt,
+        first_kept_entry_id,
+        seed_message.is_some(),
+        .None,
+        input.reason,
+        pressure_report.trigger,
+    )
+
+    .Compacted {
+        summary: move rendered.summary,
+        summary_bytes: rendered.byte_len,
+        first_kept_entry_id: move first_kept_entry_id,
+        first_summarized_entry_id: move first_summarized_entry_id,
+        last_summarized_entry_id: move last_summarized_entry_id,
+        tokens_before: input.tokens_before,
+        projected_tokens_after: projected_after_opt,
+        sections: move rendered.sections,
+        erased_thinking_blocks: erased_thinking,
+        repaired_dropped: repaired_dropped,
+        repaired_inserted: repaired_inserted,
+        failure_ledger: projected.failure_ledger_state,
+        user_staleness: staleness_opt,
+        budget: move final_budget,
+        seed_message: move seed_message,
+        carry_count: carry_count,
+    }
+}
+
+priv fn find_last_compaction(
+    entries: [pi_bloodmode.compaction.normalize.CompactionEntry],
+) -> Option<LastCompactionMarker> {
+    let idx = entries.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let entry = entries[idx]
+        if entry.role == .CompactionMarker {
+            return .Some(LastCompactionMarker {
+                index: idx,
+                first_kept_entry_id: entry.first_kept_entry_id.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn collect_live_entries(
+    entries: [pi_bloodmode.compaction.normalize.CompactionEntry],
+) -> Vec<LiveEntry> {
+    let start_index: u64 = match find_last_compaction(entries) {
+        .None => 0u64,
+        .Some(marker) => {
+            let found: Option<u64> = .None
+            if !marker.first_kept_entry_id.is_empty() {
+                for i in 0u64..entries.len() {
+                    if entries[i].id == marker.first_kept_entry_id {
+                        found = .Some(i)
+                        break
+                    }
+                }
+            }
+            match found {
+                .Some(k) => k,
+                .None => marker.index + 1u64,
+            }
+        },
+    }
+
+    let live: Vec<LiveEntry> = []
+    for i in start_index..entries.len() {
+        let entry = entries[i]
+        match entry.role {
+            .CompactionMarker | .CarryEntry | .System => continue,
+            .CustomMessage if !entry.display && entry.text.is_empty() => continue,
+            _ => (),
+        }
+        let turn_boundary = match entry.role {
+            .User | .CustomMessage | .BashExecution | .BranchSummary => true,
+            _ => false,
+        }
+        let cut_point = entry.role != .ToolResult
+        live.push(LiveEntry {
+            branch_index: i,
+            entry_id: entry.id.clone(),
+            timestamp: entry.timestamp.clone(),
+            turn_boundary: turn_boundary,
+            cut_point: cut_point,
+            estimated_tokens: pi_bloodmode.compaction.normalize.estimate_entry_tokens(entry),
+        })
+    }
+    live
+}
+
+priv fn raw_context_tokens(
+    entries: [pi_bloodmode.compaction.normalize.CompactionEntry],
+) -> u64 {
+    let total: u64 = 0u64
+    let live = collect_live_entries(entries)
+    for i in 0u64..live.len() {
+        total += live[i].estimated_tokens
+    }
+    if find_last_compaction(entries) is .Some(m) {
+        total += pi_bloodmode.compaction.normalize.estimate_entry_tokens(entries[m.index])
+    }
+    total
+}
+
+priv fn collect_usage_checkpoints(
+    entries: [pi_bloodmode.compaction.normalize.CompactionEntry],
+) -> Vec<UsageCheckpoint> {
+    let last_comp = find_last_compaction(entries)
+    let start_idx: u64 = match last_comp {
+        .Some(m) => m.index + 1u64,
+        .None => 0u64,
+    }
+    let raw_tokens: u64 = match last_comp {
+        .Some(m) => {
+            let prefix = slice_entries(entries, 0u64, m.index + 1u64)
+            raw_context_tokens(prefix.view_of())
+        },
+        .None => 0u64,
+    }
+    let checkpoints: Vec<UsageCheckpoint> = []
+    for i in start_idx..entries.len() {
+        let entry = entries[i]
+        raw_tokens += pi_bloodmode.compaction.normalize.estimate_entry_tokens(entry)
+        if entry.role == .Assistant {
+            if entry.usage_tokens is .Some(ctx_toks) {
+                if ctx_toks > 0u64 {
+                    checkpoints.push(UsageCheckpoint {
+                        raw_tokens: raw_tokens,
+                        context_tokens: ctx_toks,
+                    })
+                }
+            }
+        }
+    }
+    checkpoints
+}
+
+priv fn calibrate_tokens(
+    entries: [pi_bloodmode.compaction.normalize.CompactionEntry],
+    tokens_before: u64,
+    raw_tokens_before: u64,
+) -> (f64, f64) {
+    let min_delta = std.num.max<u64>(4_096u64, raw_tokens_before / 10u64)
+    let checkpoints = collect_usage_checkpoints(entries)
+    let max_slope = 0.0
+    let have_slope = false
+
+    for i in 0u64..checkpoints.len() {
+        let cp = checkpoints[i]
+        if cp.raw_tokens < raw_tokens_before && cp.context_tokens <= tokens_before {
+            let raw_delta = raw_tokens_before - cp.raw_tokens
+            if raw_delta >= min_delta {
+                let ctx_delta = tokens_before - cp.context_tokens
+                let slope = ctx_delta.to_f64() / raw_delta.to_f64()
+                if std.f64.is_finite(slope) && slope >= 0.0 {
+                    if !have_slope || slope > max_slope {
+                        max_slope = slope
+                        have_slope = true
+                    }
+                }
+            }
+        }
+    }
+
+    if !have_slope {
+        let fixed = if tokens_before > raw_tokens_before {
+            (tokens_before - raw_tokens_before).to_f64()
+        } else {
+            0.0
+        }
+        return (1.0, fixed)
+    }
+
+    let token_scale = if max_slope > 1.0 { max_slope } else { 1.0 }
+    let fixed = tokens_before.to_f64() - (token_scale * raw_tokens_before.to_f64())
+    if fixed < 0.0 {
+        fixed = 0.0
+    }
+    for i in 0u64..checkpoints.len() {
+        let cp = checkpoints[i]
+        if cp.raw_tokens < raw_tokens_before && cp.context_tokens <= tokens_before {
+            let intercept = cp.context_tokens.to_f64() - (token_scale * cp.raw_tokens.to_f64())
+            if intercept > fixed {
+                fixed = intercept
+            }
+        }
+    }
+    (token_scale, fixed)
+}
+
+priv fn is_after_previous(branch_index: u64, prev: Option<u64>) -> bool {
+    match prev {
+        .None => true,
+        .Some(p) => branch_index > p,
+    }
+}
+
+priv fn spans_safe_at(spans: [pi_bloodmode.verified.compaction.CutSpan], boundary_index: u64) -> bool {
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.has_call && sp.has_result && sp.first < boundary_index && sp.last >= boundary_index {
+            return false
+        }
+    }
+    true
+}
+
+priv fn select_continuity_cut_index(
+    live: [LiveEntry],
+    cut_spans: [pi_bloodmode.verified.compaction.CutSpan],
+    prev_compaction_idx: Option<u64>,
+    raw_tail_token_budget: u64,
+) -> u64 {
+    let n = live.len()
+    let suffix = Vec.filled<u64>(n + 1u64, 0u64)
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        suffix[i] = suffix[i + 1u64] + live[i].estimated_tokens
+    }
+    for idx in 1u64..n {
+        let item = live[idx]
+        if !is_after_previous(item.branch_index, prev_compaction_idx) {
+            continue
+        }
+        if !item.cut_point || suffix[idx] > raw_tail_token_budget {
+            continue
+        }
+        if !spans_safe_at(cut_spans, item.branch_index) {
+            continue
+        }
+        return idx
+    }
+    n
+}
+
+priv fn last_turn_boundary_index(live: [LiveEntry]) -> Option<u64> {
+    let i = live.len()
+    while i > 0u64 {
+        i -= 1u64
+        if live[i].turn_boundary {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn previous_boundary_at_or_before(live: [LiveEntry], branch_index: u64) -> Option<u64> {
+    let i = live.len()
+    while i > 0u64 {
+        i -= 1u64
+        if live[i].branch_index <= branch_index && live[i].turn_boundary {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn close_cut_around_spans(
+    live: [LiveEntry],
+    cut_spans: [pi_bloodmode.verified.compaction.CutSpan],
+    candidate_live_index: u64,
+) -> u64 {
+    let live_idx = candidate_live_index
+    while live_idx > 0u64 {
+        let boundary = live[live_idx].branch_index
+        let earliest = boundary
+        for i in 0u64..cut_spans.len() {
+            let sp = cut_spans[i]
+            if sp.has_call && sp.has_result && sp.first < boundary && sp.last >= boundary {
+                earliest = std.num.min<u64>(earliest, sp.first)
+            }
+        }
+        if earliest == boundary {
+            return live_idx
+        }
+        match previous_boundary_at_or_before(live, earliest) {
+            .Some(closed) if closed < live_idx => live_idx = closed,
+            _ => return 0u64,
+        }
+    }
+    0u64
+}
+
+priv fn sum_live_tokens(live: [LiveEntry], start_index: u64) -> u64 {
+    let total: u64 = 0u64
+    for i in start_index..live.len() {
+        total += live[i].estimated_tokens
+    }
+    total
+}
+
+priv fn slice_entries(
+    entries: [pi_bloodmode.compaction.normalize.CompactionEntry],
+    start: u64,
+    end: u64,
+) -> Vec<pi_bloodmode.compaction.normalize.CompactionEntry> {
+    let out: Vec<pi_bloodmode.compaction.normalize.CompactionEntry> = []
+    let capped_end = std.num.min<u64>(end, entries.len())
+    for i in start..capped_end {
+        out.push(pi_bloodmode.compaction.normalize.clone_entry(entries[i]))
+    }
+    out
+}
+
+priv fn extract_retained_dialogue_events(
+    entries: [pi_bloodmode.compaction.normalize.CompactionEntry],
+    boundary_index: u64,
+) -> Vec<pi_bloodmode.compaction.normalize.NormalizedEvent> {
+    if boundary_index >= entries.len() {
+        return []
+    }
+    let tail_msgs: Vec<pi_bloodmode.compaction.normalize.CompactionEntry> = []
+    for i in boundary_index..entries.len() {
+        let e = entries[i]
+        if e.role == .User || e.role == .Assistant || pi_bloodmode.compaction.normalize.is_user_sourced_custom(e) {
+            tail_msgs.push(pi_bloodmode.compaction.normalize.clone_entry(e))
+        }
+    }
+    let stream = pi_bloodmode.compaction.normalize.normalize_entries(tail_msgs.view_of())
+    let out: Vec<pi_bloodmode.compaction.normalize.NormalizedEvent> = []
+    for i in 0u64..stream.events.len() {
+        let ev = stream.events[i]
+        match ev.kind {
+            .User { .. } | .AssistantText { .. } => out.push(pi_bloodmode.compaction.normalize.clone_event(ev)),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn source_range_metadata(
+    entries: [pi_bloodmode.compaction.normalize.CompactionEntry],
+) -> (str, str, str) {
+    let first_id = ""
+    let last_id = ""
+    let last_ts = ""
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        match e.role {
+            .CompactionMarker | .CarryEntry | .System | .BranchSummary => continue,
+            _ => {
+                if first_id.is_empty() {
+                    first_id = e.id.clone()
+                }
+                last_id = e.id.clone()
+                last_ts = e.timestamp.clone()
+            },
+        }
+    }
+    (move first_id, move last_id, move last_ts)
+}
+
+priv fn build_request_lines(
+    pending: Option<PendingCompaction>,
+    custom_instructions: Option<str>,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    if pending is .Some(p) {
+        if p.request.instructions is .Some(inst) {
+            let c = pi_bloodmode.compaction.normalize.canonicalize_text(inst, MAX_COMPACTION_INSTRUCTIONS_BYTES)
+            if !c.text.is_empty() {
+                lines.push(move c.text)
+            }
+        }
+        for i in 0u64..p.request.preserve.len() {
+            let c = pi_bloodmode.compaction.normalize.canonicalize_text(p.request.preserve[i], MAX_PRESERVE_ITEM_BYTES)
+            if !c.text.is_empty() {
+                lines.push("- ${c.text} [preserve:${i}]")
+            }
+        }
+        return lines
+    }
+    if custom_instructions is .Some(inst) {
+        let c = pi_bloodmode.compaction.normalize.canonicalize_text(inst, MAX_COMPACTION_INSTRUCTIONS_BYTES)
+        if !c.text.is_empty() {
+            lines.push(move c.text)
+        }
+    }
+    lines
+}
+
+priv fn record_outcome(
+    mut ctrl: CompactionController,
+    requested_by: str,
+    state: CompactionCommitState,
+    summary_bytes: u64,
+    tokens_before: u64,
+    projected_tokens_after: Option<u64>,
+    first_kept_entry_id: str,
+    seeded: bool,
+    reason: Option<str>,
+    compaction_reason: CompactionReason,
+    trigger: Option<AutoCompactionTrigger>,
+) {
+    ctrl.seq += 1u64
+    ctrl.last = .Some(LastCompactionRecord {
+        seq: ctrl.seq,
+        requested_by: requested_by.clone(),
+        state: state,
+        summary_bytes: summary_bytes,
+        tokens_before: tokens_before,
+        projected_tokens_after: projected_tokens_after,
+        first_kept_entry_id: first_kept_entry_id.clone(),
+        seeded: seeded,
+        reason: reason.clone(),
+    })
+    if compaction_reason == .Threshold || compaction_reason == .Overflow {
+        if trigger is .Some(tr) {
+            ctrl.last_auto = .Some(AutoTriggerRecord {
+                seq: ctrl.seq,
+                trigger: tr,
+                committed: state == .Committed,
+            })
+        }
+    }
+}
+
+priv fn clone_request(req: CompactionRequest) -> CompactionRequest {
+    CompactionRequest {
+        reason: req.reason.clone(),
+        instructions: req.instructions.clone(),
+        preserve: clone_str_vec(req.preserve.view_of()),
+        requested_by: req.requested_by.clone(),
+        seed: req.seed.clone(),
+    }
+}
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+priv fn escape_xml_text(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn floor_u64(v: f64) -> u64 {
+    if !std.f64.is_finite(v) || v <= 0.0 {
+        return 0u64
+    }
+    let max_f = pi_bloodmode.verified.VERIFIED_NAT_MAX.to_f64()
+    if v >= max_f {
+        return pi_bloodmode.verified.VERIFIED_NAT_MAX
+    }
+    v.to_u64()
+}
+
+priv fn ceil_u64(v: f64) -> u64 {
+    if !std.f64.is_finite(v) || v <= 0.0 {
+        return 0u64
+    }
+    let max_f = pi_bloodmode.verified.VERIFIED_NAT_MAX.to_f64()
+    if v >= max_f {
+        return pi_bloodmode.verified.VERIFIED_NAT_MAX
+    }
+    let f = v.to_u64()
+    if f.to_f64() < v {
+        f + 1u64
+    } else {
+        f
+    }
+}

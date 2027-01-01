@@ -1,0 +1,409 @@
+// Owns nested program run guards: depth/budget caps, cycle detection, promotion and pi_schema input validation, caller-code resolution, and scope attenuation.
+namespace pi_bloodmode.programs.runner
+
+priv const MAX_SCHEMA_ERROR_SUMMARY: u64 = 5u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ProgramInvoker {
+    Model,
+    Host,
+}
+
+pub enum ProgramRunSource {
+    SavedRef {
+        ref_str: str,
+        require_promoted: bool = false,
+    },
+    HostCode {
+        code: str,
+        kernel: Option<str> = .None,
+    },
+}
+
+pub struct ProgramRunPolicy {
+    pub max_nested_runs: u64 = pi_bloodmode.programs.MAX_NESTED_PROGRAM_RUNS,
+    pub max_depth: u64 = pi_bloodmode.programs.MAX_NESTED_PROGRAM_RUNS,
+    pub max_input_bytes: u64 = pi_bloodmode.programs.MAX_PROGRAM_INPUT_BYTES,
+    pub require_promoted: bool = false,
+    pub reject_cycles: bool = true,
+    pub expected_kernel: Option<str> = .None,
+    pub allow_host_code: bool = true,
+}
+
+pub struct ProgramRunRequest {
+    pub source: ProgramRunSource,
+    pub input_json: Option<str> = .None,
+    pub requested_grants: Option<Vec<pi_bloodmode.protocol.scope.ScopeGrant>> = .None,
+}
+
+pub struct ResolvedProgramRun {
+    pub program_ref: str,
+    pub label: str,
+    pub digest: str,
+    pub name: Option<str> = .None,
+    pub kind: pi_bloodmode.programs.ProgramKind,
+    pub kernel: Option<str> = .None,
+    pub code: str,
+    pub invoked_by: str,
+    pub invoker: ProgramInvoker,
+    pub is_transient_host_code: bool,
+    pub input_value: std.json.Value,
+    pub input_json: str,
+    pub scope: Option<pi_bloodmode.protocol.scope.PrincipalScope> = .None,
+    pub depth: u64,
+    pub run_sequence: u64,
+}
+
+pub struct ProgramRunGuard {
+    pub policy: ProgramRunPolicy,
+    pub invoker: ProgramInvoker,
+    pub active_scopes: Vec<Option<pi_bloodmode.protocol.scope.PrincipalScope>>,
+    pub active_stack: Vec<str>,
+    pub total_runs: u64 = 0u64,
+}
+
+pub fn ProgramInvoker.as_str(invoker: ProgramInvoker) -> str {
+    match invoker {
+        .Model => "model",
+        .Host => "host",
+    }
+}
+
+pub fn ProgramRunGuard.new(
+    policy: ProgramRunPolicy,
+    invoker: ProgramInvoker,
+    caller_scope: Option<pi_bloodmode.protocol.scope.PrincipalScope>,
+) -> ProgramRunGuard {
+    let scopes: Vec<Option<pi_bloodmode.protocol.scope.PrincipalScope>> = [caller_scope.clone()]
+    ProgramRunGuard {
+        policy: clamp_policy(policy),
+        invoker: invoker,
+        active_scopes: move scopes,
+        active_stack: [],
+        total_runs: 0u64,
+    }
+}
+
+pub fn ProgramRunGuard.for_host(
+    policy: ProgramRunPolicy,
+    caller_scope: Option<pi_bloodmode.protocol.scope.PrincipalScope>,
+) -> ProgramRunGuard {
+    ProgramRunGuard.new(policy, .Host, caller_scope)
+}
+
+pub fn ProgramRunGuard.for_model(
+    policy: ProgramRunPolicy,
+    caller_scope: Option<pi_bloodmode.protocol.scope.PrincipalScope>,
+) -> ProgramRunGuard {
+    ProgramRunGuard.new(policy, .Model, caller_scope)
+}
+
+pub fn ProgramRunGuard.active_depth(guard: ProgramRunGuard) -> u64 {
+    guard.active_stack.len()
+}
+
+pub fn ProgramRunGuard.remaining_budget(guard: ProgramRunGuard) -> u64 {
+    if guard.total_runs >= guard.policy.max_nested_runs {
+        0u64
+    } else {
+        guard.policy.max_nested_runs - guard.total_runs
+    }
+}
+
+pub fn ProgramRunGuard.current_scope(
+    guard: ProgramRunGuard,
+) -> Option<pi_bloodmode.protocol.scope.PrincipalScope> {
+    if guard.active_scopes.is_empty() {
+        return .None
+    }
+    guard.active_scopes[guard.active_scopes.len() - 1u64].clone()
+}
+
+/// Validates input JSON size (<= `max_input_bytes`) and checks it against `input_schema` via `pi_schema` when present.
+/// Missing input (`.None`) is validated as JSON `null`, matching upstream pi-fabric semantics.
+pub fn validate_program_input(
+    program_label: str,
+    input_json: Option<str>,
+    input_schema: Option<std.json.Value>,
+    max_input_bytes: u64,
+) -> Result<(std.json.Value, str), str> {
+    let limit = std.num.min(max_input_bytes, pi_bloodmode.programs.MAX_PROGRAM_INPUT_BYTES)
+    let (val, normalized) = match input_json {
+        .None => (std.json.Value.Null, "null"),
+        .Some(raw) => {
+            if raw.len() > limit {
+                return .Err("Program input exceeds ${limit} bytes")
+            }
+            let parsed = try { std.json.Value.parse(raw)? } catch {
+                std.json.Bad { .. } => return .Err("Program input must be valid JSON"),
+            }
+            let encoded = std.json.Value.encode(parsed)
+            if encoded.len() > limit {
+                return .Err("Program input exceeds ${limit} bytes")
+            }
+            (move parsed, move encoded)
+        },
+    }
+
+    if input_schema is .Some(schema_val) {
+        let compiled = match pi_schema.compiler.compile_raw_value(
+            schema_val,
+            pi_schema.compiler.CompileOptions {},
+        ) {
+            .Ok(c) => move c,
+            .Err(reason) => return .Err("Program inputSchema could not be evaluated: ${reason}"),
+        }
+        let errors = compiled.errors(val)
+        if !errors.is_empty() {
+            let summary = format_validation_errors(errors)
+            return .Err("Invalid input for program ${program_label}: ${summary}")
+        }
+    }
+
+    .Ok((move val, move normalized))
+}
+
+/// Resolves and guards a nested program run (saved ref or transient host code).
+/// On error, the guard stack and budget remain unchanged; on success, pair with `ProgramRunGuard.exit`.
+pub fn ProgramRunGuard.enter(
+    mut guard: ProgramRunGuard,
+    store: pi_bloodmode.programs.ProgramStore,
+    request: ProgramRunRequest,
+) -> Result<ResolvedProgramRun, str> needs { std.sys.Fs } {
+    match request.source {
+        .SavedRef { ref_str, require_promoted } => {
+            enter_saved_ref(
+                mut guard,
+                store,
+                ref_str,
+                require_promoted,
+                request.input_json,
+                request.requested_grants,
+            )
+        },
+        .HostCode { code, kernel } => {
+            guard.enter_host_code(code, kernel, request.input_json, request.requested_grants)
+        },
+    }
+}
+
+/// Resolves and guards transient host-supplied code without touching the program store on disk.
+/// Always attributes `invoked_by: "host"` and ref `caller-code:<sha256>`.
+pub fn ProgramRunGuard.enter_host_code(
+    mut guard: ProgramRunGuard,
+    code: str,
+    kernel: Option<str>,
+    input_json: Option<str>,
+    requested_grants: Option<Vec<pi_bloodmode.protocol.scope.ScopeGrant>>,
+) -> Result<ResolvedProgramRun, str> {
+    if !guard.policy.allow_host_code {
+        return .Err("Transient host code runs are disabled by policy")
+    }
+    if guard.invoker != .Host {
+        return .Err("Transient host code can only be invoked by the host")
+    }
+    if code.trim().is_empty() {
+        return .Err("Invalid program run request: code must be a non-empty string")
+    }
+    if code.len() > pi_bloodmode.programs.MAX_PROGRAM_CODE_BYTES {
+        return .Err("Invalid program run request: code exceeds ${pi_bloodmode.programs.MAX_PROGRAM_CODE_BYTES} bytes")
+    }
+
+    let hash = pi_bloodmode.programs.digest.sha256_hex(code)
+    let full_ref = pi_bloodmode.programs.digest.caller_code_ref(code)
+    let label = pi_bloodmode.programs.digest.caller_code_label(code)
+    let effective_kernel: Option<str> = match kernel {
+        .Some(k) => {
+            if guard.policy.expected_kernel is .Some(expected) && k != expected {
+                return .Err("Program ${full_ref} is a ${k} program; this session's kernel is ${expected}")
+            }
+            .Some(k.clone())
+        },
+        .None => guard.policy.expected_kernel.clone(),
+    }
+
+    check_nesting_limits(guard, hash, full_ref)?
+    let (input_val, normalized_input) = validate_program_input(
+        full_ref,
+        input_json,
+        .None,
+        guard.policy.max_input_bytes,
+    )?
+    let child_scope = derive_child_scope(guard.current_scope(), requested_grants)?
+
+    guard.total_runs += 1u64
+    guard.active_stack.push(hash.clone())
+    guard.active_scopes.push(child_scope.clone())
+
+    .Ok(ResolvedProgramRun {
+        program_ref: move full_ref,
+        label: move label,
+        digest: move hash,
+        name: .None,
+        kind: .Script,
+        kernel: move effective_kernel,
+        code: code.clone(),
+        invoked_by: ProgramInvoker.as_str(.Host),
+        invoker: .Host,
+        is_transient_host_code: true,
+        input_value: move input_val,
+        input_json: move normalized_input,
+        scope: move child_scope,
+        depth: guard.active_stack.len(),
+        run_sequence: guard.total_runs,
+    })
+}
+
+/// Pops the innermost active nested program frame, restoring the parent scope while keeping `total_runs`.
+pub fn ProgramRunGuard.exit(mut guard: ProgramRunGuard) -> Result<(), str> {
+    if guard.active_stack.is_empty() {
+        return .Err("ProgramRunGuard.exit called with no active nested program run")
+    }
+    let _ = guard.active_stack.try_pop()
+    if guard.active_scopes.len() > 1u64 {
+        let _ = guard.active_scopes.try_pop()
+    }
+    .Ok(())
+}
+
+priv fn enter_saved_ref(
+    mut guard: ProgramRunGuard,
+    store: pi_bloodmode.programs.ProgramStore,
+    ref_str: str,
+    request_require_promoted: bool,
+    input_json: Option<str>,
+    requested_grants: Option<Vec<pi_bloodmode.protocol.scope.ScopeGrant>>,
+) -> Result<ResolvedProgramRun, str> needs { std.sys.Fs } {
+    let need_promoted = guard.policy.require_promoted || request_require_promoted
+    let mode: pi_bloodmode.programs.ResolveMode = if need_promoted { .PromotedOnly } else { .AnyRunnable }
+    let record = store.resolve_ref_with(ref_str, mode)?
+    let full_ref = record.full_ref()
+    if record.status == .Retired {
+        return .Err("Program ${full_ref} is retired; a user can promote it again with /fabric programs promote")
+    }
+    if guard.policy.expected_kernel is .Some(expected) {
+        if record.kernel is .Some(rec_kernel) && rec_kernel != expected {
+            return .Err("Program ${full_ref} is a ${rec_kernel} program; this session's kernel is ${expected}")
+        }
+    }
+
+    check_nesting_limits(guard, record.digest, full_ref)?
+    let (input_val, normalized_input) = validate_program_input(
+        full_ref,
+        input_json,
+        record.input_schema,
+        guard.policy.max_input_bytes,
+    )?
+    let child_scope = derive_child_scope(guard.current_scope(), requested_grants)?
+
+    guard.total_runs += 1u64
+    guard.active_stack.push(record.digest.clone())
+    guard.active_scopes.push(child_scope.clone())
+
+    .Ok(ResolvedProgramRun {
+        program_ref: move full_ref,
+        label: record.short_ref(),
+        digest: record.digest.clone(),
+        name: .Some(record.name.clone()),
+        kind: record.kind,
+        kernel: record.kernel.clone(),
+        code: record.code.clone(),
+        invoked_by: ProgramInvoker.as_str(guard.invoker),
+        invoker: guard.invoker,
+        is_transient_host_code: false,
+        input_value: move input_val,
+        input_json: move normalized_input,
+        scope: move child_scope,
+        depth: guard.active_stack.len(),
+        run_sequence: guard.total_runs,
+    })
+}
+
+priv fn clamp_policy(policy: ProgramRunPolicy) -> ProgramRunPolicy {
+    ProgramRunPolicy {
+        max_nested_runs: std.num.min(policy.max_nested_runs, pi_bloodmode.programs.MAX_NESTED_PROGRAM_RUNS),
+        max_depth: std.num.min(policy.max_depth, pi_bloodmode.programs.MAX_NESTED_PROGRAM_RUNS),
+        max_input_bytes: std.num.min(policy.max_input_bytes, pi_bloodmode.programs.MAX_PROGRAM_INPUT_BYTES),
+        require_promoted: policy.require_promoted,
+        reject_cycles: policy.reject_cycles,
+        expected_kernel: policy.expected_kernel.clone(),
+        allow_host_code: policy.allow_host_code,
+    }
+}
+
+priv fn check_nesting_limits(
+    guard: ProgramRunGuard,
+    digest: str,
+    program_ref: str,
+) -> Result<(), str> {
+    if guard.policy.reject_cycles && guard.active_stack.contains(digest) {
+        return .Err("Cyclic nested program execution refused for ${program_ref}")
+    }
+    if guard.active_stack.len() >= guard.policy.max_depth {
+        return .Err("Fabric nested program depth limit exceeded (${guard.policy.max_depth})")
+    }
+    if guard.total_runs >= guard.policy.max_nested_runs {
+        return .Err("Fabric nested program budget exhausted (${guard.policy.max_nested_runs} per execution)")
+    }
+    .Ok(())
+}
+
+priv fn derive_child_scope(
+    parent_scope: Option<pi_bloodmode.protocol.scope.PrincipalScope>,
+    requested_grants: Option<Vec<pi_bloodmode.protocol.scope.ScopeGrant>>,
+) -> Result<Option<pi_bloodmode.protocol.scope.PrincipalScope>, str> {
+    match parent_scope {
+        .None => match requested_grants {
+            .None => .Ok(.None),
+            .Some(_) => .Err("Cannot derive attenuated scope without an active caller PrincipalScope"),
+        },
+        .Some(parent) => {
+            let grants = match requested_grants {
+                .Some(req) => clone_scope_grants(req),
+                .None => clone_scope_grants(parent.grants),
+            }
+            let derived = pi_bloodmode.protocol.scope.derive_scope(parent, grants)?
+            .Ok(.Some(move derived))
+        },
+    }
+}
+
+priv fn clone_scope_grants(
+    grants: Vec<pi_bloodmode.protocol.scope.ScopeGrant>,
+) -> Vec<pi_bloodmode.protocol.scope.ScopeGrant> {
+    let out: Vec<pi_bloodmode.protocol.scope.ScopeGrant> = []
+    for i in 0u64..grants.len() {
+        let g = grants[i]
+        let acts: Vec<pi_bloodmode.protocol.scope.ScopeAction> = []
+        for j in 0u64..g.actions.len() {
+            acts.push(g.actions[j])
+        }
+        out.push(pi_bloodmode.protocol.scope.ScopeGrant {
+            resource: g.resource.clone(),
+            actions: move acts,
+        })
+    }
+    out
+}
+
+priv fn format_validation_errors(errors: Vec<pi_schema.types.ValidationError>) -> str {
+    let limit = std.num.min(errors.len(), MAX_SCHEMA_ERROR_SUMMARY)
+    let out = ""
+    for i in 0u64..limit {
+        if i > 0u64 {
+            out.push("; ")
+        }
+        let err = errors[i]
+        let ptr = err.json_pointer()
+        if !ptr.is_empty() && ptr != "/" {
+            out.push("${ptr}: ${err.message}")
+        } else {
+            out.push(err.message)
+        }
+    }
+    if out.is_empty() {
+        "Schema validation failed"
+    } else {
+        out
+    }
+}

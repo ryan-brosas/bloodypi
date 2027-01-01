@@ -1,0 +1,178 @@
+// Tests for pi_bloodmode.schema.transaction: before-image capture, bounded apply, rollback restoration, and quarantine.
+namespace pi_bloodmode.schema.transaction
+
+test "capture apply and restore_before_images restores modified deleted and newly created files exactly" {
+    provide { std.sys.MemFs } {
+        let root = "/tx-ws-1"
+        std.sys.Fs.make_dir_all(root)?
+        let orig_a = "alpha\nline2\n"
+        let orig_b = "to-be-deleted\n"
+        std.sys.Fs.write("${root}/a.txt", std.bytes.of_str(orig_a))?
+        std.sys.Fs.write("${root}/b.txt", std.bytes.of_str(orig_b))?
+
+        let ops: Vec<FileOperation> = [
+            .Edit {
+                path: "a.txt",
+                old_text: "alpha",
+                new_text: "beta",
+                expected_sha256: pi_bloodmode.state.verify.sha256_text(orig_a),
+            },
+            .Delete {
+                path: "b.txt",
+                expected_sha256: pi_bloodmode.state.verify.sha256_text(orig_b),
+            },
+            .Write {
+                path: "new.txt",
+                content: "brand new\n",
+                expected: .Absent,
+            },
+        ]
+
+        let captured = capture_before_images(root, ops, 10u64, 65_536u64)?
+        assert captured.before.len() == 3u64
+        assert captured.sorted_paths == ["a.txt", "b.txt", "new.txt"]
+
+        apply_operations(root, ops)?
+        assert std.sys.Fs.read_text("${root}/a.txt")? == "beta\nline2\n"
+        assert !std.sys.Fs.exists("${root}/b.txt")?
+        assert std.sys.Fs.read_text("${root}/new.txt")? == "brand new\n"
+
+        // Rollback restores exact before-images and removes newly created file.
+        let report = restore_before_images(root, captured.before)
+        assert report.outcome == .Restored
+        assert report.errors.is_empty()
+        assert std.sys.Fs.read_text("${root}/a.txt")? == orig_a
+        assert std.sys.Fs.read_text("${root}/b.txt")? == orig_b
+        assert !std.sys.Fs.exists("${root}/new.txt")?
+    }
+}
+
+test "capture_before_images enforces max_files max_bytes and refuses symlink and traversal paths" {
+    provide { std.sys.MemFs } {
+        let root = "/tx-bounds"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("${root}/a.txt", std.bytes.of_str("0123456789"))?
+        std.sys.Fs.write("/outside-tx.txt", std.bytes.of_str("secret"))?
+        std.sys.Fs.symlink("/outside-tx.txt", "${root}/link.txt")?
+
+        let too_many = try {
+            let _ = capture_before_images(
+                root,
+                [
+                    .Write { path: "x.txt", content: "x", expected: .Absent },
+                    .Write { path: "y.txt", content: "y", expected: .Absent },
+                ],
+                1u64,
+                10_000u64,
+            )?
+            false
+        } catch { TransactionError.TooManyFiles { .. } => true, _ => ? }
+        assert too_many
+
+        let too_big = try {
+            let _ = capture_before_images(
+                root,
+                [.Write { path: "a.txt", content: "1234567890", expected: .Sha256 { sha256: "sha256:00" } }],
+                10u64,
+                15u64,
+            )?
+            false
+        } catch { TransactionError.TooManyBytes { .. } => true, _ => ? }
+        assert too_big
+
+        let escaped = try {
+            let _ = capture_before_images(
+                root,
+                [.Write { path: "../escape.txt", content: "x", expected: .Absent }],
+                10u64,
+                10_000u64,
+            )?
+            false
+        } catch { TransactionError.PathInvalid { .. } => true, _ => ? }
+        assert escaped
+
+        let sym = try {
+            let _ = capture_before_images(
+                root,
+                [.Delete { path: "link.txt", expected_sha256: "sha256:00" }],
+                10u64,
+                10_000u64,
+            )?
+            false
+        } catch { TransactionError.PathInvalid { .. } => true, _ => ? }
+        assert sym
+    }
+}
+
+test "restore_before_images transitions to Quarantined when target becomes a symlink" {
+    provide { std.sys.MemFs } {
+        let root = "/tx-quarantine"
+        std.sys.Fs.make_dir_all(root)?
+        let orig = "original\n"
+        std.sys.Fs.write("${root}/a.txt", std.bytes.of_str(orig))?
+        std.sys.Fs.write("/victim.txt", std.bytes.of_str("victim-intact"))?
+
+        let captured = capture_before_images(
+            root,
+            [.Edit {
+                path: "a.txt",
+                old_text: "original",
+                new_text: "changed",
+                expected_sha256: pi_bloodmode.state.verify.sha256_text(orig),
+            }],
+            10u64,
+            65_536u64,
+        )?
+
+        // Simulate hostile swap of a.txt -> symlink to /victim.txt before rollback runs.
+        std.sys.Fs.remove("${root}/a.txt")?
+        std.sys.Fs.symlink("/victim.txt", "${root}/a.txt")?
+
+        let report = restore_before_images(root, captured.before)
+        assert report.outcome == .Quarantined
+        assert !report.errors.is_empty()
+        // Victim file outside workspace was NEVER overwritten!
+        assert std.sys.Fs.read_text("/victim.txt")? == "victim-intact"
+    }
+}
+
+test "check_no_outside_drift detects undeclared workspace mutations and journal round-trips" {
+    provide { std.sys.MemFs } {
+        let root = "/tx-drift"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("${root}/a.txt", std.bytes.of_str("a"))?
+        std.sys.Fs.write("${root}/b.txt", std.bytes.of_str("b"))?
+
+        let before = pi_bloodmode.schema.fingerprint.fingerprint_workspace(root)?
+        std.sys.Fs.write("${root}/a.txt", std.bytes.of_str("a2"))?
+        std.sys.Fs.write("${root}/b.txt", std.bytes.of_str("b2"))?
+        let after = pi_bloodmode.schema.fingerprint.fingerprint_workspace(root)?
+
+        let declared = Set.new<str>()
+        declared.insert("a.txt")
+        let drifted = try {
+            check_no_outside_drift(before, after, declared)?
+            false
+        } catch { TransactionError.OutsideDrift { path: "b.txt" } => true, _ => ? }
+        assert drifted
+
+        let journal = TransactionJournal {
+            format: 1u64,
+            id: "tx-roundtrip",
+            status: .Applying,
+            before: [BeforeImage {
+                path: "a.txt",
+                absolute: "${root}/a.txt",
+                existed: true,
+                content_base64: .Some("YQ=="),
+                mode: 420u32,
+            }],
+            created_at_ms: 12_345u64,
+            error: .None,
+        }
+        let jpath = "/tx-drift-journal/j.json"
+        write_journal(jpath, journal)?
+        let loaded = read_journal(jpath)?
+        assert loaded == journal
+    }
+}

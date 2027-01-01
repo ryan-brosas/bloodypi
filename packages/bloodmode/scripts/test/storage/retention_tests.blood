@@ -1,0 +1,159 @@
+// Tests for pi_bloodmode.storage.retention (6h orphaned temp runs, 24h one-shot runs, 7d actor archives, safety vetoes).
+namespace pi_bloodmode.storage.retention
+
+priv const HOUR: u64 = 3_600_000u64
+priv const DAY: u64 = 24u64 * HOUR
+
+priv fn create_run_dir(
+    parent: str,
+    name: str,
+    status_json: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(parent, name)
+    std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+    pi_bloodmode.storage.write_text_atomic_private(std.path.join(dir, "task.txt"), "task")?
+    pi_bloodmode.storage.write_text_atomic_private(std.path.join(dir, "status.json"), status_json)?
+    dir
+}
+
+test "retention sweeps 6h orphaned temp roots, 24h one-shot runs, and 7d actor run archives" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let base = std.r#test.TempDir.with_prefix("bm-ret-")?
+        defer std.r#test.TempDir.close_quiet(move base)
+        let temp_root = std.path.join(base.path(), "tmp")
+        let actor_dir = std.path.join(base.path(), "actor-runs")
+        std.sys.Fs.create_dir_mode(temp_root, 0o700u32)?
+        std.sys.Fs.create_dir_mode(actor_dir, 0o700u32)?
+
+        // Current active root is preserved.
+        let cur_root = std.path.join(temp_root, "pi-fabric-runs-current")
+        mark_run_root_active(cur_root, 1_000u64)?
+        assert can_remove_managed_run_root(cur_root)
+
+        // Closed root with one old (>24h) and one young (<24h) one-shot run.
+        let closed_root = std.path.join(temp_root, "pi-fabric-runs-closed")
+        mark_run_root_closed(closed_root, 1_000u64, true)?
+        let old_one_shot = create_run_dir(closed_root, "run-old", "{\"status\":\"completed\",\"finishedAt\":1000}")?
+        let young_one_shot = create_run_dir(closed_root, "run-young", "{\"status\":\"completed\",\"finishedAt\":${20u64 * HOUR}}")?
+
+        // Dead orphaned root gets 6h grace before removal.
+        let orphan_root = std.path.join(temp_root, "pi-fabric-runs-orphan")
+        std.sys.Fs.create_dir_mode(orphan_root, 0o700u32)?
+        pi_bloodmode.storage.write_text_atomic_private(
+            std.path.join(orphan_root, RUN_ROOT_OWNER_FILE),
+            encode_run_root_owner(RunRootOwner { pid: 888_001u64, started_at_ms: 1_000u64, heartbeat_at_ms: 1_000u64 }),
+        )?
+        let _ = create_run_dir(orphan_root, "run-1", "{\"status\":\"completed\",\"finishedAt\":1000}")?
+
+        // Actor run archives: old (>7d), latest (>7d but pinned as latest), and young (<7d).
+        let old_actor = create_run_dir(actor_dir, "act-old", "{\"status\":\"completed\",\"actorId\":\"a1\",\"finishedAt\":1000}")?
+        let latest_actor = create_run_dir(actor_dir, "act-latest", "{\"status\":\"completed\",\"actorId\":\"a1\",\"finishedAt\":1000}")?
+        let young_actor = create_run_dir(actor_dir, "act-young", "{\"status\":\"completed\",\"actorId\":\"a1\",\"finishedAt\":${5u64 * DAY}}")?
+
+        // Sweep 1 at t = 25h:
+        // - old_one_shot (>24h) removed; young_one_shot (<24h) kept
+        // - orphan_root marked orphaned (not removed yet!)
+        let s1 = sweep_expired_runs(RetentionPlan {
+            temp_root: .Some(temp_root.clone()),
+            current_root: .Some(cur_root.clone()),
+            actor_runs_dir: .Some(actor_dir.clone()),
+            latest_actor_run_id: .Some("act-latest"),
+            now_ms: 25u64 * HOUR,
+            liveness: .AllDead,
+        })
+        assert s1.removed_runs.contains(old_one_shot)
+        assert !std.sys.Fs.exists(old_one_shot)?
+        assert std.sys.Fs.exists(young_one_shot)?
+        assert s1.orphaned_roots == [orphan_root.clone()]
+        assert std.sys.Fs.exists(orphan_root)?
+        assert std.sys.Fs.exists(cur_root)?
+
+        // Sweep 2 at t = 25h + 5h (<6h orphan grace): orphan_root still kept.
+        let s2 = sweep_expired_runs(RetentionPlan {
+            temp_root: .Some(temp_root.clone()),
+            current_root: .Some(cur_root.clone()),
+            now_ms: 30u64 * HOUR,
+            liveness: .AllDead,
+        })
+        assert s2.removed_roots.is_empty()
+        assert std.sys.Fs.exists(orphan_root)?
+
+        // Sweep 3 at t = 8d (>6h orphan grace, >7d actor archive):
+        // - orphan_root removed
+        // - young_one_shot now >24h removed & closed_root now empty -> removed
+        // - old_actor (>7d) removed; latest_actor and young_actor preserved!
+        let s3 = sweep_expired_runs(RetentionPlan {
+            temp_root: .Some(temp_root.clone()),
+            current_root: .Some(cur_root.clone()),
+            actor_runs_dir: .Some(actor_dir.clone()),
+            latest_actor_run_id: .Some("act-latest"),
+            now_ms: 8u64 * DAY,
+            liveness: .AllDead,
+        })
+        assert s3.removed_roots.contains(orphan_root)
+        assert s3.removed_roots.contains(closed_root)
+        assert s3.removed_runs.contains(old_actor)
+        assert !std.sys.Fs.exists(orphan_root)?
+        assert !std.sys.Fs.exists(closed_root)?
+        assert !std.sys.Fs.exists(old_actor)?
+        assert std.sys.Fs.exists(latest_actor)?
+        assert std.sys.Fs.exists(young_actor)?
+        assert std.sys.Fs.exists(cur_root)?
+    }
+}
+
+test "retention vetoes deletion on hosted.json locators, live process children, and foreign heartbeat freshness" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let base = std.r#test.TempDir.with_prefix("bm-ret-veto-")?
+        defer std.r#test.TempDir.close_quiet(move base)
+        let temp_root = std.path.join(base.path(), "tmp")
+        std.sys.Fs.create_dir_mode(temp_root, 0o700u32)?
+
+        // 1. Hosted locator always vetoes deletion.
+        let hosted_root = std.path.join(temp_root, "pi-fabric-runs-hosted")
+        mark_run_root_closed(hosted_root, 1_000u64, true)?
+        let hosted_run = create_run_dir(hosted_root, "r-hosted", "{\"status\":\"completed\",\"finishedAt\":1000}")?
+        pi_bloodmode.storage.write_text_atomic_private(std.path.join(hosted_run, "hosted.json"), "{\"locator\":\"remote\"}")?
+
+        // 2. Live process-transport child PID 777 vetoes deletion.
+        let live_child_root = std.path.join(temp_root, "pi-fabric-runs-child")
+        mark_run_root_closed(live_child_root, 1_000u64, true)?
+        let live_child_run = create_run_dir(live_child_root, "r-live", "{\"status\":\"completed\",\"finishedAt\":1000,\"transport\":\"process\",\"sessionId\":\"777\"}")?
+
+        // 3. Foreign-namespace owner with fresh heartbeat (<45m) is alive; expired heartbeat (>45m) marks orphaned.
+        let foreign_root = std.path.join(temp_root, "pi-fabric-runs-foreign")
+        std.sys.Fs.create_dir_mode(foreign_root, 0o700u32)?
+        pi_bloodmode.storage.write_text_atomic_private(
+            std.path.join(foreign_root, RUN_ROOT_OWNER_FILE),
+            encode_run_root_owner(RunRootOwner {
+                pid: 999_099u64,
+                started_at_ms: 100u64 * HOUR,
+                heartbeat_at_ms: 100u64 * HOUR,
+                pid_namespace: .Some("pid:[other]"),
+            }),
+        )?
+
+        let s_fresh = sweep_temp_run_roots(RetentionPlan {
+            temp_root: .Some(temp_root.clone()),
+            now_ms: 100u64 * HOUR + 30u64 * 60_000u64,
+            liveness: .LivePids { pids: [777u64] },
+            local_pid_namespace: .Some("pid:[local]"),
+        })
+        assert s_fresh.removed_runs.is_empty()
+        assert s_fresh.removed_roots.is_empty()
+        assert s_fresh.orphaned_roots.is_empty()
+        assert std.sys.Fs.exists(hosted_run)?
+        assert std.sys.Fs.exists(live_child_run)?
+
+        // After 50m (> 45m heartbeat TTL), foreign_root is marked orphaned.
+        let s_stale = sweep_temp_run_roots(RetentionPlan {
+            temp_root: .Some(temp_root.clone()),
+            now_ms: 100u64 * HOUR + 50u64 * 60_000u64,
+            liveness: .LivePids { pids: [777u64] },
+            local_pid_namespace: .Some("pid:[local]"),
+        })
+        assert s_stale.orphaned_roots == [foreign_root]
+        assert std.sys.Fs.exists(hosted_run)?
+        assert std.sys.Fs.exists(live_child_run)?
+    }
+}

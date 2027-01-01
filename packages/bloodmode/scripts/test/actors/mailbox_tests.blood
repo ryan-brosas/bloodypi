@@ -1,0 +1,262 @@
+// Tests for DeliveryPolicy, bounded MailboxQueue, valid_while, HostEventRouter, CompletionInbox, WriteGuard, and ModelPinGuard.
+namespace pi_bloodmode.actors.mailbox
+
+test "delivery policy validates explicit trigger_turn for steer/followUp and forbids it for silent" {
+    assert resolve_delivery_policy(.Steer, .None) is .Err(_)
+    assert resolve_delivery_policy(.FollowUp, .None) is .Err(_)
+    assert resolve_delivery_policy(.Silent, .Some(true)) is .Err(_)
+
+    let steer_passive = resolve_delivery_policy(.Steer, .Some(false))
+    assert steer_passive is .Ok(rp) && rp.policy == .Steer && !rp.trigger_turn
+    assert delivery_notice(ResolvedDeliveryPolicy { policy: .Steer, trigger_turn: false }) is .Some(n)
+        && n.contains("triggerTurn=false")
+
+    let silent = resolve_delivery_policy(.Silent, .None)
+    assert silent is .Ok(sp) && sp.policy == .Silent && !sp.trigger_turn
+    assert delivery_notice(ResolvedDeliveryPolicy { policy: .Silent, trigger_turn: false }) is .Some(sn)
+        && sn.contains("Silent")
+}
+
+test "mailbox queue enforces actor_queue_limit=32, coalescing, and valid_while predicates" {
+    let q = MailboxQueue.new(ACTOR_QUEUE_LIMIT)
+    for i in 0u64..ACTOR_QUEUE_LIMIT {
+        let res = q.enqueue(QueuedMail {
+            id: "m-${i}",
+            actor_id: "a1",
+            sender: "coord",
+            body: "msg ${i}",
+            created_at_ms: 1_000u64 + i,
+        })
+        assert res is .Enqueued { .. }
+    }
+    assert q.len() == 32u64
+    // 33rd message is rejected with QueueFull.
+    let overflow = q.enqueue(QueuedMail {
+        id: "m-33",
+        actor_id: "a1",
+        sender: "coord",
+        body: "overflow",
+        created_at_ms: 2_000u64,
+    })
+    assert overflow is .QueueFull { limit } && limit == 32u64
+
+    // Coalescing replaces in-place without exceeding queue limit.
+    let cq = MailboxQueue.new(2u64)
+    assert cq.enqueue(QueuedMail {
+        id: "c-1",
+        actor_id: "a1",
+        sender: "host",
+        body: "v1",
+        created_at_ms: 1_000u64,
+        coalesce_key: .Some("status"),
+    }) is .Enqueued { .. }
+    assert cq.enqueue(QueuedMail {
+        id: "c-2",
+        actor_id: "a1",
+        sender: "host",
+        body: "v2",
+        created_at_ms: 1_100u64,
+        coalesce_key: .Some("status"),
+    }) is .Coalesced { depth, .. } && depth == 1u64
+
+    // valid_while filters stale items (epoch mismatch / superseded / expired age) and delivers valid ones.
+    let vq = MailboxQueue.new(8u64)
+    assert vq.enqueue(QueuedMail {
+        id: "old-epoch",
+        actor_id: "a1",
+        sender: "host",
+        body: "stale epoch",
+        created_at_ms: 1_000u64,
+        valid_while: .Some(ValidWhilePolicy.with([.EpochEquals { expected: 1u64 }])),
+    }) is .Enqueued { .. }
+    assert vq.enqueue(QueuedMail {
+        id: "superseded",
+        actor_id: "a1",
+        sender: "host",
+        body: "superseded",
+        created_at_ms: 1_000u64,
+        valid_while: .Some(ValidWhilePolicy.with([.NotSuperseded])),
+    }) is .Enqueued { .. }
+    assert vq.enqueue(QueuedMail {
+        id: "fresh",
+        actor_id: "a1",
+        sender: "host",
+        body: "deliver me",
+        created_at_ms: 1_900u64,
+        valid_while: .Some(ValidWhilePolicy.with([
+            .EpochEquals { expected: 2u64 },
+            .MaxAgeMs { max_age_ms: 500u64 },
+            .NotSuperseded,
+            .IdleOnly,
+        ])),
+    }) is .Enqueued { .. }
+
+    let drained = vq.drain_valid(ValidityFacts {
+        activation_seq: 0u64,
+        latest_activation_seq: 3u64,
+        created_at_ms: 0u64,
+        now_ms: 2_000u64,
+        current_epoch: 2u64,
+        main_revision: 1u64,
+        task_revision: 1u64,
+        host_idle: true,
+    }, 10u64)
+    assert drained.delivered.len() == 1u64 && drained.delivered[0u64].id == "fresh"
+    assert drained.dropped_stale.len() == 2u64
+}
+
+test "host event router enforces observable host event allowlist" {
+    let router = HostEventRouter.new()
+    assert is_allowed_host_event("turn_end")
+    assert is_allowed_host_event("tool_error")
+    assert !is_allowed_host_event("project_trust")
+    assert !is_allowed_host_event("context_with_system")
+    assert !is_allowed_host_event("provider_stream_event")
+
+    // Disallowed host event fails subscription.
+    assert router.subscribe(HostEventSubscription {
+        actor_id: "a-bad",
+        events: ["context_with_system"],
+        delivery: .Silent,
+        trigger_turn: false,
+    }) is .Err(_)
+
+    // Valid subscription matches by event and topic.
+    assert router.subscribe(HostEventSubscription {
+        actor_id: "a-watch",
+        events: ["turn_end", "tool_error"],
+        topics: ["build.failed"],
+        delivery: .FollowUp,
+        trigger_turn: false,
+    }) is .Ok(_)
+
+    assert router.matching_for_event("tool_error").len() == 1u64
+    assert router.matching_for_topic("build.failed").len() == 1u64
+    assert router.unsubscribe("a-watch")
+    assert router.matching_for_event("tool_error").len() == 0u64
+}
+
+test "completion inbox batches unread results, lets terminal acknowledge retract, and suspends on abort" {
+    let inbox = CompletionInbox.new()
+    assert inbox.enqueue(ChildCompletion {
+        id: "run-1",
+        name: "lint-worker",
+        status: .Completed,
+        text: "all checks green",
+        started_at_ms: 1_000u64,
+        finished_at_ms: 4_000u64,
+    })
+    assert inbox.enqueue(ChildCompletion {
+        id: "run-2",
+        name: "test-worker",
+        status: .Failed,
+        text: "1 test failed",
+        error: .Some("assertion failed"),
+        started_at_ms: 1_000u64,
+        finished_at_ms: 6_000u64,
+    })
+    // Duplicate enqueue is ignored.
+    assert !inbox.enqueue(ChildCompletion {
+        id: "run-1",
+        name: "lint-worker",
+        status: .Completed,
+        text: "dup",
+        started_at_ms: 1_000u64,
+        finished_at_ms: 4_000u64,
+    })
+    assert inbox.pending_count() == 2u64
+
+    // Terminal wait/status/cleanup retracts run-1 before flush.
+    assert inbox.acknowledge("run-1")
+    assert inbox.is_acknowledged("run-1")
+    assert inbox.pending_count() == 1u64
+
+    // Turn abort suspends flush until user input clears suspension.
+    inbox.on_turn_aborted()
+    assert inbox.flush_batch(.None, 7_000u64) is .None
+    inbox.on_user_input()
+
+    let batch = inbox.flush_batch(.Some("Fix failing tests"), 7_000u64)
+    assert batch is .Some(notice)
+        && notice.ids.len() == 1u64
+        && notice.ids[0u64] == "run-2"
+        && notice.content.contains("test-worker")
+        && notice.content.contains("Fix failing tests")
+    assert inbox.pending_count() == 0u64
+    assert inbox.is_acknowledged("run-2")
+}
+
+test "write guard confines writes to allowed roots and blocks symlink escapes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-wguard-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let allowed_root = std.path.join(dir.path(), "allowed")
+        let outside_root = std.path.join(dir.path(), "outside")
+        std.sys.Fs.make_dir_all(allowed_root)?
+        std.sys.Fs.make_dir_all(outside_root)?
+
+        // Create a symlink inside allowed_root pointing to outside_root.
+        let escape_link = std.path.join(allowed_root, "escape")
+        let ln_args: Vec<str> = ["-s", outside_root.clone(), escape_link.clone()]
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "/bin/ln",
+            args: ln_args,
+            cwd: "",
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 0u64,
+            raw_win_args: .None,
+        })?
+
+        let guard = WriteGuard.new(WritePolicy {
+            read_only: false,
+            writable_roots: [allowed_root.clone()],
+            shell: .Deny,
+        })
+
+        // Direct write inside allowed_root is allowed.
+        assert guard.check_tool_call("write", .Some("sub/new.txt"), allowed_root) is .Allowed
+        // Read tool is always allowed.
+        assert guard.check_tool_call("read", .Some("/etc/hosts"), allowed_root) is .Allowed
+        // Shell is denied under ShellWritePolicy.Deny.
+        assert guard.check_tool_call("bash", .None, allowed_root) is .Denied { .. }
+        // Traversal outside allowed_root is denied.
+        assert guard.check_tool_call("edit", .Some("../outside/pwn.txt"), allowed_root) is .Denied { .. }
+        // Symlink inside allowed_root escaping to outside_root is DENIED!
+        assert guard.check_tool_call("write", .Some("escape/pwn.txt"), allowed_root) is .Denied { .. }
+
+        // Malformed policy JSON fails closed to read-only + shell deny.
+        let fail_closed = WriteGuard.parse_policy_json("{bad json")
+        assert fail_closed.policy.read_only && fail_closed.policy.shell == .Deny
+        assert fail_closed.check_tool_call("write", .Some("a.txt"), allowed_root) is .Denied { .. }
+    }
+}
+
+test "model pin guard enforces exact vs permissive admission and payload model checks" {
+    let perm = ModelPinGuard.permissive(.Some("anthropic/claude-opus-4-6"))
+    assert perm.check_model("openai", "gpt-5.4") is .Allowed
+
+    let exact = ModelPinGuard.exact("anthropic/claude-opus-4-6")
+    assert exact.check_model("anthropic", "claude-opus-4-6") is .Allowed
+    assert exact.check_model("openai", "gpt-5.4") is .Violated { violation, reason }
+        && violation.pinned == "anthropic/claude-opus-4-6"
+        && violation.actual == "openai/gpt-5.4"
+        && is_model_pin_failure(.None, .Some(reason))
+
+    // Payload rewrite on known API is caught; Azure deployment names are skipped.
+    assert exact.check_payload_model(
+        "anthropic-messages", "anthropic", "claude-opus-4-6", .Some("claude-haiku-4-5"),
+    ) is .Violated { .. }
+    assert exact.check_payload_model(
+        "azure-openai-responses", "anthropic", "claude-opus-4-6", .Some("my-azure-deployment"),
+    ) is .Allowed
+    assert payload_model_field("bedrock-converse-stream") == .Some("modelId")
+
+    // Parse violation marker out of stderr.
+    let stderr = "noise\n[pi-fabric] model-pin-violation {\"pinned\":\"a/b\",\"actual\":\"c/d\"}\n"
+    let parsed = parse_model_pin_violation(stderr)
+    assert parsed is .Some(v) && v.pinned == "a/b" && v.actual == "c/d"
+    assert is_model_pin_failure(.Some(MODEL_PIN_EXIT_CODE), .None)
+}

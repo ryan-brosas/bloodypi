@@ -1,0 +1,436 @@
+// Tests for pi_bloodmode.exec.deadline precedence, HumanWaitDeadlinePause, verified output_ceiling, and spill-backed model output budgeting.
+namespace pi_bloodmode.exec.deadline_tests
+
+test "deadline: precedence min(max_timeout_ms, max(executor, host_call, requested))" {
+    let hct = Map.new<str, u64>()
+    hct.insert("pi.bash", 90_000u64)
+    hct.insert("pi.slow", 900_000u64)
+    let spec = pi_bloodmode.exec.deadline.DeadlineSpec {
+        executor_timeout_ms: 30_000u64,
+        max_timeout_ms: 300_000u64,
+        agent_timeout_ms: 180_000u64,
+        host_call_timeouts: move hct,
+        requested_timeout_ms: .None,
+        hard_timeout_ms: .None,
+    }
+
+    // Default uses executor_timeout_ms and allows human-wait pause.
+    let d_base = pi_bloodmode.exec.deadline.resolve_effective_deadline(spec, .None)
+    assert d_base.timeout_ms == 30_000u64
+    assert !d_base.hard_deadline
+    assert d_base.allow_human_wait_pause
+    assert d_base.timer_delay_ms == 30_000u64
+
+    // host_call_timeouts[ref] lifts floor above executor_timeout_ms.
+    let d_bash = pi_bloodmode.exec.deadline.resolve_effective_deadline(spec, .Some("pi.bash"))
+    assert d_bash.timeout_ms == 90_000u64
+
+    // host_call_timeouts[ref] is still bounded by max_timeout_ms.
+    let d_slow = pi_bloodmode.exec.deadline.resolve_effective_deadline(spec, .Some("pi.slow"))
+    assert d_slow.timeout_ms == 300_000u64
+
+    // requested_timeout_ms beats host_call_timeouts when larger, still capped at max_timeout_ms.
+    let spec_req = pi_bloodmode.exec.deadline.DeadlineSpec {
+        executor_timeout_ms: 30_000u64,
+        max_timeout_ms: 300_000u64,
+        agent_timeout_ms: 180_000u64,
+        host_call_timeouts: Map.new(),
+        requested_timeout_ms: .Some(120_000u64),
+        hard_timeout_ms: .None,
+    }
+    let d_req = pi_bloodmode.exec.deadline.resolve_effective_deadline(spec_req, .None)
+    assert d_req.timeout_ms == 120_000u64
+
+    // Orchestration detection lifts floor to agent_timeout_ms.
+    assert pi_bloodmode.exec.deadline.code_uses_orchestration("return agents.run({ task = 'x' })")
+    assert pi_bloodmode.exec.deadline.code_uses_orchestration("return council.run({ prompt = 'x' })")
+    assert !pi_bloodmode.exec.deadline.code_uses_orchestration("return pi.read({ path = 'a' })")
+    let d_orch = pi_bloodmode.exec.deadline.resolve_effective_deadline_with_orchestration(spec_req, .None, true)
+    assert d_orch.timeout_ms == 180_000u64
+}
+
+test "deadline: hard timeout_ms wins and disables human-wait pausing via verified.execution.human_wait_admission" {
+    let hct = Map.new<str, u64>()
+    hct.insert("pi.bash", 200_000u64)
+    let spec = pi_bloodmode.exec.deadline.DeadlineSpec {
+        executor_timeout_ms: 60_000u64,
+        max_timeout_ms: 300_000u64,
+        agent_timeout_ms: 180_000u64,
+        host_call_timeouts: move hct,
+        requested_timeout_ms: .Some(250_000u64),
+        hard_timeout_ms: .Some(15_000u64),
+    }
+
+    let eff = pi_bloodmode.exec.deadline.resolve_effective_deadline_with_orchestration(spec, .Some("pi.bash"), true)
+    assert eff.timeout_ms == 15_000u64
+    assert eff.hard_deadline
+    assert !eff.allow_human_wait_pause
+    assert eff.timer_delay_ms == 15_000u64
+
+    let pause = pi_bloodmode.exec.deadline.HumanWaitDeadlinePause.new(1_000u64, eff, spec.max_timeout_ms)
+    assert !pause.can_pause(true)
+    assert !pause.enter(2_000u64, true)
+    assert !pause.is_paused()
+    assert !pause.raise_floor(120_000u64, 2_000u64)
+    assert pause.remaining_ms(2_000u64) == 14_000u64
+    assert pause.is_expired(16_000u64)
+}
+
+test "deadline: HumanWaitDeadlinePause preserves budget across re-entrant pauses and clamps delays" {
+    let spec = pi_bloodmode.exec.deadline.DeadlineSpec {
+        executor_timeout_ms: 10_000u64,
+        max_timeout_ms: 60_000u64,
+    }
+    let eff = pi_bloodmode.exec.deadline.resolve_effective_deadline(spec, .None)
+    let pause = pi_bloodmode.exec.deadline.HumanWaitDeadlinePause.new(1_000u64, eff, spec.max_timeout_ms)
+    assert pause.timer_delay_ms(4_000u64) == .Some(7_000u64)
+    assert !pause.is_expired(4_000u64)
+
+    // Enter pause at t=4000 (7000ms remaining).
+    assert pause.enter(4_000u64, true)
+    assert pause.is_paused()
+    assert pause.timer_delay_ms(50_000u64).is_none()
+    assert !pause.is_expired(50_000u64)
+
+    // Re-entrant nested pause increments depth to 2.
+    assert pause.enter(10_000u64, true)
+    assert !pause.leave(20_000u64)
+    assert pause.is_paused()
+
+    // Final leave at t=54_000 resumes with full 7000ms remaining (deadline_at = 61_000).
+    assert pause.leave(54_000u64)
+    assert !pause.is_paused()
+    assert pause.total_paused_ms == 50_000u64
+    assert pause.timer_delay_ms(54_000u64) == .Some(7_000u64)
+    assert !pause.is_expired(60_999u64)
+    assert pause.is_expired(61_000u64)
+
+    // Soft deadline floor elevation works when running.
+    assert pause.raise_floor(30_000u64, 55_000u64)
+    assert pause.remaining_ms(55_000u64) == 30_000u64
+
+    // Huge remaining timeout clamps cleanly via verified.execution.deadline_delay (<= 2^31-1).
+    let huge_spec = pi_bloodmode.exec.deadline.DeadlineSpec {
+        executor_timeout_ms: 5_000_000_000u64,
+        max_timeout_ms: 5_000_000_000u64,
+    }
+    let huge_eff = pi_bloodmode.exec.deadline.resolve_effective_deadline(huge_spec, .None)
+    assert huge_eff.timer_delay_ms == pi_bloodmode.verified.execution.DEADLINE_DELAY_MAX_MS
+}
+
+test "deadline: resolve_output_ceiling enforces 50k normal, 20k failure, and verified validation" {
+    // Default normal = 50k, failure = 20k.
+    assert pi_bloodmode.exec.deadline.resolve_output_ceiling(.None, 50_000u64, true) == .Ok(50_000u64)
+    assert pi_bloodmode.exec.deadline.resolve_output_ceiling(.None, 50_000u64, false) == .Ok(20_000u64)
+
+    // Explicit valid override respected on success, capped at 20k on failure.
+    assert pi_bloodmode.exec.deadline.resolve_output_ceiling(.Some(80_000u64), 50_000u64, true) == .Ok(80_000u64)
+    assert pi_bloodmode.exec.deadline.resolve_output_ceiling(.Some(80_000u64), 50_000u64, false) == .Ok(20_000u64)
+    assert pi_bloodmode.exec.deadline.resolve_output_ceiling(.Some(5_000u64), 50_000u64, false) == .Ok(5_000u64)
+
+    // Zero override rejected by verified.execution.output_ceiling.
+    assert pi_bloodmode.exec.deadline.resolve_output_ceiling(.Some(0u64), 50_000u64, true) is .Err(_)
+}
+
+test "budget: bound_model_output_with_spill spills oversized output to scratch artifact" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bm-budget-spill-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let big = ""
+        for _ in 0u64..1500u64 {
+            big.push("0123456789")
+        }
+        let res = pi_bloodmode.exec.budget.bound_model_output_with_spill(
+            big,
+            big,
+            1_000u64,
+            .Some(td.path()),
+            100_000u64,
+        )
+        assert res.text.len() <= 1_000u64
+        assert res.omitted_chars > 0u64
+        assert res.artifact_path is .Some(ap) && std.sys.Fs.exists(ap)?
+        if res.artifact_path is .Some(ap) {
+            let full = std.sys.Fs.read_text(ap)?
+            assert full.len() == big.len()
+        }
+    }
+}
+
+priv layer BlockingActionDispatcher(
+    wait_ms: u64,
+    cancelled_hits: std.sync.Shared<std.sync.Atomic<u64>>,
+): pi_bloodmode.registry.ActionDispatcher needs { std.tasks.Tasks } {
+    fn dispatch(
+        ref_str: str,
+        _args_json: str,
+        _ctx: pi_bloodmode.registry.ActionDispatchContext,
+    ) -> pi_bloodmode.registry.ActionDispatchResult {
+        let slept = try std.tasks.sleep(std.time.millis(wait_ms.to_i64()))
+        if slept is .Err(_) {
+            let _ = cancelled_hits.with { a => a.fetch_add(1u64, .SeqCst) }
+            return .Err { message: "cancelled:${ref_str}", outcome: .Aborted }
+        }
+        .Ok { result_json: "{\"answered\":true,\"ref\":${std.json.encode(ref_str)}}" }
+    }
+}
+
+priv layer BlockingApprovalBridge(
+    wait_ms: u64,
+    cancelled_hits: std.sync.Shared<std.sync.Atomic<u64>>,
+): pi_bloodmode.registry.approval.ApprovalBridge needs { std.tasks.Tasks } {
+    fn request_approval(
+        _req: pi_bloodmode.registry.approval.ApprovalRequest,
+        cancel: std.tasks.CancelToken,
+    ) -> pi_bloodmode.registry.approval.ApprovalOutcome {
+        let was_cancelled = cancel.wait_timeout(wait_ms * 1_000_000u64)
+        if was_cancelled {
+            let _ = cancelled_hits.with { a => a.fetch_add(1u64, .SeqCst) }
+            return .Cancelled
+        }
+        .AllowOnce
+    }
+}
+
+priv layer AllowAllDeadlineApproval: pi_bloodmode.registry.approval.ApprovalBridge {
+    fn request_approval(
+        _req: pi_bloodmode.registry.approval.ApprovalRequest,
+        _cancel: std.tasks.CancelToken,
+    ) -> pi_bloodmode.registry.approval.ApprovalOutcome {
+        .AllowOnce
+    }
+}
+
+priv layer PassDeadlineWorkerGate: pi_bloodmode.exec.workers.WorkerGate {
+    fn reserve(
+        _max_workers: u64,
+        _timeout_ms: Option<u64>,
+        _cancel: std.tasks.CancelToken,
+    ) -> pi_bloodmode.exec.workers.AdmitResult {
+        .Reserved { ticket: 1u64 }
+    }
+    fn release(_ticket: u64) {}
+}
+
+priv fn make_deadline_service(
+    executor_timeout_ms: u64,
+    zero_vm_bypass: bool,
+    ask_approval: bool,
+) -> pi_bloodmode.exec.ExecutionService {
+    let cfg = pi_bloodmode.config.default_config()
+    cfg.executor.timeout_ms = executor_timeout_ms
+    cfg.executor.zero_vm_bypass = zero_vm_bypass
+    if ask_approval {
+        cfg.approvals.actions.insert("pi.slow", .Ask)
+    }
+    let reg = pi_bloodmode.registry.ActionRegistry.new(cfg.approvals)
+    let _ = reg.register_provider("pi", "Pi tools", pi_bloodmode.registry.bindings.MountOptions {})
+    let _ = reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+        action_ref: pi_bloodmode.protocol.ActionRef { provider: "pi", action: "slow" },
+        name: "slow",
+        description: "Slow action",
+        input_schema: std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+        risk: .Read,
+        footprint: .ReadOnly,
+    })
+    let _ = reg.register_provider("extensions", "Extensions", pi_bloodmode.registry.bindings.MountOptions {})
+    let _ = reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+        action_ref: pi_bloodmode.protocol.ActionRef { provider: "extensions", action: "ask" },
+        name: "ask",
+        description: "Human wait ask",
+        input_schema: std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+        risk: .Read,
+        footprint: .ReadOnly,
+    })
+    pi_bloodmode.exec.ExecutionService.new(cfg, move reg)
+}
+
+test "deadline regression: hard_timeout_ms cancels blocking VM, approval, zero-VM, and human-wait actions while soft human-wait pauses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+
+        // 1. Lua VM path: hard_timeout_ms actively cancels a 10s blocking ActionDispatcher!
+        let hits_vm = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move hits_vm)
+        let svc_vm = make_deadline_service(30_000u64, false, false)
+        let r_vm = provide {
+            BlockingActionDispatcher(10_000u64, hits_vm),
+            AllowAllDeadlineApproval,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassDeadlineWorkerGate,
+        } {
+            svc_vm.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "local res = pi.slow({}); return res",
+                hard_timeout_ms: .Some(60u64),
+                cancel: cancel_src.token(),
+            })
+        }
+        assert !r_vm.ok
+        assert r_vm.error_kind == "timeout"
+        assert r_vm.trace.outcome == .TimedOut
+        assert r_vm.wall_ms < 5_000u64
+        assert hits_vm.with { a => a.load(.SeqCst) } == 1u64
+
+        // 2. Lua VM path: hard_timeout_ms actively cancels a 10s blocking ApprovalBridge!
+        let hits_appr = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move hits_appr)
+        let hits_disp_unused = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move hits_disp_unused)
+        let svc_appr = make_deadline_service(30_000u64, false, true)
+        let r_appr = provide {
+            BlockingActionDispatcher(10_000u64, hits_disp_unused),
+            BlockingApprovalBridge(10_000u64, hits_appr),
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassDeadlineWorkerGate,
+        } {
+            svc_appr.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "local res = pi.slow({}); return res",
+                hard_timeout_ms: .Some(60u64),
+                cancel: cancel_src.token(),
+            })
+        }
+        assert !r_appr.ok
+        assert r_appr.error_kind == "timeout"
+        assert r_appr.trace.outcome == .TimedOut
+        assert r_appr.wall_ms < 5_000u64
+        assert hits_appr.with { a => a.load(.SeqCst) } == 1u64
+
+        // 3. Soft human-wait call (`extensions.ask` with no hard_timeout_ms) pauses deadline and succeeds
+        //    even when the wait (140ms) exceeds executor_timeout_ms (50ms)!
+        let hits_pause = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move hits_pause)
+        let svc_pause = make_deadline_service(50u64, false, false)
+        let r_pause = provide {
+            BlockingActionDispatcher(140u64, hits_pause),
+            AllowAllDeadlineApproval,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassDeadlineWorkerGate,
+        } {
+            svc_pause.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "local ans = extensions.ask({ prompt = 'ok?' }); return ans",
+                cancel: cancel_src.token(),
+            })
+        }
+        assert r_pause.ok
+        assert (r_pause.value_json ?? "").contains("\"answered\":true")
+        assert hits_pause.with { a => a.load(.SeqCst) } == 0u64
+
+        // 4. Hard deadline disables human-wait pause per verified.execution.human_wait_admission!
+        let hits_hard_hw = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move hits_hard_hw)
+        let svc_hard_hw = make_deadline_service(30_000u64, false, false)
+        let r_hard_hw = provide {
+            BlockingActionDispatcher(10_000u64, hits_hard_hw),
+            AllowAllDeadlineApproval,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassDeadlineWorkerGate,
+        } {
+            svc_hard_hw.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "local ans = extensions.ask({ prompt = 'ok?' }); return ans",
+                hard_timeout_ms: .Some(60u64),
+                cancel: cancel_src.token(),
+            })
+        }
+        assert !r_hard_hw.ok
+        assert r_hard_hw.error_kind == "timeout"
+        assert r_hard_hw.trace.outcome == .TimedOut
+        assert r_hard_hw.wall_ms < 5_000u64
+        assert hits_hard_hw.with { a => a.load(.SeqCst) } == 1u64
+
+        // 5. ZeroVmBypass path: hard_timeout_ms also actively cancels a blocking zero-VM action!
+        let hits_zvm = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move hits_zvm)
+        let svc_zvm = make_deadline_service(30_000u64, true, false)
+        let r_zvm = provide {
+            BlockingActionDispatcher(10_000u64, hits_zvm),
+            AllowAllDeadlineApproval,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassDeadlineWorkerGate,
+        } {
+            svc_zvm.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "return pi.slow({})",
+                hard_timeout_ms: .Some(60u64),
+                cancel: cancel_src.token(),
+            })
+        }
+        assert !r_zvm.ok
+        assert r_zvm.bypassed_vm
+        assert r_zvm.error_kind == "timeout"
+        assert r_zvm.trace.outcome == .TimedOut
+        assert r_zvm.wall_ms < 5_000u64
+        assert hits_zvm.with { a => a.load(.SeqCst) } == 1u64
+    }
+}
+
+priv layer InlineEchoDispatcher: pi_bloodmode.registry.ActionDispatcher {
+    fn dispatch(
+        ref_str: str,
+        args_json: str,
+        _ctx: pi_bloodmode.registry.ActionDispatchContext,
+    ) -> pi_bloodmode.registry.ActionDispatchResult {
+        .Ok { result_json: "{\"ok\":true,\"ref\":${std.json.encode(ref_str)},\"args\":${args_json}}" }
+    }
+}
+
+priv layer InlineCodemodeBridge: pi_bloodmode.exec.CodemodeHostBridge {
+    fn call_tool(name: str, args_json: str, _cancel: std.tasks.CancelToken) -> pi_bloodmode.exec.ToolCallReturn {
+        pi_bloodmode.exec.ToolCallReturn {
+            ok: true,
+            text: "ok:${name}",
+            structured_json: .Some("{\"tool\":${std.json.encode(name)},\"args\":${args_json}}"),
+        }
+    }
+    fn wait_pending_namespace(_ns: str, _timeout_ms: u64, _cancel: std.tasks.CancelToken) -> Result<(), str> {
+        .Ok(())
+    }
+    fn refresh_catalog() -> pi_bloodmode.registry.discovery.DiscoveryCatalog {
+        pi_bloodmode.registry.discovery.DiscoveryCatalog {}
+    }
+}
+
+test "deadline: WatcherMode.Inline runs cleanly under Tasks.Deterministic without forking" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+
+        // 1. execute_codemode_script with watcher_mode = .Inline succeeds under Tasks.Deterministic.
+        let opts = pi_bloodmode.exec.CodemodeExecOptions {
+            cancel: cancel_src.token(),
+            watcher_mode: .Inline,
+        }
+        let r_cm = provide {
+            InlineCodemodeBridge,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassDeadlineWorkerGate,
+        } {
+            pi_bloodmode.exec.execute_codemode_script("return 40 + 2", opts)
+        }
+        assert r_cm.ok
+        assert r_cm.bounded_output_text.contains("42")
+
+        // 2. ExecutionService.execute with watcher_mode = .Inline (even with zero_vm_bypass enabled)
+        //    completes action dispatch inline without deadlocking Tasks.Deterministic.
+        let svc = make_deadline_service(30_000u64, true, false)
+        let r_svc = provide {
+            InlineEchoDispatcher,
+            AllowAllDeadlineApproval,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassDeadlineWorkerGate,
+        } {
+            svc.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "return pi.slow({ x = 7 })",
+                cancel: cancel_src.token(),
+                watcher_mode: .Inline,
+            })
+        }
+        assert r_svc.ok
+        assert (r_svc.value_json ?? "").contains("\"ref\":\"pi.slow\"")
+    }
+}

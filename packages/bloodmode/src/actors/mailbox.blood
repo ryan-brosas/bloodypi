@@ -1,0 +1,1076 @@
+// Typed actor delivery policies, bounded mailbox queue, valid_while evaluation, host-event subscriptions, completion inbox, write guard, and model-pin guard.
+namespace pi_bloodmode.actors.mailbox
+
+pub const ACTOR_QUEUE_LIMIT: u64 = 32u64
+pub const COMPLETION_SUMMARY_CHARS: u64 = 4_000u64
+pub const COMPLETION_BATCH_CHARS: u64 = 16_000u64
+pub const COMPLETION_MAX_BATCH: u64 = 32u64
+pub const AGENT_COMPLETION_MESSAGE_TYPE: str = "pi-fabric-agent-complete"
+
+pub const MODEL_PIN_ENV: str = "PI_FABRIC_MODEL_PIN"
+pub const MODEL_PIN_EXIT_CODE: u8 = 71u8
+pub const MODEL_PIN_MARKER: str = "[pi-fabric] model-pin-violation "
+pub const MODEL_PIN_FAILURE_PREFIX: str = "Fabric exact model pin violated: "
+
+// --- Delivery Policy ---
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DeliveryPolicy {
+    Steer,
+    FollowUp,
+    Silent,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ResolvedDeliveryPolicy {
+    pub policy: DeliveryPolicy,
+    pub trigger_turn: bool,
+}
+
+pub fn DeliveryPolicy.as_str(p: DeliveryPolicy) -> str {
+    match p {
+        .Steer => "steer",
+        .FollowUp => "followUp",
+        .Silent => "silent",
+    }
+}
+
+pub fn DeliveryPolicy.parse(raw: str) -> Result<DeliveryPolicy, str> {
+    match raw {
+        "steer" => .Ok(.Steer),
+        "followUp" | "follow_up" => .Ok(.FollowUp),
+        "silent" | "mailbox" | "nextTurn" => .Ok(.Silent),
+        _ => .Err("invalid actor delivery policy '${raw}' (expected steer, followUp, or silent)"),
+    }
+}
+
+/// Validates and resolves delivery policy + trigger_turn contract.
+/// Active deliveries (`Steer`, `FollowUp`) require explicit `trigger_turn`; `Silent` forbids `trigger_turn: true`.
+pub fn resolve_delivery_policy(
+    policy: DeliveryPolicy,
+    trigger_turn: Option<bool>,
+) -> Result<ResolvedDeliveryPolicy, str> {
+    match policy {
+        .Steer | .FollowUp => match trigger_turn {
+            .Some(flag) => .Ok(ResolvedDeliveryPolicy { policy: policy, trigger_turn: flag }),
+            .None => .Err("actor delivery '${DeliveryPolicy.as_str(policy)}' requires explicit trigger_turn: true or false"),
+        },
+        .Silent => match trigger_turn {
+            .Some(true) => .Err("actor delivery 'silent' cannot use trigger_turn: true because it never starts Main"),
+            _ => .Ok(ResolvedDeliveryPolicy { policy: .Silent, trigger_turn: false }),
+        },
+    }
+}
+
+pub fn delivery_notice(resolved: ResolvedDeliveryPolicy) -> Option<str> {
+    match resolved.policy {
+        .Silent => .Some("[Silent actor delivery: buffered in mailbox; this message never starts Main.]"),
+        .Steer | .FollowUp => if !resolved.trigger_turn {
+            .Some("[Passive actor delivery: triggerTurn=false; this message does not start Main when idle.]")
+        } else {
+            .None
+        },
+    }
+}
+
+// --- valid_while Predicate Evaluation ---
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ValidWhileCondition {
+    EpochEquals { expected: u64 },
+    TaskRevisionEquals { expected: u64 },
+    MainRevisionAtMost { max_revision: u64 },
+    MaxAgeMs { max_age_ms: u64 },
+    NotSuperseded,
+    IdleOnly,
+}
+
+@derive(Eq, Show)
+pub struct ValidWhilePolicy {
+    pub conditions: Vec<ValidWhileCondition> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub struct ValidityFacts {
+    pub activation_seq: u64,
+    pub latest_activation_seq: u64,
+    pub created_at_ms: u64,
+    pub now_ms: u64,
+    pub current_epoch: u64,
+    pub main_revision: u64,
+    pub task_revision: u64,
+    pub host_idle: bool,
+}
+
+@derive(Eq, Show)
+pub struct ValidityDecision {
+    pub valid: bool,
+    pub reason: Option<str> = .None,
+}
+
+pub fn ValidWhilePolicy.always() -> ValidWhilePolicy {
+    ValidWhilePolicy { conditions: [] }
+}
+
+pub fn ValidWhilePolicy.with(move conditions: Vec<ValidWhileCondition>) -> ValidWhilePolicy {
+    ValidWhilePolicy { conditions: move conditions }
+}
+
+pub fn evaluate_valid_while(policy: ValidWhilePolicy, facts: ValidityFacts) -> ValidityDecision {
+    for i in 0u64..policy.conditions.len() {
+        match policy.conditions[i] {
+            .EpochEquals { expected } => {
+                if facts.current_epoch != expected {
+                    return ValidityDecision {
+                        valid: false,
+                        reason: .Some("actor epoch mismatch (expected ${expected}, got ${facts.current_epoch})"),
+                    }
+                }
+            },
+            .TaskRevisionEquals { expected } => {
+                if facts.task_revision != expected {
+                    return ValidityDecision {
+                        valid: false,
+                        reason: .Some("task revision changed (expected ${expected}, got ${facts.task_revision})"),
+                    }
+                }
+            },
+            .MainRevisionAtMost { max_revision } => {
+                if facts.main_revision > max_revision {
+                    return ValidityDecision {
+                        valid: false,
+                        reason: .Some("main revision ${facts.main_revision} exceeded ceiling ${max_revision}"),
+                    }
+                }
+            },
+            .MaxAgeMs { max_age_ms } => {
+                if facts.now_ms >= facts.created_at_ms && (facts.now_ms - facts.created_at_ms) > max_age_ms {
+                    return ValidityDecision {
+                        valid: false,
+                        reason: .Some("activation exceeded max age ${max_age_ms}ms"),
+                    }
+                }
+            },
+            .NotSuperseded => {
+                if facts.latest_activation_seq > facts.activation_seq {
+                    return ValidityDecision {
+                        valid: false,
+                        reason: .Some("superseded by newer activation seq ${facts.latest_activation_seq}"),
+                    }
+                }
+            },
+            .IdleOnly => {
+                if !facts.host_idle {
+                    return ValidityDecision {
+                        valid: false,
+                        reason: .Some("host is no longer idle"),
+                    }
+                }
+            },
+        }
+    }
+    ValidityDecision { valid: true, reason: .None }
+}
+
+// --- Host-Event Subscriptions ---
+
+/// Exhaustive allowlist of Pi host events observable by actors (matches upstream FABRIC_ACTOR_HOST_EVENTS).
+/// Explicitly excludes `project_trust`, `cache_warming_decision`, `agent_before_settle`,
+/// `context_with_system`, `mcp_servers_change`, and `provider_stream_event`.
+pub fn is_allowed_host_event(event_name: str) -> bool {
+    match event_name {
+        "resources_discover"
+        | "session_start"
+        | "session_info_changed"
+        | "session_before_switch"
+        | "session_before_fork"
+        | "session_before_compact"
+        | "session_compact"
+        | "session_compact_failed"
+        | "session_shutdown"
+        | "session_before_tree"
+        | "session_tree"
+        | "input"
+        | "before_agent_start"
+        | "agent_start"
+        | "agent_end"
+        | "agent_settled"
+        | "turn_start"
+        | "turn_end"
+        | "message_start"
+        | "message_update"
+        | "message_end"
+        | "ui_prompt_start"
+        | "ui_prompt_end"
+        | "context"
+        | "before_provider_headers"
+        | "before_provider_request"
+        | "after_provider_response"
+        | "tool_execution_start"
+        | "tool_call"
+        | "tool_execution_update"
+        | "tool_result"
+        | "tool_execution_end"
+        | "model_select"
+        | "thinking_level_select"
+        | "user_bash"
+        | "tool_error" => true,
+        _ => false,
+    }
+}
+
+@derive(Eq, Show)
+pub struct HostEventSubscription {
+    pub actor_id: str,
+    pub events: Vec<str> = [],
+    pub topics: Vec<str> = [],
+    pub delivery: DeliveryPolicy = .Silent,
+    pub trigger_turn: bool = false,
+    pub coalesce: bool = false,
+}
+
+pub struct HostEventRouter {
+    priv subscriptions: Map<str, HostEventSubscription>,
+}
+
+pub fn HostEventRouter.new() -> HostEventRouter {
+    HostEventRouter {
+        subscriptions: Map.new<str, HostEventSubscription>(),
+    }
+}
+
+pub fn HostEventRouter.subscribe(
+    mut router: HostEventRouter,
+    sub: HostEventSubscription,
+) -> Result<HostEventSubscription, str> {
+    if sub.actor_id.trim().is_empty() {
+        return .Err("host event subscription requires non-empty actor_id")
+    }
+    let resolved = resolve_delivery_policy(sub.delivery, .Some(sub.trigger_turn))?
+    let dedup_events: Vec<str> = []
+    for i in 0u64..sub.events.len() {
+        let ev = sub.events[i]
+        if !is_allowed_host_event(ev) {
+            return .Err("host event '${ev}' is not an observable actor host event")
+        }
+        if !dedup_events.contains(ev) {
+            dedup_events.push(ev.clone())
+        }
+    }
+    let dedup_topics: Vec<str> = []
+    for i in 0u64..sub.topics.len() {
+        let topic = sub.topics[i]
+        if !pi_bloodmode.mesh.events.is_valid_topic(topic) {
+            return .Err("invalid subscription topic '${topic}'")
+        }
+        if !dedup_topics.contains(topic) {
+            dedup_topics.push(topic.clone())
+        }
+    }
+    let normalized = HostEventSubscription {
+        actor_id: sub.actor_id.clone(),
+        events: move dedup_events,
+        topics: move dedup_topics,
+        delivery: resolved.policy,
+        trigger_turn: resolved.trigger_turn,
+        coalesce: sub.coalesce,
+    }
+    router.subscriptions.insert(normalized.actor_id.clone(), normalized.clone())
+    .Ok(move normalized)
+}
+
+pub fn HostEventRouter.unsubscribe(mut router: HostEventRouter, actor_id: str) -> bool {
+    router.subscriptions.remove(actor_id).is_some()
+}
+
+pub fn HostEventRouter.matching_for_event(router: HostEventRouter, event_name: str) -> Vec<HostEventSubscription> {
+    if !is_allowed_host_event(event_name) {
+        return []
+    }
+    let out: Vec<HostEventSubscription> = []
+    for pair in router.subscriptions.entries() {
+        if pair.1.events.contains(event_name) {
+            out.push(pair.1.clone())
+        }
+    }
+    out
+}
+
+pub fn HostEventRouter.matching_for_topic(router: HostEventRouter, topic: str) -> Vec<HostEventSubscription> {
+    let out: Vec<HostEventSubscription> = []
+    for pair in router.subscriptions.entries() {
+        if pair.1.topics.contains(topic) {
+            out.push(pair.1.clone())
+        }
+    }
+    out
+}
+
+// --- Bounded MailboxQueue ---
+
+@derive(Eq, Show)
+pub struct QueuedMail {
+    pub id: str,
+    pub seq: u64 = 0u64,
+    pub actor_id: str,
+    pub sender: str,
+    pub delivery: DeliveryPolicy = .Silent,
+    pub trigger_turn: bool = false,
+    pub body: str,
+    pub data_json: Option<str> = .None,
+    pub created_at_ms: u64 = 0u64,
+    pub valid_while: Option<ValidWhilePolicy> = .None,
+    pub coalesce_key: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MailboxEnqueueResult {
+    Enqueued { seq: u64, depth: u64 },
+    Coalesced { seq: u64, depth: u64 },
+    QueueFull { limit: u64 },
+}
+
+@derive(Eq, Show)
+pub enum MailboxDequeueItem {
+    Delivered { mail: QueuedMail },
+    Stale { mail: QueuedMail, reason: str },
+}
+
+@derive(Eq, Show)
+pub struct MailboxDrainResult {
+    pub delivered: Vec<QueuedMail>,
+    pub dropped_stale: Vec<QueuedMail>,
+}
+
+/// Bounded FIFO actor mailbox enforcing `actor_queue_limit` (default 32), coalescing, and `valid_while` checks.
+pub struct MailboxQueue {
+    pub limit: u64 = ACTOR_QUEUE_LIMIT,
+    priv next_seq: u64 = 1u64,
+    priv items: Vec<QueuedMail> = [],
+}
+
+pub fn MailboxQueue.new(limit: u64 = ACTOR_QUEUE_LIMIT) -> MailboxQueue {
+    let cap = if limit == 0u64 { ACTOR_QUEUE_LIMIT } else { limit }
+    MailboxQueue {
+        limit: cap,
+        next_seq: 1u64,
+        items: [],
+    }
+}
+
+pub fn MailboxQueue.len(q: MailboxQueue) -> u64 {
+    q.items.len()
+}
+
+pub fn MailboxQueue.is_empty(q: MailboxQueue) -> bool {
+    q.items.is_empty()
+}
+
+pub fn MailboxQueue.latest_seq(q: MailboxQueue) -> u64 {
+    if q.next_seq <= 1u64 { 0u64 } else { q.next_seq - 1u64 }
+}
+
+pub fn MailboxQueue.enqueue(mut q: MailboxQueue, mail: QueuedMail) -> MailboxEnqueueResult {
+    let assigned_seq = q.next_seq
+    if mail.coalesce_key is .Some(ck) {
+        if !ck.is_empty() {
+            for i in 0u64..q.items.len() {
+                if q.items[i].coalesce_key == .Some(ck.clone()) {
+                    let replacement = mail.clone()
+                    replacement.seq = assigned_seq
+                    q.items[i] = move replacement
+                    q.next_seq += 1u64
+                    return .Coalesced { seq: assigned_seq, depth: q.items.len() }
+                }
+            }
+        }
+    }
+    if q.items.len() >= q.limit {
+        return .QueueFull { limit: q.limit }
+    }
+    let stored = mail.clone()
+    stored.seq = assigned_seq
+    q.items.push(move stored)
+    q.next_seq += 1u64
+    .Enqueued { seq: assigned_seq, depth: q.items.len() }
+}
+
+pub fn MailboxQueue.dequeue_next(
+    mut q: MailboxQueue,
+    base_facts: ValidityFacts,
+) -> Option<MailboxDequeueItem> {
+    if q.items.is_empty() {
+        return .None
+    }
+    let head = q.items[0u64].clone()
+    q.items = q.items.slice(1u64, q.items.len())
+    if head.valid_while is .Some(policy) {
+        let facts = ValidityFacts {
+            activation_seq: head.seq,
+            latest_activation_seq: std.num.max(base_facts.latest_activation_seq, q.latest_seq()),
+            created_at_ms: head.created_at_ms,
+            now_ms: base_facts.now_ms,
+            current_epoch: base_facts.current_epoch,
+            main_revision: base_facts.main_revision,
+            task_revision: base_facts.task_revision,
+            host_idle: base_facts.host_idle,
+        }
+        let decision = evaluate_valid_while(policy, facts)
+        if !decision.valid {
+            return .Some(.Stale {
+                mail: move head,
+                reason: decision.reason ?? "valid_while predicate returned false",
+            })
+        }
+    }
+    .Some(.Delivered { mail: move head })
+}
+
+pub fn MailboxQueue.drain_valid(
+    mut q: MailboxQueue,
+    base_facts: ValidityFacts,
+    max_deliver: u64 = ACTOR_QUEUE_LIMIT,
+) -> MailboxDrainResult {
+    let cap = if max_deliver == 0u64 { ACTOR_QUEUE_LIMIT } else { max_deliver }
+    let delivered: Vec<QueuedMail> = []
+    let dropped_stale: Vec<QueuedMail> = []
+    while delivered.len() < cap && !q.items.is_empty() {
+        match q.dequeue_next(base_facts) {
+            .Some(.Delivered { mail }) => delivered.push(move mail),
+            .Some(.Stale { mail, .. }) => dropped_stale.push(move mail),
+            .None => break,
+        }
+    }
+    MailboxDrainResult {
+        delivered: move delivered,
+        dropped_stale: move dropped_stale,
+    }
+}
+
+// --- CompletionInbox ---
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompletionStatus {
+    Completed,
+    Failed,
+    Stopped,
+    TimedOut,
+}
+
+pub fn CompletionStatus.as_str(s: CompletionStatus) -> str {
+    match s {
+        .Completed => "completed",
+        .Failed => "failed",
+        .Stopped => "stopped",
+        .TimedOut => "timed_out",
+    }
+}
+
+@derive(Eq, Show)
+pub struct ChildCompletion {
+    pub id: str,
+    pub name: str,
+    pub status: CompletionStatus,
+    pub text: str,
+    pub error: Option<str> = .None,
+    pub started_at_ms: u64,
+    pub finished_at_ms: u64,
+}
+
+@derive(Eq, Show)
+pub struct BatchedCompletionNotice {
+    pub message_type: str = AGENT_COMPLETION_MESSAGE_TYPE,
+    pub ids: Vec<str>,
+    pub content: str,
+}
+
+/// Batches unread child completions into Main while letting terminal wait/status/cleanup retract them.
+pub struct CompletionInbox {
+    priv pending: Vec<ChildCompletion> = [],
+    priv acknowledged: Set<str>,
+    priv suspended: bool = false,
+    priv failed_turn: bool = false,
+    priv closed: bool = false,
+}
+
+pub fn CompletionInbox.new() -> CompletionInbox {
+    CompletionInbox {
+        pending: [],
+        acknowledged: Set.new<str>(),
+        suspended: false,
+        failed_turn: false,
+        closed: false,
+    }
+}
+
+pub fn CompletionInbox.enqueue(mut inbox: CompletionInbox, completion: ChildCompletion) -> bool {
+    if inbox.closed { return false }
+    if inbox.acknowledged.contains(completion.id) { return false }
+    for i in 0u64..inbox.pending.len() {
+        if inbox.pending[i].id == completion.id { return false }
+    }
+    let clipped = ChildCompletion {
+        id: completion.id.clone(),
+        name: completion.name.clone(),
+        status: completion.status,
+        text: clip_completion_text(completion.text, COMPLETION_SUMMARY_CHARS),
+        error: match completion.error {
+            .Some(err) => .Some(clip_completion_text(err, COMPLETION_SUMMARY_CHARS)),
+            .None => .None,
+        },
+        started_at_ms: completion.started_at_ms,
+        finished_at_ms: completion.finished_at_ms,
+    }
+    inbox.pending.push(move clipped)
+    true
+}
+
+/// Acknowledges a child completion (called by terminal `wait`, `status`, or `cleanup`),
+/// retracting any pending unread notification.
+pub fn CompletionInbox.acknowledge(mut inbox: CompletionInbox, id: str) -> bool {
+    let _ = inbox.acknowledged.insert(id.clone())
+    let kept: Vec<ChildCompletion> = []
+    let retracted = false
+    for i in 0u64..inbox.pending.len() {
+        if inbox.pending[i].id == id {
+            retracted = true
+        } else {
+            kept.push(inbox.pending[i].clone())
+        }
+    }
+    inbox.pending = move kept
+    retracted
+}
+
+pub fn CompletionInbox.on_turn_aborted(mut inbox: CompletionInbox) {
+    inbox.suspended = true
+}
+
+pub fn CompletionInbox.on_turn_error(mut inbox: CompletionInbox) {
+    inbox.failed_turn = true
+}
+
+pub fn CompletionInbox.on_turn_succeeded(mut inbox: CompletionInbox) {
+    inbox.failed_turn = false
+}
+
+pub fn CompletionInbox.on_user_input(mut inbox: CompletionInbox) {
+    inbox.suspended = false
+    inbox.failed_turn = false
+}
+
+pub fn CompletionInbox.on_session_tree_navigate(mut inbox: CompletionInbox) -> u64 {
+    let count = inbox.pending.len()
+    for i in 0u64..inbox.pending.len() {
+        let _ = inbox.acknowledged.insert(inbox.pending[i].id.clone())
+    }
+    inbox.pending = []
+    count
+}
+
+pub fn CompletionInbox.pending_count(inbox: CompletionInbox) -> u64 {
+    inbox.pending.len()
+}
+
+pub fn CompletionInbox.is_acknowledged(inbox: CompletionInbox, id: str) -> bool {
+    inbox.acknowledged.contains(id)
+}
+
+pub fn CompletionInbox.is_suspended(inbox: CompletionInbox) -> bool {
+    inbox.suspended
+}
+
+pub fn CompletionInbox.close(mut inbox: CompletionInbox) {
+    inbox.closed = true
+    inbox.pending = []
+    inbox.acknowledged = Set.new<str>()
+}
+
+/// Flushes up to 32 unread completions into one bounded batch notice and acknowledges them.
+pub fn CompletionInbox.flush_batch(
+    mut inbox: CompletionInbox,
+    latest_request: Option<str> = .None,
+    now_ms: u64 = 0u64,
+) -> Option<BatchedCompletionNotice> {
+    if inbox.closed || inbox.suspended || inbox.failed_turn || inbox.pending.is_empty() {
+        return .None
+    }
+    let count = std.num.min(inbox.pending.len(), COMPLETION_MAX_BATCH)
+    let batch = inbox.pending.slice(0u64, count)
+    inbox.pending = inbox.pending.slice(count, inbox.pending.len())
+
+    let raw_per = COMPLETION_BATCH_CHARS / count
+    let per_result = if raw_per > 320u64 {
+        std.num.min(COMPLETION_SUMMARY_CHARS, raw_per - 320u64)
+    } else {
+        0u64
+    }
+
+    let sections: Vec<str> = []
+    let intro = if latest_request.is_some() {
+        "Unread background agent results (batched). Incorporate relevant results into the work for the user's latest request, quoted below. These are run outcomes, not new user requests."
+    } else {
+        "Unread background agent results (batched). Incorporate relevant results into the current task. These are run outcomes, not new user requests."
+    }
+    sections.push(intro)
+    if latest_request is .Some(req) {
+        if !req.trim().is_empty() {
+            sections.push(req.trim())
+        }
+    }
+
+    let ids: Vec<str> = []
+    for i in 0u64..batch.len() {
+        let item = batch[i]
+        ids.push(item.id.clone())
+        let _ = inbox.acknowledged.insert(item.id.clone())
+        let end_ms = if item.finished_at_ms >= item.started_at_ms {
+            item.finished_at_ms
+        } else if now_ms >= item.started_at_ms {
+            now_ms
+        } else {
+            item.started_at_ms
+        }
+        let seconds = (end_ms - item.started_at_ms) / 1_000u64
+        let summary: str = ""
+        if item.error is .Some(err) {
+            if !err.is_empty() {
+                summary.push(err)
+            }
+        }
+        if !item.text.is_empty() {
+            if !summary.is_empty() { summary.push("\n") }
+            summary.push(item.text)
+        }
+        let body = if summary.is_empty() {
+            "no result"
+        } else {
+            clip_completion_text(summary, per_result)
+        }
+        let safe_name = sanitize_one_line(item.name, 80u64)
+        sections.push("Agent ${safe_name} (${item.id}) ${CompletionStatus.as_str(item.status)} after ${seconds}s:\n${body}")
+    }
+
+    .Some(BatchedCompletionNotice {
+        message_type: AGENT_COMPLETION_MESSAGE_TYPE,
+        ids: move ids,
+        content: std.text.join(sections, "\n\n"),
+    })
+}
+
+// --- WriteGuard (allowed write roots + symlink containment) ---
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ShellWritePolicy {
+    Deny,
+    Unconfined,
+}
+
+@derive(Eq, Show)
+pub struct WritePolicy {
+    pub read_only: bool = true,
+    pub writable_roots: Vec<str> = [],
+    pub shell: ShellWritePolicy = .Deny,
+}
+
+@derive(Eq, Show)
+pub enum WriteGuardDecision {
+    Allowed,
+    Denied { reason: str },
+}
+
+@derive(Eq, Show)
+pub struct WriteGuard {
+    pub policy: WritePolicy,
+}
+
+pub fn WritePolicy.deny_all() -> WritePolicy {
+    WritePolicy {
+        read_only: true,
+        writable_roots: [],
+        shell: .Deny,
+    }
+}
+
+pub fn WriteGuard.new(policy: WritePolicy) -> WriteGuard {
+    let normalized_roots: Vec<str> = []
+    if !policy.read_only {
+        for i in 0u64..policy.writable_roots.len() {
+            let root = policy.writable_roots[i].trim()
+            if !root.is_empty() && is_absolute_posix(root) {
+                normalized_roots.push(std.path.normalize(root))
+            }
+        }
+    }
+    WriteGuard {
+        policy: WritePolicy {
+            read_only: policy.read_only,
+            writable_roots: move normalized_roots,
+            shell: policy.shell,
+        },
+    }
+}
+
+/// Parses JSON write policy failing closed to `WritePolicy.deny_all()` on any malformed payload.
+pub fn WriteGuard.parse_policy_json(raw: str) -> WriteGuard {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return WriteGuard.new(WritePolicy.deny_all())
+    }
+    let .Ok(doc) = try { std.json.Value.parse(trimmed)? } else {
+        return WriteGuard.new(WritePolicy.deny_all())
+    }
+    if !(doc is .Object { .. }) {
+        return WriteGuard.new(WritePolicy.deny_all())
+    }
+    let .Some(ro_node) = doc.get_view("readOnly") else {
+        return WriteGuard.new(WritePolicy.deny_all())
+    }
+    let .Some(read_only) = ro_node.as_bool() else {
+        return WriteGuard.new(WritePolicy.deny_all())
+    }
+    let .Some(sh_node) = doc.get_view("shell") else {
+        return WriteGuard.new(WritePolicy.deny_all())
+    }
+    let shell = match sh_node.as_str() {
+        .Some("deny") => ShellWritePolicy.Deny,
+        .Some("unconfined") => ShellWritePolicy.Unconfined,
+        _ => return WriteGuard.new(WritePolicy.deny_all()),
+    }
+    let .Some(.List { items }) = doc.get_view("writableRoots") else {
+        return WriteGuard.new(WritePolicy.deny_all())
+    }
+    let roots: Vec<str> = []
+    for i in 0u64..items.len() {
+        let .Some(r) = items.get(i).as_str() else {
+            return WriteGuard.new(WritePolicy.deny_all())
+        }
+        if !is_absolute_posix(r) || pi_bloodmode.storage.has_nul_byte(r) {
+            return WriteGuard.new(WritePolicy.deny_all())
+        }
+        roots.push(move r)
+    }
+    WriteGuard.new(WritePolicy {
+        read_only: read_only,
+        writable_roots: if read_only { [] } else { move roots },
+        shell: shell,
+    })
+}
+
+/// Checks whether a tool invocation is allowed under the write policy, enforcing BOTH lexical
+/// and real-path (symlink-resolved) confinement inside `writable_roots`.
+pub fn WriteGuard.check_tool_call(
+    guard: WriteGuard,
+    tool_name: str,
+    target_path: Option<str>,
+    cwd: str,
+) -> WriteGuardDecision needs { std.sys.Fs } {
+    if is_shell_tool(tool_name) {
+        return match guard.policy.shell {
+            .Unconfined => .Allowed,
+            .Deny => .Denied {
+                reason: "Fabric write policy refuses ${tool_name}: shell commands cannot be confined; parent must request shell: unconfined",
+            },
+        }
+    }
+    if !is_write_tool(tool_name) {
+        return .Allowed
+    }
+    if guard.policy.read_only {
+        return .Denied {
+            reason: "Fabric write policy refuses ${tool_name}: this agent is read-only",
+        }
+    }
+    let .Some(raw_path) = target_path else {
+        return .Denied {
+            reason: "Fabric write policy refuses ${tool_name}: no path argument",
+        }
+    }
+    if raw_path.is_empty() || pi_bloodmode.storage.has_nul_byte(raw_path) {
+        return .Denied {
+            reason: "Fabric write policy refuses ${tool_name}: invalid path argument",
+        }
+    }
+    let cleaned = strip_leading_at(raw_path)
+    let lexical = resolve_lexical_path(cwd, cleaned)
+    let .Some(real_target) = resolve_nearest_real_path(lexical) else {
+        return .Denied {
+            reason: "Fabric write policy refuses ${tool_name} outside writable roots (unresolvable path): ${raw_path}",
+        }
+    }
+    let lexical_ok = false
+    let real_ok = false
+    for i in 0u64..guard.policy.writable_roots.len() {
+        let root = guard.policy.writable_roots[i]
+        if is_path_inside(root, lexical) {
+            lexical_ok = true
+        }
+        let real_root = resolve_nearest_real_path(root) ?? root.clone()
+        if is_path_inside(real_root, real_target) {
+            real_ok = true
+        }
+    }
+    if lexical_ok && real_ok {
+        .Allowed
+    } else {
+        .Denied {
+            reason: "Fabric write policy refuses ${tool_name} outside writable roots: ${raw_path}",
+        }
+    }
+}
+
+// --- ModelPinGuard (Exact vs Permissive) ---
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ModelAdmissionMode {
+    Exact,
+    Permissive,
+}
+
+@derive(Eq, Show)
+pub struct ModelPinViolation {
+    pub pinned: str,
+    pub actual: str,
+}
+
+@derive(Eq, Show)
+pub enum ModelPinCheck {
+    Allowed,
+    Violated {
+        violation: ModelPinViolation,
+        reason: str,
+    },
+}
+
+@derive(Eq, Show)
+pub struct ModelPinGuard {
+    pub mode: ModelAdmissionMode,
+    pub pinned_model: Option<str> = .None,
+}
+
+pub fn ModelPinGuard.exact(pinned_model: str) -> ModelPinGuard {
+    ModelPinGuard {
+        mode: .Exact,
+        pinned_model: .Some(pinned_model.trim()),
+    }
+}
+
+pub fn ModelPinGuard.permissive(pinned_model: Option<str> = .None) -> ModelPinGuard {
+    ModelPinGuard {
+        mode: .Permissive,
+        pinned_model: pinned_model.clone(),
+    }
+}
+
+pub fn payload_model_field(api: str) -> Option<str> {
+    match api {
+        "openai-completions"
+        | "openai-responses"
+        | "openai-codex-responses"
+        | "anthropic-messages"
+        | "mistral-conversations"
+        | "google-generative-ai"
+        | "google-interactions"
+        | "google-vertex"
+        | "pi-messages" => .Some("model"),
+        "bedrock-converse-stream" => .Some("modelId"),
+        _ => .None,
+    }
+}
+
+pub fn format_model_pin_failure(violation: ModelPinViolation) -> str {
+    "${MODEL_PIN_FAILURE_PREFIX}only ${violation.pinned} may run, but ${violation.actual} was about to run. The provider call was stopped before any request was sent."
+}
+
+pub fn is_model_pin_failure(exit_code: Option<u8>, error: Option<str>) -> bool {
+    if exit_code == .Some(MODEL_PIN_EXIT_CODE) {
+        return true
+    }
+    match error {
+        .Some(msg) => msg.starts_with(MODEL_PIN_FAILURE_PREFIX),
+        .None => false,
+    }
+}
+
+pub fn parse_model_pin_violation(stderr: str) -> Option<ModelPinViolation> {
+    let lines = stderr.lines()
+    let idx = lines.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let line = lines[idx]
+        if try { line.find(MODEL_PIN_MARKER)? } is .Ok(pos) {
+            let json_part = line[(pos + MODEL_PIN_MARKER.len())..line.len()].trim()
+            let .Ok(doc) = try { std.json.Value.parse(json_part)? } else { return .None }
+            let .Some(p_node) = doc.get_view("pinned") else { return .None }
+            let .Some(a_node) = doc.get_view("actual") else { return .None }
+            let .Some(pinned) = p_node.as_str() else { return .None }
+            let .Some(actual) = a_node.as_str() else { return .None }
+            return .Some(ModelPinViolation { pinned: move pinned, actual: move actual })
+        }
+    }
+    .None
+}
+
+pub fn ModelPinGuard.check_model(
+    guard: ModelPinGuard,
+    provider: str,
+    model_id: str,
+) -> ModelPinCheck {
+    if guard.mode == .Permissive {
+        return .Allowed
+    }
+    let actual = if provider.trim().is_empty() || model_id.trim().is_empty() {
+        "none"
+    } else {
+        "${provider.trim()}/${model_id.trim()}"
+    }
+    let pinned = match guard.pinned_model {
+        .Some(p) if !p.trim().is_empty() => p.trim(),
+        _ => "unset",
+    }
+    if pinned != "unset" && actual == pinned {
+        .Allowed
+    } else {
+        let violation = ModelPinViolation { pinned: move pinned, actual: move actual }
+        let reason = format_model_pin_failure(violation)
+        .Violated { violation: move violation, reason: move reason }
+    }
+}
+
+pub fn ModelPinGuard.check_payload_model(
+    guard: ModelPinGuard,
+    api: str,
+    provider: str,
+    model_id: str,
+    payload_model: Option<str>,
+) -> ModelPinCheck {
+    match guard.check_model(provider, model_id) {
+        .Violated { violation, reason } => return .Violated { violation: move violation, reason: move reason },
+        .Allowed => {},
+    }
+    if guard.mode == .Permissive {
+        return .Allowed
+    }
+    if payload_model_field(api).is_none() {
+        return .Allowed
+    }
+    let .Some(sent) = payload_model else {
+        return .Allowed
+    }
+    if sent == model_id {
+        .Allowed
+    } else {
+        let pinned = (guard.pinned_model ?? "unset").clone()
+        let trimmed = if sent.len() > 120u64 { sent[0u64..120u64].clone() } else { sent.clone() }
+        let violation = ModelPinViolation {
+            pinned: move pinned,
+            actual: "payload model \"${trimmed}\"",
+        }
+        let reason = format_model_pin_failure(violation)
+        .Violated { violation: move violation, reason: move reason }
+    }
+}
+
+// --- Private helpers ---
+
+priv fn clip_completion_text(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(limit)
+    "${text[0u64..cut]}\n[truncated; use agents.wait({id}) for the full result]"
+}
+
+priv fn sanitize_one_line(text: str, max_len: u64) -> str {
+    let out: str = ""
+    let i = 0u64
+    let n = text.len()
+    while i < n && out.len() < max_len {
+        let b = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            out.push(" ")
+            i += 1u64
+        } else {
+            let next_i = i + 1u64
+            while next_i < n && !text.is_char_boundary(next_i) {
+                next_i += 1u64
+            }
+            if out.len() + (next_i - i) > max_len {
+                break
+            }
+            out.push(text[i..next_i])
+            i = next_i
+        }
+    }
+    out
+}
+
+priv fn is_write_tool(name: str) -> bool {
+    name == "write" || name == "edit" || name == "write_file" || name == "edit_file"
+}
+
+priv fn is_shell_tool(name: str) -> bool {
+    name == "bash" || name == "powershell"
+}
+
+priv fn is_absolute_posix(p: str) -> bool {
+    !p.is_empty() && p.byte(0u64) == '/'
+}
+
+priv fn strip_leading_at(p: str) -> str {
+    if p.starts_with("@") && p.len() > 1u64 {
+        p[1u64..p.len()].clone()
+    } else {
+        p.clone()
+    }
+}
+
+priv fn resolve_lexical_path(cwd: str, raw: str) -> str {
+    if is_absolute_posix(raw) {
+        std.path.normalize(raw)
+    } else {
+        std.path.normalize(std.path.join(cwd, raw))
+    }
+}
+
+priv fn resolve_nearest_real_path(target: str) -> Option<str> needs { std.sys.Fs } {
+    // std.sys.Fs.resolve resolves symlinks and keeps missing trailing components folded,
+    // failing on symlink cycles or non-directory intermediate components.
+    if (try std.sys.Fs.resolve(target)) is .Ok(resolved) {
+        return .Some(std.path.normalize(resolved))
+    }
+    // Walk up to the nearest existing ancestor when multiple trailing directories do not exist yet.
+    let tail: Vec<str> = []
+    let cur = std.path.normalize(target)
+    loop {
+        if (try std.sys.Fs.lstat(cur)) is .Ok(_) {
+            let .Ok(base_real) = try { std.sys.Fs.resolve(cur)? } else { return .None }
+            let joined = std.path.normalize(base_real)
+            let idx = tail.len()
+            while idx > 0u64 {
+                idx -= 1u64
+                joined = std.path.join(joined, tail[idx])
+            }
+            return .Some(std.path.normalize(joined))
+        }
+        let .Ok(leaf) = try { std.path.file_name_in(std.path.host_flavor(), cur)? } else { return .None }
+        let .Ok(parent) = try { std.path.parent_in(std.path.host_flavor(), cur)? } else { return .None }
+        if parent == cur {
+            return .None
+        }
+        tail.push(move leaf)
+        cur = move parent
+    }
+}
+
+priv fn is_path_inside(root: str, target: str) -> bool {
+    let nr = std.path.normalize(root)
+    let nt = std.path.normalize(target)
+    if nr == nt {
+        return true
+    }
+    if nr == "/" {
+        return is_absolute_posix(nt)
+    }
+    nt.starts_with("${nr}/")
+}

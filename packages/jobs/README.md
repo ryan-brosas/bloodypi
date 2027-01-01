@@ -1,6 +1,6 @@
 # pi_jobs
 
-Native Blood 0.0.26 job runner, stream spooler, state machine, watchdog, and supervision package (`packages/jobs`).
+Native Blood 0.0.30 job runner, stream spooler, state machine, watchdog, and supervision package (`packages/jobs`).
 
 ## Modules
 

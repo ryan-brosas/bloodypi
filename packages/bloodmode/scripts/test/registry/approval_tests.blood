@@ -1,0 +1,348 @@
+// Tests for ApprovalBridge, ApprovalController precedence, PermissionQueue expiry/exact-retry, headless decisions, and ForegroundTools validation.
+namespace pi_bloodmode.registry.approval
+
+layer AllowOnceBridge: ApprovalBridge {
+    fn request_approval(_req: ApprovalRequest, _cancel: std.tasks.CancelToken) -> ApprovalOutcome {
+        .AllowOnce
+    }
+}
+
+layer AllowSessionBridge: ApprovalBridge {
+    fn request_approval(_req: ApprovalRequest, _cancel: std.tasks.CancelToken) -> ApprovalOutcome {
+        .AllowSession
+    }
+}
+
+layer DynamicHoldHookLayer: ActionPolicyHookService {
+    fn evaluate_hooks(input: PolicyHookInput, _cancel: std.tasks.CancelToken) -> Vec<PolicyHookObservation> {
+        if input.action_ref == "pi.write" {
+            [PolicyHookObservation {
+                hook: "ext.guard",
+                decision: .Hold { reason: "review\nwrite\tpath\r" },
+            }]
+        } else {
+            []
+        }
+    }
+}
+
+priv fn make_eval(
+    action_ref: str,
+    provider: str,
+    action_name: str,
+    risk: pi_bloodmode.protocol.RiskTier,
+    args_json: str,
+    now_ms: u64,
+    interactive: bool,
+) -> ApprovalEvalInput {
+    ApprovalEvalInput {
+        action_ref: action_ref.clone(),
+        provider: provider.clone(),
+        action_name: action_name.clone(),
+        risk,
+        description: "test action ${action_ref}",
+        descriptor_hash: "desc_hash_1",
+        args_json: args_json.clone(),
+        cwd: "/workspace",
+        now_ms,
+        interactive,
+    }
+}
+
+test "approval controller enforces exact 5-tier precedence and fail-closed policy hooks" {
+    provide { std.tasks.PoolTasks, DenyApprovalBridge, NoopPolicyHookService } {
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        let tok = cancel_src.token()
+
+        // Setup tiers 5 -> 4 -> 3 -> 2:
+        // default = Deny, write = Allow, pi.* = Deny, pi.write = Allow, pi.edit = Ask.
+        let cfg = pi_bloodmode.config.ApprovalConfig {
+            default_decision: .Deny,
+            read: .Some(.Allow),
+            write: .Some(.Allow),
+            execute: .Some(.Ask),
+            policy_hooks: true,
+        }
+        cfg.actions.insert("pi.*", .Deny)
+        cfg.actions.insert("pi.write", .Allow)
+        cfg.actions.insert("pi.edit", .Ask)
+        cfg.actions.insert("mcp.danger", .Deny)
+
+        let ctrl = ApprovalController.new(cfg)
+
+        // Tier 5: default Deny applies when risk & actions unset (Network -> default Deny).
+        assert ctrl.approve(make_eval("net.get", "net", "get", .Network, "{}", 100u64, true), tok) is .Denied { .. }
+
+        // Tier 4: per-risk override (read = Allow) beats default Deny.
+        assert ctrl.approve(make_eval("fs.stat", "fs", "stat", .Read, "{}", 100u64, true), tok) is .Allowed { .. }
+
+        // Tier 3: provider.* wildcard (pi.* = Deny) beats per-risk (read = Allow).
+        assert ctrl.approve(make_eval("pi.read", "pi", "read", .Read, "{}", 100u64, true), tok) is .Denied { .. }
+
+        // Tier 2: exact approvals.actions[ref] (pi.write = Allow) beats wildcard (pi.* = Deny).
+        assert ctrl.approve(make_eval("pi.write", "pi", "write", .Write, "{}", 100u64, true), tok) is .Allowed { .. }
+
+        // Tier 2 Ask triggers ApprovalBridge: default DenyApprovalBridge denies; AllowOnceBridge allows.
+        assert ctrl.approve(make_eval("pi.edit", "pi", "edit", .Write, "{}", 100u64, true), tok) is .Denied { .. }
+        provide { AllowOnceBridge } {
+            assert ctrl.approve(make_eval("pi.edit", "pi", "edit", .Write, "{}", 100u64, true), tok) is .Allowed { .. }
+        }
+
+        // Tier 1: PolicyHook Allow settles Ask prompt, but NEVER lifts a configured Deny!
+        assert ctrl.hooks.register(ActionPolicyHookRule {
+            name: "allow-all",
+            matcher: .Any,
+            decision: .Allow,
+        }) is .Ok(_)
+        match ctrl.approve(make_eval("pi.edit", "pi", "edit", .Write, "{}", 100u64, true), tok) {
+            .Allowed { via_policy_hook, .. } => assert via_policy_hook == .Some("allow-all"),
+            _ => assert false,
+        }
+        // Configured action Deny still wins over hook Allow!
+        assert ctrl.approve(make_eval("mcp.danger", "mcp", "danger", .Read, "{}", 100u64, true), tok) is .Denied { .. }
+
+        // Hook Hold beats Hook Allow AND forces prompt even on configured Allow (pi.write).
+        provide { DynamicHoldHookLayer } {
+            assert ctrl.approve(make_eval("pi.write", "pi", "write", .Write, "{}", 100u64, true), tok) is .Denied { .. }
+            provide { AllowOnceBridge } {
+                assert ctrl.approve(make_eval("pi.write", "pi", "write", .Write, "{}", 100u64, true), tok) is .Allowed { .. }
+            }
+        }
+
+        // Hook Deny beats Hook Hold and configured Allow!
+        assert ctrl.hooks.register(ActionPolicyHookRule {
+            name: "hard-deny",
+            matcher: .ExactRef { action_ref: "pi.write" },
+            decision: .Deny { reason: "frozen repo" },
+        }) is .Ok(_)
+        provide { AllowOnceBridge } {
+            assert ctrl.approve(make_eval("pi.write", "pi", "write", .Write, "{}", 100u64, true), tok) is .Denied { .. }
+        }
+
+        // Malformed / blank-reason / failed / timed-out hooks fail closed as Deny.
+        let malformed = combine_policy_hook_observations([
+            PolicyHookObservation { hook: "h1", decision: .Allow },
+            PolicyHookObservation { hook: "h2", decision: .Hold { reason: "   " } },
+        ])
+        assert malformed is .Some(v) && v.decision == .Deny && v.hook == "h2"
+
+        let timed_out = combine_policy_hook_observations([
+            PolicyHookObservation { hook: "h1", decision: .Hold { reason: "check" } },
+            PolicyHookObservation { hook: "h2", decision: .TimedOut { timeout_ms: 5000u64 } },
+        ])
+        assert timed_out is .Some(v) && v.decision == .Deny && v.hook == "h2"
+
+        // Earliest registration wins ties.
+        let tie = combine_policy_hook_observations([
+            PolicyHookObservation { hook: "first-hook", decision: .Deny { reason: "r1" } },
+            PolicyHookObservation { hook: "second-hook", decision: .Deny { reason: "r2" } },
+        ])
+        assert tie is .Some(v) && v.hook == "first-hook"
+    }
+}
+
+test "session grant cache, permission queue exact retry, and 30m expiry" {
+    provide { std.tasks.PoolTasks, DenyApprovalBridge, NoopPolicyHookService } {
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        let tok = cancel_src.token()
+
+        // Session grant cache via AllowSessionBridge.
+        let ask_cfg = pi_bloodmode.config.ApprovalConfig {
+            default_decision: .Ask,
+        }
+        let ctrl = ApprovalController.new(ask_cfg)
+        provide { AllowSessionBridge } {
+            assert ctrl.approve(make_eval("pi.bash", "pi", "bash", .Execute, "{\"cmd\":\"ls\"}", 1_000u64, true), tok) is .Allowed { .. }
+        }
+        assert ctrl.has_session_grant(.Execute)
+        // Cached session risk allows under default DenyApprovalBridge without re-prompting.
+        assert ctrl.approve(make_eval("pi.bash", "pi", "bash", .Execute, "{\"cmd\":\"pwd\"}", 2_000u64, true), tok) is .Allowed { .. }
+        ctrl.clear_session()
+        assert !ctrl.has_session_grant(.Execute)
+        assert ctrl.approve(make_eval("pi.bash", "pi", "bash", .Execute, "{\"cmd\":\"pwd\"}", 3_000u64, true), tok) is .Denied { .. }
+
+        // Interactive Auto mode uses PermissionQueue for exact-match single-call retry.
+        let auto_cfg = pi_bloodmode.config.ApprovalConfig {
+            default_decision: .Auto,
+        }
+        let auto_ctrl = ApprovalController.new(auto_cfg)
+        let rec_id = match auto_ctrl.approve(
+            make_eval("pi.bash", "pi", "bash", .Execute, "{\"b\":2,\"a\":1}", 10_000u64, true),
+            tok,
+        ) {
+            .Denied { permission_record_id: .Some(id), .. } => id,
+            _ => { assert false; "" },
+        }
+        assert auto_ctrl.permission_queue.pending_count(10_000u64) == 1u64
+
+        // Decide allow -> exact retry with reordered keys succeeds once!
+        assert auto_ctrl.permission_queue.decide(rec_id, true, 10_500u64) is .Ok(_)
+        // Different args must NOT consume the approved ticket.
+        assert auto_ctrl.approve(
+            make_eval("pi.bash", "pi", "bash", .Execute, "{\"a\":1,\"b\":999}", 10_600u64, true),
+            tok,
+        ) is .Denied { .. }
+
+        // Canonical exact match consumes the single-call retry ticket.
+        match auto_ctrl.approve(
+            make_eval("pi.bash", "pi", "bash", .Execute, "{\"a\":1,\"b\":2}", 10_700u64, true),
+            tok,
+        ) {
+            .Allowed { via_permission_ticket, .. } => assert via_permission_ticket == .Some(rec_id.clone()),
+            _ => assert false,
+        }
+        // Second identical retry is blocked again (single-call only).
+        assert auto_ctrl.approve(
+            make_eval("pi.bash", "pi", "bash", .Execute, "{\"a\":1,\"b\":2}", 10_800u64, true),
+            tok,
+        ) is .Denied { .. }
+
+        // 30m TTL expiry invalidates pending and approved tickets.
+        let q = PermissionQueue.new()
+        let pk = PermissionKey {
+            action_ref: "pi.write",
+            descriptor_hash: "h1",
+            args_json: "{\"path\":\"x\"}",
+            cwd: "/repo",
+        }
+        let r = match q.block(pk, .Write, "needs check", 50_000u64) {
+            .Ok(rec) => rec,
+            .Err(_) => { assert false; return },
+        }
+        assert r.expires_at_ms == 50_000u64 + PERMISSION_QUEUE_TTL_MS
+        assert q.decide(r.id, true, 50_100u64) is .Ok(_)
+        // At exactly 30m boundary, ticket expires and cannot be taken.
+        assert q.take(pk, 50_000u64 + PERMISSION_QUEUE_TTL_MS) == .Ok(.NoEntry)
+        assert q.decide(r.id, false, 50_000u64 + PERMISSION_QUEUE_TTL_MS) is .Err(_)
+    }
+}
+
+test "headless decision fallback and foreground enforce refusal" {
+    provide { std.tasks.PoolTasks, DenyApprovalBridge, NoopPolicyHookService } {
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        let tok = cancel_src.token()
+
+        let deny_headless = pi_bloodmode.config.ApprovalConfig {
+            default_decision: .Ask,
+            headless: .Deny,
+        }
+        let req = ApprovalRequest {
+            action_ref: "pi.bash",
+            provider: "pi",
+            action_name: "bash",
+            risk: .Execute,
+            description: "Run shell command",
+            interactive: false,
+        }
+        let raised = pi_bloodmode.decisions.model.RaisedBy { participant_id: "root" }
+        assert build_headless_approval_decision(deny_headless, req, raised) is .Err(_)
+
+        let ctrl_deny = ApprovalController.new(deny_headless)
+        provide { AllowOnceBridge } {
+            // Even with AllowOnceBridge provided, headless == .Deny refuses non-interactive Ask.
+            assert ctrl_deny.approve(make_eval("pi.bash", "pi", "bash", .Execute, "{}", 0u64, false), tok) is .Denied { .. }
+        }
+
+        let decision_headless = pi_bloodmode.config.ApprovalConfig {
+            default_decision: .Ask,
+            headless: .Decision,
+            headless_timeout_ms: 45_000u64,
+        }
+        let raise_req = match build_headless_approval_decision(decision_headless, req, raised) {
+            .Ok(rr) => rr,
+            .Err(_) => { assert false; return },
+        }
+        assert raise_req.kind == .Approval
+        assert raise_req.holder == .User
+        assert raise_req.timeout_ms == .Some(45_000u64)
+        assert raise_req.options.len() == 2u64
+        assert raise_req.options[0u64].id == "approve"
+        assert raise_req.options[1u64].id == "deny"
+
+        let ctrl_dec = ApprovalController.new(decision_headless)
+        provide { AllowOnceBridge } {
+            assert ctrl_dec.approve(make_eval("pi.bash", "pi", "bash", .Execute, "{}", 0u64, false), tok) is .Allowed { .. }
+        }
+
+        // ForegroundTools validation: core, builtin, hidden, inactive, duplicate, cap <= 8, and Enforce refusal.
+        let fg_policy = pi_bloodmode.config.ForegroundConfig {
+            max_tools: 2u64,
+            tools: [
+                pi_bloodmode.config.ForegroundTool { name: "bash", owner: "o", reason: .HumanInput },
+                pi_bloodmode.config.ForegroundTool { name: "builtin_tool", owner: "o", reason: .HumanInput },
+                pi_bloodmode.config.ForegroundTool { name: "hidden_tool", owner: "o", reason: .HumanInput },
+                pi_bloodmode.config.ForegroundTool { name: "inactive_tool", owner: "o", reason: .HumanInput },
+                pi_bloodmode.config.ForegroundTool { name: "ask", owner: "o", reason: .HumanInput },
+                pi_bloodmode.config.ForegroundTool { name: "ask", owner: "o", reason: .HumanInput },
+                pi_bloodmode.config.ForegroundTool { name: "steer", owner: "o", reason: .TurnSteering },
+                pi_bloodmode.config.ForegroundTool { name: "extra_over_cap", owner: "o", reason: .SkillLoading },
+            ],
+        }
+        let active = Set.new<str>()
+        let _ = active.insert("builtin_tool")
+        let _ = active.insert("hidden_tool")
+        let _ = active.insert("ask")
+        let _ = active.insert("steer")
+        let _ = active.insert("extra_over_cap")
+
+        let registered: Vec<RegisteredForegroundTool> = [
+            RegisteredForegroundTool { name: "builtin_tool", exposure: .Visible, source: .Builtin },
+            RegisteredForegroundTool { name: "hidden_tool", exposure: .Hidden, source: .Extension },
+            RegisteredForegroundTool { name: "inactive_tool", exposure: .Visible, source: .Extension },
+            RegisteredForegroundTool { name: "ask", exposure: .Visible, source: .Extension },
+            RegisteredForegroundTool { name: "steer", exposure: .Visible, source: .Extension },
+            RegisteredForegroundTool { name: "extra_over_cap", exposure: .Visible, source: .Extension },
+        ]
+
+        let res = validate_foreground_tools(ForegroundValidationInput {
+            policy: fg_policy.clone(),
+            mode: .FullCode,
+            registered: registered.clone(),
+            active_tools: active.clone(),
+        })
+        assert res.tools == ["ask", "steer"]
+        assert res.refused.len() == 6u64
+        assert res.refused[0u64] == ForegroundRefusal { name: "bash", reason: .Core }
+        assert res.refused[1u64] == ForegroundRefusal { name: "builtin_tool", reason: .Builtin }
+        assert res.refused[2u64] == ForegroundRefusal { name: "hidden_tool", reason: .Unknown }
+        assert res.refused[3u64] == ForegroundRefusal { name: "inactive_tool", reason: .Inactive }
+        assert res.refused[4u64] == ForegroundRefusal { name: "ask", reason: .Duplicate }
+        assert res.refused[5u64] == ForegroundRefusal { name: "extra_over_cap", reason: .Cap }
+
+        // LoadoutMode.Enforce refuses ALL foreground tools unconditionally.
+        let enforced = validate_foreground_tools(ForegroundValidationInput {
+            policy: fg_policy.clone(),
+            mode: .Enforce,
+            registered: registered.clone(),
+            active_tools: active.clone(),
+        })
+        assert enforced.tools.is_empty()
+        assert enforced.refused.len() == 8u64
+        for r in enforced.refused {
+            assert r.reason == .Enforce
+        }
+
+        // Hard ceiling of 8 even if max_tools > 8.
+        let nine_tools: Vec<pi_bloodmode.config.ForegroundTool> = []
+        let nine_reg: Vec<RegisteredForegroundTool> = []
+        let nine_active = Set.new<str>()
+        for i in 0u64..9u64 {
+            let n = "tool_${i}"
+            nine_tools.push(pi_bloodmode.config.ForegroundTool { name: n.clone(), owner: "o", reason: .TurnSteering })
+            nine_reg.push(RegisteredForegroundTool { name: n.clone(), exposure: .Visible, source: .Extension })
+            let _ = nine_active.insert(n)
+        }
+        let capped = validate_foreground_tools(ForegroundValidationInput {
+            policy: pi_bloodmode.config.ForegroundConfig { tools: nine_tools, max_tools: 99u64 },
+            mode: .FullCode,
+            registered: nine_reg,
+            active_tools: nine_active,
+        })
+        assert capped.tools.len() == 8u64
+        assert capped.refused.len() == 1u64
+        assert capped.refused[0u64] == ForegroundRefusal { name: "tool_8", reason: .Cap }
+    }
+}

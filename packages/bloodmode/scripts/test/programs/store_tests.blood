@@ -1,0 +1,403 @@
+// Tests for pi_bloodmode.programs covering candidate-only save, human-only promote/retire, ref resolution, ambiguity, tamper detection, caps, and stale lock reaping.
+namespace pi_bloodmode.tests.programs.store_tests
+
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0u64..count {
+        out.push(ch)
+    }
+    out
+}
+
+priv fn make_hex_digest(prefix: str, fill: str) -> str {
+    let out = prefix.clone()
+    while out.len() < 64u64 {
+        out.push(fill)
+    }
+    out
+}
+
+test "save creates candidate idempotently, rejects cross-name duplicate content, and validates boundaries" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = pi_bloodmode.programs.ProgramStore.new("/repo/.pi/fabric/programs")
+        // Empty missing store lists cleanly without creating directories.
+        let .Ok(empty_list) = store.list(pi_bloodmode.programs.ProgramListFilter {}) else { assert false; return }
+        assert empty_list.is_empty()
+        assert !std.sys.Fs.exists("/repo/.pi/fabric/programs")?
+
+        let .Ok(first) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "triage",
+            kind: .Script,
+            kernel: .Some("lua"),
+            code: "return 1",
+            description: .Some("first description"),
+        }) else { assert false; return }
+
+        assert first.created
+        assert first.record.version == 1u64
+        assert first.record.name == "triage"
+        assert first.record.kind == .Script
+        assert first.record.kernel == .Some("lua")
+        assert first.record.status == .Candidate
+        assert first.record.description == .Some("first description")
+        assert std.sys.Fs.exists("/repo/.pi/fabric/programs/${first.record.digest}.json")?
+        assert std.sys.Fs.exists("/repo/.pi/fabric/programs/index.json")?
+        assert !std.sys.Fs.exists("/repo/.pi/fabric/programs/.lock")?
+
+        // Saving identical content under the same name deduplicates and keeps original metadata.
+        let .Ok(again) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "triage",
+            kind: .Script,
+            kernel: .Some("lua"),
+            code: "return 1",
+            description: .Some("changed description"),
+        }) else { assert false; return }
+        assert !again.created
+        assert again.record.digest == first.record.digest
+        assert again.record.description == .Some("first description")
+        assert again.record.status == .Candidate
+
+        // Saving identical content under a different name is refused with the existing ref.
+        let cross = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "other",
+            kind: .Script,
+            kernel: .Some("lua"),
+            code: "return 1",
+        })
+        let .Err(cross_err) = cross else { assert false; return }
+        assert cross_err.contains("already saved as triage@")
+
+        // Pipeline kind with identical code produces a distinct digest and saves cleanly.
+        let .Ok(pipe) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "triage-pipe",
+            kind: .Pipeline,
+            code: "return 1",
+        }) else { assert false; return }
+        assert pipe.created
+        assert pipe.record.kind == .Pipeline
+        assert pipe.record.status == .Candidate
+        assert pipe.record.digest != first.record.digest
+
+        // Reordered keys inside input_schema deduplicate to the same content digest.
+        let .Ok(schema_one) = try {
+            std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"string\"},\"a\":{\"type\":\"number\"}}}")?
+        } else { assert false; return }
+        let .Ok(schema_two) = try {
+            std.json.Value.parse("{\"properties\":{\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"string\"}},\"type\":\"object\"}")?
+        } else { assert false; return }
+        let .Ok(canon_first) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "canon-schema",
+            code: "return input.a",
+            input_schema: .Some(schema_one),
+        }) else { assert false; return }
+        let .Ok(canon_second) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "canon-schema",
+            code: "return input.a",
+            input_schema: .Some(schema_two),
+        }) else { assert false; return }
+        assert canon_first.created
+        assert !canon_second.created
+        assert canon_second.record.digest == canon_first.record.digest
+
+        // Validation errors: invalid name, blank code, oversized code, invalid/oversized schema.
+        assert store.save(pi_bloodmode.programs.SaveProgramInput { name: "BadName", code: "return 1" }) is .Err(_)
+        assert store.save(pi_bloodmode.programs.SaveProgramInput { name: "blank", code: "   \n\t " }) is .Err(_)
+
+        let exact_code = repeat_char("a", pi_bloodmode.programs.MAX_PROGRAM_CODE_BYTES)
+        assert store.save(pi_bloodmode.programs.SaveProgramInput { name: "max-code", code: exact_code }) is .Ok(_)
+        let over_code = repeat_char("b", pi_bloodmode.programs.MAX_PROGRAM_CODE_BYTES + 1u64)
+        assert store.save(pi_bloodmode.programs.SaveProgramInput { name: "over-code", code: over_code }) is .Err(_)
+
+        let .Ok(arr_schema) = try { std.json.Value.parse("[]")? } else { assert false; return }
+        assert store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "bad-schema-arr",
+            code: "return 10",
+            input_schema: .Some(arr_schema),
+        }) is .Err(_)
+
+        let .Ok(bad_ref_schema) = try {
+            std.json.Value.parse("{\"$$ref\":\"#/$$defs/missing\"}")?
+        } else { assert false; return }
+        assert store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "bad-schema-ref",
+            code: "return 11",
+            input_schema: .Some(bad_ref_schema),
+        }) is .Err(_)
+
+        let big_desc = repeat_char("z", pi_bloodmode.programs.MAX_INPUT_SCHEMA_BYTES)
+        let .Ok(over_schema) = try {
+            std.json.Value.parse("{\"type\":\"object\",\"description\":\"${big_desc}\"}")?
+        } else { assert false; return }
+        assert store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "over-schema",
+            code: "return 12",
+            input_schema: .Some(over_schema),
+        }) is .Err(_)
+    }
+}
+
+test "resolve_ref, list filtering, and human-only promote/retire follow upstream semantics" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = pi_bloodmode.programs.ProgramStore.new("/repo/.pi/fabric/programs")
+        std.sys.Clock.Test.advance(std.time.millis(1_000i64))
+        let .Ok(s1) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "flow",
+            kernel: .Some("lua"),
+            code: "return 1",
+        }) else { assert false; return }
+        std.sys.Clock.Test.advance(std.time.millis(50i64))
+        let .Ok(s2) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "flow",
+            kernel: .Some("lua"),
+            code: "return 2",
+        }) else { assert false; return }
+
+        // Bare name resolves to newest candidate when none is promoted.
+        let .Ok(r_bare) = store.resolve_ref("flow") else { assert false; return }
+        assert r_bare.digest == s2.record.digest
+        // Prefix (>= 12 hex) and full digest resolve exact versions.
+        let .Ok(r_pref) = store.get(s1.record.short_ref()) else { assert false; return }
+        assert r_pref.digest == s1.record.digest
+        let .Ok(r_full) = store.get(s1.record.digest) else { assert false; return }
+        assert r_full.digest == s1.record.digest
+
+        // Invalid prefixes (< 12 hex or uppercase) and unknown names fail closed.
+        let short11 = s1.record.digest[0u64..11u64]
+        assert store.resolve_ref("flow@${short11}") is .Err(_)
+        assert store.resolve_ref("flow@FFFFFFFFFFFF") is .Err(_)
+        assert store.resolve_ref("flow@ffffffffffff") is .Err(_)
+        assert store.resolve_ref("missing") is .Err(_)
+        assert store.resolve_ref_with("flow", .PromotedOnly) is .Err(_)
+
+        // Non-human promote and retire MUST be refused without changing status.
+        assert store.promote(s1.record.short_ref(), false) is .Err(_)
+        assert store.retire(s1.record.short_ref(), false) is .Err(_)
+        let .Ok(still_cand) = store.get(s1.record.digest) else { assert false; return }
+        assert still_cand.status == .Candidate
+
+        // Human promotion steers bare-name resolution to promoted version even if older.
+        let .Ok(promoted) = store.promote(s1.record.short_ref(), true) else { assert false; return }
+        assert promoted.status == .Promoted
+        let .Ok(r_after_prom) = store.resolve_ref("flow") else { assert false; return }
+        assert r_after_prom.digest == s1.record.digest
+        let .Ok(r_prom_only) = store.resolve_ref_with("flow", .PromotedOnly) else { assert false; return }
+        assert r_prom_only.digest == s1.record.digest
+        assert store.resolve_ref_with(s2.record.digest, .PromotedOnly) is .Err(_)
+
+        // Human retirement of promoted version falls back bare-name resolution to candidate v2.
+        let .Ok(ret1) = store.retire(s1.record.digest, true) else { assert false; return }
+        assert ret1.status == .Retired
+        let .Ok(r_fallback) = store.resolve_ref("flow") else { assert false; return }
+        assert r_fallback.digest == s2.record.digest
+
+        // Retiring v2 leaves no bare-name runnable version, while explicit digest still resolves.
+        let .Ok(ret2) = store.retire("flow", true) else { assert false; return }
+        assert ret2.status == .Retired
+        assert store.resolve_ref("flow") is .Err(_)
+        let .Ok(explicit_retired) = store.get(s2.record.digest) else { assert false; return }
+        assert explicit_retired.status == .Retired
+
+        // List filtering by name and status returns newest first.
+        let .Ok(all_flow) = store.list(pi_bloodmode.programs.ProgramListFilter { name: .Some("flow") }) else { assert false; return }
+        assert all_flow.len() == 2u64
+        assert all_flow[0u64].digest == s2.record.digest
+        assert all_flow[1u64].digest == s1.record.digest
+        assert all_flow[0u64].status == .Retired
+
+        let .Ok(prom_list) = store.list(pi_bloodmode.programs.ProgramListFilter { status: .Some(.Promoted) }) else { assert false; return }
+        assert prom_list.is_empty()
+
+        // Human can re-promote the latest retired version by bare name.
+        let .Ok(repromoted) = store.promote("flow", true) else { assert false; return }
+        assert repromoted.digest == s2.record.digest
+        assert repromoted.status == .Promoted
+    }
+}
+
+test "resolve_ref detects ambiguous name@prefix and disambiguates with longer prefix" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/repo/.pi/fabric/programs"
+        let store = pi_bloodmode.programs.ProgramStore.new(root)
+        let .Ok(saved) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "ambig",
+            code: "return 42",
+        }) else { assert false; return }
+
+        // Inject a sibling index entry sharing the exact first 12 hex characters of `saved.record.digest`.
+        let shared12 = saved.record.digest[0u64..12u64]
+        let next_char = if saved.record.digest.byte(12u64) == '0' { "1" } else { "0" }
+        let colliding = make_hex_digest("${shared12}${next_char}", "f")
+        assert colliding != saved.record.digest
+        assert colliding.starts_with(shared12)
+
+        let idx_json = "{\"version\":1,\"names\":{\"ambig\":[{\"digest\":\"${saved.record.digest}\",\"createdAt\":1},{\"digest\":\"${colliding}\",\"createdAt\":2}]}}"
+        std.sys.write_text("${root}/index.json", idx_json)?
+
+        // 12-char prefix matches both digests -> fails closed with ambiguity error.
+        let .Err(ambig_err) = store.resolve_ref("ambig@${shared12}") else { assert false; return }
+        assert ambig_err.contains("Ambiguous program ref")
+
+        // 16-char prefix uniquely identifies the real tamper-verified record.
+        let unique16 = saved.record.digest[0u64..16u64]
+        let .Ok(disambiguated) = store.resolve_ref("ambig@${unique16}") else { assert false; return }
+        assert disambiguated.digest == saved.record.digest
+    }
+}
+
+test "tamper detection fails closed on disk corruption across MemFs and real filesystem" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bm-prog-tamper-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = std.path.join(tmp.path(), "programs")
+        let store = pi_bloodmode.programs.ProgramStore.new(root)
+        let .Ok(saved) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "safe",
+            kernel: .Some("lua"),
+            code: "return 1",
+        }) else { assert false; return }
+
+        let file = std.path.join(root, "${saved.record.digest}.json")
+        let original = std.sys.Fs.read_text(file)?
+
+        // 1. Mutate code on disk without changing filename or digest.
+        let tampered_code = original.replace("return 1", "return 2")
+        assert tampered_code != original
+        std.sys.write_text(file, tampered_code)?
+
+        let .Err(err_bare) = store.resolve_ref("safe") else { assert false; return }
+        assert err_bare.contains("does not match its content digest")
+        let .Err(err_full) = store.get(saved.record.digest) else { assert false; return }
+        assert err_full.contains("does not match its content digest")
+        let .Err(err_list) = store.list(pi_bloodmode.programs.ProgramListFilter {}) else { assert false; return }
+        assert err_list.contains("does not match its content digest")
+        // Promote/retire must also refuse tampered records.
+        assert store.promote("safe", true) is .Err(_)
+
+        // 2. Swapping another valid record into this digest filename fails closed.
+        let .Ok(other_saved) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "other-safe",
+            kernel: .Some("lua"),
+            code: "return 99",
+        }) else { assert false; return }
+        let other_json = std.sys.Fs.read_text(std.path.join(root, "${other_saved.record.digest}.json"))?
+        std.sys.write_text(file, other_json)?
+        let .Err(swap_err) = store.get(saved.record.digest) else { assert false; return }
+        assert swap_err.contains("does not match its content digest")
+
+        // 3. Corrupt JSON syntax fails closed.
+        std.sys.write_text(file, "{corrupt json")?
+        assert store.get(saved.record.digest) is .Err(_)
+
+        // 4. Restore original -> reads cleanly again.
+        std.sys.write_text(file, original)?
+        let .Ok(restored) = store.get("safe") else { assert false; return }
+        assert restored.digest == saved.record.digest
+        assert restored.code == "return 1"
+    }
+}
+
+test "store enforces exact MAX_PROGRAM_NAMES (1024) and MAX_VERSIONS_PER_NAME (256) caps" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert pi_bloodmode.programs.MAX_PROGRAM_NAMES == 1_024u64
+        assert pi_bloodmode.programs.MAX_VERSIONS_PER_NAME == 256u64
+        assert pi_bloodmode.programs.MAX_PROGRAM_CODE_BYTES == 65_536u64
+        assert pi_bloodmode.programs.MAX_INPUT_SCHEMA_BYTES == 16_384u64
+        assert pi_bloodmode.programs.MAX_PROGRAM_INPUT_BYTES == 65_536u64
+        assert pi_bloodmode.programs.MAX_NESTED_PROGRAM_RUNS == 16u64
+        assert pi_bloodmode.programs.PROGRAM_LOCK_STALE_MS == 30_000i64
+
+        // Test exact 1024-name cap with default ProgramStore.new.
+        let names_root = "/caps/names"
+        std.sys.Fs.make_dir_all(names_root)?
+        let names_buf = std.bytes.Bytes.new()
+        names_buf.push_str("{\"version\":1,\"names\":{")
+        for i in 0u64..pi_bloodmode.programs.MAX_PROGRAM_NAMES {
+            if i > 0u64 { names_buf.push_str(",") }
+            let d = pi_bloodmode.programs.digest.sha256_hex("name-${i}")
+            names_buf.push_str("\"p${i}\":[{\"digest\":\"${d}\",\"createdAt\":${i}}]")
+        }
+        names_buf.push_str("}}")
+        let names_json = names_buf.to_str()?
+        std.sys.write_text("${names_root}/index.json", names_json)?
+
+        let names_store = pi_bloodmode.programs.ProgramStore.new(names_root)
+        let .Err(name_cap_err) = names_store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "overflow-name",
+            code: "return 1025",
+        }) else { assert false; return }
+        assert name_cap_err.contains("1024 names")
+
+        // Adding a new version to an EXISTING name still succeeds when at 1024 names.
+        assert names_store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "p0",
+            code: "return 9999",
+        }) is .Ok(_)
+
+        // Test exact 256-version cap per name with default ProgramStore.new.
+        let vers_root = "/caps/versions"
+        std.sys.Fs.make_dir_all(vers_root)?
+        let vers_buf = std.bytes.Bytes.new()
+        vers_buf.push_str("{\"version\":1,\"names\":{\"crowded\":[")
+        for i in 0u64..pi_bloodmode.programs.MAX_VERSIONS_PER_NAME {
+            if i > 0u64 { vers_buf.push_str(",") }
+            let d = pi_bloodmode.programs.digest.sha256_hex("ver-${i}")
+            vers_buf.push_str("{\"digest\":\"${d}\",\"createdAt\":${i}}")
+        }
+        vers_buf.push_str("]}}")
+        let vers_json = vers_buf.to_str()?
+        std.sys.write_text("${vers_root}/index.json", vers_json)?
+
+        let vers_store = pi_bloodmode.programs.ProgramStore.new(vers_root)
+        let .Err(ver_cap_err) = vers_store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "crowded",
+            code: "return 257",
+        }) else { assert false; return }
+        assert ver_cap_err.contains("256 versions")
+    }
+}
+
+test "directory lock refuses active contention and reaps stale locks after 30_000 ms" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/locktest/programs"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Clock.Test.advance(std.time.millis(10_000i64))
+
+        // Simulate an active writer holding `.lock` created at t = 10_000 ms.
+        let lock_dir = "${root}/.lock"
+        std.sys.Fs.create_dir_mode(lock_dir, 0o700u32)?
+        std.sys.write_text("${lock_dir}/owner", "other-writer\n10000\n")?
+
+        let fast_store = pi_bloodmode.programs.ProgramStore {
+            root: root.clone(),
+            lock_max_attempts: 3u64,
+        }
+        // At t = 25_000 ms (age 15_000 ms <= 30_000 ms), lock is NOT stale -> must time out without removing lock.
+        std.sys.Clock.Test.advance(std.time.millis(15_000i64))
+        let .Err(timeout_err) = fast_store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "blocked",
+            code: "return 1",
+        }) else { assert false; return }
+        assert timeout_err.contains("Timed out")
+        assert std.sys.Fs.exists(lock_dir)?
+
+        // At t = 40_001 ms (age 30_001 ms > 30_000 ms), lock IS stale -> reaped and save succeeds cleanly.
+        std.sys.Clock.Test.advance(std.time.millis(15_001i64))
+        let .Ok(recovered) = fast_store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "after-crash",
+            code: "return 'recovered'",
+        }) else { assert false; return }
+        assert recovered.created
+        assert recovered.record.name == "after-crash"
+        assert !std.sys.Fs.exists(lock_dir)?
+
+        // Empty `.lock` directory (no owner file, mtime 0) is also reaped once stale (> 30_000 ms).
+        std.sys.Fs.create_dir_mode(lock_dir, 0o700u32)?
+        let .Ok(reaped_empty) = fast_store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "after-empty-lock",
+            code: "return 'ok'",
+        }) else { assert false; return }
+        assert reaped_empty.created
+        assert !std.sys.Fs.exists(lock_dir)?
+    }
+}

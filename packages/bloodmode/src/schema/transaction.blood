@@ -1,0 +1,600 @@
+// Atomic before-image capture, bounded file apply, postcondition check, rollback, and quarantine journaling.
+namespace pi_bloodmode.schema.transaction
+
+@derive(Eq, Show)
+pub enum WritePrecondition {
+    Absent,
+    Sha256 { sha256: str },
+}
+
+@derive(Eq, Show)
+pub enum FileOperation {
+    Write { path: str, content: str, expected: WritePrecondition },
+    Edit { path: str, old_text: str, new_text: str, expected_sha256: str },
+    Delete { path: str, expected_sha256: str },
+}
+
+@derive(Eq, Show)
+pub struct BeforeImage {
+    pub path: str,
+    pub absolute: str,
+    pub existed: bool,
+    pub content_base64: Option<str> = .None,
+    pub mode: u32 = 0u32,
+}
+
+pub struct CapturedBeforeImages {
+    pub before: Vec<BeforeImage>,
+    pub declared_paths: Set<str>,
+    pub sorted_paths: Vec<str>,
+    pub total_bytes: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum JournalStatus {
+    Prepared,
+    Applying,
+    Committed,
+    RolledBack,
+    Quarantined,
+}
+
+@derive(Eq, Show)
+pub struct TransactionJournal {
+    pub format: u64 = 1u64,
+    pub id: str,
+    pub status: JournalStatus,
+    pub before: Vec<BeforeImage>,
+    pub created_at_ms: u64,
+    pub error: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RollbackOutcomeKind {
+    Restored,
+    Quarantined,
+}
+
+@derive(Eq, Show)
+pub struct RollbackReport {
+    pub outcome: RollbackOutcomeKind,
+    pub restored_paths: Vec<str>,
+    pub errors: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub enum TransactionError {
+    EmptyOperations,
+    TooManyFiles { count: u64, limit: u64 },
+    TooManyBytes { bytes: u64, limit: u64 },
+    PathInvalid { reason: str },
+    PreconditionFailed { path: str, reason: str },
+    EditMatchError { path: str, reason: str },
+    OutsideDrift { path: str },
+    PostconditionDrift,
+    PostconditionFailed { detail: str },
+    MalformedJournal { reason: str },
+    Io { kind: std.sys.IoKind, path: str },
+}
+
+pub fn JournalStatus.as_str(s: JournalStatus) -> str {
+    match s {
+        .Prepared => "prepared",
+        .Applying => "applying",
+        .Committed => "committed",
+        .RolledBack => "rolled_back",
+        .Quarantined => "quarantined",
+    }
+}
+
+pub fn operation_path(op: FileOperation) -> str {
+    match op {
+        .Write { path, .. } => path.clone(),
+        .Edit { path, .. } => path.clone(),
+        .Delete { path, .. } => path.clone(),
+    }
+}
+
+/// Captures bounded exact before-images for every unique target file before any mutation runs.
+pub fn capture_before_images(
+    workspace_root: str,
+    operations: Vec<FileOperation>,
+    max_files: u64,
+    max_bytes: u64,
+) -> CapturedBeforeImages
+    needs { std.sys.Fs } fails { TransactionError } {
+    if operations.is_empty() {
+        fail .EmptyOperations
+    }
+    if operations.len() > max_files {
+        fail .TooManyFiles { count: operations.len(), limit: max_files }
+    }
+
+    let declared_paths = Set.new<str>()
+    let resolved_map = Map.new<str, pi_bloodmode.state.verify.ResolvedWorkspacePath>()
+    let ordered_paths = Vec.new<str>()
+    let payload_bytes: u64 = 0u64
+
+    for i in 0u64..operations.len() {
+        let op = operations[i]
+        let req_path = operation_path(op)
+        let resolved = try {
+            pi_bloodmode.state.verify.resolve_contained_path(workspace_root, req_path, true)?
+        } catch {
+            err => fail .PathInvalid { reason: describe_path_err(err) },
+        }
+        if !declared_paths.contains(resolved.relative) {
+            declared_paths.insert(resolved.relative.clone())
+            ordered_paths.push(resolved.relative.clone())
+            resolved_map.insert(resolved.relative.clone(), move resolved)
+        }
+        let op_bytes: u64 = match op {
+            .Write { content, .. } => content.len(),
+            .Edit { new_text, .. } => new_text.len(),
+            .Delete { .. } => 0u64,
+        }
+        if op_bytes > max_bytes || payload_bytes > max_bytes - op_bytes {
+            fail .TooManyBytes { bytes: saturating_add(payload_bytes, op_bytes), limit: max_bytes }
+        }
+        payload_bytes += op_bytes
+    }
+
+    if ordered_paths.len() > max_files {
+        fail .TooManyFiles { count: ordered_paths.len(), limit: max_files }
+    }
+    pi_bloodmode.storage.sort_strings_in_place(mut ordered_paths)
+
+    let before = Vec.new<BeforeImage>()
+    let before_bytes: u64 = 0u64
+    for i in 0u64..ordered_paths.len() {
+        let rel = ordered_paths[i]
+        let .Some(resolved) = resolved_map.lookup(rel) else { continue }
+        if !resolved.exists {
+            before.push(BeforeImage {
+                path: resolved.relative.clone(),
+                absolute: resolved.absolute.clone(),
+                existed: false,
+                content_base64: .None,
+                mode: 0u32,
+            })
+            continue
+        }
+        let st = try { std.sys.Fs.lstat(resolved.absolute)? } catch {
+            std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+        }
+        if st.kind != .File {
+            fail .PathInvalid { reason: "target is not a regular file: ${rel}" }
+        }
+        let budget_left = if payload_bytes + before_bytes >= max_bytes {
+            0u64
+        } else {
+            max_bytes - payload_bytes - before_bytes
+        }
+        if st.len > budget_left {
+            fail .TooManyBytes { bytes: saturating_add(payload_bytes + before_bytes, st.len), limit: max_bytes }
+        }
+        let raw = try { std.sys.Fs.read_regular_bounded_nofollow(resolved.absolute, budget_left)? } catch {
+            std.sys.IoError { kind: .Invalid, .. } => fail .TooManyBytes { bytes: max_bytes + 1u64, limit: max_bytes },
+            std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+        }
+        if raw.len() > budget_left {
+            fail .TooManyBytes { bytes: saturating_add(payload_bytes + before_bytes, raw.len()), limit: max_bytes }
+        }
+        before_bytes += raw.len()
+        let encoded = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+        before.push(BeforeImage {
+            path: resolved.relative.clone(),
+            absolute: resolved.absolute.clone(),
+            existed: true,
+            content_base64: .Some(move encoded),
+            mode: (st.mode.to_u64() & 511u64).to_u32(),
+        })
+    }
+
+    CapturedBeforeImages {
+        before: move before,
+        declared_paths: move declared_paths,
+        sorted_paths: move ordered_paths,
+        total_bytes: payload_bytes + before_bytes,
+    }
+}
+
+/// Applies file operations sequentially after checking exact SHA-256 / absent preconditions.
+pub fn apply_operations(workspace_root: str, operations: Vec<FileOperation>)
+    needs { std.sys.Fs } fails { TransactionError } {
+    for i in 0u64..operations.len() {
+        apply_one(workspace_root, operations[i])?
+    }
+}
+
+/// Refuses any modification to paths outside the declared operation set.
+pub fn check_no_outside_drift(
+    before: pi_bloodmode.schema.fingerprint.WorkspaceFingerprint,
+    after: pi_bloodmode.schema.fingerprint.WorkspaceFingerprint,
+    declared_paths: Set<str>,
+) fails { TransactionError } {
+    let checked = Set.new<str>()
+    for i in 0u64..before.sorted_paths.len() {
+        let p = before.sorted_paths[i]
+        checked.insert(p.clone())
+        if declared_paths.contains(p) { continue }
+        if before.entries.lookup(p) != after.entries.lookup(p) {
+            fail .OutsideDrift { path: p.clone() }
+        }
+    }
+    for i in 0u64..after.sorted_paths.len() {
+        let p = after.sorted_paths[i]
+        if checked.contains(p) || declared_paths.contains(p) { continue }
+        if before.entries.lookup(p) != after.entries.lookup(p) {
+            fail .OutsideDrift { path: p.clone() }
+        }
+    }
+}
+
+/// Restores exact before-images in reverse order (removing newly created files, restoring modified
+/// or deleted files). Any failure (including a symlink substituted at a target path) returns
+/// `RollbackOutcomeKind.Quarantined` so callers never silently mask unsafe state.
+pub fn restore_before_images(workspace_root: str, images: Vec<BeforeImage>) -> RollbackReport
+    needs { std.sys.Fs } {
+    let restored = Vec.new<str>()
+    let errors = Vec.new<str>()
+    let idx = images.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let image = images[idx]
+        let resolved_res: Result<pi_bloodmode.state.verify.ResolvedWorkspacePath, pi_bloodmode.state.verify.PathContainmentError> = try {
+            Result<pi_bloodmode.state.verify.ResolvedWorkspacePath, pi_bloodmode.state.verify.PathContainmentError>.Ok(
+                pi_bloodmode.state.verify.resolve_contained_path(workspace_root, image.path, true)?,
+            )
+        } catch {
+            err => Result<pi_bloodmode.state.verify.ResolvedWorkspacePath, pi_bloodmode.state.verify.PathContainmentError>.Err(err),
+        }
+        let resolved = match move resolved_res {
+            .Ok(r) => r,
+            .Err(err) => {
+                errors.push("${image.path}: ${describe_path_err(err)}")
+                continue
+            },
+        }
+        if !image.existed {
+            if resolved.exists {
+                let removed = try {
+                    std.sys.Fs.remove(resolved.absolute)?
+                    true
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        errors.push("${image.path}: remove failed (${kind}): ${path}")
+                        false
+                    },
+                }
+                if removed {
+                    restored.push(image.path.clone())
+                }
+            } else {
+                restored.push(image.path.clone())
+            }
+            continue
+        }
+        let .Some(b64) = image.content_base64 else {
+            errors.push("${image.path}: missing before-image content")
+            continue
+        }
+        let decoded_res: Result<Vec<u8>, std.Malformed> = try {
+            Result<Vec<u8>, std.Malformed>.Ok(
+                std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)?,
+            )
+        } catch {
+            err => Result<Vec<u8>, std.Malformed>.Err(err),
+        }
+        let raw_bytes = match move decoded_res {
+            .Ok(bs) => bs,
+            .Err(_) => {
+                errors.push("${image.path}: corrupt before-image base64")
+                continue
+            },
+        }
+        let wrote = try {
+            std.sys.Fs.write(resolved.absolute, raw_bytes)?
+            true
+        } catch {
+            std.sys.IoError { kind, path } => {
+                errors.push("${image.path}: restore write failed (${kind}): ${path}")
+                false
+            },
+        }
+        if wrote {
+            restored.push(image.path.clone())
+        }
+    }
+    RollbackReport {
+        outcome: if errors.is_empty() { RollbackOutcomeKind.Restored } else { RollbackOutcomeKind.Quarantined },
+        restored_paths: move restored,
+        errors: move errors,
+    }
+}
+
+pub fn write_journal(
+    journal_path: str,
+    journal: TransactionJournal,
+    durability: pi_bloodmode.config.MeshDurability = .Default,
+) needs { std.sys.Fs } fails { TransactionError } {
+    let encoded = encode_journal_json(journal)
+    try {
+        pi_bloodmode.mesh.lock.write_text_atomic(journal_path, "${encoded}\n", durability)?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+    }
+}
+
+pub fn read_journal(journal_path: str) -> TransactionJournal
+    needs { std.sys.Fs } fails { TransactionError } {
+    let text = try { std.sys.Fs.read_text(journal_path)? } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+        std.Malformed { .. } => fail .MalformedJournal { reason: "invalid UTF-8 in journal" },
+    }
+    decode_journal_json(text)?
+}
+
+pub fn encode_journal_json(j: TransactionJournal) -> str {
+    let out: str = "{\"format\":${j.format},\"id\":${json_str(j.id)},\"status\":${json_str(JournalStatus.as_str(j.status))},\"before\":["
+    for i in 0u64..j.before.len() {
+        if i > 0u64 { out.push(",") }
+        let b = j.before[i]
+        out.push("{\"path\":${json_str(b.path)},\"absolute\":${json_str(b.absolute)},\"existed\":${if b.existed { "true" } else { "false" }}")
+        if b.content_base64 is .Some(c) {
+            out.push(",\"content\":${json_str(c)}")
+        }
+        if b.mode > 0u32 {
+            out.push(",\"mode\":${b.mode}")
+        }
+        out.push("}")
+    }
+    out.push("],\"createdAt\":${j.created_at_ms}")
+    if j.error is .Some(err) {
+        out.push(",\"error\":${json_str(err)}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn decode_journal_json(raw: str) -> TransactionJournal fails { TransactionError } {
+    let node = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => fail .MalformedJournal { reason: "invalid journal JSON" },
+    }
+    if !(node is .Object { .. }) {
+        fail .MalformedJournal { reason: "journal root must be an object" }
+    }
+    let format = field_u64(node, "format") ?? 0u64
+    if format != 1u64 {
+        fail .MalformedJournal { reason: "unsupported journal format" }
+    }
+    let .Some(id) = field_str(node, "id") else {
+        fail .MalformedJournal { reason: "journal missing id" }
+    }
+    let .Some(st_str) = field_str(node, "status") else {
+        fail .MalformedJournal { reason: "journal missing status" }
+    }
+    let status = match st_str {
+        "prepared" => JournalStatus.Prepared,
+        "applying" => JournalStatus.Applying,
+        "committed" => JournalStatus.Committed,
+        "rolled_back" => JournalStatus.RolledBack,
+        "quarantined" => JournalStatus.Quarantined,
+        _ => fail .MalformedJournal { reason: "unknown journal status" },
+    }
+    let .Some(before_node) = node.get_view("before") else {
+        fail .MalformedJournal { reason: "journal missing before list" }
+    }
+    let .List { items } = before_node else {
+        fail .MalformedJournal { reason: "journal before must be an array" }
+    }
+    let before = Vec.new<BeforeImage>()
+    for i in 0u64..items.len() {
+        let item = items.get(i).clone()
+        let .Some(path) = field_str(item, "path") else {
+            fail .MalformedJournal { reason: "before-image missing path" }
+        }
+        let .Some(absolute) = field_str(item, "absolute") else {
+            fail .MalformedJournal { reason: "before-image missing absolute" }
+        }
+        let .Some(existed) = field_bool(item, "existed") else {
+            fail .MalformedJournal { reason: "before-image missing existed" }
+        }
+        let mode = (field_u64(item, "mode") ?? 0u64).to_u32()
+        before.push(BeforeImage {
+            path: move path,
+            absolute: move absolute,
+            existed: existed,
+            content_base64: field_str(item, "content"),
+            mode: mode,
+        })
+    }
+    TransactionJournal {
+        format: format,
+        id: move id,
+        status: status,
+        before: move before,
+        created_at_ms: field_u64(node, "createdAt") ?? 0u64,
+        error: field_str(node, "error"),
+    }
+}
+
+priv fn apply_one(workspace_root: str, op: FileOperation)
+    needs { std.sys.Fs } fails { TransactionError } {
+    match op {
+        .Write { path, content, expected } => {
+            let resolved = try {
+                pi_bloodmode.state.verify.resolve_contained_path(workspace_root, path, true)?
+            } catch {
+                err => fail .PathInvalid { reason: describe_path_err(err) },
+            }
+            match expected {
+                .Absent => {
+                    if resolved.exists {
+                        fail .PreconditionFailed {
+                            path: path.clone(),
+                            reason: "expected absent, but file already exists",
+                        }
+                    }
+                },
+                .Sha256 { sha256 } => {
+                    if !resolved.exists {
+                        fail .PreconditionFailed {
+                            path: path.clone(),
+                            reason: "expected existing file matching SHA-256, but file is absent",
+                        }
+                    }
+                    let actual = try {
+                        pi_bloodmode.state.verify.sha256_file_contained(resolved.absolute)?
+                    } catch {
+                        err => fail .PathInvalid { reason: describe_path_err(err) },
+                    }
+                    if actual != normalize_sha256(sha256) {
+                        fail .PreconditionFailed {
+                            path: path.clone(),
+                            reason: "SHA-256 precondition mismatch",
+                        }
+                    }
+                },
+            }
+            try {
+                std.sys.Fs.write(resolved.absolute, std.bytes.of_str(content))?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .Io { kind: kind, path: ep },
+            }
+        },
+        .Delete { path, expected_sha256 } => {
+            let resolved = try {
+                pi_bloodmode.state.verify.resolve_contained_path(workspace_root, path, false)?
+            } catch {
+                err => fail .PathInvalid { reason: describe_path_err(err) },
+            }
+            let actual = try {
+                pi_bloodmode.state.verify.sha256_file_contained(resolved.absolute)?
+            } catch {
+                err => fail .PathInvalid { reason: describe_path_err(err) },
+            }
+            if actual != normalize_sha256(expected_sha256) {
+                fail .PreconditionFailed {
+                    path: path.clone(),
+                    reason: "SHA-256 precondition mismatch",
+                }
+            }
+            try {
+                std.sys.Fs.remove(resolved.absolute)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .Io { kind: kind, path: ep },
+            }
+        },
+        .Edit { path, old_text, new_text, expected_sha256 } => {
+            if old_text.is_empty() {
+                fail .EditMatchError {
+                    path: path.clone(),
+                    reason: "edit old_text must not be empty",
+                }
+            }
+            let resolved = try {
+                pi_bloodmode.state.verify.resolve_contained_path(workspace_root, path, false)?
+            } catch {
+                err => fail .PathInvalid { reason: describe_path_err(err) },
+            }
+            let actual = try {
+                pi_bloodmode.state.verify.sha256_file_contained(resolved.absolute)?
+            } catch {
+                err => fail .PathInvalid { reason: describe_path_err(err) },
+            }
+            if actual != normalize_sha256(expected_sha256) {
+                fail .PreconditionFailed {
+                    path: path.clone(),
+                    reason: "SHA-256 precondition mismatch",
+                }
+            }
+            let raw = try {
+                std.sys.Fs.read_regular_bounded_nofollow(resolved.absolute, pi_bloodmode.schema.fingerprint.MAX_MAX_BYTES)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .Io { kind: kind, path: ep },
+            }
+            let content = try { raw.to_str()? } catch {
+                std.Malformed { .. } => fail .EditMatchError {
+                    path: path.clone(),
+                    reason: "edit target is not valid UTF-8",
+                },
+            }
+            let first = try { content.find(old_text)? } catch {
+                NotFound { .. } => fail .EditMatchError {
+                    path: path.clone(),
+                    reason: "old_text not found in file",
+                },
+            }
+            let second_exists = try {
+                let _ = content.find_from(old_text, first + old_text.len())?
+                true
+            } catch {
+                NotFound { .. } => false,
+            }
+            if second_exists {
+                fail .EditMatchError {
+                    path: path.clone(),
+                    reason: "old_text occurs multiple times; edit requires a unique match",
+                }
+            }
+            let updated: str = content[0u64..first].clone()
+            updated.push(new_text)
+            updated.push(content[first + old_text.len()..content.len()])
+            try {
+                std.sys.Fs.write(resolved.absolute, std.bytes.of_str(updated))?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .Io { kind: kind, path: ep },
+            }
+        },
+    }
+}
+
+priv fn normalize_sha256(s: str) -> str {
+    if pi_bloodmode.storage.is_sha256_hex(s) {
+        "sha256:${s}"
+    } else {
+        s.clone()
+    }
+}
+
+priv fn describe_path_err(err: pi_bloodmode.state.verify.PathContainmentError) -> str {
+    match err {
+        .InvalidPath { path } => "invalid workspace path: ${path}",
+        .PathEscape { path } => "path escapes workspace: ${path}",
+        .SymlinkEscape { path } => "path traverses symbolic link: ${path}",
+        .NotFound { path } => "path does not exist: ${path}",
+        .NotDirectory { path } => "parent is not a directory: ${path}",
+        .NotRegularFile { path } => "path is not a regular file: ${path}",
+        .Io { kind, path } => "I/O error (${kind}): ${path}",
+    }
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn json_str(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn field_str(node: std.json.Value, key: str) -> Option<str> {
+    match node.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn field_u64(node: std.json.Value, key: str) -> Option<u64> {
+    match node.get_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn field_bool(node: std.json.Value, key: str) -> Option<bool> {
+    match node.get_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}

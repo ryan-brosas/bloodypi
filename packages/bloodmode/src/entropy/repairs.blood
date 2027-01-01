@@ -1,0 +1,830 @@
+// Catalog repair classifier, table, catalog-digest invalidation, and atomic persistence.
+namespace pi_bloodmode.entropy.repairs
+
+pub const REPAIR_TABLE_VERSION: u64 = 1u64
+pub const MAX_CATALOG_REPAIRS: u64 = 256u64
+
+priv const REPAIR_TABLE_FILENAME: str = "current.json"
+priv const REPAIR_TABLE_MAX_BYTES: u64 = 1_048_576u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RepairKind {
+    ExtraKeyAlias,
+    UnknownActionAlias,
+}
+
+pub fn RepairKind.as_str(k: RepairKind) -> str {
+    match k {
+        .ExtraKeyAlias => "keyAlias",
+        .UnknownActionAlias => "actionAlias",
+    }
+}
+
+pub fn RepairKind.from_str(s: str) -> Option<RepairKind> {
+    match s {
+        "keyAlias" => .Some(.ExtraKeyAlias),
+        "actionAlias" => .Some(.UnknownActionAlias),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RepairStage {
+    InvocationOuterSchema,
+    InvocationTypecheck,
+    InvocationArgs,
+    InvocationUnknownAction,
+    Didactic,
+    Effect,
+    GuestSyntax,
+}
+
+@derive(Eq, Show)
+pub struct RepairRule {
+    pub kind: RepairKind,
+    /// Full `provider.action` ref for ExtraKeyAlias; `provider` name for UnknownActionAlias.
+    pub target_ref: str,
+    pub from_name: str,
+    pub to_name: str,
+}
+
+pub fn RepairRule.identity(r: RepairRule) -> str {
+    "${r.kind.as_str()}:${r.target_ref}:${r.from_name}:${r.to_name}"
+}
+
+pub struct RepairClassification {
+    pub stage: RepairStage,
+    pub fingerprint: str,
+    pub candidate: Option<RepairRule> = .None,
+}
+
+pub struct RepairTable {
+    pub version: u64 = REPAIR_TABLE_VERSION,
+    pub catalog_digest: str,
+    pub repairs: Vec<RepairRule> = [],
+    pub apply_hits: u64 = 0u64,
+    pub invocation_errors: u64 = 0u64,
+    pub effect_dropped: u64 = 0u64,
+    pub syntax_dropped: u64 = 0u64,
+}
+
+pub fn RepairTable.new(catalog_digest: str) -> RepairTable {
+    RepairTable { catalog_digest: catalog_digest.clone() }
+}
+
+priv fn sort_unique(xs: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<str> = []
+    for x in xs {
+        if seen.insert(x.clone()) { out.push(x.clone()) }
+    }
+    pi_bloodmode.storage.sort_strings_in_place(mut out)
+    out
+}
+
+/// Computes the canonical catalog digest over sorted providers and captured tools.
+pub fn catalog_digest(providers: Vec<str>, captured_tools: Vec<str>) -> str {
+    let sp = sort_unique(providers)
+    let sc = sort_unique(captured_tools)
+    let p_items = std.buf.new<std.json.Value>()
+    for p in sp { p_items.push(.Str { value: p.clone() }) }
+    let c_items = std.buf.new<std.json.Value>()
+    for c in sc { c_items.push(.Str { value: c.clone() }) }
+    let ks = std.buf.new<str>()
+    let vs = std.buf.new<std.json.Value>()
+    ks.push("v")
+    vs.push(std.json.Value.from_u64(1u64))
+    ks.push("providers")
+    vs.push(.List { items: p_items })
+    ks.push("captured")
+    vs.push(.List { items: c_items })
+    pi_bloodmode.storage.stable_json_hash(.Object { keys: ks, values: vs })
+}
+
+priv fn normalize_alnum_form(s: str) -> str {
+    let out = ""
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            let lower: Vec<u8> = [b + 32u8]
+            if (try std.text.from_utf8(lower)) is .Ok(ch) { out.push(ch) }
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push(s[i..i + 1u64])
+        }
+    }
+    out
+}
+
+priv fn key_synonym_classes() -> Vec<Vec<str>> {
+    [
+        ["session", "sessionid", "id", "file", "path"],
+        ["hypothesisid", "id"],
+        ["id", "agentid", "actorid", "runid"],
+        ["query", "q"],
+        ["limit", "max", "pagesize"],
+        ["task", "prompt", "instructions"],
+        ["label", "labels", "name", "title"],
+        ["summary", "description"],
+        ["text", "message", "body"],
+        ["check", "command", "cmd", "script", "predicate"],
+        ["files", "paths"],
+        ["ifversion", "versionref", "version"],
+        ["indices", "index"],
+    ]
+}
+
+priv fn action_synonym_classes() -> Vec<Vec<str>> {
+    [
+        ["recall", "search", "find", "query", "lookup", "grep", "scan", "locate"],
+        ["expand", "get", "read", "fetch", "load", "view", "show"],
+        ["sessions", "list", "ls", "enumerate", "index"],
+        ["transition", "write", "put", "set", "save", "update", "store", "upsert", "append", "post"],
+        ["create", "spawn", "new", "add", "make", "register"],
+        ["publish", "send", "emit", "notify"],
+        ["delete", "remove", "rm", "destroy", "drop", "clear"],
+        ["reload", "restart", "refresh", "rebuild", "reboot"],
+        ["status", "info", "inspect", "health", "describe", "get"],
+        ["run", "execute", "exec", "invoke", "call", "start", "go"],
+        ["cancel", "abort", "stop", "kill", "terminate"],
+        ["verify", "check", "validate", "assert", "confirm", "certify"],
+        ["history", "log", "journal", "events", "timeline", "transitions"],
+        ["subscribe", "watch", "listen", "observe", "follow"],
+        ["request", "begin", "initiate", "trigger", "schedule"],
+        ["commit", "apply", "finalize"],
+        ["ask", "tell", "say", "chat"],
+    ]
+}
+
+/// Resolves a spilled extra key to its unique declared key by casing/separator form, singular/plural,
+/// or shared semantic synonym class. Returns None when already declared, unmatched, or ambiguous.
+pub fn unique_declared_key_for_spelling(spilled: str, declared: Vec<str>) -> Option<str> {
+    if !pi_bloodmode.entropy.compact.entropy_safe_key(std.bytes.of_str(spilled).view_of()) {
+        return .None
+    }
+    for d in declared {
+        if d == spilled { return .None }
+    }
+    let form = normalize_alnum_form(spilled)
+    if form.is_empty() { return .None }
+
+    let declared_forms: Map<str, str> = Map.new<str, str>()
+    let ambiguous: Set<str> = Set.new<str>()
+    for d in declared {
+        let df = normalize_alnum_form(d)
+        if declared_forms.contains(df) {
+            let _ = ambiguous.insert(df.clone())
+            let _ = declared_forms.remove(df)
+        } else if !ambiguous.contains(df) {
+            declared_forms.insert(df, d.clone())
+        }
+    }
+
+    if declared_forms.lookup(form) is .Some(exact) {
+        if exact != spilled { return .Some(exact) }
+        return .None
+    }
+
+    // Unique singular-to-plural form (e.g. `path` -> `paths`).
+    let singulars: Map<str, str> = Map.new<str, str>()
+    let amb_sing: Set<str> = Set.new<str>()
+    for d in declared {
+        let df = normalize_alnum_form(d)
+        if df.len() <= 1u64 || !df.ends_with("s") { continue }
+        let sing = df[0u64..df.len() - 1u64].clone()
+        if sing.is_empty() || declared_forms.contains(sing) || ambiguous.contains(sing) { continue }
+        if singulars.contains(sing) {
+            let _ = amb_sing.insert(sing.clone())
+            let _ = singulars.remove(sing)
+        } else if !amb_sing.contains(sing) {
+            singulars.insert(sing, d.clone())
+        }
+    }
+    if singulars.lookup(form) is .Some(plural_key) {
+        if plural_key != spilled { return .Some(plural_key) }
+        return .None
+    }
+
+    // Semantic synonym classes (fire only when exactly one declared member matches across all classes).
+    let candidates: Set<str> = Set.new<str>()
+    let classes = key_synonym_classes()
+    let df_keys = declared_forms.keys_view()
+    for cls in classes {
+        if !cls.contains(form) { continue }
+        for i in 0u64..df_keys.len() {
+            let df = df_keys[i]
+            if df != form && cls.contains(df) {
+                if declared_forms.lookup(df) is .Some(dk) {
+                    let _ = candidates.insert(dk)
+                }
+            }
+        }
+    }
+    if candidates.len() == 1u64 {
+        let items = candidates.items_view()
+        let hit = items[0u64]
+        if hit != spilled { return .Some(hit.clone()) }
+    }
+    .None
+}
+
+/// Repairs a spilled action name only on unique casing/separator form or unique authored synonym class.
+/// Similarity and edit distance produce suggestions only, never silent repair authority.
+pub fn repair_action_name(declared: Vec<str>, action_name: str) -> (Option<str>, Vec<str>) {
+    let spilled = normalize_alnum_form(action_name)
+    if spilled.is_empty() { return (.None, []) }
+    for d in declared {
+        if d == action_name { return (.None, []) }
+    }
+    let uniq_declared = sort_unique(declared)
+    let exact: Vec<str> = []
+    for d in uniq_declared {
+        if normalize_alnum_form(d) == spilled { exact.push(d.clone()) }
+    }
+    if exact.len() == 1u64 {
+        return (.Some(exact[0u64].clone()), exact)
+    }
+    if exact.len() > 1u64 {
+        return (.None, exact)
+    }
+
+    let class_hits: Vec<str> = []
+    for cls in action_synonym_classes() {
+        if !cls.contains(spilled) { continue }
+        for d in uniq_declared {
+            if cls.contains(normalize_alnum_form(d)) {
+                class_hits.push(d.clone())
+            }
+        }
+    }
+    let uniq_hits = sort_unique(class_hits)
+    if uniq_hits.len() == 1u64 {
+        return (.Some(uniq_hits[0u64].clone()), uniq_hits)
+    }
+    if uniq_hits.len() > 1u64 {
+        return (.None, uniq_hits)
+    }
+
+    // Didactic suggestions via bounded edit distance (never returned as repaired).
+    let max_dist = std.num.max(3u64, spilled.len() / 2u64)
+    let sugg: Vec<str> = []
+    for d in uniq_declared {
+        let dist = pi_bloodmode.entropy.edit_distance(spilled, normalize_alnum_form(d))
+        if dist <= max_dist && sugg.len() < 3u64 {
+            sugg.push(d.clone())
+        }
+    }
+    (.None, sugg)
+}
+
+priv fn contains_ci(haystack: str, needle_lower: str) -> bool {
+    std.text.ascii_lower_str(haystack).contains(needle_lower)
+}
+
+priv fn is_effect_tool(tool_name: str) -> bool {
+    tool_name == "bash"
+        || tool_name == "pi.bash"
+        || tool_name == "powershell"
+        || tool_name == "pi.powershell"
+        || tool_name == "read"
+        || tool_name == "write"
+        || tool_name == "edit"
+        || tool_name == "grep"
+        || tool_name == "find"
+        || tool_name == "ls"
+}
+
+priv fn is_guest_syntax_error(text: str) -> bool {
+    contains_ci(text, "syntaxerror")
+        || contains_ci(text, "syntax error")
+        || contains_ci(text, "unexpected symbol")
+        || contains_ci(text, "unexpected token")
+        || contains_ci(text, "parse error")
+        || contains_ci(text, "'end' expected")
+        || contains_ci(text, "unfinished string")
+}
+
+priv fn extract_after_prefix(text: str, prefix: str) -> Option<str> {
+    let idx = try { text.find(prefix)? } catch { std.NotFound { .. } => return .None }
+    let start = idx + prefix.len()
+    if start >= text.len() { return .None }
+    .Some(text[start..text.len()].clone())
+}
+
+priv fn first_token(s: str) -> str {
+    let trimmed = s.trim()
+    let end = trimmed.len()
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == ',' || b == ')' || b == ':' {
+            end = i
+            break
+        }
+    }
+    trimmed[0u64..end].clone()
+}
+
+priv fn extract_extra_key(msg: str) -> Option<str> {
+    let marker = ": must not have additional properties"
+    let idx = try { msg.find(marker)? } catch { std.NotFound { .. } => return .None }
+    // Scan backwards from idx for '/'
+    let slash: Option<u64> = .None
+    let i = idx
+    while i > 0u64 {
+        i -= 1u64
+        if msg.byte(i) == '/' {
+            slash = .Some(i)
+            break
+        }
+        let b = msg.byte(i)
+        let ok = pi_bloodmode.storage.is_alnum_ascii(b) || b == '_' || b == '$' || b == '-'
+        if !ok { break }
+    }
+    let .Some(sp) = slash else { return .None }
+    let key = msg[sp + 1u64..idx]
+    if key.is_empty() { .None } else { .Some(key.clone()) }
+}
+
+/// Classifies a tool/invocation rejection. Strictly NEVER generates repair candidates for
+/// effect failures or guest syntax/typecheck/didactic errors.
+pub fn classify_rejection(
+    tool_name: str,
+    is_error: bool,
+    error_text: str,
+    declared_keys: Option<Vec<str>>,
+    declared_actions: Option<Vec<str>>,
+) -> Option<RepairClassification> {
+    if !is_error { return .None }
+    let head = if error_text.len() > 400u64 {
+        let b = std.text.floor_char_boundary(error_text, 400u64)
+        error_text[0u64..b]
+    } else {
+        error_text
+    }
+
+    // Guest syntax errors are strictly non-promotable.
+    if is_guest_syntax_error(head) {
+        return .Some(RepairClassification {
+            stage: .GuestSyntax,
+            fingerprint: "syntax:${tool_name}",
+            candidate: .None,
+        })
+    }
+
+    if contains_ci(head, "validation failed for tool") && contains_ci(head, "fabric_exec") {
+        if contains_ci(error_text, "display: must be object") {
+            return .Some(RepairClassification {
+                stage: .InvocationOuterSchema,
+                fingerprint: "outer:display:object",
+                candidate: .None,
+            })
+        }
+        if contains_ci(error_text, "strings: must be object") {
+            return .Some(RepairClassification {
+                stage: .InvocationOuterSchema,
+                fingerprint: "outer:strings:object",
+                candidate: .None,
+            })
+        }
+        if contains_ci(error_text, "code: must have required properties") {
+            return .Some(RepairClassification {
+                stage: .Didactic,
+                fingerprint: "outer:code:required",
+                candidate: .None,
+            })
+        }
+        return .Some(RepairClassification {
+            stage: .InvocationOuterSchema,
+            fingerprint: "outer:unparsed",
+            candidate: .None,
+        })
+    }
+
+    if contains_ci(head, "type error") || contains_ci(head, "type checking failed") {
+        return .Some(RepairClassification {
+            stage: .InvocationTypecheck,
+            fingerprint: "typecheck:${tool_name}",
+            candidate: .None,
+        })
+    }
+
+    if extract_after_prefix(error_text, "Invalid arguments for ") is .Some(rest) {
+        let ref_name = first_token(rest)
+        let extra_key = extract_extra_key(rest)
+        let fp = match extra_key {
+            .Some(k) => "args:${ref_name}:${k}",
+            .None => {
+                let clip_len = std.num.min(rest.len(), 80u64)
+                let b = std.text.floor_char_boundary(rest, clip_len)
+                "args:${ref_name}:${rest[0u64..b]}"
+            },
+        }
+        let cand: Option<RepairRule> = match (extra_key, declared_keys) {
+            (.Some(from_k), .Some(decl)) => match unique_declared_key_for_spelling(from_k, decl) {
+                .Some(to_k) => .Some(RepairRule {
+                    kind: .ExtraKeyAlias,
+                    target_ref: ref_name,
+                    from_name: from_k,
+                    to_name: to_k,
+                }),
+                .None => .None,
+            },
+            _ => .None,
+        }
+        return .Some(RepairClassification {
+            stage: .InvocationArgs,
+            fingerprint: fp,
+            candidate: cand,
+        })
+    }
+
+    if extract_after_prefix(error_text, "Unknown Fabric action:") is .Some(rest) {
+        let full_ref = first_token(rest)
+        let cand: Option<RepairRule> = match declared_actions {
+            .Some(decl) => match try full_ref.find(".") {
+                .Ok(dot) if dot > 0u64 && dot + 1u64 < full_ref.len() => {
+                    let provider = full_ref[0u64..dot].clone()
+                    let action = full_ref[dot + 1u64..full_ref.len()].clone()
+                    let (repaired, _) = repair_action_name(decl, action)
+                    match repaired {
+                        .Some(to_act) => .Some(RepairRule {
+                            kind: .UnknownActionAlias,
+                            target_ref: provider,
+                            from_name: action,
+                            to_name: to_act,
+                        }),
+                        .None => .None,
+                    }
+                },
+                _ => .None,
+            },
+            .None => .None,
+        }
+        return .Some(RepairClassification {
+            stage: .InvocationUnknownAction,
+            fingerprint: "unknown:${full_ref}",
+            candidate: cand,
+        })
+    }
+
+    // Effect failures: edit misses, shell tools, native FS tools, ENOENT, runtime errors.
+    if contains_ci(error_text, "could not find the exact text")
+        || contains_ci(error_text, "could not find edits[")
+    {
+        return .Some(RepairClassification {
+            stage: .Effect,
+            fingerprint: "effect:edit_miss:${tool_name}",
+            candidate: .None,
+        })
+    }
+    if tool_name == "bash" || tool_name == "pi.bash" || tool_name == "powershell" || tool_name == "pi.powershell" {
+        return .Some(RepairClassification {
+            stage: .Effect,
+            fingerprint: "effect:bash",
+            candidate: .None,
+        })
+    }
+    if is_effect_tool(tool_name) {
+        return .Some(RepairClassification {
+            stage: .Effect,
+            fingerprint: "effect:native:${tool_name}",
+            candidate: .None,
+        })
+    }
+    if contains_ci(error_text, "enoent")
+        || contains_ci(error_text, "no such file")
+        || contains_ci(error_text, "path not found")
+        || contains_ci(head, "runtime error")
+    {
+        return .Some(RepairClassification {
+            stage: .Effect,
+            fingerprint: "effect:runtime:${tool_name}",
+            candidate: .None,
+        })
+    }
+
+    .Some(RepairClassification {
+        stage: .Didactic,
+        fingerprint: "other:${tool_name}",
+        candidate: .None,
+    })
+}
+
+/// Promotes a classified candidate into `table`. Strictly refuses effect failures, guest syntax
+/// errors, didactic/typecheck errors, unsafe keys, duplicates, and capacity overflow.
+pub fn promote_repair(mut table: RepairTable, classification: RepairClassification) -> Option<RepairRule> {
+    match classification.stage {
+        .Effect => {
+            table.effect_dropped += 1u64
+            return .None
+        },
+        .GuestSyntax => {
+            table.syntax_dropped += 1u64
+            return .None
+        },
+        .Didactic | .InvocationTypecheck | .InvocationOuterSchema => {
+            table.invocation_errors += 1u64
+            return .None
+        },
+        .InvocationArgs | .InvocationUnknownAction => {
+            table.invocation_errors += 1u64
+        },
+    }
+    let .Some(cand_ref) = classification.candidate else { return .None }
+    let cand = cand_ref.clone()
+    // Ensure candidate kind strictly matches the stage.
+    match (classification.stage, cand.kind) {
+        (.InvocationArgs, .ExtraKeyAlias) => (),
+        (.InvocationUnknownAction, .UnknownActionAlias) => (),
+        _ => return .None,
+    }
+    if table.catalog_digest.trim().is_empty() { return .None }
+    if cand.target_ref.trim().is_empty()
+        || cand.from_name.trim().is_empty()
+        || cand.to_name.trim().is_empty()
+        || cand.from_name == cand.to_name
+    {
+        return .None
+    }
+    if !pi_bloodmode.entropy.compact.entropy_safe_key(std.bytes.of_str(cand.from_name).view_of())
+        || !pi_bloodmode.entropy.compact.entropy_safe_key(std.bytes.of_str(cand.to_name).view_of())
+    {
+        return .None
+    }
+    if table.repairs.len() >= MAX_CATALOG_REPAIRS { return .None }
+    let id = cand.identity()
+    for existing in table.repairs {
+        if existing.identity() == id { return .None }
+    }
+    table.repairs.push(cand.clone())
+    .Some(cand)
+}
+
+/// Invalidates and clears all stored repairs when the live catalog digest changes.
+pub fn invalidate_if_digest_changed(mut table: RepairTable, new_catalog_digest: str) -> bool {
+    if table.catalog_digest == new_catalog_digest { return false }
+    table.catalog_digest = new_catalog_digest.clone()
+    table.repairs = []
+    true
+}
+
+priv fn strict_declared_keys(schema: std.json.Value) -> Option<Vec<str>> {
+    if !schema.is_object() { return .None }
+    if schema.get_view("type") is .Some(tv) {
+        if tv.as_str() != .Some("object") { return .None }
+    } else { return .None }
+    if schema.get_view("additionalProperties") is .Some(av) {
+        if av.as_bool() != .Some(false) { return .None }
+    } else { return .None }
+    if schema.get_view("patternProperties").is_some() { return .None }
+    let .Some(pv) = schema.get_view("properties") else { return .None }
+    match pv.to_owned() {
+        .Object { keys, .. } => {
+            let out: Vec<str> = []
+            for i in 0u64..keys.len() { out.push(keys.get(i).clone()) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+/// Applies active ExtraKeyAlias repairs for `ref_name` to `args`, verifying live schema safety
+/// and rolling back the entire transaction on any collision or post-validation failure.
+pub fn apply_repairs_to_args(
+    mut table: RepairTable,
+    ref_name: str,
+    args: std.json.Value,
+    schema: std.json.Value,
+) -> (std.json.Value, bool) {
+    if !args.is_object() || table.repairs.is_empty() { return (args.clone(), false) }
+    let .Some(declared) = strict_declared_keys(schema) else { return (args.clone(), false) }
+    let declared_set: Set<str> = Set.new<str>()
+    for d in declared { let _ = declared_set.insert(d.clone()) }
+
+    let sources_by_target: Map<str, str> = Map.new<str, str>()
+    let applicable_count = 0u64
+    for r in table.repairs {
+        if r.kind != .ExtraKeyAlias || r.target_ref != ref_name { continue }
+        if args.get_view(r.from_name).is_none() { continue }
+        if r.from_name == r.to_name || declared_set.contains(r.from_name) || !declared_set.contains(r.to_name) {
+            continue
+        }
+        if unique_declared_key_for_spelling(r.from_name, declared) != .Some(r.to_name.clone()) {
+            continue
+        }
+        // Refuse entire transaction if target is already supplied or multiple aliases collide.
+        if args.get_view(r.to_name).is_some() { return (args.clone(), false) }
+        if sources_by_target.lookup(r.to_name) is .Some(prev_src) {
+            if prev_src != r.from_name { return (args.clone(), false) }
+            continue
+        }
+        sources_by_target.insert(r.to_name.clone(), r.from_name.clone())
+        applicable_count += 1u64
+    }
+    if applicable_count == 0u64 { return (args.clone(), false) }
+
+    let removed_sources: Set<str> = Set.new<str>()
+    let target_keys = sources_by_target.keys_view()
+    for i in 0u64..target_keys.len() {
+        if sources_by_target.lookup(target_keys[i]) is .Some(src) {
+            let _ = removed_sources.insert(src)
+        }
+    }
+
+    let out_keys = std.buf.new<str>()
+    let out_vals = std.buf.new<std.json.Value>()
+    match args {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys.get(i)
+                if removed_sources.contains(k) { continue }
+                out_keys.push(k.clone())
+                out_vals.push(values.get(i).clone())
+            }
+        },
+        _ => return (args.clone(), false),
+    }
+    for i in 0u64..target_keys.len() {
+        let target = target_keys[i]
+        if sources_by_target.lookup(target) is .Some(src) {
+            if args.get_view(src) is .Some(val_v) {
+                out_keys.push(target.clone())
+                out_vals.push(val_v.to_owned())
+            }
+        }
+    }
+    let candidate = std.json.Value.Object { keys: out_keys, values: out_vals }
+    let valid = match pi_schema.compiler.compile_raw_value(schema, pi_schema.compiler.CompileOptions {}) {
+        .Ok(compiled) => compiled.check(candidate),
+        .Err(_) => false,
+    }
+    if !valid { return (args.clone(), false) }
+    table.apply_hits += 1u64
+    (candidate, true)
+}
+
+/// Applies active UnknownActionAlias repairs for `provider`, re-verifying against live declared actions.
+pub fn apply_repairs_to_action(
+    mut table: RepairTable,
+    provider: str,
+    action_name: str,
+    declared: Vec<str>,
+) -> Option<str> {
+    if table.repairs.is_empty() || declared.contains(action_name) { return .None }
+    let (live_opt, _) = repair_action_name(declared, action_name)
+    let .Some(live_target) = live_opt else { return .None }
+    for r in table.repairs {
+        if r.kind != .UnknownActionAlias { continue }
+        if r.target_ref == provider && r.from_name == action_name && r.to_name == live_target {
+            table.apply_hits += 1u64
+            return .Some(r.to_name.clone())
+        }
+    }
+    .None
+}
+
+pub fn apply_repairs(
+    mut table: RepairTable,
+    ref_name: str,
+    args: std.json.Value,
+    schema: std.json.Value,
+) -> (std.json.Value, bool) {
+    apply_repairs_to_args(mut table, ref_name, args, schema)
+}
+
+pub fn encode_repair_table(table: RepairTable) -> str {
+    let ks = std.buf.new<str>()
+    let vs = std.buf.new<std.json.Value>()
+    ks.push("version")
+    vs.push(std.json.Value.from_u64(table.version))
+    ks.push("catalogDigest")
+    vs.push(.Str { value: table.catalog_digest.clone() })
+    let items = std.buf.new<std.json.Value>()
+    for r in table.repairs {
+        let rks = std.buf.new<str>()
+        let rvs = std.buf.new<std.json.Value>()
+        rks.push("kind")
+        rvs.push(.Str { value: r.kind.as_str() })
+        match r.kind {
+            .ExtraKeyAlias => {
+                rks.push("ref")
+                rvs.push(.Str { value: r.target_ref.clone() })
+            },
+            .UnknownActionAlias => {
+                rks.push("provider")
+                rvs.push(.Str { value: r.target_ref.clone() })
+            },
+        }
+        rks.push("from")
+        rvs.push(.Str { value: r.from_name.clone() })
+        rks.push("to")
+        rvs.push(.Str { value: r.to_name.clone() })
+        items.push(.Object { keys: rks, values: rvs })
+    }
+    ks.push("repairs")
+    vs.push(.List { items: items })
+    "${pi_bloodmode.storage.stable_json_encode(.Object { keys: ks, values: vs })}\n"
+}
+
+pub fn decode_repair_table(raw: str) -> Result<RepairTable, str> {
+    let parsed = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => return .Err("repair table is malformed JSON"),
+    }
+    if !parsed.is_object() { return .Err("repair table is invalid") }
+    let .Some(vv) = parsed.get_view("version") else { return .Err("repair table missing version") }
+    if vv.as_u64() != .Some(REPAIR_TABLE_VERSION) { return .Err("repair table invalid version") }
+    let .Some(dv) = parsed.get_view("catalogDigest") else { return .Err("repair table missing catalogDigest") }
+    let .Some(digest) = dv.as_str() else { return .Err("repair table invalid catalogDigest") }
+    if digest.trim().is_empty() { return .Err("repair table empty catalogDigest") }
+    let .Some(rv) = parsed.get_view("repairs") else { return .Err("repair table missing repairs") }
+
+    let repairs: Vec<RepairRule> = []
+    let seen: Set<str> = Set.new<str>()
+    match rv.to_owned() {
+        .List { items } => {
+            if items.len() > MAX_CATALOG_REPAIRS { return .Err("repair table exceeds max repairs") }
+            for i in 0u64..items.len() {
+                let entry = items.get(i).clone()
+                if !entry.is_object() { return .Err("repair table invalid entry") }
+                let .Some(kv) = entry.get_view("kind") else { return .Err("repair entry missing kind") }
+                let .Some(ks) = kv.as_str() else { return .Err("repair entry invalid kind") }
+                let .Some(kind) = RepairKind.from_str(ks) else { continue }
+                let target_key = match kind {
+                    .ExtraKeyAlias => "ref",
+                    .UnknownActionAlias => "provider",
+                }
+                let .Some(tv) = entry.get_view(target_key) else { return .Err("repair entry missing target") }
+                let .Some(ts) = tv.as_str() else { return .Err("repair entry invalid target") }
+                let .Some(fv) = entry.get_view("from") else { return .Err("repair entry missing from") }
+                let .Some(fs) = fv.as_str() else { return .Err("repair entry invalid from") }
+                let .Some(tov) = entry.get_view("to") else { return .Err("repair entry missing to") }
+                let .Some(tos) = tov.as_str() else { return .Err("repair entry invalid to") }
+                if ts.trim().is_empty() || fs.trim().is_empty() || tos.trim().is_empty() {
+                    return .Err("repair entry empty field")
+                }
+                let rule = RepairRule {
+                    kind: kind,
+                    target_ref: ts.trim().clone(),
+                    from_name: fs.trim().clone(),
+                    to_name: tos.trim().clone(),
+                }
+                if seen.insert(rule.identity()) { repairs.push(rule) }
+            }
+        },
+        _ => return .Err("repair table repairs must be array"),
+    }
+    .Ok(RepairTable {
+        version: REPAIR_TABLE_VERSION,
+        catalog_digest: digest.trim().clone(),
+        repairs: move repairs,
+    })
+}
+
+/// Loads `current.json` from `dir`. Missing or digest-mismatched tables start fresh without error;
+/// unreadable or malformed tables return Err so callers never silently overwrite damaged files.
+pub fn load_repair_table(dir: str, expected_digest: str) -> Result<RepairTable, str> needs { std.sys.Fs } {
+    let target = std.path.join(dir, REPAIR_TABLE_FILENAME)
+    let exists = try { std.sys.Fs.exists(target)? } catch {
+        std.sys.IoError { .. } => return .Err("repair table is unreadable"),
+    }
+    if !exists { return .Ok(RepairTable.new(expected_digest)) }
+    let .Some(raw) = pi_bloodmode.storage.read_bounded_private(target, REPAIR_TABLE_MAX_BYTES) else {
+        return .Err("repair table is unreadable")
+    }
+    let table = decode_repair_table(raw)?
+    if table.catalog_digest != expected_digest {
+        return .Ok(RepairTable.new(expected_digest))
+    }
+    .Ok(table)
+}
+
+/// Atomically persists `table` with mode 0600, merging persisted same-digest repairs and refusing
+/// to overwrite a damaged on-disk table.
+pub fn save_repair_table(dir: str, table: RepairTable) -> Result<RepairTable, str> needs { std.sys.Fs } {
+    let persisted = load_repair_table(dir, table.catalog_digest)?
+    let merged: Vec<RepairRule> = []
+    let seen: Set<str> = Set.new<str>()
+    for r in persisted.repairs {
+        if merged.len() >= MAX_CATALOG_REPAIRS { break }
+        if seen.insert(r.identity()) { merged.push(r.clone()) }
+    }
+    for r in table.repairs {
+        if merged.len() >= MAX_CATALOG_REPAIRS { break }
+        if seen.insert(r.identity()) { merged.push(r.clone()) }
+    }
+    let out = RepairTable {
+        version: REPAIR_TABLE_VERSION,
+        catalog_digest: table.catalog_digest.clone(),
+        repairs: move merged,
+        apply_hits: table.apply_hits,
+        invocation_errors: table.invocation_errors,
+        effect_dropped: table.effect_dropped,
+        syntax_dropped: table.syntax_dropped,
+    }
+    let target = std.path.join(dir, REPAIR_TABLE_FILENAME)
+    try {
+        pi_bloodmode.storage.write_text_atomic_private(target, encode_repair_table(out))?
+        .Ok(out)
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to save repair table"),
+    }
+}

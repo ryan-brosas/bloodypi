@@ -1,6 +1,6 @@
 # pi_review
 
-Native Blood 0.0.26 structural review, verified runtime policy gating, and multiscale graph diffusion exposure package built on `pi_repomap.substrate`.
+Native Blood 0.0.30 structural review, verified runtime policy gating, and multiscale graph diffusion exposure package built on `pi_repomap.substrate`.
 
 ## Modules
 

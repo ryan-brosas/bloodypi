@@ -1,0 +1,1005 @@
+// Owns the content-addressed ProgramStore, typed program models, directory locking with stale reaping, and human-only promotion/retirement.
+namespace pi_bloodmode.programs
+
+pub const PROGRAM_RECORD_VERSION: u64 = 1u64
+pub const PROGRAM_INDEX_VERSION: u64 = 1u64
+pub const MAX_PROGRAM_NAMES: u64 = 1_024u64
+pub const MAX_VERSIONS_PER_NAME: u64 = 256u64
+pub const MAX_PROGRAM_CODE_BYTES: u64 = 65_536u64
+pub const MAX_INPUT_SCHEMA_BYTES: u64 = 16_384u64
+pub const MAX_PROGRAM_INPUT_BYTES: u64 = 65_536u64
+pub const MAX_PROGRAM_DESCRIPTION_CHARS: u64 = 1_000u64
+pub const MAX_PROGRAM_REF_CHARS: u64 = 129u64
+pub const MAX_NESTED_PROGRAM_RUNS: u64 = 16u64
+pub const PROGRAM_LOCK_STALE_MS: i64 = 30_000i64
+
+priv const DEFAULT_LOCK_ATTEMPTS: u64 = 500u64
+priv const LOCK_RETRY_SLEEP_NS: i64 = 10_000_000i64
+priv const MAX_KERNEL_NAME_CHARS: u64 = 64u64
+priv const LOCK_DIR_MODE: u32 = 0o700u32
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ProgramStatus {
+    Candidate,
+    Promoted,
+    Retired,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ProgramKind {
+    Script,
+    Pipeline,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ResolveMode {
+    AnyRunnable,
+    PromotedOnly,
+}
+
+pub struct ProgramRecord {
+    pub version: u64 = PROGRAM_RECORD_VERSION,
+    pub digest: str,
+    pub name: str,
+    pub kind: ProgramKind,
+    pub kernel: Option<str> = .None,
+    pub code: str,
+    pub description: Option<str> = .None,
+    pub input_schema: Option<std.json.Value> = .None,
+    pub created_at_ms: u64,
+    pub status: ProgramStatus,
+}
+
+@derive(Eq, Show)
+pub struct ProgramSummary {
+    pub ref_str: str,
+    pub name: str,
+    pub digest: str,
+    pub kind: ProgramKind,
+    pub kernel: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub created_at_ms: u64,
+    pub status: ProgramStatus,
+}
+
+@derive(Eq, Show)
+pub struct ProgramVersionEntry {
+    pub digest: str,
+    pub created_at_ms: u64,
+}
+
+pub struct ProgramIndex {
+    pub version: u64 = PROGRAM_INDEX_VERSION,
+    pub names: Map<str, Vec<ProgramVersionEntry>>,
+}
+
+pub struct SaveProgramInput {
+    pub name: str,
+    pub kind: ProgramKind = .Script,
+    pub kernel: Option<str> = .None,
+    pub code: str,
+    pub description: Option<str> = .None,
+    pub input_schema: Option<std.json.Value> = .None,
+}
+
+pub struct SaveProgramOutcome {
+    pub record: ProgramRecord,
+    pub created: bool,
+}
+
+@derive(Eq, Show)
+pub struct ProgramListFilter {
+    pub name: Option<str> = .None,
+    pub status: Option<ProgramStatus> = .None,
+}
+
+pub struct ProgramStore {
+    pub root: str,
+    pub max_names: u64 = MAX_PROGRAM_NAMES,
+    pub max_versions_per_name: u64 = MAX_VERSIONS_PER_NAME,
+    pub lock_stale_ms: i64 = PROGRAM_LOCK_STALE_MS,
+    pub lock_max_attempts: u64 = DEFAULT_LOCK_ATTEMPTS,
+}
+
+pub fn ProgramStatus.as_str(status: ProgramStatus) -> str {
+    match status {
+        .Candidate => "candidate",
+        .Promoted => "promoted",
+        .Retired => "retired",
+    }
+}
+
+pub fn ProgramStatus.parse(raw: str) -> Result<ProgramStatus, str> {
+    match raw {
+        "candidate" => .Ok(.Candidate),
+        "promoted" => .Ok(.Promoted),
+        "retired" => .Ok(.Retired),
+        _ => .Err("Invalid program status '${raw}' (expected candidate, promoted, or retired)"),
+    }
+}
+
+pub fn ProgramKind.as_str(kind: ProgramKind) -> str {
+    match kind {
+        .Script => "script",
+        .Pipeline => "pipeline",
+    }
+}
+
+pub fn ProgramKind.parse(raw: str) -> Result<ProgramKind, str> {
+    match raw {
+        "script" => .Ok(.Script),
+        "pipeline" => .Ok(.Pipeline),
+        _ => .Err("Invalid program kind '${raw}' (expected script or pipeline)"),
+    }
+}
+
+pub fn ProgramIndex.empty() -> ProgramIndex {
+    ProgramIndex {
+        version: PROGRAM_INDEX_VERSION,
+        names: Map.new<str, Vec<ProgramVersionEntry>>(),
+    }
+}
+
+pub fn ProgramRecord.short_ref(record: ProgramRecord) -> str {
+    pi_bloodmode.programs.digest.format_short_ref(record.name, record.digest)
+}
+
+pub fn ProgramRecord.full_ref(record: ProgramRecord) -> str {
+    pi_bloodmode.programs.digest.format_full_ref(record.name, record.digest)
+}
+
+pub fn ProgramRecord.verify_digest(record: ProgramRecord) -> bool {
+    pi_bloodmode.programs.digest.verify_program_digest(
+        record.digest,
+        ProgramKind.as_str(record.kind),
+        record.kernel,
+        record.code,
+        record.input_schema,
+    )
+}
+
+pub fn summarize_program(record: ProgramRecord) -> ProgramSummary {
+    ProgramSummary {
+        ref_str: record.short_ref(),
+        name: record.name.clone(),
+        digest: record.digest.clone(),
+        kind: record.kind,
+        kernel: record.kernel.clone(),
+        description: record.description.clone(),
+        created_at_ms: record.created_at_ms,
+        status: record.status,
+    }
+}
+
+pub fn ProgramStore.new(root: str) -> ProgramStore {
+    ProgramStore { root: root.clone() }
+}
+
+/// Validates and saves a program as `ProgramStatus.Candidate`.
+/// Identical content under the same name deduplicates idempotently; identical content under another name is refused.
+pub fn ProgramStore.save(
+    store: ProgramStore,
+    input: SaveProgramInput,
+) -> Result<SaveProgramOutcome, str> needs { std.sys.Fs, std.sys.Clock } {
+    let candidate = build_candidate_record(input, wall_time_ms())?
+    let lock = acquire_store_lock(store)?
+    defer release_store_lock(lock)
+
+    let record_path = record_file_path(store.root, candidate.digest)?
+    if read_verified_record_file(record_path, candidate.digest)? is .Some(existing) {
+        if existing.name != candidate.name {
+            return .Err("Identical program content is already saved as ${existing.short_ref()}; reuse that ref")
+        }
+        return .Ok(SaveProgramOutcome {
+            record: move existing,
+            created: false,
+        })
+    }
+
+    let index = read_index(store.root)?
+    let existing_versions = index.names.lookup(candidate.name)
+    let is_new_name = existing_versions.is_none()
+    if is_new_name && index.names.len() >= store.max_names {
+        return .Err("Program store holds the maximum of ${store.max_names} names")
+    }
+    let versions = match move existing_versions {
+        .Some(vs) => move vs,
+        .None => [],
+    }
+    if versions.len() >= store.max_versions_per_name {
+        return .Err("Program ${candidate.name} holds the maximum of ${store.max_versions_per_name} versions")
+    }
+
+    write_json_atomic(record_path, encode_record_json(candidate))?
+    versions.push(ProgramVersionEntry {
+        digest: candidate.digest.clone(),
+        created_at_ms: candidate.created_at_ms,
+    })
+    index.names.insert(candidate.name.clone(), move versions)
+    write_json_atomic(index_file_path(store.root), encode_index_json(index))?
+    .Ok(SaveProgramOutcome {
+        record: move candidate,
+        created: true,
+    })
+}
+
+/// Reads and tamper-verifies one saved program by bare name, `name@<prefix>=12..64`, or full 64-hex digest.
+pub fn ProgramStore.get(store: ProgramStore, ref_str: str) -> Result<ProgramRecord, str> needs { std.sys.Fs } {
+    store.resolve_ref(ref_str)
+}
+
+/// Resolves a ref to a tamper-verified record (`name` selects newest promoted else newest candidate).
+pub fn ProgramStore.resolve_ref(
+    store: ProgramStore,
+    ref_str: str,
+) -> Result<ProgramRecord, str> needs { std.sys.Fs } {
+    store.resolve_ref_with(ref_str, .AnyRunnable)
+}
+
+/// Resolves a ref to a tamper-verified record under an explicit `ResolveMode` (`AnyRunnable` or `PromotedOnly`).
+pub fn ProgramStore.resolve_ref_with(
+    store: ProgramStore,
+    ref_str: str,
+    mode: ResolveMode,
+) -> Result<ProgramRecord, str> needs { std.sys.Fs } {
+    if ref_str.is_empty() || ref_str.len() > MAX_PROGRAM_REF_CHARS {
+        return .Err("Program ref must be a name, name@digest, or a full digest")
+    }
+
+    let resolved = if pi_bloodmode.programs.digest.is_sha256_hex(ref_str) {
+        let path = record_file_path(store.root, ref_str)?
+        let .Some(rec) = read_verified_record_file(path, ref_str)? else {
+            return .Err("Unknown program: ${ref_str}")
+        }
+        move rec
+    } else if try { ref_str.find("@")? } is .Ok(at_idx) {
+        let name = pi_bloodmode.programs.digest.validate_program_name(ref_str[0u64..at_idx].clone())?
+        let prefix = ref_str[(at_idx + 1u64)..ref_str.len()].clone()
+        if !pi_bloodmode.programs.digest.is_digest_prefix(prefix) {
+            return .Err("Program ref digest must be at least ${pi_bloodmode.programs.digest.MIN_DIGEST_PREFIX_CHARS} lowercase hex characters")
+        }
+        let index = read_index(store.root)?
+        let .Some(versions) = index.names.lookup(name) else {
+            return .Err("Unknown program: ${name}")
+        }
+        if versions.is_empty() {
+            return .Err("Unknown program: ${name}")
+        }
+        let matched_digests: Vec<str> = []
+        for i in 0u64..versions.len() {
+            let d = versions[i].digest
+            if d.starts_with(prefix) && !matched_digests.contains(d) {
+                matched_digests.push(d.clone())
+            }
+        }
+        if matched_digests.is_empty() {
+            return .Err("Unknown program: ${ref_str}")
+        }
+        if matched_digests.len() > 1u64 {
+            return .Err("Ambiguous program ref ${ref_str}; use more digest characters")
+        }
+        let target_digest = matched_digests[0u64]
+        let path = record_file_path(store.root, target_digest)?
+        let .Some(rec) = read_verified_record_file(path, target_digest)? else {
+            return .Err("Unknown program: ${ref_str}")
+        }
+        if rec.name != name {
+            return .Err("Program record ${target_digest}.json belongs to '${rec.name}', not '${name}'")
+        }
+        move rec
+    } else {
+        let name = pi_bloodmode.programs.digest.validate_program_name(ref_str)?
+        let index = read_index(store.root)?
+        let .Some(versions) = index.names.lookup(name) else {
+            return .Err("Unknown program: ${name}")
+        }
+        if versions.is_empty() {
+            return .Err("Unknown program: ${name}")
+        }
+        let ordered = sort_versions_newest_first(versions)
+        let best_promoted: Option<ProgramRecord> = .None
+        let best_candidate: Option<ProgramRecord> = .None
+        for i in 0u64..ordered.len() {
+            let d = ordered[i].digest
+            let path = record_file_path(store.root, d)?
+            if read_verified_record_file(path, d)? is .Some(rec) {
+                if rec.name != name {
+                    return .Err("Program record ${d}.json belongs to '${rec.name}', not '${name}'")
+                }
+                match rec.status {
+                    .Promoted => {
+                        if best_promoted.is_none() {
+                            best_promoted = .Some(move rec)
+                        }
+                    },
+                    .Candidate => {
+                        if best_candidate.is_none() {
+                            best_candidate = .Some(move rec)
+                        }
+                    },
+                    .Retired => {},
+                }
+            }
+        }
+        match move best_promoted {
+            .Some(rec) => move rec,
+            .None => match mode {
+                .PromotedOnly => return .Err("Program ${name} has no promoted version"),
+                .AnyRunnable => match move best_candidate {
+                    .Some(rec) => move rec,
+                    .None => return .Err("Program ${name} has no runnable version (all retired); name a version explicitly"),
+                },
+            },
+        }
+    }
+
+    if mode == .PromotedOnly && resolved.status != .Promoted {
+        return .Err("Program ${resolved.short_ref()} is ${ProgramStatus.as_str(resolved.status)}, not promoted")
+    }
+    .Ok(move resolved)
+}
+
+/// Lists tamper-verified program summaries ordered by name ascending, then newest first.
+pub fn ProgramStore.list(
+    store: ProgramStore,
+    filter: ProgramListFilter,
+) -> Result<Vec<ProgramSummary>, str> needs { std.sys.Fs } {
+    let index = read_index(store.root)?
+    let names: Vec<str> = match filter.name {
+        .Some(raw_name) => {
+            let valid = pi_bloodmode.programs.digest.validate_program_name(raw_name)?
+            [move valid]
+        },
+        .None => {
+            let all: Vec<str> = []
+            let raw_keys = index.names.keys_view()
+            for i in 0u64..raw_keys.len() {
+                all.push(raw_keys[i].clone())
+            }
+            pi_bloodmode.storage.sort_strings_in_place(mut all)
+            move all
+        },
+    }
+
+    let out: Vec<ProgramSummary> = []
+    for n_idx in 0u64..names.len() {
+        let name = names[n_idx]
+        let .Some(versions) = index.names.lookup(name) else { continue }
+        let ordered = sort_versions_newest_first(versions)
+        for v_idx in 0u64..ordered.len() {
+            let d = ordered[v_idx].digest
+            let path = record_file_path(store.root, d)?
+            if read_verified_record_file(path, d)? is .Some(rec) {
+                if rec.name != name {
+                    return .Err("Program record ${d}.json belongs to '${rec.name}', not '${name}'")
+                }
+                if filter.status is .Some(want) && rec.status != want {
+                    continue
+                }
+                out.push(summarize_program(rec))
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Promotes a saved program version. Refuses non-human callers (`by_human == false`).
+pub fn ProgramStore.promote(
+    store: ProgramStore,
+    ref_str: str,
+    by_human: bool,
+) -> Result<ProgramRecord, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !by_human {
+        return .Err("Program promotion requires explicit human authorization")
+    }
+    set_status_locked(store, ref_str, .Promoted)
+}
+
+/// Retires a saved program version. Refuses non-human callers (`by_human == false`).
+pub fn ProgramStore.retire(
+    store: ProgramStore,
+    ref_str: str,
+    by_human: bool,
+) -> Result<ProgramRecord, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !by_human {
+        return .Err("Program retirement requires explicit human authorization")
+    }
+    set_status_locked(store, ref_str, .Retired)
+}
+
+priv fn set_status_locked(
+    store: ProgramStore,
+    ref_str: str,
+    target_status: ProgramStatus,
+) -> Result<ProgramRecord, str> needs { std.sys.Fs, std.sys.Clock } {
+    let lock = acquire_store_lock(store)?
+    defer release_store_lock(lock)
+
+    let current = resolve_for_status(store, ref_str)?
+    if current.status == target_status {
+        return .Ok(move current)
+    }
+    let updated = ProgramRecord {
+        version: current.version,
+        digest: current.digest.clone(),
+        name: current.name.clone(),
+        kind: current.kind,
+        kernel: current.kernel.clone(),
+        code: current.code.clone(),
+        description: current.description.clone(),
+        input_schema: current.input_schema.clone(),
+        created_at_ms: current.created_at_ms,
+        status: target_status,
+    }
+    let path = record_file_path(store.root, updated.digest)?
+    write_json_atomic(path, encode_record_json(updated))?
+    .Ok(move updated)
+}
+
+// Bare names include retired versions here so a human can re-promote the latest version.
+priv fn resolve_for_status(
+    store: ProgramStore,
+    ref_str: str,
+) -> Result<ProgramRecord, str> needs { std.sys.Fs } {
+    if pi_bloodmode.programs.digest.is_sha256_hex(ref_str) || ref_str.contains("@") {
+        return store.resolve_ref(ref_str)
+    }
+    let name = pi_bloodmode.programs.digest.validate_program_name(ref_str)?
+    let index = read_index(store.root)?
+    let .Some(versions) = index.names.lookup(name) else {
+        return .Err("Unknown program: ${name}")
+    }
+    if versions.is_empty() {
+        return .Err("Unknown program: ${name}")
+    }
+    let ordered = sort_versions_newest_first(versions)
+    let latest_digest = ordered[0u64].digest
+    let path = record_file_path(store.root, latest_digest)?
+    let .Some(rec) = read_verified_record_file(path, latest_digest)? else {
+        return .Err("Unknown program: ${name}")
+    }
+    if rec.name != name {
+        return .Err("Program record ${latest_digest}.json belongs to '${rec.name}', not '${name}'")
+    }
+    .Ok(move rec)
+}
+
+priv fn build_candidate_record(input: SaveProgramInput, now_ms: u64) -> Result<ProgramRecord, str> {
+    let name = pi_bloodmode.programs.digest.validate_program_name(input.name)?
+    if input.code.trim().is_empty() || input.code.len() > MAX_PROGRAM_CODE_BYTES {
+        return .Err("Program requires non-empty code of at most ${MAX_PROGRAM_CODE_BYTES} bytes")
+    }
+    let kernel = normalize_kernel(input.kernel)?
+    let description = normalize_description(input.description)?
+    let input_schema = normalize_input_schema(input.input_schema)?
+    let digest = pi_bloodmode.programs.digest.compute_program_digest(
+        ProgramKind.as_str(input.kind),
+        kernel,
+        input.code,
+        input_schema,
+    )
+    .Ok(ProgramRecord {
+        version: PROGRAM_RECORD_VERSION,
+        digest: move digest,
+        name: move name,
+        kind: input.kind,
+        kernel: move kernel,
+        code: input.code.clone(),
+        description: move description,
+        input_schema: move input_schema,
+        created_at_ms: now_ms,
+        status: .Candidate,
+    })
+}
+
+priv fn normalize_kernel(raw: Option<str>) -> Result<Option<str>, str> {
+    let .Some(k) = raw else {
+        return .Ok(.None)
+    }
+    let trimmed = k.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_KERNEL_NAME_CHARS || trimmed != k {
+        return .Err("Program kernel must be a non-empty identifier of at most ${MAX_KERNEL_NAME_CHARS} characters")
+    }
+    for i in 0u64..k.len() {
+        let b = k.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return .Err("Program kernel must not contain control or whitespace characters")
+        }
+    }
+    .Ok(.Some(k.clone()))
+}
+
+priv fn normalize_description(raw: Option<str>) -> Result<Option<str>, str> {
+    let .Some(d) = raw else {
+        return .Ok(.None)
+    }
+    if d.is_empty() {
+        return .Ok(.None)
+    }
+    if d.len() > MAX_PROGRAM_DESCRIPTION_CHARS {
+        return .Err("Program description must be at most ${MAX_PROGRAM_DESCRIPTION_CHARS} characters")
+    }
+    .Ok(.Some(d.clone()))
+}
+
+priv fn normalize_input_schema(raw: Option<std.json.Value>) -> Result<Option<std.json.Value>, str> {
+    let .Some(val) = raw else {
+        return .Ok(.None)
+    }
+    if !(val is .Object { .. }) {
+        return .Err("Program inputSchema must be a JSON Schema object")
+    }
+    let canonical = pi_bloodmode.programs.digest.canonical_json(val)
+    if canonical.len() > MAX_INPUT_SCHEMA_BYTES {
+        return .Err("Program inputSchema exceeds ${MAX_INPUT_SCHEMA_BYTES} bytes")
+    }
+    let _ = match pi_schema.compiler.compile_raw_value(val, pi_schema.compiler.CompileOptions {}) {
+        .Ok(compiled) => compiled,
+        .Err(reason) => return .Err("Program inputSchema is not a usable JSON Schema: ${reason}"),
+    }
+    .Ok(.Some(val.clone()))
+}
+
+priv fn record_file_path(root: str, digest: str) -> Result<str, str> {
+    if !pi_bloodmode.programs.digest.is_sha256_hex(digest) {
+        return .Err("Invalid program digest: ${digest}")
+    }
+    .Ok(std.path.join(root, "${digest}.json"))
+}
+
+priv fn index_file_path(root: str) -> str {
+    std.path.join(root, "index.json")
+}
+
+priv fn read_verified_record_file(
+    path: str,
+    expected_digest: str,
+) -> Result<Option<ProgramRecord>, str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(.None),
+        std.sys.IoError { .. } => return .Err("Failed to read program record ${expected_digest}.json"),
+        std.Malformed { .. } => return .Err("Malformed program record: ${expected_digest}.json"),
+    }
+    let parsed = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => return .Err("Malformed program record: ${expected_digest}.json"),
+    }
+    let record = decode_record_value(parsed, "${expected_digest}.json")?
+    // Fail closed on any edited content: the filename, stored digest, and canonical content must match.
+    if record.digest != expected_digest || !record.verify_digest() {
+        return .Err("Program record ${expected_digest}.json does not match its content digest")
+    }
+    .Ok(.Some(move record))
+}
+
+priv fn decode_record_value(val: std.json.Value, label: str) -> Result<ProgramRecord, str> {
+    let .Object { keys, values } = val else {
+        return .Err("Malformed program record: ${label}")
+    }
+    let version: Option<u64> = .None
+    let digest: Option<str> = .None
+    let name: Option<str> = .None
+    let kind: Option<ProgramKind> = .None
+    let kernel: Option<str> = .None
+    let code: Option<str> = .None
+    let description: Option<str> = .None
+    let input_schema: Option<std.json.Value> = .None
+    let created_at_ms: Option<u64> = .None
+    let status: Option<ProgramStatus> = .None
+
+    for i in 0u64..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        match k {
+            "version" => {
+                let .Some(n) = strict_u64(v) else { return .Err("Malformed program record: ${label}") }
+                version = .Some(n)
+            },
+            "digest" => {
+                let .Some(s) = v.as_str() else { return .Err("Malformed program record: ${label}") }
+                digest = .Some(move s)
+            },
+            "name" => {
+                let .Some(s) = v.as_str() else { return .Err("Malformed program record: ${label}") }
+                name = .Some(move s)
+            },
+            "kind" => {
+                let .Some(s) = v.as_str() else { return .Err("Malformed program record: ${label}") }
+                let .Ok(parsed_kind) = ProgramKind.parse(s) else { return .Err("Malformed program record: ${label}") }
+                kind = .Some(parsed_kind)
+            },
+            "kernel" => {
+                let .Some(s) = v.as_str() else { return .Err("Malformed program record: ${label}") }
+                kernel = .Some(move s)
+            },
+            "code" => {
+                let .Some(s) = v.as_str() else { return .Err("Malformed program record: ${label}") }
+                code = .Some(move s)
+            },
+            "description" => {
+                let .Some(s) = v.as_str() else { return .Err("Malformed program record: ${label}") }
+                description = .Some(move s)
+            },
+            "inputSchema" => {
+                if !(v is .Object { .. }) {
+                    return .Err("Malformed program record: ${label}")
+                }
+                input_schema = .Some(v.clone())
+            },
+            "createdAt" => {
+                let .Some(n) = strict_u64(v) else { return .Err("Malformed program record: ${label}") }
+                created_at_ms = .Some(n)
+            },
+            "status" => {
+                let .Some(s) = v.as_str() else { return .Err("Malformed program record: ${label}") }
+                let .Ok(st) = ProgramStatus.parse(s) else { return .Err("Malformed program record: ${label}") }
+                status = .Some(st)
+            },
+            _ => {},
+        }
+    }
+
+    let .Some(ver) = version else { return .Err("Malformed program record: ${label}") }
+    if ver != PROGRAM_RECORD_VERSION {
+        return .Err("Malformed program record: ${label}")
+    }
+    let .Some(d) = digest else { return .Err("Malformed program record: ${label}") }
+    let .Some(n) = name else { return .Err("Malformed program record: ${label}") }
+    if !pi_bloodmode.programs.digest.is_valid_program_name(n) {
+        return .Err("Malformed program record: ${label}")
+    }
+    let .Some(kd) = kind else { return .Err("Malformed program record: ${label}") }
+    let .Some(cd) = code else { return .Err("Malformed program record: ${label}") }
+    if cd.trim().is_empty() || cd.len() > MAX_PROGRAM_CODE_BYTES {
+        return .Err("Malformed program record: ${label}")
+    }
+    if input_schema is .Some(schema_val) {
+        if pi_bloodmode.programs.digest.canonical_json(schema_val).len() > MAX_INPUT_SCHEMA_BYTES {
+            return .Err("Malformed program record: ${label}")
+        }
+    }
+    let .Some(ts) = created_at_ms else { return .Err("Malformed program record: ${label}") }
+    let .Some(st) = status else { return .Err("Malformed program record: ${label}") }
+
+    .Ok(ProgramRecord {
+        version: ver,
+        digest: move d,
+        name: move n,
+        kind: kd,
+        kernel: move kernel,
+        code: move cd,
+        description: move description,
+        input_schema: move input_schema,
+        created_at_ms: ts,
+        status: st,
+    })
+}
+
+priv fn encode_record_json(record: ProgramRecord) -> str {
+    let b = std.json.object()
+    b.push("version", std.json.Value.from_u64(record.version))
+    b.push("digest", .Str { value: record.digest.clone() })
+    b.push("name", .Str { value: record.name.clone() })
+    b.push("kind", .Str { value: ProgramKind.as_str(record.kind) })
+    if record.kernel is .Some(k) {
+        b.push("kernel", .Str { value: k.clone() })
+    }
+    b.push("code", .Str { value: record.code.clone() })
+    if record.description is .Some(desc) {
+        b.push("description", .Str { value: desc.clone() })
+    }
+    if record.input_schema is .Some(schema) {
+        b.push("inputSchema", schema)
+    }
+    b.push("createdAt", std.json.Value.from_u64(record.created_at_ms))
+    b.push("status", .Str { value: ProgramStatus.as_str(record.status) })
+    format_pretty_json(b.finish())
+}
+
+priv fn read_index(root: str) -> Result<ProgramIndex, str> needs { std.sys.Fs } {
+    let path = index_file_path(root)
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(ProgramIndex.empty()),
+        std.sys.IoError { .. } => return .Err("Failed to read program index"),
+        std.Malformed { .. } => return .Err("Malformed program index"),
+    }
+    let parsed = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => return .Err("Malformed program index"),
+    }
+    let .Object { keys, values } = parsed else {
+        return .Err("Malformed program index")
+    }
+    let version: Option<u64> = .None
+    let names_val: Option<std.json.Value> = .None
+    for i in 0u64..keys.len() {
+        let k = keys.get(i)
+        if k == "version" {
+            let .Some(n) = strict_u64(values.get(i)) else { return .Err("Malformed program index") }
+            version = .Some(n)
+        } else if k == "names" {
+            names_val = .Some(values.get(i).clone())
+        }
+    }
+    if version != .Some(PROGRAM_INDEX_VERSION) {
+        return .Err("Malformed program index")
+    }
+    let .Some(.Object { keys: name_keys, values: name_vals }) = names_val else {
+        return .Err("Malformed program index")
+    }
+    let names_map = Map.new<str, Vec<ProgramVersionEntry>>()
+    for i in 0u64..name_keys.len() {
+        let prog_name = name_keys.get(i)
+        if !pi_bloodmode.programs.digest.is_valid_program_name(prog_name) {
+            return .Err("Malformed program index")
+        }
+        let .List { items } = name_vals.get(i) else {
+            return .Err("Malformed program index")
+        }
+        let entries: Vec<ProgramVersionEntry> = []
+        for j in 0u64..items.len() {
+            let .Object { keys: ek, values: ev } = items.get(j) else {
+                return .Err("Malformed program index")
+            }
+            let ed: Option<str> = .None
+            let ets: Option<u64> = .None
+            for f in 0u64..ek.len() {
+                let fk = ek.get(f)
+                if fk == "digest" {
+                    let .Some(s) = ev.get(f).as_str() else { return .Err("Malformed program index") }
+                    ed = .Some(move s)
+                } else if fk == "createdAt" {
+                    let .Some(n) = strict_u64(ev.get(f)) else { return .Err("Malformed program index") }
+                    ets = .Some(n)
+                }
+            }
+            let .Some(d) = ed else { return .Err("Malformed program index") }
+            let .Some(ts) = ets else { return .Err("Malformed program index") }
+            if !pi_bloodmode.programs.digest.is_sha256_hex(d) {
+                return .Err("Malformed program index")
+            }
+            entries.push(ProgramVersionEntry {
+                digest: move d,
+                created_at_ms: ts,
+            })
+        }
+        names_map.insert(prog_name.clone(), move entries)
+    }
+    .Ok(ProgramIndex {
+        version: PROGRAM_INDEX_VERSION,
+        names: move names_map,
+    })
+}
+
+priv fn encode_index_json(index: ProgramIndex) -> str {
+    let sorted_names: Vec<str> = []
+    let raw_keys = index.names.keys_view()
+    for i in 0u64..raw_keys.len() {
+        sorted_names.push(raw_keys[i].clone())
+    }
+    pi_bloodmode.storage.sort_strings_in_place(mut sorted_names)
+
+    let names_obj = std.json.object()
+    for i in 0u64..sorted_names.len() {
+        let name = sorted_names[i]
+        let entries = index.names.lookup(name) ?? []
+        let arr = std.buf.new<std.json.Value>()
+        for j in 0u64..entries.len() {
+            let entry = entries[j]
+            let eb = std.json.object()
+            eb.push("digest", .Str { value: entry.digest.clone() })
+            eb.push("createdAt", std.json.Value.from_u64(entry.created_at_ms))
+            arr.push(eb.finish())
+        }
+        names_obj.push(name, .List { items: move arr })
+    }
+
+    let root = std.json.object()
+    root.push("version", std.json.Value.from_u64(index.version))
+    root.push("names", names_obj.finish())
+    format_pretty_json(root.finish())
+}
+
+priv fn format_pretty_json(doc: std.json.Value) -> str {
+    let compact = std.json.Value.encode(doc)
+    let pretty = try { std.json.format_pretty(compact)? } catch {
+        std.json.Bad { .. } => compact.clone(),
+    }
+    "${pretty}\n"
+}
+
+priv fn write_json_atomic(path: str, json_text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_durable(path, std.bytes.of_str(json_text), std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("Failed to atomically write program store file '${path}'"),
+    }
+}
+
+priv fn strict_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { .. } => {
+            let s = std.json.Value.encode(v)
+            if s.contains(".") || s.contains("e") || s.contains("E") {
+                return .None
+            }
+            v.as_u64()
+        },
+        _ => .None,
+    }
+}
+
+// Orders newest first by `created_at_ms`, breaking ties by later append index so same-ms saves stay deterministic.
+priv fn sort_versions_newest_first(versions: Vec<ProgramVersionEntry>) -> Vec<ProgramVersionEntry> {
+    let order: Vec<u64> = []
+    for i in 0u64..versions.len() {
+        order.push(i)
+    }
+    let i = 1u64
+    while i < order.len() {
+        let cur = order[i]
+        let cur_ts = versions[cur].created_at_ms
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            let prev_ts = versions[prev].created_at_ms
+            if cur_ts > prev_ts || (cur_ts == prev_ts && cur > prev) {
+                order[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = cur
+        i += 1u64
+    }
+    let out: Vec<ProgramVersionEntry> = []
+    for k in 0u64..order.len() {
+        let e = versions[order[k]]
+        out.push(ProgramVersionEntry {
+            digest: e.digest.clone(),
+            created_at_ms: e.created_at_ms,
+        })
+    }
+    out
+}
+
+priv fn wall_time_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1_000_000u64 }
+}
+
+priv fn wall_time_ms_i64() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+priv struct StoreLock {
+    lock_path: str,
+    owner_token: str,
+}
+
+// Directory lock with rename-claimed stale reaping (30s default) so crashed writers do not wedge the store.
+priv fn acquire_store_lock(
+    store: ProgramStore,
+) -> Result<StoreLock, str> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        std.sys.Fs.make_dir_all(store.root)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("Failed to create program store directory '${store.root}'"),
+    }
+
+    let lock_path = std.path.join(store.root, ".lock")
+    let (pid, nonce) = std.sys.Fs.temp_seed(".lock")
+    let owner_token = "prog-${pid}-${nonce}"
+
+    for attempt in 0u64..store.lock_max_attempts {
+        let created = try {
+            std.sys.Fs.create_dir_mode(lock_path, LOCK_DIR_MODE)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            std.sys.IoError { .. } => return .Err("Failed to acquire program store lock"),
+        }
+        if created {
+            let now_ms = wall_time_ms_i64()
+            let owner_path = std.path.join(lock_path, "owner")
+            let _ = try {
+                std.sys.Fs.write(owner_path, std.bytes.of_str("${owner_token}\n${now_ms}\n"))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return .Ok(StoreLock {
+                lock_path: move lock_path,
+                owner_token: move owner_token,
+            })
+        }
+
+        if is_lock_stale(lock_path, store.lock_stale_ms) {
+            let claim = "${lock_path}.reap-${pid}-${nonce}-${attempt}"
+            let renamed = try {
+                std.sys.Fs.rename(lock_path, claim)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if renamed {
+                if is_lock_stale(claim, store.lock_stale_ms) {
+                    remove_dir_quiet(claim)
+                } else {
+                    let restored = try {
+                        std.sys.Fs.rename(claim, lock_path)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !restored {
+                        remove_dir_quiet(claim)
+                    }
+                }
+            }
+            continue
+        }
+
+        std.sys.Clock.sleep(std.time.Duration { ns: LOCK_RETRY_SLEEP_NS })
+    }
+
+    .Err("Timed out waiting for the Fabric program store lock")
+}
+
+priv fn is_lock_stale(target: str, stale_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_time_ms_i64()
+    if read_lock_timestamp_ms(target) is .Some(created_ms) {
+        return now_ms - created_ms > stale_ms
+    }
+    let st = try { std.sys.Fs.stat(target)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let mtime_ms = st.modified.ns / 1_000_000i64
+    now_ms - mtime_ms > stale_ms
+}
+
+priv fn read_lock_timestamp_ms(dir: str) -> Option<i64> needs { std.sys.Fs } {
+    let owner_path = std.path.join(dir, "owner")
+    let text = try { std.sys.Fs.read_text(owner_path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    let lines = text.lines()
+    if lines.len() < 2u64 {
+        return .None
+    }
+    try { .Some(std.num.parse_i64(lines[1u64].trim())?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn release_store_lock(lock: StoreLock) needs { std.sys.Fs } {
+    let owner_path = std.path.join(lock.lock_path, "owner")
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(owner_path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if text is .Some(raw) {
+        let lines = raw.lines()
+        if !lines.is_empty() && lines[0u64].trim() != lock.owner_token {
+            return
+        }
+    }
+    remove_dir_quiet(lock.lock_path)
+}
+
+priv fn remove_dir_quiet(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        let children = std.sys.Fs.list(dir)?
+        for i in 0u64..children.len() {
+            let child = std.path.join(dir, children[i].name)
+            let _ = try { std.sys.Fs.remove(child)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        std.sys.Fs.remove(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

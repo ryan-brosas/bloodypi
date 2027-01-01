@@ -1,0 +1,110 @@
+// Tests for pi_bloodmode.audit.trace V1 deterministic projection, redaction, and sealing.
+namespace pi_bloodmode.audit.trace
+
+priv fn parse_json(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn run_deterministic_sample() -> str {
+    let rec = FabricTraceRecorder.new()
+    let s0 = rec.issue_call("pi.read", parse_json("{\"limit\":20,\"path\":\"src/main.blood\",\"offset\":5,\"secretToken\":\"should-drop\"}"))
+    rec.succeed(s0, .Some(parse_json("{\"text\":\"raw source code must never appear\"}")), false)
+    let s1 = rec.issue_call("pi.write", parse_json("{\"path\":\"src/out.blood\",\"content\":\"raw file body\"}"))
+    rec.succeed(s1, .Some(parse_json("{\"created\":true,\"bytes\":999}")), false)
+    let trace = seal_trace_v1(mut rec, .Succeeded, ["Read", "Write"], .None)
+    encode_trace_v1(trace)
+}
+
+test "trace v1 is deterministic and byte-identical across runs" {
+    let a = run_deterministic_sample()
+    let b = run_deterministic_sample()
+    assert a == b
+    assert a.contains("\"kind\":\"pi-fabric.execution\"")
+    assert a.contains("\"version\":1")
+    assert a.contains("\"path\":\"src/main.blood\"")
+    assert a.contains("\"created\":true")
+    assert !a.contains("should-drop")
+    assert !a.contains("raw source code")
+    assert !a.contains("raw file body")
+    assert !a.contains("bytes")
+    let decoded = decode_trace_v1(a)
+    assert decoded.is_ok()
+}
+
+test "trace v1 per-ref allowlist drops unknown/mcp/extension args and sanitizes paths" {
+    let (mcp_proj, mcp_drop) = project_audit_args(
+        "mcp.github.create_issue",
+        parse_json("{\"title\":\"secret\",\"body\":\"private\",\"token\":\"ghp_123\"}"),
+    )
+    assert std.json.Value.encode(mcp_proj) == "{}"
+    assert mcp_drop == 3u64
+
+    // URLs with credentials and NUL paths are rejected; local query/fragment stripped.
+    assert sanitize_local_path("https://user:pass@example.com/a?token=1").is_none()
+    assert sanitize_local_path("file:///etc/passwd").is_none()
+    assert sanitize_local_path("//server/share/secret").is_none()
+    assert sanitize_local_path("src/app.blood?v=1#top") == .Some("src/app.blood")
+    assert sanitize_local_path("C:\\work\\file.blood") == .Some("C:\\work\\file.blood")
+
+    let (read_proj, _) = project_audit_args(
+        "pi.read",
+        parse_json("{\"path\":\"https://user:secret@host/file\",\"offset\":1}"),
+    )
+    assert read_proj.get_view("path").is_none()
+    assert read_proj.get_view("offset") is .Some(v) && v.as_u64() == .Some(1u64)
+}
+
+test "trace v1 redacts sensitive keys and strips media and base64 payloads" {
+    let b64 = ""
+    for _ in 0u64..260u64 { b64.push("QUJD") }
+    let input = parse_json("{\"api_key\":\"sk-live-secret\",\"accessToken\":\"tok-1\",\"media\":\"raw\",\"avatar\":{\"type\":\"image\",\"data\":\"abc\"},\"blob\":\"${b64}\",\"safe\":\"ok\"}")
+    let (san, counts) = sanitize_trace_value(input, MAX_ARGS_BYTES)
+    assert san.get_view("api_key") is .Some(v) && v.as_str() == .Some("[REDACTED]")
+    assert san.get_view("accessToken") is .Some(v) && v.as_str() == .Some("[REDACTED]")
+    assert san.get_view("media").is_none()
+    assert san.get_view("avatar") is .Some(v) && v.as_str() == .Some("[OMITTED_MEDIA]")
+    assert san.get_view("blob") is .Some(v) && v.as_str() == .Some("[OMITTED_BASE64]")
+    assert san.get_view("safe") is .Some(v) && v.as_str() == .Some("ok")
+    assert counts.redacted_values == 2u64
+    assert counts.dropped_values == 3u64
+}
+
+test "trace v1 omits raw exception prose unless cause_safe or pi.bash invoke and promotes timeout" {
+    let rec = FabricTraceRecorder.new()
+    let s0 = rec.issue_call("demo.secret_op", parse_json("{\"secret\":\"x\"}"))
+    rec.fail(s0, TraceFailureOptions {
+        stage: .Invoke,
+        error_message: .Some("stack trace leaked SECRET_TOKEN_999"),
+        cause_safe: false,
+        outcome: .Failed,
+    })
+    let s1 = rec.issue_call("pi.bash", parse_json("{\"command\":\"echo hi\"}"))
+    rec.fail(s1, TraceFailureOptions {
+        stage: .Invoke,
+        error_message: .Some("exit status 2"),
+        cause_safe: false,
+        outcome: .Failed,
+    })
+    let s2 = rec.issue_call("demo.pending", parse_json("{}"))
+    rec.fail(s2, TraceFailureOptions {
+        stage: .Invoke,
+        outcome: .Aborted,
+    })
+    let trace = seal_trace_v1(mut rec, .TimedOut, [], .None)
+    assert trace.operations.len() == 3u64
+    assert trace.operations[0u64].error == .Some("Call failed during invoke")
+    let encoded = encode_trace_v1(trace)
+    assert !encoded.contains("SECRET_TOKEN_999")
+    assert trace.operations[1u64].error == .Some("Call failed during invoke: exit status 2")
+    assert trace.operations[2u64].outcome == .TimedOut
+    assert trace.operations[2u64].error == .Some("Call timed out")
+    assert trace.error == .Some("Execution timed out")
+}
+
+test "trace v1 decode rejects unknown fields and non-increasing sequences" {
+    let bad_extra = "{\"kind\":\"pi-fabric.execution\",\"version\":1,\"outcome\":\"succeeded\",\"phases\":[],\"operations\":[],\"counts\":{\"droppedValues\":0,\"truncatedValues\":0,\"redactedValues\":0,\"droppedOperations\":0},\"timestamp\":123}"
+    assert decode_trace_v1(bad_extra).is_err()
+
+    let bad_seq = "{\"kind\":\"pi-fabric.execution\",\"version\":1,\"outcome\":\"succeeded\",\"phases\":[],\"operations\":[{\"type\":\"call\",\"sequence\":2,\"ref\":\"pi.read\",\"args\":{},\"outcome\":\"succeeded\"},{\"type\":\"call\",\"sequence\":2,\"ref\":\"pi.read\",\"args\":{},\"outcome\":\"succeeded\"}],\"counts\":{\"droppedValues\":0,\"truncatedValues\":0,\"redactedValues\":0,\"droppedOperations\":0}}"
+    assert decode_trace_v1(bad_seq).is_err()
+}

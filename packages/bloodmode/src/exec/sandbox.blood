@@ -1,0 +1,948 @@
+// Programmable Lua 5.1 sandbox and pipeline executor for pi_bloodmode.
+namespace pi_bloodmode.exec.sandbox
+
+pub const MAX_OUTPUT_CHARS: u64 = pi_bloodmode.exec.budget.MAX_OUTPUT_CHARS
+pub const MAX_OUTPUT_ITEMS: u64 = pi_bloodmode.exec.budget.MAX_OUTPUT_ITEMS
+
+pub struct SandboxCall {
+    pub name: str,
+    pub args_json: str,
+    pub result_json: str,
+    pub ok: bool,
+}
+
+pub struct SandboxStep {
+    pub tool_name: str,
+    pub args_json: str,
+}
+
+/// Aggregated result of a `BloodmodeSandbox` execution.
+pub struct SandboxOutput {
+    pub ok: bool,
+    pub items: Vec<pi_bloodmode.exec.budget.OutputItem> = [],
+    pub calls: Vec<SandboxCall> = [],
+    pub steps_used: u64 = 0u64,
+    pub total_chars: u64 = 0u64,
+    pub truncated: bool = false,
+    pub error_message: Option<str> = .None,
+    pub audit_json: str = "",
+}
+
+/// Executes budgeted tool-call pipelines and Lua 5.1 scripts against a registered tool catalog.
+pub struct BloodmodeSandbox {
+    pub tools: Vec<pi_ai.types.ToolSpec>,
+    pub limits: pi_bloodmode.exec.budget.SandboxLimits,
+    pub policy: pi_bloodmode.registry.policy.ToolPolicy,
+    pub repeat_guard: pi_bloodmode.registry.policy.RepeatGuard,
+    pub audit: pi_bloodmode.audit.AuditLog,
+    pub cache: pi_bloodmode.audit.ResultCache,
+    pub actors: pi_bloodmode.actors.ActorRegistry,
+    pub mesh_path: Option<str>,
+    pub db_path: Option<str> = .None,
+    pub sidecar_dir: Option<str>,
+    pub task_store_dir: Option<str> = .None,
+    pub task_wal_dir: Option<str> = .None,
+    pub self_exe: str = "",
+}
+
+pub fn BloodmodeSandbox.new(
+    move tools: Vec<pi_ai.types.ToolSpec>,
+    limits: pi_bloodmode.exec.budget.SandboxLimits,
+) -> BloodmodeSandbox {
+    BloodmodeSandbox {
+        tools: move tools,
+        limits: limits,
+        policy: pi_bloodmode.registry.policy.ToolPolicy.default(),
+        repeat_guard: pi_bloodmode.registry.policy.RepeatGuard.new(
+            pi_bloodmode.registry.policy.FABRIC_REPEAT_WARN,
+            pi_bloodmode.registry.policy.FABRIC_REPEAT_BLOCK,
+        ),
+        audit: pi_bloodmode.audit.AuditLog.new(),
+        cache: pi_bloodmode.audit.ResultCache.new(128u64),
+        actors: pi_bloodmode.actors.ActorRegistry.new(.None, .None),
+        mesh_path: .None,
+        sidecar_dir: .None,
+    }
+}
+
+pub fn BloodmodeSandbox.with_persistence(
+    move tools: Vec<pi_ai.types.ToolSpec>,
+    limits: pi_bloodmode.exec.budget.SandboxLimits,
+    mesh_path: Option<str>,
+    db_path: Option<str>,
+    sidecar_dir: Option<str>,
+) -> BloodmodeSandbox {
+    BloodmodeSandbox {
+        tools: move tools,
+        limits: limits,
+        policy: pi_bloodmode.registry.policy.ToolPolicy.default(),
+        repeat_guard: pi_bloodmode.registry.policy.RepeatGuard.new(
+            pi_bloodmode.registry.policy.FABRIC_REPEAT_WARN,
+            pi_bloodmode.registry.policy.FABRIC_REPEAT_BLOCK,
+        ),
+        audit: pi_bloodmode.audit.AuditLog.new(),
+        cache: pi_bloodmode.audit.ResultCache.new(128u64),
+        actors: pi_bloodmode.actors.ActorRegistry.new(db_path, mesh_path),
+        mesh_path: mesh_path.clone(),
+        db_path: db_path.clone(),
+        sidecar_dir: sidecar_dir.clone(),
+    }
+}
+
+pub fn BloodmodeSandbox.with_tasks(
+    mut sb: BloodmodeSandbox,
+    store_dir: str,
+    wal_dir: str,
+    self_exe: str,
+) {
+    sb.task_store_dir = .Some(store_dir.clone())
+    sb.task_wal_dir = .Some(wal_dir.clone())
+    sb.self_exe = self_exe.clone()
+}
+
+priv fn sync_tracker_to_output(move tracker: pi_bloodmode.exec.budget.BudgetTracker, mut out: SandboxOutput) {
+    out.steps_used = tracker.steps_used
+    out.total_chars = tracker.total_chars
+    out.truncated = tracker.truncated
+    out.items = tracker.items
+}
+
+/// Executes `steps` sequentially through `handler(tool_name, args_json)`, enforcing budgets, policy, cache, and audit.
+pub fn BloodmodeSandbox.execute_pipeline(
+    mut sb: BloodmodeSandbox,
+    steps: [SandboxStep],
+    handler: (str, str) -> Result<str, str>,
+) -> SandboxOutput needs { std.sys.Fs } {
+    let out = SandboxOutput { ok: true }
+    let tracker = pi_bloodmode.exec.budget.BudgetTracker.new(sb.limits)
+    for i in 0..steps.len() {
+        if !tracker.record_step() {
+            out.ok = false
+            out.error_message = .Some("step limit exceeded")
+            tracker.push_output(.Error, "step limit exceeded")
+            sync_tracker_to_output(move tracker, mut out)
+            out.audit_json = sb.audit.to_json()
+            return out
+        }
+        let step = steps[i]
+        if sb.policy.is_allowed(step.tool_name) is .Err(deny_msg) {
+            out.calls.push(SandboxCall {
+                name: step.tool_name.clone(),
+                args_json: step.args_json.clone(),
+                result_json: deny_msg.clone(),
+                ok: false,
+            })
+            sb.audit.record(step.tool_name, step.args_json, .Failed, .Some(.Validate), .Some(deny_msg.clone()), .None, sb.sidecar_dir.clone())
+            out.ok = false
+            out.error_message = .Some(deny_msg.clone())
+            tracker.push_output(.Error, deny_msg)
+            sync_tracker_to_output(move tracker, mut out)
+            out.audit_json = sb.audit.to_json()
+            return out
+        }
+        match pi_bloodmode.registry.names.find_tool_named(sb.tools.view_of(), step.tool_name) {
+            .None => {
+                let msg = "unknown tool: ${step.tool_name}"
+                out.calls.push(SandboxCall {
+                    name: step.tool_name.clone(),
+                    args_json: step.args_json.clone(),
+                    result_json: msg.clone(),
+                    ok: false,
+                })
+                sb.audit.record(step.tool_name, step.args_json, .Failed, .Some(.Resolve), .Some(msg.clone()), .None, sb.sidecar_dir.clone())
+                out.ok = false
+                out.error_message = .Some(msg.clone())
+                tracker.push_output(.Error, msg)
+                sync_tracker_to_output(move tracker, mut out)
+                out.audit_json = sb.audit.to_json()
+                return out
+            },
+            .Some(spec) => {
+                if sb.cache.get(spec.name, step.args_json) is .Some(cached) {
+                    out.calls.push(SandboxCall {
+                        name: spec.name.clone(),
+                        args_json: step.args_json.clone(),
+                        result_json: cached.result_json.clone(),
+                        ok: cached.ok,
+                    })
+                    sb.audit.record(spec.name, step.args_json, .Succeeded, .None, .None, .Some(cached.result_json.clone()), sb.sidecar_dir.clone())
+                    tracker.push_output(.Text, cached.result_json)
+                    continue
+                }
+                match handler(spec.name, step.args_json) {
+                    .Ok(res_json) => {
+                        sb.cache.put(spec.name, step.args_json, res_json, true)
+                        out.calls.push(SandboxCall {
+                            name: spec.name.clone(),
+                            args_json: step.args_json.clone(),
+                            result_json: res_json.clone(),
+                            ok: true,
+                        })
+                        sb.audit.record(spec.name, step.args_json, .Succeeded, .None, .None, .Some(res_json.clone()), sb.sidecar_dir.clone())
+                        tracker.push_output(.Text, res_json)
+                    },
+                    .Err(err_msg) => {
+                        out.calls.push(SandboxCall {
+                            name: spec.name.clone(),
+                            args_json: step.args_json.clone(),
+                            result_json: err_msg.clone(),
+                            ok: false,
+                        })
+                        sb.audit.record(spec.name, step.args_json, .Failed, .Some(.Invoke), .Some(err_msg.clone()), .None, sb.sidecar_dir.clone())
+                        out.ok = false
+                        out.error_message = .Some(err_msg.clone())
+                        tracker.push_output(.Error, err_msg)
+                        sync_tracker_to_output(move tracker, mut out)
+                        out.audit_json = sb.audit.to_json()
+                        return out
+                    },
+                }
+            },
+        }
+    }
+    sync_tracker_to_output(move tracker, mut out)
+    out.audit_json = sb.audit.to_json()
+    out
+}
+
+priv struct LuaHostState {
+    priv calls: Vec<SandboxCall>,
+    priv prints: Vec<str>,
+    priv tools: Vec<pi_ai.types.ToolSpec>,
+    priv policy: pi_bloodmode.registry.policy.ToolPolicy,
+    priv actors: pi_bloodmode.actors.ActorRegistry,
+    priv mesh_path: Option<str>,
+    priv db_path: Option<str>,
+    priv audit: pi_bloodmode.audit.AuditLog,
+    priv sidecar_dir: Option<str>,
+    priv task_store_dir: Option<str>,
+    priv task_wal_dir: Option<str>,
+    priv self_exe: str,
+}
+
+pub service ToolBridge {
+    fn call_tool(name: str, args_json: str) -> str
+}
+
+@derive(Copy)
+priv struct ToolCallHandler {
+    priv f: fn(str, str) -> str,
+}
+
+priv layer FnToolBridge(handler: ToolCallHandler): ToolBridge {
+    fn call_tool(name: str, args_json: str) -> str {
+        let cb = handler.f
+        cb(name, args_json).clone()
+    }
+}
+
+priv fn now_ms_host() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1_000_000u64 }
+}
+
+priv fn require_mesh_path(state: std.sync.Shared<std.sync.Mutex<LuaHostState>>) -> str fails { lua.Error } {
+    let mp = std.sync.Shared.with_mutex(state) { st => st.mesh_path.clone() }
+    let .Some(path) = mp else {
+        fail lua.Error.host("mesh_path is not configured")
+    }
+    path
+}
+
+priv fn require_db_path(state: std.sync.Shared<std.sync.Mutex<LuaHostState>>) -> str fails { lua.Error } {
+    let dp = std.sync.Shared.with_mutex(state) { st => st.db_path.clone() }
+    let .Some(path) = dp else {
+        fail lua.Error.host("db_path is not configured")
+    }
+    path
+}
+
+priv fn require_task_runner(state: std.sync.Shared<std.sync.Mutex<LuaHostState>>) -> pi_bloodmode.daemon.tasks.TaskRunner fails { lua.Error } {
+    let (store_opt, wal_opt, exe) = std.sync.Shared.with_mutex(state) { st =>
+        (st.task_store_dir.clone(), st.task_wal_dir.clone(), st.self_exe.clone())
+    }
+    let .Some(store_dir) = store_opt else {
+        fail lua.Error.host("task_store_dir is not configured")
+    }
+    let .Some(wal_dir) = wal_opt else {
+        fail lua.Error.host("task_wal_dir is not configured")
+    }
+    pi_bloodmode.daemon.tasks.TaskRunner.new(store_dir, wal_dir, exe)
+}
+
+priv fn parse_tags_arg(raw_opt: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(raw) = raw_opt else { return out }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return out }
+    if trimmed.starts_with("[") {
+        let parsed = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => return out }
+        if parsed is .List { items } {
+            for i in 0u64..items.len() {
+                if items.get(i) is .Str { value } {
+                    out.push(value.clone())
+                }
+            }
+        }
+        return out
+    }
+    let parts = trimmed.split(",")
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn task_info_json(info: pi_bloodmode.daemon.tasks.TaskInfo) -> str {
+    let exit_s = match info.exit_code {
+        .Some(c) => ",\"exitCode\":${c}",
+        .None => "",
+    }
+    let alive_s = if info.alive { "true" } else { "false" }
+    let to_s = if info.timed_out { "true" } else { "false" }
+    let can_s = if info.cancelled { "true" } else { "false" }
+    "{\"id\":${std.json.encode(info.id)},\"durableTaskId\":${info.durable_task_id},\"state\":${std.json.encode(info.state)},\"pid\":${info.pid},\"alive\":${alive_s}${exit_s},\"timedOut\":${to_s},\"cancelled\":${can_s},\"stdoutBytes\":${info.stdout_bytes},\"stderrBytes\":${info.stderr_bytes}}"
+}
+
+priv fn arg_str(args: [lua.Value], idx: u64, label: str) -> str fails { lua.Error } {
+    if idx >= args.len() {
+        fail lua.Error.host("${label} is required")
+    }
+    let .Some(s) = args[idx].to_str() else {
+        fail lua.Error.host("${label} must be a string")
+    }
+    s
+}
+
+priv fn opt_arg_str(args: [lua.Value], idx: u64) -> Option<str> {
+    if idx >= args.len() || args[idx].is_nil() { return .None }
+    args[idx].to_str()
+}
+
+priv fn opt_arg_u64(args: [lua.Value], idx: u64, default_val: u64) -> u64 {
+    if idx >= args.len() || args[idx].is_nil() { return default_val }
+    match args[idx].as_i64() {
+        .Some(i) if i >= 0i64 => i.to_u64(),
+        _ => default_val,
+    }
+}
+
+priv fn result_has_error(result_json: str) -> bool {
+    let trimmed = result_json.trim()
+    if !trimmed.starts_with("{") { return false }
+    let parsed = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => return false }
+    match parsed.get_view("is_error") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv layer SandboxLuaHost(
+    state: std.sync.Shared<std.sync.Mutex<LuaHostState>>,
+): lua.Host needs { ToolBridge, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    fn call(fn_name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if fn_name == "call_tool" {
+            let tool_name = arg_str(args, 0u64, "call_tool tool_name")?
+            let args_json = opt_arg_str(args, 1u64) ?? "{}"
+            let resolved_or_err = std.sync.Shared.with_mutex(state) { mut st =>
+                if st.policy.is_allowed(tool_name) is .Err(e) {
+                    st.calls.push(SandboxCall {
+                        name: tool_name.clone(),
+                        args_json: args_json.clone(),
+                        result_json: e.clone(),
+                        ok: false,
+                    })
+                    st.audit.record(tool_name, args_json, .Failed, .Some(.Validate), .Some(e.clone()), .None, st.sidecar_dir.clone())
+                    return Result.Err(e)
+                }
+                match pi_bloodmode.registry.names.find_tool_named(st.tools.view_of(), tool_name) {
+                    .Some(spec) => Result.Ok(spec.name),
+                    .None => {
+                        let msg = "unknown or disabled tool: ${tool_name}"
+                        st.calls.push(SandboxCall {
+                            name: tool_name.clone(),
+                            args_json: args_json.clone(),
+                            result_json: msg.clone(),
+                            ok: false,
+                        })
+                        st.audit.record(tool_name, args_json, .Failed, .Some(.Resolve), .Some(msg.clone()), .None, st.sidecar_dir.clone())
+                        Result.Err(msg)
+                    },
+                }
+            }
+            let resolved_name = match resolved_or_err {
+                .Ok(name) => name,
+                .Err(err_msg) => fail lua.Error.host(err_msg),
+            }
+            let result_json = ToolBridge.call_tool(resolved_name, args_json)
+            let call_ok = !result_has_error(result_json)
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.calls.push(SandboxCall {
+                    name: resolved_name.clone(),
+                    args_json: args_json.clone(),
+                    result_json: result_json.clone(),
+                    ok: call_ok,
+                })
+                if call_ok {
+                    st.audit.record(resolved_name, args_json, .Succeeded, .None, .None, .Some(result_json.clone()), st.sidecar_dir.clone())
+                } else {
+                    st.audit.record(resolved_name, args_json, .Failed, .Some(.Invoke), .Some("tool returned error"), .Some(result_json.clone()), st.sidecar_dir.clone())
+                }
+            }
+            return [lua.Value.from_str(result_json)]
+        }
+
+        if fn_name == "mesh_get" {
+            let mesh_path = require_mesh_path(state)?
+            let key = arg_str(args, 0u64, "mesh_get key")?
+            let res: Option<Option<pi_bloodmode.mesh.cas.MeshEntry>> = try { pi_bloodmode.mesh.cas.get(mesh_path, key)? }
+            return match res {
+                .Some(.Some(entry)) => [lua.Value.from_str(pi_bloodmode.mesh.cas.entry_json(entry))],
+                .Some(.None) => [lua.Value.Nil],
+                .None => fail lua.Error.host("mesh_get failed"),
+            }
+        }
+
+        if fn_name == "mesh_put" {
+            let mesh_path = require_mesh_path(state)?
+            let key = arg_str(args, 0u64, "mesh_put key")?
+            let value_json = arg_str(args, 1u64, "mesh_put value_json")?
+            let expected = opt_arg_u64(args, 2u64, 0u64)
+            let any = args.len() < 3u64 || args[2u64].is_nil()
+            let actor_id = opt_arg_str(args, 3u64) ?? "bloodmode"
+            let res: Option<pi_bloodmode.mesh.cas.CasOutcome> = try {
+                pi_bloodmode.mesh.cas.put(
+                    mesh_path, key, any, expected, value_json, actor_id, actor_id,
+                    now_ms_host(), pi_bloodmode.mesh.cas.MESH_DEFAULT_MAX_TOMBSTONES,
+                )?
+            }
+            return match res {
+                .Some(out) => {
+                    let ok_s = if out.ok { "true" } else { "false" }
+                    [lua.Value.from_str("{\"ok\":${ok_s},\"plan\":${std.json.encode(out.plan)},\"version\":${out.version},\"highWater\":${out.high_water}}")]
+                },
+                .None => fail lua.Error.host("mesh_put failed"),
+            }
+        }
+
+        if fn_name == "mesh_delete" {
+            let mesh_path = require_mesh_path(state)?
+            let key = arg_str(args, 0u64, "mesh_delete key")?
+            let expected = opt_arg_u64(args, 1u64, 0u64)
+            let any = args.len() < 2u64 || args[1u64].is_nil()
+            let res: Option<pi_bloodmode.mesh.cas.CasOutcome> = try {
+                pi_bloodmode.mesh.cas.delete(
+                    mesh_path, key, any, expected, pi_bloodmode.mesh.cas.MESH_DEFAULT_MAX_TOMBSTONES,
+                )?
+            }
+            return match res {
+                .Some(out) => {
+                    let ok_s = if out.ok { "true" } else { "false" }
+                    [lua.Value.from_str("{\"ok\":${ok_s},\"plan\":${std.json.encode(out.plan)},\"version\":${out.version},\"highWater\":${out.high_water}}")]
+                },
+                .None => fail lua.Error.host("mesh_delete failed"),
+            }
+        }
+
+        if fn_name == "decision_raise" {
+            let mesh_path = require_mesh_path(state)?
+            let id = arg_str(args, 0u64, "decision_raise id")?
+            let title = arg_str(args, 1u64, "decision_raise title")?
+            let holder = opt_arg_str(args, 2u64) ?? "coordinator"
+            let deadline_ms = opt_arg_u64(args, 3u64, 0u64)
+            let res: Option<pi_bloodmode.mesh.cas.CasOutcome> = try {
+                pi_bloodmode.mesh.cas.raise_decision(pi_bloodmode.mesh.cas.RaiseDecisionInput {
+                    state_path: mesh_path,
+                    id: id,
+                    title: title,
+                    holder: holder,
+                    now_ms: now_ms_host(),
+                    deadline_ms: deadline_ms,
+                })?
+            }
+            return match res {
+                .Some(out) => {
+                    let ok_s = if out.ok { "true" } else { "false" }
+                    [lua.Value.from_str("{\"ok\":${ok_s},\"plan\":${std.json.encode(out.plan)},\"version\":${out.version}}")]
+                },
+                .None => fail lua.Error.host("decision_raise failed"),
+            }
+        }
+
+        if fn_name == "decision_answer" {
+            let mesh_path = require_mesh_path(state)?
+            let id = arg_str(args, 0u64, "decision_answer id")?
+            let answered_by = arg_str(args, 1u64, "decision_answer answered_by")?
+            let text = opt_arg_str(args, 2u64)
+            let option_id = opt_arg_str(args, 3u64)
+            let res: Option<pi_bloodmode.mesh.cas.CasOutcome> = try {
+                pi_bloodmode.mesh.cas.answer_decision(pi_bloodmode.mesh.cas.AnswerDecisionInput {
+                    state_path: mesh_path,
+                    id: id,
+                    answered_by: answered_by,
+                    text: text,
+                    now_ms: now_ms_host(),
+                    option_id: option_id,
+                })?
+            }
+            return match res {
+                .Some(out) => {
+                    let ok_s = if out.ok { "true" } else { "false" }
+                    [lua.Value.from_str("{\"ok\":${ok_s},\"plan\":${std.json.encode(out.plan)},\"version\":${out.version}}")]
+                },
+                .None => fail lua.Error.host("decision_answer failed"),
+            }
+        }
+
+        if fn_name == "decision_get" {
+            let mesh_path = require_mesh_path(state)?
+            let id = arg_str(args, 0u64, "decision_get id")?
+            if !pi_bloodmode.mesh.cas.valid_decision_id(id) {
+                fail lua.Error.host("decision_get invalid id '${id}': expected dec_ followed by 8-64 [A-Za-z0-9_-] chars")
+            }
+            let res: Option<Option<str>> = try { pi_bloodmode.mesh.cas.get_decision_json(mesh_path, id, now_ms_host())? }
+            return match res {
+                .Some(.Some(json)) => [lua.Value.from_str(json)],
+                .Some(.None) => [lua.Value.Nil],
+                .None => fail lua.Error.host("decision_get failed"),
+            }
+        }
+
+        if fn_name == "decision_cancel" {
+            let mesh_path = require_mesh_path(state)?
+            let id = arg_str(args, 0u64, "decision_cancel id")?
+            let res: Option<pi_bloodmode.mesh.cas.CasOutcome> = try { pi_bloodmode.mesh.cas.cancel_decision(mesh_path, id, now_ms_host())? }
+            return match res {
+                .Some(out) => {
+                    let ok_s = if out.ok { "true" } else { "false" }
+                    [lua.Value.from_str("{\"ok\":${ok_s},\"plan\":${std.json.encode(out.plan)},\"version\":${out.version}}")]
+                },
+                .None => fail lua.Error.host("decision_cancel failed"),
+            }
+        }
+
+        if fn_name == "recall_rank" {
+            let query = arg_str(args, 0u64, "recall_rank query")?
+            let limit = opt_arg_u64(args, 1u64, 5u64)
+            let ranked = std.sync.Shared.with_mutex(state) { st =>
+                pi_bloodmode.registry.recall_lex.rank_tools(st.tools.view_of(), query, limit)
+            }
+            let out = "["
+            for i in 0..ranked.len() {
+                if i > 0u64 { out.push(",") }
+                out.push("{\"name\":${std.json.encode(ranked[i].name)},\"score\":${ranked[i].score},\"index\":${ranked[i].index}}")
+            }
+            out.push("]")
+            return [lua.Value.from_str(out)]
+        }
+
+        if fn_name == "entropy_compact" {
+            let input = arg_str(args, 0u64, "entropy_compact input")?
+            let max_chars = opt_arg_u64(args, 1u64, 1024u64)
+            return [lua.Value.from_str(pi_bloodmode.entropy.compact.entropy_compact(input, max_chars))]
+        }
+
+        if fn_name == "actor_spawn" {
+            let name = arg_str(args, 0u64, "actor_spawn name")?
+            let max_steps = opt_arg_u64(args, 1u64, 32u64)
+            let max_chars = opt_arg_u64(args, 2u64, MAX_OUTPUT_CHARS)
+            let now = now_ms_host()
+            let res = std.sync.Shared.with_mutex(state) { mut st =>
+                st.actors.spawn(name, max_steps, max_chars, now)
+            }
+            return match res {
+                .Ok(rec) => [lua.Value.from_str("{\"ok\":true,\"name\":${std.json.encode(rec.name)},\"actorId\":${std.json.encode(rec.actor_id)},\"status\":${std.json.encode(rec.status)}}")],
+                .Err(e) => fail lua.Error.host(e),
+            }
+        }
+
+        if fn_name == "actor_status" {
+            let name = arg_str(args, 0u64, "actor_status name")?
+            let res = std.sync.Shared.with_mutex(state) { st =>
+                st.actors.status(name)
+            }
+            return match res {
+                .Some(rec) => [lua.Value.from_str("{\"name\":${std.json.encode(rec.name)},\"actorId\":${std.json.encode(rec.actor_id)},\"status\":${std.json.encode(rec.status)},\"epoch\":${rec.epoch},\"stepsUsed\":${rec.ledger.steps_used},\"maxSteps\":${rec.ledger.max_steps}}")],
+                .None => [lua.Value.Nil],
+            }
+        }
+
+        if fn_name == "actor_send" {
+            let name = arg_str(args, 0u64, "actor_send name")?
+            let body = arg_str(args, 1u64, "actor_send body")?
+            let sender = opt_arg_str(args, 2u64) ?? "coordinator"
+            let now = now_ms_host()
+            let res = std.sync.Shared.with_mutex(state) { mut st =>
+                st.actors.send_message(name, sender, body, now)
+            }
+            return match res {
+                .Ok(id) => [lua.Value.from_str("{\"ok\":true,\"id\":${id}}")],
+                .Err(e) => fail lua.Error.host(e),
+            }
+        }
+
+        if fn_name == "actor_recv" {
+            let name = arg_str(args, 0u64, "actor_recv name")?
+            let limit = opt_arg_u64(args, 1u64, 32u64)
+            let res = std.sync.Shared.with_mutex(state) { mut st =>
+                st.actors.recv_messages(name, limit)
+            }
+            return match res {
+                .Ok(msgs) => {
+                    let out = "["
+                    for i in 0..msgs.len() {
+                        if i > 0u64 { out.push(",") }
+                        let m = msgs[i]
+                        out.push("{\"id\":${m.id},\"sender\":${std.json.encode(m.sender)},\"kind\":${std.json.encode(m.kind)},\"body\":${std.json.encode(m.body)},\"epoch\":${m.epoch}}")
+                    }
+                    out.push("]")
+                    [lua.Value.from_str(out)]
+                },
+                .Err(e) => fail lua.Error.host(e),
+            }
+        }
+
+        if fn_name == "actor_steer" {
+            let name = arg_str(args, 0u64, "actor_steer name")?
+            let instruction = arg_str(args, 1u64, "actor_steer instruction")?
+            let sender = opt_arg_str(args, 2u64) ?? "coordinator"
+            let now = now_ms_host()
+            let res = std.sync.Shared.with_mutex(state) { mut st =>
+                st.actors.steer_actor(name, sender, instruction, now)
+            }
+            return match res {
+                .Ok(id) => [lua.Value.from_str("{\"ok\":true,\"id\":${id}}")],
+                .Err(e) => fail lua.Error.host(e),
+            }
+        }
+
+        if fn_name == "actor_stop" {
+            let name = arg_str(args, 0u64, "actor_stop name")?
+            let reason = opt_arg_str(args, 1u64) ?? "stopped by host"
+            let now = now_ms_host()
+            let res = std.sync.Shared.with_mutex(state) { mut st =>
+                st.actors.stop_actor(name, reason, now)
+            }
+            return match res {
+                .Ok(rec) => [lua.Value.from_str("{\"ok\":true,\"name\":${std.json.encode(rec.name)},\"status\":${std.json.encode(rec.status)},\"epoch\":${rec.epoch}}")],
+                .Err(e) => fail lua.Error.host(e),
+            }
+        }
+
+        if fn_name == "actor_list" {
+            let list = std.sync.Shared.with_mutex(state) { st =>
+                st.actors.list_actors()
+            }
+            let out = "["
+            for i in 0..list.len() {
+                if i > 0u64 { out.push(",") }
+                let rec = list[i]
+                out.push("{\"name\":${std.json.encode(rec.name)},\"actorId\":${std.json.encode(rec.actor_id)},\"status\":${std.json.encode(rec.status)},\"epoch\":${rec.epoch}}")
+            }
+            out.push("]")
+            return [lua.Value.from_str(out)]
+        }
+
+        if fn_name == "memory_put" {
+            let db_path = require_db_path(state)?
+            let key = arg_str(args, 0u64, "memory_put key")?
+            let content = arg_str(args, 1u64, "memory_put content")?
+            let tags = parse_tags_arg(opt_arg_str(args, 2u64))
+            let ttl_opt: Option<u64> = if args.len() >= 4u64 && !args[3u64].is_nil() {
+                match args[3u64].as_i64() {
+                    .Some(v) if v > 0i64 => .Some(v.to_u64()),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+            let store = pi_bloodmode.memory.notes.MemoryStore.new(db_path)
+            return match pi_bloodmode.memory.notes.memory_put(store, key, content, tags.view_of(), ttl_opt, now_ms_host()) {
+                .Ok(note) => [lua.Value.from_str("{\"ok\":true,\"key\":${std.json.encode(note.key)},\"updatedAt\":${note.updated_at}}")],
+                .Err(e) => fail lua.Error.host(e),
+            }
+        }
+
+        if fn_name == "memory_get" {
+            let db_path = require_db_path(state)?
+            let key = arg_str(args, 0u64, "memory_get key")?
+            let store = pi_bloodmode.memory.notes.MemoryStore.new(db_path)
+            return match pi_bloodmode.memory.notes.memory_get(store, key, now_ms_host()) {
+                .Some(note) => [lua.Value.from_str("{\"key\":${std.json.encode(note.key)},\"content\":${std.json.encode(note.content)},\"updatedAt\":${note.updated_at}}")],
+                .None => [lua.Value.Nil],
+            }
+        }
+
+        if fn_name == "memory_search" {
+            let db_path = require_db_path(state)?
+            let query = arg_str(args, 0u64, "memory_search query")?
+            let tag = opt_arg_str(args, 1u64)
+            let limit = opt_arg_u64(args, 2u64, 5u64)
+            let store = pi_bloodmode.memory.notes.MemoryStore.new(db_path)
+            let hits = pi_bloodmode.memory.notes.memory_search(store, query, tag, limit, now_ms_host())
+            let out = "["
+            for i in 0..hits.len() {
+                if i > 0u64 { out.push(",") }
+                let h = hits[i]
+                out.push("{\"key\":${std.json.encode(h.key)},\"content\":${std.json.encode(h.content)},\"score\":${h.score}}")
+            }
+            out.push("]")
+            return [lua.Value.from_str(out)]
+        }
+
+        if fn_name == "memory_delete" {
+            let db_path = require_db_path(state)?
+            let key = arg_str(args, 0u64, "memory_delete key")?
+            let store = pi_bloodmode.memory.notes.MemoryStore.new(db_path)
+            let ok = pi_bloodmode.memory.notes.memory_delete(store, key)
+            let ok_s = if ok { "true" } else { "false" }
+            return [lua.Value.from_str("{\"deleted\":${ok_s}}")]
+        }
+
+        if fn_name == "task_status" {
+            let runner = require_task_runner(state)?
+            let id = arg_str(args, 0u64, "task_status id")?
+            let now = now_ms_host().to_i64()
+            return match pi_bloodmode.daemon.tasks.tasks_status(runner, id, now) {
+                .Ok(info) => [lua.Value.from_str(task_info_json(info))],
+                .Err(e) => fail lua.Error.host(e),
+            }
+        }
+
+        if fn_name == "task_stop" {
+            let runner = require_task_runner(state)?
+            let id = arg_str(args, 0u64, "task_stop id")?
+            let grace_ms = opt_arg_u64(args, 1u64, 500u64)
+            let now = now_ms_host().to_i64()
+            return match pi_bloodmode.daemon.tasks.tasks_stop(runner, id, grace_ms, now) {
+                .Ok(info) => [lua.Value.from_str(task_info_json(info))],
+                .Err(e) => fail lua.Error.host(e),
+            }
+        }
+
+        fail lua.Error.host("unknown host function: ${fn_name}")
+    }
+
+    fn print(line: str) {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.prints.push(line.clone())
+        }
+    }
+}
+
+priv fn format_lua_value(val: lua.Value) -> str {
+    match val {
+        .Nil => "nil",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => {
+            if val.as_i64() is .Some(i) {
+                "${i}"
+            } else {
+                std.text.show(n)
+            }
+        },
+        .Str(_) => val.to_str() ?? "<binary>",
+        .Function => "function",
+        .Table(entries) => {
+            let parts: Vec<str> = []
+            for entry in entries {
+                let k = format_lua_value(entry.key)
+                let v = format_lua_value(entry.value)
+                parts.push("${k}=${v}")
+            }
+            let joined = std.text.join(parts, ", ")
+            "{${joined}}"
+        },
+    }
+}
+
+priv fn register_host_fns(mut vm: lua.Vm) -> Result<(), lua.Error> {
+    let names: Vec<str> = [
+        "call_tool",
+        "mesh_get",
+        "mesh_put",
+        "mesh_delete",
+        "decision_raise",
+        "decision_answer",
+        "decision_get",
+        "decision_cancel",
+        "recall_rank",
+        "entropy_compact",
+        "actor_spawn",
+        "actor_status",
+        "actor_send",
+        "actor_recv",
+        "actor_steer",
+        "actor_stop",
+        "actor_list",
+        "memory_put",
+        "memory_get",
+        "memory_search",
+        "memory_delete",
+        "task_status",
+        "task_stop",
+    ]
+    for name in names {
+        let r = try vm.register_fn(name)
+        if r is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+/// Executes a sandboxed Lua 5.1 `script` with `limits` and host `call_tool(name, args_json)` callback.
+pub fn execute_lua(
+    script: str,
+    limits: pi_bloodmode.exec.budget.SandboxLimits,
+    on_tool_call: fn(str, str) -> str,
+) -> SandboxOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let sb = BloodmodeSandbox.new([], limits)
+    sb.execute_lua(script, on_tool_call)
+}
+
+/// Executes a sandboxed Lua 5.1 `script` on `sb` with a pure `on_tool_call` callback.
+pub fn BloodmodeSandbox.execute_lua(
+    mut sb: BloodmodeSandbox,
+    script: str,
+    on_tool_call: fn(str, str) -> str,
+) -> SandboxOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let handler = ToolCallHandler { f: on_tool_call }
+    provide { FnToolBridge(handler) } {
+        sb.execute_lua_with_bridge(script)
+    }
+}
+
+/// Executes a sandboxed Lua 5.1 `script` on `sb` using the provided `ToolBridge` service (supporting full effects).
+pub fn BloodmodeSandbox.execute_lua_with_bridge(
+    mut sb: BloodmodeSandbox,
+    script: str,
+) -> SandboxOutput needs { ToolBridge, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let out = SandboxOutput { ok: true }
+    let tracker = pi_bloodmode.exec.budget.BudgetTracker.new(sb.limits)
+
+    let rep = sb.repeat_guard.observe(script, "{}")
+    if rep.blocked {
+        let msg = pi_bloodmode.registry.policy.repeat_block_text(rep.count)
+        out.ok = false
+        out.error_message = .Some(msg.clone())
+        tracker.push_output(.Error, msg)
+        sync_tracker_to_output(move tracker, mut out)
+        out.audit_json = sb.audit.to_json()
+        return out
+    }
+    if rep.warn {
+        tracker.push_output(.Console, pi_bloodmode.registry.policy.repeat_warn_text(rep.count, sb.repeat_guard.block_at))
+    }
+
+    let lua_limits = lua.Limits.standard()
+    lua_limits.max_steps = sb.limits.max_steps
+
+    let vm_res = try lua.Vm.with_limits(lua_limits)
+    let vm = match vm_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            out.ok = false
+            out.error_message = .Some(e.message.clone())
+            tracker.push_output(.Error, e.message)
+            sync_tracker_to_output(move tracker, mut out)
+            out.audit_json = sb.audit.to_json()
+            return out
+        },
+    }
+
+    if register_host_fns(mut vm) is .Err(e) {
+        out.ok = false
+        out.error_message = .Some(e.message.clone())
+        tracker.push_output(.Error, e.message)
+        sync_tracker_to_output(move tracker, mut out)
+        out.audit_json = sb.audit.to_json()
+        return out
+    }
+
+    let repaired = pi_bloodmode.exec.repair.repair_guest_lua(script)
+    let chunk_res = try lua.compile(repaired.code, lua_limits)
+    let chunk = match chunk_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            let full_msg = match pi_bloodmode.exec.repair.diagnose_lua_error(repaired.code, e.message) {
+                .Some(hint) => "${e.message}\n${hint}",
+                .None => e.message.clone(),
+            }
+            out.ok = false
+            out.error_message = .Some(full_msg.clone())
+            tracker.push_output(.Error, full_msg)
+            sync_tracker_to_output(move tracker, mut out)
+            out.audit_json = sb.audit.to_json()
+            return out
+        },
+    }
+
+    let tools_copy: Vec<pi_ai.types.ToolSpec> = []
+    for t in sb.tools {
+        tools_copy.push(pi_ai.types.ToolSpec {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters_schema_json: t.parameters_schema_json.clone(),
+        })
+    }
+    let state = std.sync.Shared.new_mutex(LuaHostState {
+        calls: [],
+        prints: [],
+        tools: move tools_copy,
+        policy: pi_bloodmode.registry.policy.ToolPolicy {
+            model_only_tools: sb.policy.model_only_tools.clone(),
+            self_tool_names: sb.policy.self_tool_names.clone(),
+        },
+        actors: pi_bloodmode.actors.ActorRegistry.new(sb.actors.db_path, sb.actors.mesh_path),
+        mesh_path: sb.mesh_path.clone(),
+        db_path: sb.db_path.clone(),
+        audit: pi_bloodmode.audit.AuditLog.new(),
+        sidecar_dir: sb.sidecar_dir.clone(),
+        task_store_dir: sb.task_store_dir.clone(),
+        task_wal_dir: sb.task_wal_dir.clone(),
+        self_exe: sb.self_exe.clone(),
+    })
+    let eval_res = provide { SandboxLuaHost(state) } {
+        try vm.run_with_host(chunk)
+    }
+
+    let (recorded_calls, recorded_prints, host_audit) = std.sync.Shared.with_mutex(state) { mut st =>
+        let c = std.mem.take(mut st.calls)
+        let p = std.mem.take(mut st.prints)
+        let a = st.audit.to_json()
+        (move c, move p, move a)
+    }
+    std.sync.Shared.release_mutex(move state)
+
+    for line in recorded_prints {
+        tracker.push_output(.Console, line)
+    }
+    tracker.steps_used = recorded_calls.len()
+    out.calls = move recorded_calls
+    out.audit_json = host_audit
+
+    match eval_res {
+        .Ok(val) => {
+            if !val.is_nil() {
+                tracker.push_output(.Text, format_lua_value(val))
+            }
+        },
+        .Err(e) => {
+            out.ok = false
+            if e.kind == .Limit {
+                tracker.truncated = true
+            }
+            let full_msg = match pi_bloodmode.exec.repair.diagnose_lua_error(repaired.code, e.message) {
+                .Some(hint) => "${e.message}\n${hint}",
+                .None => e.message.clone(),
+            }
+            out.error_message = .Some(full_msg.clone())
+            tracker.push_output(.Error, full_msg)
+        },
+    }
+
+    sync_tracker_to_output(move tracker, mut out)
+    out
+}

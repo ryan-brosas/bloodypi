@@ -1,0 +1,195 @@
+// Tests for pi_bloodmode.audit.sidecar 16 KiB inline cap, scratch sidecar spill, and FailureProgress.
+namespace pi_bloodmode.audit.sidecar
+
+priv fn parse_json(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn repeat_char(ch: str, n: u64) -> str {
+    let out = ""
+    for _ in 0u64..n { out.push(ch) }
+    out
+}
+
+test "small execution details stay inline without creating sidecars" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bm-sidecar-small-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let rec = pi_bloodmode.audit.trace.FabricTraceRecorder.new()
+        let s0 = rec.issue_call("pi.read", parse_json("{\"path\":\"small.blood\"}"))
+        rec.succeed(s0, .None, false)
+        let trace = pi_bloodmode.audit.trace.seal_trace_v1(mut rec, .Succeeded, [], .None)
+
+        let details = create_persisted_execution_details(PersistedDetailsInput {
+            success: true,
+            trace: trace,
+            audits: [PersistableAuditEntry {
+                ref_name: "pi.read",
+                provider: .Some("pi"),
+                tool: .Some("read"),
+                success: .Some(true),
+                args: .Some(parse_json("{\"path\":\"small.blood\"}")),
+                result: .Some(.Str { value: "ok" }),
+            }],
+            audit_sidecar_root: .Some(dir.path()),
+            now_ms: 1_000u64,
+        })
+        assert details.audits_path.is_none()
+        assert details.omitted_calls.is_none()
+        assert details.audits.len() == 1u64
+        assert encode_persisted_details_v1(details).len() <= FABRIC_EXECUTION_DETAILS_MAX_BYTES
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "heavy audits cap inline envelope at 16 KiB, spill to mode-0600 scratch sidecar, and round-trip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bm-sidecar-heavy-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let rec = pi_bloodmode.audit.trace.FabricTraceRecorder.new()
+        let audits: Vec<PersistableAuditEntry> = []
+        // Each audit > 16 KiB so all 10 spill out of inline audits while remaining intact in audits_path.
+        let big_payload = repeat_char("x", 20_000u64)
+        for i in 0u64..10u64 {
+            let s = rec.issue_call("pi.read", parse_json("{\"path\":\"src/m-${i}.blood\"}"))
+            rec.succeed(s, .None, false)
+            let ok = i != 9u64
+            audits.push(PersistableAuditEntry {
+                ref_name: if i == 0u64 { "native.load" } else { "pi.read" },
+                provider: .Some("pi"),
+                tool: .Some("read"),
+                success: .Some(ok),
+                error: if ok { .None } else { .Some("permission denied") },
+                args: .Some(parse_json("{\"path\":\"src/m-${i}.blood\"}")),
+                result: .Some(.Str { value: "marker-${i}:${big_payload}" }),
+            })
+        }
+        let trace = pi_bloodmode.audit.trace.seal_trace_v1(mut rec, .Succeeded, ["Inspect"], .None)
+        let details = create_persisted_execution_details(PersistedDetailsInput {
+            success: true,
+            trace: trace.clone(),
+            audits: audits,
+            phases: ["Inspect"],
+            audit_sidecar_root: .Some(dir.path()),
+            now_ms: 5_000u64,
+        })
+
+        let encoded = encode_persisted_details_v1(details)
+        assert encoded.len() <= FABRIC_EXECUTION_DETAILS_MAX_BYTES
+        assert details.audits.is_empty()
+        assert details.omitted_calls is .Some(om)
+            && om.count == 10u64
+            && om.done == 10u64
+            && om.failed == 1u64
+            && om.internal == 1u64
+        assert details.audits_path.is_some()
+        if details.audits_path is .Some(sp) {
+            assert is_valid_audit_sidecar_path(sp)
+            let st = std.sys.Fs.lstat(sp)?
+            if st.mode != 0u16 {
+                assert (st.mode & 0o777u16) == 0o600u16
+            }
+            let loaded = read_audit_sidecar(sp, dir.path())
+            assert loaded is .Some(rows) && rows.len() == 10u64
+            if loaded is .Some(rows) {
+                assert rows[9u64].error == .Some("permission denied")
+            }
+            // Confined to sidecar_root: reading under a different root is refused.
+            let other = std.r#test.TempDir.with_prefix("bm-sidecar-other-")?
+            defer std.r#test.TempDir.close_quiet(move other)
+            assert read_audit_sidecar(sp, other.path()).is_none()
+        }
+
+        // Partial spill: 4 KiB entries keep leading entries inline up to 16 KiB and spill all 10 to sidecar.
+        let med_payload = repeat_char("y", 4_000u64)
+        let med_audits: Vec<PersistableAuditEntry> = []
+        for i in 0u64..10u64 {
+            med_audits.push(PersistableAuditEntry {
+                ref_name: "pi.read",
+                success: .Some(true),
+                result: .Some(.Str { value: "med-${i}:${med_payload}" }),
+            })
+        }
+        let partial = create_persisted_execution_details(PersistedDetailsInput {
+            success: true,
+            trace: trace,
+            audits: med_audits,
+            audit_sidecar_root: .Some(dir.path()),
+            now_ms: 6_000u64,
+        })
+        assert encode_persisted_details_v1(partial).len() <= FABRIC_EXECUTION_DETAILS_MAX_BYTES
+        assert !partial.audits.is_empty() && partial.audits.len() < 10u64
+        assert partial.omitted_calls is .Some(pom) && partial.audits.len() + pom.count == 10u64
+        assert partial.audits_path is .Some(psp) && read_audit_sidecar(psp, dir.path()) is .Some(prows) && prows.len() == 10u64
+    }
+}
+
+test "assessment operations yield before trace operations under 16 KiB bound" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let trace_rec = pi_bloodmode.audit.trace.FabricTraceRecorder.new()
+        let ass_rec = pi_bloodmode.audit.assessment.AssessmentRecorder.new(0.0f64)
+        let pad = repeat_char("a", 240u64)
+        for i in 0u64..40u64 {
+            let seq = trace_rec.issue_call("pi.bash", parse_json("{\"command\":\"echo ${pad} ${i}\"}"))
+            ass_rec.issued(seq, "pi.bash", i.to_f64())
+            trace_rec.succeed(seq, .None, false)
+            ass_rec.settled(seq, .Succeeded, .None, i.to_f64() + 1.0f64)
+        }
+        let sealed_trace = pi_bloodmode.audit.trace.seal_trace_v1(mut trace_rec, .Succeeded, [], .None)
+        let sealed_ass = ass_rec.seal(.Succeeded, 50.0f64)
+        let orig_trace_ops = sealed_trace.operations.len()
+        let orig_ass_ops = sealed_ass.operations.len()
+
+        let details = create_persisted_execution_details(PersistedDetailsInput {
+            success: true,
+            trace: sealed_trace,
+            assessment: .Some(sealed_ass),
+        })
+        assert encode_persisted_details_v1(details).len() <= FABRIC_EXECUTION_DETAILS_MAX_BYTES
+        assert details.assessment is .Some(a)
+            && a.operations.len() < orig_ass_ops
+            && a.totals.operations == 40u64
+        assert details.trace.operations.len() == orig_trace_ops
+    }
+}
+
+test "failure progress summarizes completed refs and touched paths without exposing results" {
+    let rec = pi_bloodmode.audit.trace.FabricTraceRecorder.new()
+    let s0 = rec.issue_call("pi.read", parse_json("{\"path\":\"src/input.blood\"}"))
+    rec.succeed(s0, .Some(parse_json("{\"text\":\"SENSITIVE_BODY\"}")), false)
+    let s1 = rec.issue_call("pi.edit", parse_json("{\"path\":\"src/output.blood\"}"))
+    rec.succeed(s1, .Some(parse_json("{\"ok\":true}")), false)
+    let s2 = rec.issue_call("pi.bash", parse_json("{\"command\":\"secret-cmd\"}"))
+    rec.fail(s2, pi_bloodmode.audit.trace.TraceFailureOptions { stage: .Invoke, outcome: .Failed })
+
+    let failed_trace = pi_bloodmode.audit.trace.seal_trace_v1(mut rec, .Failed, [], .None)
+    let fp = build_failure_progress(failed_trace)
+    assert fp.is_some()
+    if fp is .Some(p) {
+        assert p.completed_refs.len() == 2u64
+        assert p.touched_paths.len() == 2u64
+        assert p.omitted_count == 0u64
+        assert p.summary.contains("pi.read(src/input.blood); pi.edit(src/output.blood)")
+        assert p.summary.contains("inspect before repeating mutations")
+        assert !p.summary.contains("SENSITIVE_BODY")
+        assert !p.summary.contains("secret-cmd")
+    }
+
+    // Absent on succeeded runs.
+    let ok_rec = pi_bloodmode.audit.trace.FabricTraceRecorder.new()
+    let ok_trace = pi_bloodmode.audit.trace.seal_trace_v1(mut ok_rec, .Succeeded, [], .None)
+    assert format_failure_progress(ok_trace).is_none()
+
+    // Bounds >8 completed calls and long paths.
+    let many_rec = pi_bloodmode.audit.trace.FabricTraceRecorder.new()
+    let deep = repeat_char("nested/", 25u64)
+    for i in 0u64..12u64 {
+        let s = many_rec.issue_call("pi.edit", parse_json("{\"path\":\"src/${deep}f-${i}.blood\"}"))
+        many_rec.succeed(s, .None, false)
+    }
+    let many_trace = pi_bloodmode.audit.trace.seal_trace_v1(mut many_rec, .Failed, [], .None)
+    let many_fp = format_failure_progress(many_trace)
+    assert many_fp is .Some(text) && text.contains("+4 more") && text.len() < 1_200u64
+}

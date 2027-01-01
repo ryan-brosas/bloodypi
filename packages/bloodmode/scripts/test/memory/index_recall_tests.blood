@@ -1,0 +1,220 @@
+// Tests for pi_bloodmode.memory.index normalization, Cache V6 mode-0600 publish/invalidation/lock-skip, and BM25 structural recall with follow cursors.
+namespace pi_bloodmode.memory.index_recall_tests
+
+priv fn make_rich_session_jsonl() -> str {
+    let lines: Vec<str> = [
+        "{\"type\":\"session\",\"version\":3,\"id\":\"sess-alpha\",\"cwd\":\"/repo/alpha\"}",
+        "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"timestamp\":1000,\"message\":{\"role\":\"user\",\"content\":\"investigate sqlite wal checkpoint contention\"}}",
+        "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"timestamp\":2000,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"privatechainofthoughtmarker\"},{\"type\":\"text\",\"text\":\"SQLite WAL checkpoint frames accumulate when readers stay open.\"},{\"type\":\"toolCall\",\"name\":\"grep\",\"arguments\":{\"path\":\"packages/db/wal.blood\"}}]}}",
+        "{\"type\":\"message\",\"id\":\"t1\",\"parentId\":\"a1\",\"timestamp\":3000,\"message\":{\"role\":\"toolResult\",\"toolName\":\"grep\",\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"tooloutputsecretmarker wal_autocheckpoint=1000\"}]}}",
+        "{\"type\":\"message\",\"id\":\"b1\",\"parentId\":\"t1\",\"timestamp\":4000,\"message\":{\"role\":\"bashExecution\",\"command\":\"blood test\",\"output\":\"all 12 tests passed\",\"exitCode\":0}}",
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "normalize_session enforces max_entry_chars and thinking/tool_output privacy toggles" {
+    let parsed = pi_bloodmode.memory.lineage.parse_session_jsonl(make_rich_session_jsonl())
+    let .Ok(lin) = pi_bloodmode.memory.lineage.reconstruct_lineage(parsed, .Active, .PersistedDefault) else {
+        assert false
+    }
+
+    // Default policy: index_thinking = false, index_tool_output = true.
+    let def_norm = pi_bloodmode.memory.index.normalize_session(
+        parsed,
+        "alpha.jsonl",
+        lin,
+        pi_bloodmode.memory.index.NormalizePolicy {},
+    )
+    assert def_norm.entries.len() == 4u64
+    assert !def_norm.entries[1u64].text.contains("privatechainofthoughtmarker")
+    assert def_norm.entries[2u64].text.contains("tooloutputsecretmarker")
+    assert def_norm.entries[3u64].text.contains("all 12 tests passed")
+    assert def_norm.coverage.complete
+
+    // Thinking enabled, tool output disabled, tight max_entry_chars truncation.
+    let custom_norm = pi_bloodmode.memory.index.normalize_session(
+        parsed,
+        "alpha.jsonl",
+        lin,
+        pi_bloodmode.memory.index.NormalizePolicy {
+            max_entry_chars: 32u64,
+            index_thinking: true,
+            index_tool_output: false,
+        },
+    )
+    assert custom_norm.entries[1u64].text.contains("privatechain")
+    assert custom_norm.entries[1u64].truncated
+    assert !custom_norm.entries[2u64].text.contains("tooloutputsecretmarker")
+    assert !custom_norm.entries[3u64].text.contains("all 12 tests passed")
+    assert !custom_norm.coverage.complete
+    assert custom_norm.coverage.reasons.contains("max_entry_chars")
+}
+
+test "Cache V6 publishes mode-0600 shards, hits when fresh, invalidates on lineage_fingerprint change, and lock-skips on contention" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cache-v6-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let cache = pi_bloodmode.memory.index.MemoryCacheV6.new(dir.path())
+        let parsed = pi_bloodmode.memory.lineage.parse_session_jsonl(make_rich_session_jsonl())
+        let .Ok(lin1) = pi_bloodmode.memory.lineage.reconstruct_lineage(parsed, .Active, .PersistedDefault) else {
+            assert false
+        }
+        let policy = pi_bloodmode.memory.index.NormalizePolicy {}
+        let norm1 = pi_bloodmode.memory.index.normalize_session(parsed, "alpha.jsonl", lin1, policy)
+        let shard1 = pi_bloodmode.memory.index.build_hot_shard(norm1, 4000i64, 512u64, policy, lin1)
+
+        assert cache.publish_hot_shard(shard1)
+        let shard_file = cache.shard_path("alpha.jsonl", .Active)
+        let st = std.sys.Fs.stat(shard_file)?
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        let pkey1 = pi_bloodmode.memory.index.shard_policy_key(policy, lin1)
+        let hit = cache.load_hot_shard("alpha.jsonl", parsed.source_hash, lin1.fingerprint, .Active, pkey1)
+        assert hit is .Some(h) && h.entries.len() == 4u64 && h.cache_version == 6u64
+
+        // Changing lineage_fingerprint (e.g. switching active leaf to u1) invalidates Cache V6 hit!
+        let .Ok(lin2) = pi_bloodmode.memory.lineage.reconstruct_lineage(parsed, .Active, .Explicit { leaf_id: "u1" }) else {
+            assert false
+        }
+        assert lin2.fingerprint != lin1.fingerprint
+        let pkey2 = pi_bloodmode.memory.index.shard_policy_key(policy, lin2)
+        assert cache.load_hot_shard("alpha.jsonl", parsed.source_hash, lin2.fingerprint, .Active, pkey2) is .None
+
+        // Changing source_hash also invalidates Cache V6 hit!
+        let fake_hash = pi_bloodmode.memory.lineage.compute_source_hash("modified source")
+        assert cache.load_hot_shard("alpha.jsonl", fake_hash, lin1.fingerprint, .Active, pkey1) is .None
+
+        // Contention lock-skip: pre-existing lock directory causes publish to skip cleanly without failing.
+        let lock_dir = "${shard_file}.lock"
+        std.sys.Fs.create_dir_mode(lock_dir, 0o700u32)?
+        assert !cache.publish_hot_shard(shard1)
+        std.sys.Fs.remove(lock_dir)?
+        assert cache.publish_hot_shard(shard1)
+
+        // Cold digest publish, hit, and invalidation.
+        let digest1 = pi_bloodmode.memory.index.fold_cold_digest(
+            norm1,
+            4000i64,
+            512u64,
+            policy,
+            lin1,
+            pi_bloodmode.memory.index.DEFAULT_MAX_COLD_VOCABULARY_BYTES,
+            pi_bloodmode.memory.index.DEFAULT_MAX_COLD_CACHE_BYTES,
+        )
+        assert digest1.vocabulary.contains("sqlite")
+        assert digest1.vocabulary.contains("checkpoint")
+        assert cache.publish_cold_digest(digest1)
+        let dkey1 = pi_bloodmode.memory.index.digest_policy_key(
+            pi_bloodmode.memory.index.DEFAULT_MAX_COLD_VOCABULARY_BYTES,
+            pi_bloodmode.memory.index.DEFAULT_MAX_COLD_CACHE_BYTES,
+            policy,
+            lin1,
+        )
+        assert cache.load_cold_digest("alpha.jsonl", parsed.source_hash, lin1.fingerprint, .Active, dkey1) is .Some(dh)
+            && dh.entry_count == 4u64
+        assert cache.load_cold_digest("alpha.jsonl", parsed.source_hash, lin2.fingerprint, .Active, dkey1) is .None
+    }
+}
+
+test "BM25 structural recall produces uniform RecallHit records with copy-ready FollowCursor" {
+    let parsed_hot = pi_bloodmode.memory.lineage.parse_session_jsonl(make_rich_session_jsonl())
+    let .Ok(lin_hot) = pi_bloodmode.memory.lineage.reconstruct_lineage(parsed_hot, .Active, .PersistedDefault) else {
+        assert false
+    }
+    let policy = pi_bloodmode.memory.index.NormalizePolicy {}
+    let norm_hot = pi_bloodmode.memory.index.normalize_session(parsed_hot, "hot/alpha.jsonl", lin_hot, policy)
+    let hot_shard = pi_bloodmode.memory.index.build_hot_shard(norm_hot, 5000i64, 512u64, policy, lin_hot)
+
+    let cold_lines: Vec<str> = [
+        "{\"type\":\"session\",\"version\":3,\"id\":\"sess-cold\",\"cwd\":\"/repo/cold\"}",
+        "{\"type\":\"message\",\"id\":\"c1\",\"parentId\":null,\"timestamp\":500,\"message\":{\"role\":\"user\",\"content\":\"archived sqlite checkpoint history\"}}",
+    ]
+    let parsed_cold = pi_bloodmode.memory.lineage.parse_session_jsonl(std.text.join(cold_lines, "\n"))
+    let .Ok(lin_cold) = pi_bloodmode.memory.lineage.reconstruct_lineage(parsed_cold, .Active, .PersistedDefault) else {
+        assert false
+    }
+    let norm_cold = pi_bloodmode.memory.index.normalize_session(parsed_cold, "cold/beta.jsonl", lin_cold, policy)
+    let cold_digest = pi_bloodmode.memory.index.fold_cold_digest(
+        norm_cold,
+        500i64,
+        128u64,
+        policy,
+        lin_cold,
+        pi_bloodmode.memory.index.DEFAULT_MAX_COLD_VOCABULARY_BYTES,
+        pi_bloodmode.memory.index.DEFAULT_MAX_COLD_CACHE_BYTES,
+    )
+
+    let shards: Vec<pi_bloodmode.memory.index.HotSessionShard> = [hot_shard]
+    let digests: Vec<pi_bloodmode.memory.index.ColdSessionDigest> = [cold_digest]
+    let cov = pi_bloodmode.memory.index.MemoryCoverage {
+        complete: true,
+        indexed_sessions: 2u64,
+        eligible_sessions: 2u64,
+    }
+
+    // Lexical BM25 search across hot + cold.
+    let res = pi_bloodmode.memory.index.search_memory(
+        shards.view_of(),
+        digests.view_of(),
+        pi_bloodmode.memory.index.SearchQuery {
+            query: .Some("sqlite checkpoint"),
+            query_mode: .Literal,
+            query_match: .All,
+        },
+        cov,
+    )
+    assert res.total >= 3u64
+    assert res.hits[0u64].kind == .Entry
+    assert res.hits[0u64].score > 0.0
+    assert res.hits[0u64].follow.tool_ref == "memory.expand"
+    assert res.hits[0u64].follow.session_key == "hot/alpha.jsonl"
+    assert res.hits[0u64].follow.entry_id is .Some(_)
+    assert res.hits[0u64].follow.offset == 0u64
+    assert res.hits[0u64].follow.lineage_fingerprint == lin_hot.fingerprint
+    let cursor_json = res.hits[0u64].follow.to_json()
+    assert cursor_json.contains("\"sessionKey\":\"hot/alpha.jsonl\"")
+    assert cursor_json.contains("\"lineageFingerprint\":\"${lin_hot.fingerprint}\"")
+
+    // Verify cold digest hit also carries copy-ready follow cursor.
+    let found_cold = false
+    for h in res.hits {
+        if h.kind == .SessionDigest {
+            found_cold = true
+            assert h.tier == .Cold
+            assert h.follow.tool_ref == "memory.recall"
+            assert h.follow.session_key == "cold/beta.jsonl"
+            assert h.follow.lineage_fingerprint == lin_cold.fingerprint
+        }
+    }
+    assert found_cold
+
+    // Structural role + tool filter restricts matches accurately.
+    let tool_res = pi_bloodmode.memory.index.search_memory(
+        shards.view_of(),
+        [],
+        pi_bloodmode.memory.index.SearchQuery {
+            query: .Some("wal_autocheckpoint"),
+            filters: pi_bloodmode.memory.index.SearchFilters {
+                role: .Some("toolResult"),
+                tool: .Some("grep"),
+            },
+        },
+        cov,
+    )
+    assert tool_res.total == 1u64
+    assert tool_res.hits[0u64].entry_id == .Some("t1")
+    assert tool_res.hits[0u64].tool_name == .Some("grep")
+}
+
+test "classify_tiers assigns newest sessions to Hot and older to Cold deterministically" {
+    let metas: Vec<pi_bloodmode.memory.index.TierSessionMeta> = [
+        pi_bloodmode.memory.index.TierSessionMeta { session_key: "old.jsonl", updated_at_ms: 100i64 },
+        pi_bloodmode.memory.index.TierSessionMeta { session_key: "newest.jsonl", updated_at_ms: 300i64 },
+        pi_bloodmode.memory.index.TierSessionMeta { session_key: "mid.jsonl", updated_at_ms: 200i64 },
+    ]
+    let tiers = pi_bloodmode.memory.index.classify_tiers(metas.view_of(), 2u64)
+    assert tiers.lookup("newest.jsonl") == .Some(.Hot)
+    assert tiers.lookup("mid.jsonl") == .Some(.Hot)
+    assert tiers.lookup("old.jsonl") == .Some(.Cold)
+}

@@ -1,6 +1,6 @@
 # pi_repomap
 
-Native Blood 0.0.26 foveated repository map, multi-language symbol/route extractor, and certified heat-diffusion substrate.
+Native Blood 0.0.30 foveated repository map, multi-language symbol/route extractor, and certified heat-diffusion substrate.
 
 ## Modules
 

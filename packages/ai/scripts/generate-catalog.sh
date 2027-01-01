@@ -53,15 +53,15 @@ trap cleanup EXIT
 # TMPDIR so `pi_ai.catalog.generate.run_main` runs natively with zero workspace edits.
 mkdir -p "$TMP_RUN/packages/catalog-cli/src"
 cp -R "$ROOT/packages/schema" "$TMP_RUN/packages/schema"
+cp -R "$ROOT/packages/telemetry" "$TMP_RUN/packages/telemetry"
 cp -R "$ROOT/packages/ai" "$TMP_RUN/packages/ai"
 
 cat > "$TMP_RUN/workspace.blood" <<'EOF'
 Workspace {
-    toolchain: "0.0.26"
-    members: ["packages/schema", "packages/ai", "packages/catalog-cli"]
+    toolchain: "0.0.30"
+    members: ["packages/schema", "packages/telemetry", "packages/ai", "packages/catalog-cli"]
     grants: [
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 EOF

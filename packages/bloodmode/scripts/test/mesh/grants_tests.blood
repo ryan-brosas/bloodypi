@@ -1,0 +1,283 @@
+// Tests for pi_bloodmode.mesh.grants: SHA-256 token storage, std.Redacted secrets, verified.grants precedence, and revocation.
+namespace pi_bloodmode.mesh.grants
+
+priv fn creator() -> pi_bloodmode.mesh.events.MessageSender {
+    pi_bloodmode.mesh.events.MessageSender {
+        id: "session:host",
+        name: "main",
+        kind: .Main,
+        session_id: .Some("s-1"),
+    }
+}
+
+priv fn repeated(unit: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0u64..count { out.push(unit) }
+    out
+}
+
+test "create grant persists only sha256 hash never plaintext token and list hides hashes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("grant-host")
+        let root = "/mesh-grants-hash"
+        let cfg = pi_bloodmode.mesh.events.EventLogConfig {}
+        let created = create_grant(root, cfg, CreateGrantInput {
+            topic: "ci.hooks",
+            kind: .Some("build"),
+            ttl_ms: 60_000u64,
+            uses: 3u64,
+            created_by: creator(),
+            now_ms: .Some(10_000u64),
+        })?
+        let raw_token = std.Redacted.expose(created.token).to_owned()
+        assert is_valid_token_format(raw_token)
+        assert created.grant.topic == "ci.hooks"
+        assert created.grant.kind == .Some("build")
+        assert created.grant.uses == 3u64
+        assert created.grant.max_uses == 3u64
+        assert created.grant.expires_at_ms == 70_000u64
+
+        let stored = std.sys.Fs.read_text(std.path.join(root, "grants.json"))?
+        assert !stored.contains(raw_token)
+        let expected_hash = hash_token_hex(raw_token)
+        assert stored.contains("\"hash\":\"${expected_hash}\"")
+
+        let listed = list_grants(root, .Some(10_000u64))?
+        assert listed.len() == 1u64
+        assert listed[0] == created.grant
+        // Expired grants are excluded from list_grants.
+        assert list_grants(root, .Some(70_000u64))?.is_empty()
+    }
+}
+
+test "publish with grant enforces verified grants precedence auth expiry exhaustion topic kind" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("grant-host")
+        let root = "/mesh-grants-prec"
+        let cfg = pi_bloodmode.mesh.events.EventLogConfig {}
+        let created = create_grant(root, cfg, CreateGrantInput {
+            topic: "ci.hooks",
+            kind: .Some("build"),
+            ttl_ms: 60_000u64,
+            uses: 2u64,
+            created_by: creator(),
+            now_ms: .Some(10_000u64),
+        })?
+        let raw_token = std.Redacted.expose(created.token).to_owned()
+
+        // 1. Invalid token wins over everything (even expired time + wrong topic + wrong kind).
+        let bad_res = publish_with_grant(root, cfg, GrantPublishInput {
+            token: std.Redacted.new(repeated("a", 43u64)),
+            topic: .Some("wrong"),
+            kind: .Some("wrong"),
+            now_ms: .Some(999_999u64),
+        })?
+        assert bad_res is .Rejected { plan: .Invalid, .. }
+
+        // 2. Malformed token format also yields Invalid.
+        let malformed_res = publish_with_grant(root, cfg, GrantPublishInput {
+            token: std.Redacted.new("short"),
+            now_ms: .Some(10_000u64),
+        })?
+        assert malformed_res is .Rejected { plan: .Invalid, .. }
+
+        // 3. Topic mismatch wins over kind mismatch while unexpired and with uses left.
+        let wrong_topic = publish_with_grant(root, cfg, GrantPublishInput {
+            token: std.Redacted.new(raw_token.clone()),
+            topic: .Some("other.topic"),
+            kind: .Some("deploy"),
+            now_ms: .Some(10_000u64),
+        })?
+        assert wrong_topic is .Rejected { plan: .Topic, .. }
+
+        // 4. Kind mismatch when topic matches.
+        let wrong_kind = publish_with_grant(root, cfg, GrantPublishInput {
+            token: std.Redacted.new(raw_token.clone()),
+            topic: .Some("ci.hooks"),
+            kind: .Some("deploy"),
+            now_ms: .Some(10_000u64),
+        })?
+        assert wrong_kind is .Rejected { plan: .Kind, .. }
+
+        // 5. Valid consume #1 (defaulting topic and kind from grant).
+        let c1 = publish_with_grant(root, cfg, GrantPublishInput {
+            token: std.Redacted.new(raw_token.clone()),
+            data_json: .Some("{\"ok\": true}"),
+            now_ms: .Some(10_001u64),
+        })?
+        match c1 {
+            .Consumed { event, grant } => {
+                assert event.topic == "ci.hooks"
+                assert event.kind == "build"
+                assert event.origin == .External
+                assert event.untrusted
+                assert event.grant_id == .Some(created.grant.grant_id.clone())
+                assert event.from.kind == .External
+                assert event.data_json == .Some("{\"ok\":true}")
+                assert grant.uses == 1u64
+            },
+            .Rejected { .. } => assert false,
+        }
+
+        // 6. Valid consume #2 exhausts remaining uses.
+        let c2 = publish_with_grant(root, cfg, GrantPublishInput {
+            token: std.Redacted.new(raw_token.clone()),
+            topic: .Some("ci.hooks"),
+            kind: .Some("build"),
+            now_ms: .Some(10_002u64),
+        })?
+        match c2 {
+            .Consumed { grant, .. } => assert grant.uses == 0u64,
+            .Rejected { .. } => assert false,
+        }
+
+        // 7. Exhaustion beats topic/kind mismatch while unexpired.
+        let exhausted = publish_with_grant(root, cfg, GrantPublishInput {
+            token: std.Redacted.new(raw_token.clone()),
+            topic: .Some("wrong.topic"),
+            kind: .Some("wrong.kind"),
+            now_ms: .Some(10_003u64),
+        })?
+        assert exhausted is .Rejected { plan: .Exhausted, .. }
+
+        // 8. Expiry beats exhaustion, topic, and kind at expires_at_ms (70_000).
+        let expired = publish_with_grant(root, cfg, GrantPublishInput {
+            token: std.Redacted.new(raw_token.clone()),
+            topic: .Some("wrong.topic"),
+            kind: .Some("wrong.kind"),
+            now_ms: .Some(70_000u64),
+        })?
+        assert expired is .Rejected { plan: .Expired, .. }
+
+        // Exactly 2 events landed in topic log.
+        let read_back = pi_bloodmode.mesh.events.read(root, cfg, pi_bloodmode.mesh.events.ReadEventsInput {
+            topic: .Some("ci.hooks"),
+            now_ms: .Some(70_000u64),
+        })?
+        assert read_back.events.len() == 2u64
+    }
+}
+
+test "wildcard kind grant defaults to external and revocation invalidates token" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("grant-host")
+        let root = "/mesh-grants-revoke"
+        let cfg = pi_bloodmode.mesh.events.EventLogConfig {}
+        let created = create_grant(root, cfg, CreateGrantInput {
+            topic: "hooks",
+            kind: .None,
+            ttl_ms: 120_000u64,
+            uses: 3u64,
+            created_by: creator(),
+            now_ms: .Some(5_000u64),
+        })?
+        let raw_token = std.Redacted.expose(created.token).to_owned()
+
+        // Unconstrained grant defaults event kind to "external" when omitted, or accepts custom kind.
+        let r1 = publish_with_grant(root, cfg, GrantPublishInput {
+            token: std.Redacted.new(raw_token.clone()),
+            now_ms: .Some(5_001u64),
+        })?
+        match r1 {
+            .Consumed { event, grant } => {
+                assert event.kind == "external"
+                assert grant.uses == 2u64
+            },
+            .Rejected { .. } => assert false,
+        }
+        let r2 = publish_with_grant(root, cfg, GrantPublishInput {
+            token: std.Redacted.new(raw_token.clone()),
+            kind: .Some("push"),
+            now_ms: .Some(5_002u64),
+        })?
+        match r2 {
+            .Consumed { event, grant } => {
+                assert event.kind == "push"
+                assert grant.uses == 1u64
+            },
+            .Rejected { .. } => assert false,
+        }
+
+        // Revoke removes grant and makes token Invalid immediately.
+        assert revoke_grant(root, cfg, created.grant.grant_id, .Some(5_003u64))?
+        assert !revoke_grant(root, cfg, created.grant.grant_id, .Some(5_004u64))?
+        let after_revoke = publish_with_grant(root, cfg, GrantPublishInput {
+            token: std.Redacted.new(raw_token),
+            now_ms: .Some(5_005u64),
+        })?
+        assert after_revoke is .Rejected { plan: .Invalid, .. }
+    }
+}
+
+test "grant bounds payload cap reserved topics and damaged file fail closed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("grant-host")
+        assert MESH_GRANT_MIN_TTL_MS == 60_000u64
+        assert MESH_GRANT_MAX_TTL_MS == 2_592_000_000u64
+        assert MESH_GRANT_MAX_USES == 10_000u64
+        assert MESH_MAX_EXTERNAL_PAYLOAD_BYTES == 65_536u64
+
+        let root = "/mesh-grants-bounds"
+        let cfg = pi_bloodmode.mesh.events.EventLogConfig {}
+
+        let low_ttl = try {
+            let _ = create_grant(root, cfg, CreateGrantInput { topic: "t", ttl_ms: 59_999u64, created_by: creator(), now_ms: .Some(1u64) })?
+            false
+        } catch { MeshGrantError.InvalidTtlMs { .. } => true, _ => ? }
+        assert low_ttl
+
+        let high_ttl = try {
+            let _ = create_grant(root, cfg, CreateGrantInput { topic: "t", ttl_ms: MESH_GRANT_MAX_TTL_MS + 1u64, created_by: creator(), now_ms: .Some(1u64) })?
+            false
+        } catch { MeshGrantError.InvalidTtlMs { .. } => true, _ => ? }
+        assert high_ttl
+
+        let zero_uses = try {
+            let _ = create_grant(root, cfg, CreateGrantInput { topic: "t", ttl_ms: 60_000u64, uses: 0u64, created_by: creator(), now_ms: .Some(1u64) })?
+            false
+        } catch { MeshGrantError.InvalidUses { .. } => true, _ => ? }
+        assert zero_uses
+
+        let high_uses = try {
+            let _ = create_grant(root, cfg, CreateGrantInput { topic: "t", ttl_ms: 60_000u64, uses: 10_001u64, created_by: creator(), now_ms: .Some(1u64) })?
+            false
+        } catch { MeshGrantError.InvalidUses { .. } => true, _ => ? }
+        assert high_uses
+
+        let reserved = try {
+            let _ = create_grant(root, cfg, CreateGrantInput { topic: "fabric.control.stop", ttl_ms: 60_000u64, created_by: creator(), now_ms: .Some(1u64) })?
+            false
+        } catch { MeshGrantError.ReservedTopic { .. } => true, _ => ? }
+        assert reserved
+
+        // Oversized external payload is refused before consuming a grant use.
+        let created = create_grant(root, cfg, CreateGrantInput { topic: "t", ttl_ms: 60_000u64, uses: 1u64, created_by: creator(), now_ms: .Some(1u64) })?
+        let raw_token = std.Redacted.expose(created.token).to_owned()
+        let big_json = "\"${repeated("x", 65_536u64)}\""
+        let payload_err = try {
+            let _ = publish_with_grant(root, cfg, GrantPublishInput {
+                token: std.Redacted.new(raw_token.clone()),
+                data_json: .Some(big_json),
+                now_ms: .Some(2u64),
+            })?
+            false
+        } catch { MeshGrantError.PayloadTooLarge { .. } => true, _ => ? }
+        assert payload_err
+        assert list_grants(root, .Some(2u64))?[0].uses == 1u64
+
+        // Corrupt grants.json fails closed on reads and writes.
+        std.sys.Fs.write(std.path.join(root, "grants.json"), std.bytes.of_str("{broken"))?
+        let list_damaged = try { let _ = list_grants(root, .Some(2u64))?; false } catch {
+            MeshGrantError.DamagedGrantFile { .. } => true,
+            _ => ?,
+        }
+        let post_damaged = try {
+            let _ = publish_with_grant(root, cfg, GrantPublishInput { token: std.Redacted.new(raw_token), now_ms: .Some(2u64) })?
+            false
+        } catch {
+            MeshGrantError.DamagedGrantFile { .. } => true,
+            _ => ?,
+        }
+        assert list_damaged && post_damaged
+    }
+}

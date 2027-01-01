@@ -1,6 +1,6 @@
 # Repository cartography (`pi_repomap`, `map` tool, `bloodypi map`)
 
-`packages/repomap` (`pi_repomap`) provides a native Blood 0.0.26 repository map, multi-language symbol and route extractor, and certified heat-diffusion substrate. It compiles directly into `./bloodypi` with no external runtime.
+`packages/repomap` (`pi_repomap`) provides a native Blood 0.0.30 repository map, multi-language symbol and route extractor, and certified heat-diffusion substrate. It compiles directly into `./bloodypi` with no external runtime.
 
 ## Architecture (`packages/repomap`)
 
