@@ -1,0 +1,550 @@
+// Persistent port forward registry (`forwards.json`) and `forwards`/`forwardSet`/`forwardRemove` handlers (`upstream-pi/packages/env/daemon/src/agent/forwards.rs`).
+namespace pi_env_daemon.agent.forwards
+
+/// Maximum number of saved forwards.
+pub const MAX_FORWARDS: u64 = 50u64
+const MAX_NAME: u64 = 40u64
+const ID_ALPHABET: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+const ID_LENGTH: u64 = 10u64
+
+/// One local TCP forward exposed beside the machine's origin.
+@derive(std.Eq, std.Show)
+pub struct Forward {
+    pub id: str,
+    pub port: u16,
+    pub name: Option<str>,
+    pub public: bool,
+    pub tag: Option<std.json.Value>,
+}
+
+/// Outcome of admitting an anonymous visitor to a public forward.
+pub linear enum Admission {
+    Admitted { forward: Forward, visit: pi_env_daemon.agent.visitors.Visit },
+    Unknown,
+    Full,
+}
+
+/// Unwrap a sealed `Admission`: `.Ok((forward, visit))` when admitted, `.Err(true)` when full, `.Err(false)` when unknown.
+pub fn Admission.into_result(
+    move a: Admission,
+) -> Result<(Forward, pi_env_daemon.agent.visitors.Visit), bool> {
+    match move a {
+        .Admitted { forward, visit } => .Ok((move forward, move visit)),
+        .Full => .Err(true),
+        .Unknown => .Err(false),
+    }
+}
+
+/// Shared in-memory forward list persisted atomically to `forwards.json`.
+pub linear struct Forwards {
+    priv path: str,
+    priv origin: Option<str>,
+    priv list: std.sync.Shared<std.sync.Mutex<Vec<Forward>>>,
+    priv visitors: pi_env_daemon.agent.visitors.Visitors,
+}
+
+/// Load saved forwards from `path` (starting empty when the file does not exist).
+pub fn Forwards.open(path: str, origin: Option<str>) -> Result<Forwards, str> needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let list: Vec<Forward> = if exists {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => return .Err("${path}: read failed (${kind})"),
+            std.Malformed { .. } => return .Err("${path}: invalid UTF-8"),
+        }
+        match parse(std.bytes.of_str(text).view_of()) {
+            .Ok(parsed) => parsed,
+            .Err(msg) => return .Err("${path}: ${msg}"),
+        }
+    } else {
+        []
+    }
+    .Ok(Forwards {
+        path: path.clone(),
+        origin: origin.clone(),
+        list: std.sync.Shared.new_mutex<Vec<Forward>>(move list),
+        visitors: pi_env_daemon.agent.visitors.Visitors.new(),
+    })
+}
+
+/// Share another handle to the same `Forwards` registry.
+pub fn Forwards.share(f: Forwards) -> Forwards {
+    Forwards {
+        path: f.path.clone(),
+        origin: f.origin.clone(),
+        list: f.list.share(),
+        visitors: f.visitors.share(),
+    }
+}
+
+/// Release one handle to the `Forwards` registry.
+pub fn Forwards.close(move f: Forwards) {
+    let Forwards { path: _, origin: _, list, visitors } = move f
+    pi_env_daemon.agent.visitors.Visitors.close(move visitors)
+    std.sync.Shared.release_mutex(move list)
+}
+
+/// Look up forward `id` by exact match.
+pub fn Forwards.get(f: Forwards, id: str) -> Option<Forward> {
+    std.sync.Shared.with_mutex(f.list) { mut list =>
+        let found: Option<Forward> = .None
+        for i in 0u64..list.len() {
+            if list[i].id == id {
+                found = .Some(clone_forward(list[i]))
+                break
+            }
+        }
+        found
+    }
+}
+
+/// Admit an anonymous visitor `channel_id` of `kind` to public forward `id` while holding the forward lock,
+/// ensuring any later port change, unpublish, or removal ends the visit.
+pub fn Forwards.admit(
+    f: Forwards,
+    id: str,
+    kind: pi_env_daemon.agent.visitors.VisitKind,
+    channel_id: str,
+) -> Admission {
+    std.sync.Shared.with_mutex(f.list) { mut list =>
+        let matched: Option<Forward> = .None
+        for i in 0u64..list.len() {
+            if list[i].id == id && list[i].public {
+                matched = .Some(clone_forward(list[i]))
+                break
+            }
+        }
+        match move matched {
+            .None => Admission.Unknown,
+            .Some(forward) => match f.visitors.admit(id, kind, channel_id) {
+                .Some(visit) => Admission.Admitted { forward: move forward, visit: move visit },
+                .None => Admission.Full,
+            },
+        }
+    }
+}
+
+/// Handle `forwards`, `forwardSet`, or `forwardRemove`.
+/// Returns the JSON reply and any visitor channel IDs to terminate outside the lock.
+pub fn Forwards.handle(
+    f: Forwards,
+    op: str,
+    json: std.json.Value,
+) -> Result<(std.json.Value, Vec<str>), pi_env_daemon.frame.Failure> needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.Random,
+} {
+    match op {
+        "forwards" => {
+            let views = std.sync.Shared.with_mutex(f.list) { mut list =>
+                let arr = std.buf.new<std.json.Value>()
+                for i in 0u64..list.len() {
+                    arr.push(forward_view(f.origin, list[i]))
+                }
+                arr
+            }
+            let obj = pi_env_daemon.frame.new_obj()
+            match f.origin {
+                .Some(o) => pi_env_daemon.frame.obj_str(mut obj, "origin", o),
+                .None => obj.push("origin", std.json.Value.Null),
+            }
+            obj.push("forwards", std.json.Value.List { items: move views })
+            .Ok((obj.finish(), []))
+        }
+        "forwardSet" => match try set_forward(f, json) {
+            .Ok((fw, ended)) => {
+                let obj = pi_env_daemon.frame.new_obj()
+                obj.push("forward", forward_view(f.origin, fw))
+                .Ok((obj.finish(), move ended))
+            }
+            .Err(err) => .Err(err),
+        },
+        _ => match try remove_forwards(f, json) {
+            .Ok((removed, ended)) => {
+                let obj = pi_env_daemon.frame.new_obj()
+                pi_env_daemon.frame.obj_u64(mut obj, "removed", removed)
+                .Ok((obj.finish(), move ended))
+            }
+            .Err(err) => .Err(err),
+        },
+    }
+}
+
+/// Derive a forward origin `<scheme>://<prefix>--<label>--<id>.<domain>` from the machine's origin.
+pub fn forward_origin(origin: str, id: str, prefix: str) -> Option<str> {
+    let scheme_idx = match try origin.find("://") {
+        .Ok(idx) => idx,
+        .Err(_) => return .None,
+    }
+    let scheme = origin[0u64..scheme_idx]
+    let rest = origin[(scheme_idx + 3u64)..origin.len()]
+    let dot_idx = match try rest.find(".") {
+        .Ok(idx) => idx,
+        .Err(_) => return .None,
+    }
+    let label = rest[0u64..dot_idx]
+    let domain = rest[(dot_idx + 1u64)..rest.len()]
+    .Some("${scheme}://${prefix}--${label}--${id}.${domain}")
+}
+
+/// Return whether `id` is 1..=24 lowercase ASCII alphanumeric characters.
+pub fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 24u64 {
+        return false
+    }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+            return false
+        }
+    }
+    true
+}
+
+fn set_forward(
+    f: Forwards,
+    json: std.json.Value,
+) -> (Forward, Vec<str>) needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { pi_env_daemon.frame.Failure } {
+    let port_opt = pi_env_daemon.frame.json_u64(json, "port")
+    let port_u64 = match port_opt {
+        .Some(p) if p >= 1u64 && p <= 65_535u64 => p,
+        _ => fail pi_env_daemon.frame.Failure.new("EINVAL", "port must be a number from 1 to 65535"),
+    }
+    let port = port_u64.to_u16()
+    let name_update: Option<Option<str>> = match json.get_view("name") {
+        .None => .None,
+        .Some(v) => match v.to_owned() {
+            .Null => .Some(.None),
+            other => .Some(validate_name(other)?),
+        },
+    }
+    let public_update: Option<bool> = match json.get_view("public") {
+        .None => .None,
+        .Some(v) => match v.to_owned() {
+            .Null => .None,
+            .Bool { value } => .Some(value),
+            _ => fail pi_env_daemon.frame.Failure.new("EINVAL", "public must be a boolean"),
+        },
+    }
+    let tag_update = opt_non_null(json, "tag")
+    let id_opt = pi_env_daemon.frame.json_str(json, "id")
+
+    let res: Result<(Forward, Vec<str>), pi_env_daemon.frame.Failure> = std.sync.Shared.with_mutex(f.list) { mut stored =>
+        // Mutate a copy and persist atomically before replacing `stored`.
+        let list = clone_forwards(stored.view_of())
+        let existing: Option<u64> = match id_opt {
+            .Some(id) => {
+                let idx_opt = find_by_id(list.view_of(), id)
+                match idx_opt {
+                    .Some(idx) => .Some(idx),
+                    .None => return Result<(Forward, Vec<str>), pi_env_daemon.frame.Failure>.Err(
+                        pi_env_daemon.frame.Failure.new("ENOENT", "no forward ${id}"),
+                    ),
+                }
+            }
+            .None => find_by_port_and_tag(list.view_of(), port, tag_update),
+        }
+        let next_fw = match existing {
+            .Some(idx) => {
+                let updated = clone_forward(list[idx])
+                updated.port = port
+                if name_update is .Some(n) {
+                    updated.name = n
+                }
+                if public_update is .Some(pub_flag) {
+                    updated.public = pub_flag
+                }
+                if id_opt.is_some() && tag_update.is_some() {
+                    updated.tag = clone_opt_json(tag_update)
+                }
+                list[idx] = clone_forward(updated)
+                move updated
+            }
+            .None => {
+                if list.len() >= MAX_FORWARDS {
+                    return Result<(Forward, Vec<str>), pi_env_daemon.frame.Failure>.Err(
+                        pi_env_daemon.frame.Failure.new("EINVAL", "at most ${MAX_FORWARDS} forwards"),
+                    )
+                }
+                let created = Forward {
+                    id: new_id(list.view_of()),
+                    port: port,
+                    name: match name_update {
+                        .Some(inner) => inner,
+                        .None => .None,
+                    },
+                    public: public_update ?? false,
+                    tag: clone_opt_json(tag_update),
+                }
+                list.push(clone_forward(created))
+                move created
+            }
+        }
+        if (try save_forwards(f.path, list.view_of())) is .Err(err) {
+            return Result<(Forward, Vec<str>), pi_env_daemon.frame.Failure>.Err(err)
+        }
+        let moved = match existing {
+            .Some(idx) => stored[idx].port != next_fw.port || stored[idx].public != next_fw.public,
+            .None => false,
+        }
+        let ended = if moved { f.visitors.take(next_fw.id) } else { [] }
+        stored = move list
+        Result<(Forward, Vec<str>), pi_env_daemon.frame.Failure>.Ok((move next_fw, move ended))
+    }
+    match move res {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    }
+}
+
+fn remove_forwards(
+    f: Forwards,
+    json: std.json.Value,
+) -> (u64, Vec<str>) needs { std.os.Libc, std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let id_opt = pi_env_daemon.frame.json_str(json, "id")
+    let tag_opt = opt_non_null(json, "tag")
+    if id_opt.is_none() && tag_opt.is_none() {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "forwardRemove needs id or tag")
+    }
+    let res: Result<(u64, Vec<str>), pi_env_daemon.frame.Failure> = std.sync.Shared.with_mutex(f.list) { mut stored =>
+        let removed: Vec<Forward> = []
+        let kept: Vec<Forward> = []
+        for i in 0u64..stored.len() {
+            let match_hit = match id_opt {
+                .Some(id) => stored[i].id == id,
+                .None => json_opt_eq(stored[i].tag, tag_opt),
+            }
+            if match_hit {
+                removed.push(clone_forward(stored[i]))
+            } else {
+                kept.push(clone_forward(stored[i]))
+            }
+        }
+        if removed.is_empty() {
+            return Result<(u64, Vec<str>), pi_env_daemon.frame.Failure>.Ok((0u64, []))
+        }
+        if (try save_forwards(f.path, kept.view_of())) is .Err(err) {
+            return Result<(u64, Vec<str>), pi_env_daemon.frame.Failure>.Err(err)
+        }
+        let ended: Vec<str> = []
+        for i in 0u64..removed.len() {
+            let kicked = f.visitors.take(removed[i].id)
+            for j in 0u64..kicked.len() {
+                ended.push(kicked[j].clone())
+            }
+        }
+        let count = removed.len()
+        stored = move kept
+        Result<(u64, Vec<str>), pi_env_daemon.frame.Failure>.Ok((count, move ended))
+    }
+    match move res {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    }
+}
+
+fn save_forwards(path: str, list: [Forward]) needs { std.os.Libc, std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let arr = std.buf.new<std.json.Value>()
+    for i in 0u64..list.len() {
+        arr.push(forward_stored(list[i]))
+    }
+    let root = pi_env_daemon.frame.new_obj()
+    root.push("forwards", std.json.Value.List { items: move arr })
+    let compact = std.json.encode(root.finish())
+    let pretty = match try std.json.format_pretty(compact) {
+        .Ok(s) => s,
+        .Err(_) => compact,
+    }
+    let text = "${pretty}\n"
+    match pi_env_daemon.agent.state.write_atomic(path, std.bytes.of_str(text).view_of(), false) {
+        .Ok(()) => {}
+        .Err(msg) => fail pi_env_daemon.frame.Failure.new("EIO", msg),
+    }
+}
+
+fn forward_stored(fw: Forward) -> std.json.Value {
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut obj, "id", fw.id)
+    pi_env_daemon.frame.obj_u64(mut obj, "port", fw.port.to_u64())
+    if fw.name is .Some(n) {
+        pi_env_daemon.frame.obj_str(mut obj, "name", n)
+    }
+    if fw.public {
+        pi_env_daemon.frame.obj_bool(mut obj, "public", true)
+    }
+    if fw.tag is .Some(t) {
+        obj.push("tag", t)
+    }
+    obj.finish()
+}
+
+fn forward_view(origin: Option<str>, fw: Forward) -> std.json.Value {
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut obj, "id", fw.id)
+    pi_env_daemon.frame.obj_u64(mut obj, "port", fw.port.to_u64())
+    if fw.name is .Some(n) {
+        pi_env_daemon.frame.obj_str(mut obj, "name", n)
+    }
+    pi_env_daemon.frame.obj_bool(mut obj, "public", fw.public)
+    if fw.tag is .Some(t) {
+        obj.push("tag", t)
+    }
+    if origin is .Some(o) {
+        if forward_origin(o, fw.id, "fwd") is .Some(url) {
+            pi_env_daemon.frame.obj_str(mut obj, "url", url)
+        }
+        if fw.public {
+            if forward_origin(o, fw.id, "pub") is .Some(pub_url) {
+                pi_env_daemon.frame.obj_str(mut obj, "publicUrl", pub_url)
+            }
+        }
+    }
+    obj.finish()
+}
+
+fn parse(bytes: [u8]) -> Result<Vec<Forward>, str> {
+    let text = std.text.from_utf8_lossy(bytes)
+    let val = std.json.decode<std.json.Value>(text) catch {
+        std.json.Bad { .. } => return .Err("invalid JSON"),
+    }
+    let .Some(list_v) = val.get_view("forwards") else {
+        return .Err("forwards.json lacks forwards")
+    }
+    let .List { items } = list_v.to_owned() else {
+        return .Err("forwards.json lacks forwards")
+    }
+    let out: Vec<Forward> = []
+    for i in 0u64..items.len() {
+        let entry = items.get(i)
+        let .Some(id) = pi_env_daemon.frame.json_str(entry, "id") else {
+            return .Err("invalid forward id")
+        }
+        if !valid_id(id) {
+            return .Err("invalid forward id")
+        }
+        let port_u64 = match pi_env_daemon.frame.json_u64(entry, "port") {
+            .Some(p) if p >= 1u64 && p <= 65_535u64 => p,
+            _ => return .Err("invalid forward port"),
+        }
+        out.push(Forward {
+            id: move id,
+            port: port_u64.to_u16(),
+            name: pi_env_daemon.frame.json_str(entry, "name"),
+            public: pi_env_daemon.frame.json_bool(entry, "public") ?? false,
+            tag: opt_non_null(entry, "tag"),
+        })
+    }
+    .Ok(move out)
+}
+
+fn validate_name(val: std.json.Value) -> Option<str> fails { pi_env_daemon.frame.Failure } {
+    let .Str { value: raw } = val else {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "names have at most ${MAX_NAME} characters")
+    }
+    let count: u64 = 0u64
+    let it = raw.chars()
+    loop {
+        match it.next() {
+            .Some(ch) => {
+                count += 1u64
+                let code: u32 = ch
+                if count > MAX_NAME || code < 32u32 || (code >= 127u32 && code <= 159u32) {
+                    fail pi_env_daemon.frame.Failure.new("EINVAL", "names have at most ${MAX_NAME} characters")
+                }
+            }
+            .None => break,
+        }
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed.clone())
+    }
+}
+
+fn new_id(list: [Forward]) -> str needs { std.sys.Random } {
+    let alpha_len = ID_ALPHABET.len()
+    loop {
+        let out = std.bytes.Bytes.with_capacity(ID_LENGTH)
+        let rnd = try std.sys.Random.bytes(ID_LENGTH)
+        if rnd is .Ok(raw) {
+            for i in 0u64..raw.len() {
+                let idx = raw[i].to_u64() % alpha_len
+                out.push_byte(ID_ALPHABET.byte(idx))
+            }
+        }
+        while out.len() < ID_LENGTH {
+            out.push_byte('a')
+        }
+        let candidate = std.text.from_utf8_lossy(out.view_of())
+        if find_by_id(list, candidate).is_none() {
+            return move candidate
+        }
+    }
+}
+
+fn find_by_id(list: [Forward], id: str) -> Option<u64> {
+    for i in 0u64..list.len() {
+        if list[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_by_port_and_tag(list: [Forward], port: u16, tag: Option<std.json.Value>) -> Option<u64> {
+    for i in 0u64..list.len() {
+        if list[i].port == port && json_opt_eq(list[i].tag, tag) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn opt_non_null(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .None => .None,
+        .Some(v) => {
+            let owned = v.to_owned()
+            if owned is .Null { .None } else { .Some(move owned) }
+        }
+    }
+}
+
+fn json_opt_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(va), .Some(vb)) => va == vb,
+        _ => false,
+    }
+}
+
+fn clone_opt_json(opt: Option<std.json.Value>) -> Option<std.json.Value> {
+    match opt {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+fn clone_forward(fw: Forward) -> Forward {
+    Forward {
+        id: fw.id.clone(),
+        port: fw.port,
+        name: fw.name.clone(),
+        public: fw.public,
+        tag: clone_opt_json(fw.tag),
+    }
+}
+
+fn clone_forwards(list: [Forward]) -> Vec<Forward> {
+    let out: Vec<Forward> = []
+    for i in 0u64..list.len() {
+        out.push(clone_forward(list[i]))
+    }
+    out
+}

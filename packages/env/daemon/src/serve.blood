@@ -51,6 +51,8 @@ linear struct Server {
     processes: pi_env_daemon.process.Processes,
     searches: pi_env_daemon.search.Searches,
     terminals: pi_env_daemon.pty.Terminals,
+    forwards: Option<pi_env_daemon.agent.forwards.Forwards>,
+    kick_tx: Option<std.sync.Sink<str>>,
 }
 
 /// Serve protocol-1 frames over stdin/stdout after writing `PI-ENV <token>\n`.
@@ -65,8 +67,41 @@ pub fn run_serve(
         std.sys.Stdio.eprintln("pi-env: ${msg}")
         return 1u8
     }
-    let (output, wake_ch) = pi_env_daemon.exec.Output.new_with_wake()
     let groups = pi_env_daemon.exec.Groups.new()
+    run_session_inner(version, .None, .None, .None, .None, .None, move groups)
+}
+
+/// Serve protocol-1 frames over a relay env channel (sync line already sent by `agent.channel.accept_head`).
+pub fn run_channel_session(
+    version: str,
+    move in_rx: std.sync.Receiver<Vec<u8>>,
+    move out_tx: std.sync.Sink<Vec<u8>>,
+    move end_tx: std.sync.Sink<u8>,
+    move groups: pi_env_daemon.exec.Groups,
+    move forwards: pi_env_daemon.agent.forwards.Forwards,
+    move kick_tx: std.sync.Sink<str>,
+) -> u8 needs { pi_env_daemon.sys.DaemonPosix, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    run_session_inner(
+        version,
+        .Some(move in_rx),
+        .Some(move out_tx),
+        .Some(move end_tx),
+        .Some(move forwards),
+        .Some(move kick_tx),
+        move groups,
+    )
+}
+
+fn run_session_inner(
+    version: str,
+    move in_rx_opt: Option<std.sync.Receiver<Vec<u8>>>,
+    move out_tx_opt: Option<std.sync.Sink<Vec<u8>>>,
+    move end_tx_opt: Option<std.sync.Sink<u8>>,
+    move forwards_opt: Option<pi_env_daemon.agent.forwards.Forwards>,
+    move kick_tx_opt: Option<std.sync.Sink<str>>,
+    move groups: pi_env_daemon.exec.Groups,
+) -> u8 needs { pi_env_daemon.sys.DaemonPosix, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let (output, wake_ch) = pi_env_daemon.exec.Output.new_with_wake()
     let srv_state = std.sync.Shared.new_mutex<ServerState>(ServerState {
         handles: Map.new<u64, Handle>(),
         next_handle: 1u64,
@@ -81,10 +116,50 @@ pub fn run_serve(
     let proc_map = pi_env_daemon.process.Processes.into_raw(move processes)
     let srch_map = pi_env_daemon.search.Searches.into_raw(move searches)
     let term_map = pi_env_daemon.pty.Terminals.into_raw(move terminals)
-    let req_ch = std.sync.Channel.new<pi_env_daemon.frame.Frame>(64u64)
+    let req_ch = std.sync.Channel.new<WorkerJob>(64u64)
     let req_tx = req_ch.sink()
     let srch_req_ch = std.sync.Channel.new<(u64, u32, pi_env_daemon.search.SearchSpec)>(16u64)
     let srch_req_tx = srch_req_ch.sink()
+    let in_init_ch = std.sync.Channel.new<Option<std.sync.Receiver<Vec<u8>>>>(1u64)
+    let in_init_tx = in_init_ch.sink()
+    let fw_init_ch = std.sync.Channel.new<Option<pi_env_daemon.agent.forwards.Forwards>>(1u64)
+    let fw_init_tx = fw_init_ch.sink()
+    let kick_init_ch = std.sync.Channel.new<Option<std.sync.Sink<str>>>(1u64)
+    let kick_init_tx = kick_init_ch.sink()
+    let end_init_ch = std.sync.Channel.new<Option<std.sync.Sink<u8>>>(1u64)
+    let end_init_tx = end_init_ch.sink()
+    match in_init_tx.send(move in_rx_opt) {
+        .Ok(()) => {}
+        .Err(.Full { item: opt }) | .Err(.Closed { item: opt }) => {
+            if move opt is .Some(r) {
+                std.sync.Receiver.release(move r)
+            }
+        }
+    }
+    match fw_init_tx.send(move forwards_opt) {
+        .Ok(()) => {}
+        .Err(.Full { item: opt }) | .Err(.Closed { item: opt }) => {
+            if move opt is .Some(f) {
+                pi_env_daemon.agent.forwards.Forwards.close(move f)
+            }
+        }
+    }
+    match kick_init_tx.send(move kick_tx_opt) {
+        .Ok(()) => {}
+        .Err(.Full { item: opt }) | .Err(.Closed { item: opt }) => {
+            if move opt is .Some(s) {
+                std.sync.Sink.release(move s)
+            }
+        }
+    }
+    match end_init_tx.send(move end_tx_opt) {
+        .Ok(()) => {}
+        .Err(.Full { item: opt }) | .Err(.Closed { item: opt }) => {
+            if move opt is .Some(s) {
+                std.sync.Sink.release(move s)
+            }
+        }
+    }
     let now_ms = std.time.wall_ns() / 1_000_000i64
     let last_seen = std.sync.Shared.new<std.sync.Atomic<i64>>(std.sync.Atomic.new<i64>(now_ms))
     let ended = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
@@ -92,43 +167,55 @@ pub fn run_serve(
     std.sync.Channel.with_receiver(wake_ch) { wake_rx =>
         std.sync.Channel.with_receiver(req_ch) { req_rx =>
             std.sync.Channel.with_receiver(srch_req_ch) { srch_req_rx =>
-                scope {
-                    let t_ping = fork {
-                        run_liveness(
-                            pi_env_daemon.exec.Output.from_raw(out_state.share(), out_wake.share()),
-                            pi_env_daemon.exec.Groups.from_raw(grp_map.share(), grp_next.share()),
-                            last_seen.share(),
-                            ended.share(),
-                            ping_cancel.share(),
-                        )
+                std.sync.Channel.with_receiver(in_init_ch) { in_init_rx =>
+                    std.sync.Channel.with_receiver(fw_init_ch) { fw_init_rx =>
+                        std.sync.Channel.with_receiver(kick_init_ch) { kick_init_rx =>
+                            std.sync.Channel.with_receiver(end_init_ch) { end_init_rx =>
+                                scope {
+                                    let t_ping = fork {
+                                        run_liveness(
+                                            pi_env_daemon.exec.Output.from_raw(out_state.share(), out_wake.share()),
+                                            pi_env_daemon.exec.Groups.from_raw(grp_map.share(), grp_next.share()),
+                                            last_seen.share(),
+                                            ended.share(),
+                                            ping_cancel.share(),
+                                            end_init_rx.share(),
+                                        )
+                                    }
+                                    let t_reader = fork {
+                                        run_reader(
+                                            out_state.share(),
+                                            out_wake.share(),
+                                            version.clone(),
+                                            pi_env_daemon.sys.tmpdir(),
+                                            srv_state.share(),
+                                            ctrl_map.share(),
+                                            grp_map.share(),
+                                            grp_next.share(),
+                                            proc_map.share(),
+                                            srch_map.share(),
+                                            term_map.share(),
+                                            req_tx.share(),
+                                            req_rx.share(),
+                                            srch_req_tx.share(),
+                                            srch_req_rx.share(),
+                                            last_seen.share(),
+                                            in_init_rx.share(),
+                                            fw_init_rx.share(),
+                                            kick_init_rx.share(),
+                                        )
+                                    }
+                                    let writer_out = pi_env_daemon.exec.Output.from_raw(out_state.share(), out_wake.share())
+                                    run_writer_io(writer_out, wake_rx, move out_tx_opt)
+                                    pi_env_daemon.exec.Output.release(move writer_out)
+                                    let _ = std.tasks.Task.join_ok(move t_reader)
+                                    std.sync.Shared.with(ended) { a => a.store(true, .SeqCst) }
+                                    ping_cancel.cancel()
+                                    let _ = std.tasks.Task.join_ok(move t_ping)
+                                }
+                            }
+                        }
                     }
-                    let t_reader = fork {
-                        run_reader(
-                            out_state.share(),
-                            out_wake.share(),
-                            version.clone(),
-                            pi_env_daemon.sys.tmpdir(),
-                            srv_state.share(),
-                            ctrl_map.share(),
-                            grp_map.share(),
-                            grp_next.share(),
-                            proc_map.share(),
-                            srch_map.share(),
-                            term_map.share(),
-                            req_tx.share(),
-                            req_rx.share(),
-                            srch_req_tx.share(),
-                            srch_req_rx.share(),
-                            last_seen.share(),
-                        )
-                    }
-                    let writer_out = pi_env_daemon.exec.Output.from_raw(out_state.share(), out_wake.share())
-                    pi_env_daemon.exec.Output.run_writer(writer_out, wake_rx)
-                    pi_env_daemon.exec.Output.release(move writer_out)
-                    let _ = std.tasks.Task.join_ok(move t_reader)
-                    std.sync.Shared.with(ended) { a => a.store(true, .SeqCst) }
-                    ping_cancel.cancel()
-                    let _ = std.tasks.Task.join_ok(move t_ping)
                 }
             }
         }
@@ -150,10 +237,42 @@ pub fn run_serve(
     std.tasks.CancelSource.close(move ping_cancel)
     std.sync.Shared.release(move ended)
     std.sync.Shared.release(move last_seen)
+    std.sync.Sink.release(move end_init_tx)
+    std.sync.Channel.close_drain(move end_init_ch) { move opt =>
+        if move opt is .Some(s) {
+            std.sync.Sink.release(move s)
+        }
+    }
+    std.sync.Sink.release(move kick_init_tx)
+    std.sync.Channel.close_drain(move kick_init_ch) { move opt =>
+        if move opt is .Some(s) {
+            std.sync.Sink.release(move s)
+        }
+    }
+    std.sync.Sink.release(move fw_init_tx)
+    std.sync.Channel.close_drain(move fw_init_ch) { move opt =>
+        if move opt is .Some(f) {
+            pi_env_daemon.agent.forwards.Forwards.close(move f)
+        }
+    }
+    std.sync.Sink.release(move in_init_tx)
+    std.sync.Channel.close_drain(move in_init_ch) { move opt =>
+        if move opt is .Some(r) {
+            std.sync.Receiver.release(move r)
+        }
+    }
     std.sync.Sink.release(move srch_req_tx)
     std.sync.Channel.release(move srch_req_ch)
     std.sync.Sink.release(move req_tx)
-    std.sync.Channel.release(move req_ch)
+    std.sync.Channel.close_drain(move req_ch) { move job =>
+        let WorkerJob { frame: _, forwards, kick_tx } = move job
+        if move forwards is .Some(f) {
+            pi_env_daemon.agent.forwards.Forwards.close(move f)
+        }
+        if move kick_tx is .Some(k) {
+            std.sync.Sink.release(move k)
+        }
+    }
     std.sync.Channel.release(move wake_ch)
     pi_env_daemon.pty.Terminals.release(move term_end)
     pi_env_daemon.search.Searches.release(move srch_end)
@@ -164,8 +283,55 @@ pub fn run_serve(
     0u8
 }
 
+linear struct WorkerJob {
+    frame: pi_env_daemon.frame.Frame,
+    forwards: Option<pi_env_daemon.agent.forwards.Forwards>,
+    kick_tx: Option<std.sync.Sink<str>>,
+}
+
+layer ChannelStdio(out_tx: std.sync.Sink<Vec<u8>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        0u64
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if out_tx.send(bytes.to_vec()) is .Err(_) {
+            fail std.sys.io_of(std.os.EPIPE, "<channel>")
+        }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool {
+        false
+    }
+}
+
+fn run_writer_io(
+    o: pi_env_daemon.exec.Output,
+    rx: std.sync.Receiver<u8>,
+    move out_tx_opt: Option<std.sync.Sink<Vec<u8>>>,
+) needs { std.sys.Stdio } {
+    match move out_tx_opt {
+        .None => pi_env_daemon.exec.Output.run_writer(o, rx),
+        .Some(out_tx) => {
+            let sink_copy = out_tx.share()
+            provide { ChannelStdio(sink_copy) } {
+                pi_env_daemon.exec.Output.run_writer(o, rx)
+            }
+            std.sync.Sink.release(move sink_copy)
+            std.sync.Sink.close(out_tx)
+            std.sync.Sink.release(move out_tx)
+        }
+    }
+}
+
 fn Server.release(move s: Server) {
-    let Server { output, version: _, tmpdir: _, state, controls, groups, processes, searches, terminals } = move s
+    let Server { output, version: _, tmpdir: _, state, controls, groups, processes, searches, terminals, forwards, kick_tx } = move s
+    if move forwards is .Some(f) {
+        pi_env_daemon.agent.forwards.Forwards.close(move f)
+    }
+    if move kick_tx is .Some(k) {
+        std.sync.Sink.release(move k)
+    }
     pi_env_daemon.exec.Output.release(move output)
     std.sync.Shared.release_mutex(move state)
     pi_env_daemon.exec.Controls.release(move controls)
@@ -181,8 +347,15 @@ fn run_liveness(
     move last_seen: std.sync.Shared<std.sync.Atomic<i64>>,
     move ended: std.sync.Shared<std.sync.Atomic<bool>>,
     move cancel: std.tasks.CancelSource,
+    move end_init_rx: std.sync.Receiver<Option<std.sync.Sink<u8>>>,
 ) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let end_tx_opt: Option<std.sync.Sink<u8>> = match try end_init_rx.recv() {
+        .Ok(opt) => move opt,
+        .Err(_) => .None,
+    }
+    std.sync.Receiver.release(move end_init_rx)
     let tok = cancel.token()
+    let timed_out = false
     loop {
         let hit = tok.wait_timeout(PING_INTERVAL_MS.to_u64() * 1_000_000u64)
         let is_done = std.sync.Shared.with(ended) { a => a.load(.SeqCst) }
@@ -200,7 +373,22 @@ fn run_liveness(
         let seen_ms = std.sync.Shared.with(last_seen) { a => a.load(.Relaxed) }
         if now_ms - seen_ms > SILENCE_LIMIT_MS {
             pi_env_daemon.exec.Groups.kill_all(groups)
-            std.sys.Process.exit(0u8)
+            timed_out = true
+            break
+        }
+    }
+    match move end_tx_opt {
+        .Some(end_tx) => {
+            if timed_out {
+                let _ = end_tx.try_send(1u8)
+                std.sync.Sink.close(end_tx)
+            }
+            std.sync.Sink.release(move end_tx)
+        }
+        .None => {
+            if timed_out {
+                std.sys.Process.exit(0u8)
+            }
         }
     }
     std.tasks.CancelSource.close(move cancel)
@@ -222,26 +410,68 @@ fn run_reader(
     move proc_map: std.sync.Shared<std.sync.Mutex<Map<u32, pi_env_daemon.process.StdinQueue>>>,
     move srch_map: std.sync.Shared<std.sync.Mutex<pi_env_daemon.search.SearchRegistry>>,
     move term_map: std.sync.Shared<std.sync.Mutex<Map<u32, pi_env_daemon.pty.TerminalSlot>>>,
-    move req_tx: std.sync.Sink<pi_env_daemon.frame.Frame>,
-    move req_rx: std.sync.Receiver<pi_env_daemon.frame.Frame>,
+    move req_tx: std.sync.Sink<WorkerJob>,
+    move req_rx: std.sync.Receiver<WorkerJob>,
     move srch_req_tx: std.sync.Sink<(u64, u32, pi_env_daemon.search.SearchSpec)>,
     move srch_req_rx: std.sync.Receiver<(u64, u32, pi_env_daemon.search.SearchSpec)>,
     move last_seen: std.sync.Shared<std.sync.Atomic<i64>>,
+    move in_init_rx: std.sync.Receiver<Option<std.sync.Receiver<Vec<u8>>>>,
+    move fw_init_rx: std.sync.Receiver<Option<pi_env_daemon.agent.forwards.Forwards>>,
+    move kick_init_rx: std.sync.Receiver<Option<std.sync.Sink<str>>>,
 ) needs { pi_env_daemon.sys.DaemonPosix, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let in_rx_opt: Option<std.sync.Receiver<Vec<u8>>> = match try in_init_rx.recv() {
+        .Ok(opt) => move opt,
+        .Err(_) => .None,
+    }
+    let forwards_opt: Option<pi_env_daemon.agent.forwards.Forwards> = match try fw_init_rx.recv() {
+        .Ok(opt) => move opt,
+        .Err(_) => .None,
+    }
+    let kick_tx_opt: Option<std.sync.Sink<str>> = match try kick_init_rx.recv() {
+        .Ok(opt) => move opt,
+        .Err(_) => .None,
+    }
+    std.sync.Receiver.release(move in_init_rx)
+    std.sync.Receiver.release(move fw_init_rx)
+    std.sync.Receiver.release(move kick_init_rx)
     let reader = pi_env_daemon.frame.StreamReader.new()
     let chunk = std.bytes.Bytes.with_capacity(READ_CAP_BYTES)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let running = true
         while running {
-            chunk.clear()
-            let got = std.sys.Stdio.read_in(mut chunk) catch {
-                std.sys.IoError { .. } => 0u64,
-            }
-            if got > 0u64 {
-                let now_ms = std.time.wall_ns() / 1_000_000i64
-                std.sync.Shared.with(last_seen) { a => a.store(now_ms, .Relaxed) }
-                reader.push(chunk.view_of())
+            let eof = false
+            match move in_rx_opt {
+                .None => {
+                    in_rx_opt = .None
+                    chunk.clear()
+                    let got = std.sys.Stdio.read_in(mut chunk) catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    if got > 0u64 {
+                        let now_ms = std.time.wall_ns() / 1_000_000i64
+                        std.sync.Shared.with(last_seen) { a => a.store(now_ms, .Relaxed) }
+                        reader.push(chunk.view_of())
+                    } else {
+                        eof = true
+                    }
+                }
+                .Some(in_rx) => {
+                    let rec = try in_rx.recv()
+                    in_rx_opt = .Some(move in_rx)
+                    match move rec {
+                        .Ok(bytes) => {
+                            if !bytes.is_empty() {
+                                let now_ms = std.time.wall_ns() / 1_000_000i64
+                                std.sync.Shared.with(last_seen) { a => a.store(now_ms, .Relaxed) }
+                                reader.push(bytes.view_of())
+                            }
+                        }
+                        .Err(_) => {
+                            eof = true
+                        }
+                    }
+                }
             }
             tasks = reap_finished(move tasks)
             loop {
@@ -397,26 +627,64 @@ fn run_reader(
                         let c_reg = pi_env_daemon.exec.Controls.from_raw(ctrl_map.share())
                         pi_env_daemon.exec.Controls.register(c_reg, frame.id)
                         pi_env_daemon.exec.Controls.release(move c_reg)
-                        let _ = req_tx.send(move frame)
-                        let t = fork {
-                            run_request_worker(
-                                pi_env_daemon.exec.Output.from_raw(out_state.share(), out_wake.share()),
-                                srv_ver.clone(),
-                                srv_tmp.clone(),
-                                srv_state.share(),
-                                pi_env_daemon.exec.Controls.from_raw(ctrl_map.share()),
-                                pi_env_daemon.exec.Groups.from_raw(grp_map.share(), grp_next.share()),
-                                pi_env_daemon.process.Processes.from_raw(proc_map.share()),
-                                pi_env_daemon.search.Searches.from_raw(srch_map.share()),
-                                pi_env_daemon.pty.Terminals.from_raw(term_map.share()),
-                                req_rx.share(),
-                            )
+                        let fw_share: Option<pi_env_daemon.agent.forwards.Forwards> = match move forwards_opt {
+                            .Some(fw) => {
+                                let s = fw.share()
+                                forwards_opt = .Some(move fw)
+                                .Some(move s)
+                            }
+                            .None => {
+                                forwards_opt = .None
+                                .None
+                            }
                         }
-                        tasks.push_linear(move t)
+                        let kick_share: Option<std.sync.Sink<str>> = match move kick_tx_opt {
+                            .Some(kt) => {
+                                let s = kt.share()
+                                kick_tx_opt = .Some(move kt)
+                                .Some(move s)
+                            }
+                            .None => {
+                                kick_tx_opt = .None
+                                .None
+                            }
+                        }
+                        match req_tx.send(WorkerJob {
+                            frame: move frame,
+                            forwards: move fw_share,
+                            kick_tx: move kick_share,
+                        }) {
+                            .Ok(()) => {
+                                let t = fork {
+                                    run_request_worker(
+                                        pi_env_daemon.exec.Output.from_raw(out_state.share(), out_wake.share()),
+                                        srv_ver.clone(),
+                                        srv_tmp.clone(),
+                                        srv_state.share(),
+                                        pi_env_daemon.exec.Controls.from_raw(ctrl_map.share()),
+                                        pi_env_daemon.exec.Groups.from_raw(grp_map.share(), grp_next.share()),
+                                        pi_env_daemon.process.Processes.from_raw(proc_map.share()),
+                                        pi_env_daemon.search.Searches.from_raw(srch_map.share()),
+                                        pi_env_daemon.pty.Terminals.from_raw(term_map.share()),
+                                        req_rx.share(),
+                                    )
+                                }
+                                tasks.push_linear(move t)
+                            }
+                            .Err(.Full { item: unsent }) | .Err(.Closed { item: unsent }) => {
+                                let WorkerJob { frame: _, forwards, kick_tx } = move unsent
+                                if move forwards is .Some(f) {
+                                    pi_env_daemon.agent.forwards.Forwards.close(move f)
+                                }
+                                if move kick_tx is .Some(k) {
+                                    std.sync.Sink.release(move k)
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if got == 0u64 {
+            if eof {
                 running = false
             }
         }
@@ -440,6 +708,15 @@ fn run_reader(
         tasks.drain_with { move t =>
             let _ = std.tasks.Task.join_ok(move t)
         }
+    }
+    if move forwards_opt is .Some(fw) {
+        pi_env_daemon.agent.forwards.Forwards.close(move fw)
+    }
+    if move kick_tx_opt is .Some(kt) {
+        std.sync.Sink.release(move kt)
+    }
+    if move in_rx_opt is .Some(ir) {
+        std.sync.Receiver.release(move ir)
     }
     let o_end = pi_env_daemon.exec.Output.from_raw(move out_state, move out_wake)
     pi_env_daemon.exec.Output.close(o_end)
@@ -518,48 +795,69 @@ fn run_request_worker(
     move processes: pi_env_daemon.process.Processes,
     move searches: pi_env_daemon.search.Searches,
     move terminals: pi_env_daemon.pty.Terminals,
-    move req_rx: std.sync.Receiver<pi_env_daemon.frame.Frame>,
+    move req_rx: std.sync.Receiver<WorkerJob>,
 ) needs { pi_env_daemon.sys.DaemonPosix, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
-    let server = Server {
-        output,
-        version: version.clone(),
-        tmpdir: tmpdir.clone(),
-        state,
-        controls,
-        groups,
-        processes,
-        searches,
-        terminals,
-    }
     let req_res = try req_rx.recv()
     std.sync.Receiver.release(move req_rx)
-    if req_res is .Ok(request) {
-        let id = request.id
-        let op = pi_env_daemon.frame.json_str(request.json, "op") ?? ""
-        let is_exec = op == "exec" || op == "process" || op == "pty" || op == "ptyAttach"
-        let res = try dispatch_request(server, id, op, request.json, request.payload)
-        let reply = match res {
-            .Ok((json, payload)) => pi_env_daemon.frame.Frame {
-                kind: pi_env_daemon.frame.RESULT,
-                id,
-                json,
-                payload,
-            },
-            .Err(failure) => pi_env_daemon.frame.Frame {
-                kind: pi_env_daemon.frame.ERROR,
-                id,
-                json: failure.to_json(),
-                payload: [],
-            },
+    match move req_res {
+        .Ok(job) => {
+            let WorkerJob { frame: request, forwards, kick_tx } = move job
+            let server = Server {
+                output,
+                version: version.clone(),
+                tmpdir: tmpdir.clone(),
+                state,
+                controls,
+                groups,
+                processes,
+                searches,
+                terminals,
+                forwards: move forwards,
+                kick_tx: move kick_tx,
+            }
+            let id = request.id
+            let op = pi_env_daemon.frame.json_str(request.json, "op") ?? ""
+            let is_exec = op == "exec" || op == "process" || op == "pty" || op == "ptyAttach"
+            let res = try dispatch_request(server, id, op, request.json, request.payload)
+            let reply = match res {
+                .Ok((json, payload)) => pi_env_daemon.frame.Frame {
+                    kind: pi_env_daemon.frame.RESULT,
+                    id,
+                    json,
+                    payload,
+                },
+                .Err(failure) => pi_env_daemon.frame.Frame {
+                    kind: pi_env_daemon.frame.ERROR,
+                    id,
+                    json: failure.to_json(),
+                    payload: [],
+                },
+            }
+            pi_env_daemon.exec.Controls.remove(server.controls, id)
+            if is_exec || reply.payload.len() > CONTROL_PAYLOAD {
+                pi_env_daemon.exec.Output.bulk(server.output, move reply, 0u32)
+            } else {
+                pi_env_daemon.exec.Output.control(server.output, move reply)
+            }
+            Server.release(move server)
         }
-        pi_env_daemon.exec.Controls.remove(server.controls, id)
-        if is_exec || reply.payload.len() > CONTROL_PAYLOAD {
-            pi_env_daemon.exec.Output.bulk(server.output, move reply, 0u32)
-        } else {
-            pi_env_daemon.exec.Output.control(server.output, move reply)
+        .Err(_) => {
+            let server = Server {
+                output,
+                version: version.clone(),
+                tmpdir: tmpdir.clone(),
+                state,
+                controls,
+                groups,
+                processes,
+                searches,
+                terminals,
+                forwards: .None,
+                kick_tx: .None,
+            }
+            Server.release(move server)
         }
     }
-    Server.release(move server)
 }
 
 fn dispatch_request(
@@ -573,7 +871,19 @@ fn dispatch_request(
         fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid JSON")
     }
     match op {
-        "hello" => (build_hello(server.version, server.tmpdir), []),
+        "hello" => (build_hello(server.version, server.tmpdir, server.forwards.is_some()), []),
+        "forwards" | "forwardSet" | "forwardRemove" => {
+            let .Some(fw) = server.forwards else {
+                fail pi_env_daemon.frame.Failure.new("EINVAL", "unknown operation ${op}")
+            }
+            let (reply, ended_ids) = fw.handle(op, json)?
+            if server.kick_tx is .Some(kt) {
+                for i in 0u64..ended_ids.len() {
+                    let _ = kt.send(ended_ids[i].clone())
+                }
+            }
+            (reply, [])
+        }
         "lstat" => (pi_env_daemon.fs.lstat(req_str(json, "path")?)?, []),
         "realpath" => (pi_env_daemon.fs.realpath(req_str(json, "path")?)?, []),
         "write" => dispatch_write(server.state, json, payload)?,
@@ -858,7 +1168,7 @@ fn dispatch_readdir(
     (obj.finish(), [])
 }
 
-fn build_hello(version: str, tmpdir: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn build_hello(version: str, tmpdir: str, has_forwards: bool) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let obj = pi_env_daemon.frame.new_obj()
     pi_env_daemon.frame.obj_u64(mut obj, "protocol", PROTOCOL)
     pi_env_daemon.frame.obj_str(mut obj, "version", version)
@@ -882,6 +1192,9 @@ fn build_hello(version: str, tmpdir: str) -> std.json.Value needs { std.sys.Env,
         std.json.Value.Str { value: "keptPty" },
         std.json.Value.Str { value: "stagedWrite" },
     ]
+    if has_forwards {
+        feats.push(std.json.Value.Str { value: "forwards" })
+    }
     obj.push("features", std.json.Value.List { items: feats.items })
     obj.finish()
 }

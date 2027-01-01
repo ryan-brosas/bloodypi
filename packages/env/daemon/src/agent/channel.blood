@@ -1,0 +1,174 @@
+// Env channel head validation and byte-stream adapters (`upstream-pi/packages/env/daemon/src/agent/channel.rs`).
+// Channels start with `{"type":"pi-env","token":"<1..64 lowercase hex>"}`, receive `PI-ENV <token>\n`, then carry raw binary frames.
+namespace pi_env_daemon.agent.channel
+
+/// Maximum wait for the client's initial JSON head message (30 seconds).
+pub const HEAD_TIMEOUT_MS: u64 = 30_000u64
+/// Close code for clients that break channel rules (invalid/missing head or text after head).
+pub const POLICY_CODE: u16 = 1008u16
+
+/// Classification of one WebSocket message received after the env channel head handshake.
+@derive(std.Eq, std.Show)
+pub enum FrameAction {
+    Data { bytes: Vec<u8> },
+    Ignore,
+    PolicyViolation { reason: str },
+    End,
+}
+
+/// Byte-chunk buffer converting WebSocket binary messages into sequential stream reads.
+pub struct Reader {
+    priv pending: Vec<u8>,
+    priv pos: u64 = 0u64,
+    priv ended: bool = false,
+}
+
+/// Byte buffer batching outgoing session frame bytes into WebSocket binary messages.
+pub struct Writer {
+    priv buf: std.bytes.Bytes,
+}
+
+/// Validate a channel head `{"type":"pi-env","token":"<1..64 lowercase hex digits>"}`.
+pub fn head_token(text: str) -> Option<str> {
+    let head = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if pi_env_daemon.frame.json_str(head, "type") != .Some("pi-env") {
+        return .None
+    }
+    let .Some(token) = pi_env_daemon.frame.json_str(head, "token") else {
+        return .None
+    }
+    if token.is_empty() || token.len() > 64u64 {
+        return .None
+    }
+    for i in 0u64..token.len() {
+        let b = token.byte(i)
+        let is_lower_hex = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !is_lower_hex {
+            return .None
+        }
+    }
+    .Some(token.clone())
+}
+
+/// Encode the binary startup sync message `"PI-ENV <token>\n"` sent right after a valid head.
+pub fn sync_message(token: str) -> Vec<u8> {
+    pi_env_daemon.frame.sync_line(token)
+}
+
+/// Classify a WebSocket message received after the head handshake.
+pub fn classify_message(move msg: pi_env_daemon.agent.ws.Message) -> FrameAction {
+    match move msg {
+        .Binary { data } => FrameAction.Data { bytes: move data },
+        .Text { .. } => FrameAction.PolicyViolation { reason: "text after the head" },
+        .Ping { .. } | .Pong { .. } => FrameAction.Ignore,
+        .Close { .. } => FrameAction.End,
+    }
+}
+
+/// Perform the env channel head handshake on `socket`: wait up to 30 s for a valid text head,
+/// clear the read timeout, and answer with binary `"PI-ENV <token>\n"`.
+/// On invalid head or send failure, sends close `1008` (for rule violations) and returns `.Err`.
+pub fn accept_head(
+    move socket: pi_env_daemon.agent.ws.Socket,
+) -> (pi_env_daemon.agent.ws.Socket, Result<str, str>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    let cur = pi_env_daemon.agent.ws.Socket.set_read_timeout(move socket, HEAD_TIMEOUT_MS)
+    let (next, first) = pi_env_daemon.agent.ws.Socket.recv(move cur)
+    cur = pi_env_daemon.agent.ws.Socket.set_read_timeout(move next, 0u64)
+    let token_opt: Option<str> = match move first {
+        .Ok(.Text { text }) => head_token(text),
+        _ => .None,
+    }
+    let .Some(token) = move token_opt else {
+        cur = pi_env_daemon.agent.ws.Socket.close(move cur, POLICY_CODE, "pi-env channels start with a pi-env head")
+        return (move cur, .Err("pi-env channels start with a pi-env head"))
+    }
+    let sync = sync_message(token)
+    let (n2, sr) = pi_env_daemon.agent.ws.Socket.send(move cur, pi_env_daemon.agent.ws.Message.Binary { data: move sync })
+    cur = move n2
+    if sr is .Err(err) {
+        return (move cur, .Err(err.to_message()))
+    }
+    (move cur, .Ok(move token))
+}
+
+/// Create an empty channel `Reader`.
+pub fn Reader.new() -> Reader {
+    Reader { pending: [] }
+}
+
+/// Return whether the channel has reached EOF or a policy violation.
+pub fn Reader.is_ended(r: Reader) -> bool {
+    r.ended
+}
+
+/// Copy up to `max_bytes` from buffered binary payloads into `dst`, pulling from `socket` when empty.
+pub fn Reader.read_some(
+    mut r: Reader,
+    move socket: pi_env_daemon.agent.ws.Socket,
+    mut dst: std.bytes.Bytes,
+    max_bytes: u64,
+) -> (pi_env_daemon.agent.ws.Socket, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    let cur = move socket
+    if r.ended || max_bytes == 0u64 {
+        return (move cur, 0u64)
+    }
+    while r.pos == r.pending.len() {
+        let (next, mr) = pi_env_daemon.agent.ws.Socket.recv(move cur)
+        cur = move next
+        let msg = match move mr {
+            .Ok(m) => move m,
+            .Err(_) => {
+                r.ended = true
+                return (move cur, 0u64)
+            }
+        }
+        match classify_message(move msg) {
+            .Data { bytes } => {
+                r.pending = move bytes
+                r.pos = 0u64
+            }
+            .Ignore => continue,
+            .PolicyViolation { reason } => {
+                cur = pi_env_daemon.agent.ws.Socket.close(move cur, POLICY_CODE, reason)
+                r.ended = true
+                return (move cur, 0u64)
+            }
+            .End => {
+                r.ended = true
+                return (move cur, 0u64)
+            }
+        }
+    }
+    let avail = r.pending.len() - r.pos
+    let take = if avail < max_bytes { avail } else { max_bytes }
+    dst.push_bytes(r.pending.view_of()[r.pos..(r.pos + take)])
+    r.pos += take
+    (move cur, take)
+}
+
+/// Create an empty channel `Writer`.
+pub fn Writer.new() -> Writer {
+    Writer { buf: std.bytes.Bytes.new() }
+}
+
+/// Queue outgoing session frame bytes into `w`.
+pub fn Writer.write(mut w: Writer, bytes: [u8]) {
+    if !bytes.is_empty() {
+        w.buf.push_bytes(bytes)
+    }
+}
+
+/// Flush all queued bytes as one binary WebSocket message over `socket`.
+pub fn Writer.flush(
+    mut w: Writer,
+    move socket: pi_env_daemon.agent.ws.Socket,
+) -> (pi_env_daemon.agent.ws.Socket, Result<(), pi_env_daemon.agent.ws.WsError>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    if w.buf.is_empty() {
+        return (move socket, .Ok(()))
+    }
+    let raw = std.mem.replace(mut w.buf, std.bytes.Bytes.new())
+    let payload = std.bytes.Bytes.into_vec(move raw)
+    pi_env_daemon.agent.ws.Socket.send(move socket, pi_env_daemon.agent.ws.Message.Binary { data: move payload })
+}

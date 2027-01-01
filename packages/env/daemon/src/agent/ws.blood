@@ -1,0 +1,735 @@
+// RFC 6455 WebSocket framing, handshake verification, and single-owner ConnStream client (`upstream-pi/packages/env/daemon/src/agent/ws.rs`).
+namespace pi_env_daemon.agent.ws
+
+/// RFC 6455 handshake magic GUID appended to `Sec-WebSocket-Key`.
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+/// Largest accepted WebSocket frame or reassembled message (64 MiB; relay limit is 32 MiB).
+pub const MAX_MESSAGE: u64 = 67_108_864u64
+/// Maximum RFC 6455 control frame payload size in bytes.
+pub const MAX_CONTROL_PAYLOAD: u64 = 125u64
+/// Close handshake wait duration before cutting the connection (5 seconds).
+pub const CLOSE_WAIT_MS: u64 = 5_000u64
+
+/// RFC 6455 opcode: continuation frame.
+pub const OP_CONT: u8 = 0x0u8
+/// RFC 6455 opcode: UTF-8 text frame.
+pub const OP_TEXT: u8 = 0x1u8
+/// RFC 6455 opcode: binary frame.
+pub const OP_BINARY: u8 = 0x2u8
+/// RFC 6455 opcode: connection close control frame.
+pub const OP_CLOSE: u8 = 0x8u8
+/// RFC 6455 opcode: ping control frame.
+pub const OP_PING: u8 = 0x9u8
+/// RFC 6455 opcode: pong control frame.
+pub const OP_PONG: u8 = 0xau8
+
+const MAX_REFUSED_BODY: u64 = 200u64
+const READ_CHUNK_BYTES: u64 = 65_536u64
+
+/// RFC 6455 close status code and UTF-8 reason payload.
+@derive(std.Eq, std.Show)
+pub struct CloseFrame {
+    pub code: u16,
+    pub reason: str,
+}
+
+/// High-level WebSocket message (reassembled across continuation frames).
+@derive(std.Eq, std.Show)
+pub enum Message {
+    Text { text: str },
+    Binary { data: Vec<u8> },
+    Ping { data: Vec<u8> },
+    Pong { data: Vec<u8> },
+    Close { frame: Option<CloseFrame> },
+}
+
+/// One decoded RFC 6455 wire frame.
+@derive(std.Eq, std.Show)
+pub struct DecodedFrame {
+    pub fin: bool,
+    pub rsv: u8,
+    pub opcode: u8,
+    pub masked: bool,
+    pub payload: Vec<u8>,
+}
+
+/// Why a WebSocket client handshake failed.
+@derive(std.Eq, std.Show)
+pub enum ConnectError {
+    Refused { status: u16, body: str },
+    Failed { message: str },
+}
+
+/// Error reported while encoding, decoding, reading, or writing WebSocket messages.
+@derive(std.Eq, std.Show)
+pub enum WsError {
+    Io { message: str },
+    Protocol { message: str },
+    TooLarge { message: str },
+    Closed,
+}
+
+/// Stateful assembler combining RFC 6455 continuation frames while allowing interleaved control frames.
+pub struct FrameAssembler {
+    priv kind: u8 = 0u8,
+    priv buf: std.bytes.Bytes,
+}
+
+/// Single-owner WebSocket client over a plain TCP or TLS 1.3 `ConnStream`.
+/// `ConnStream` is linear without `try_clone`/`peek`, so Wave 2 runs one owner task per socket.
+pub linear struct Socket {
+    priv conn: pi_env_daemon.net.ConnStream,
+    priv rx: std.bytes.Bytes,
+    priv asm: FrameAssembler,
+    priv controls: pi_env_daemon.exec.Controls,
+    priv req_id: u32,
+    priv read_timeout_ms: u64,
+    priv close_sent: bool,
+}
+
+/// Format `err` as a diagnostic string matching `ws.rs` `Display`.
+pub fn ConnectError.to_message(err: ConnectError) -> str {
+    match err {
+        .Refused { status, body } => "${status}: ${body}",
+        .Failed { message } => message.clone(),
+    }
+}
+
+/// Format `err` as a diagnostic string.
+pub fn WsError.to_message(err: WsError) -> str {
+    match err {
+        .Io { message } => message.clone(),
+        .Protocol { message } => message.clone(),
+        .TooLarge { message } => message.clone(),
+        .Closed => "WebSocket closed",
+    }
+}
+
+/// Compute `Sec-WebSocket-Accept` (`base64(SHA-1(client_key + WS_GUID))`).
+pub fn accept_value(client_key: str) -> str {
+    let digest = std.crypto.sha1(std.bytes.of_str("${client_key}${WS_GUID}").view_of())
+    std.enc.base64_str(digest[0u64..20u64], .Standard)
+}
+
+/// Convert a reported close code into one valid to send on the wire (1005 and 1006 are never sent).
+pub fn sendable_code(code: u16) -> u16 {
+    if code == 1005u16 {
+        return 1000u16
+    }
+    let valid = (code >= 1000u16 && code <= 1014u16 && code != 1004u16 && code != 1006u16)
+        || (code >= 3000u16 && code <= 4999u16)
+    if valid { code } else { 1011u16 }
+}
+
+/// Return `(code, reason)` for a received close frame payload (`(1005, "")` when absent).
+pub fn close_of(frame: Option<CloseFrame>) -> (u16, str) {
+    match frame {
+        .Some(f) => (f.code, f.reason.clone()),
+        .None => (1005u16, ""),
+    }
+}
+
+/// Encode a close frame payload (`u16` big-endian code + UTF-8 reason truncated to 123 bytes).
+pub fn encode_close_payload(code: u16, reason: str) -> Vec<u8> {
+    let max_reason = MAX_CONTROL_PAYLOAD - 2u64
+    let end = reason.floor_char_boundary(if reason.len() < max_reason { reason.len() } else { max_reason })
+    let out = std.bytes.Bytes.with_capacity(2u64 + end)
+    out.push_u16_be(code)
+    if end > 0u64 {
+        out.push_bytes(std.bytes.of_str(reason[0u64..end]).view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode a close frame payload (`[]` yields `.None`; 1-byte or non-UTF-8 payloads fail `Protocol`).
+pub fn decode_close_payload(payload: [u8]) -> Option<CloseFrame> fails { WsError } {
+    if payload.is_empty() {
+        return .None
+    }
+    if payload.len() == 1u64 {
+        fail WsError.Protocol { message: "close frame payload cannot be 1 byte" }
+    }
+    if payload.len() > MAX_CONTROL_PAYLOAD {
+        fail WsError.Protocol { message: "control frame payload exceeds 125 bytes" }
+    }
+    let code = std.bytes.load_u16_be(payload, 0u64)
+    let reason = std.text.from_utf8_slice(payload[2u64..payload.len()]) catch {
+        std.Malformed { .. } => fail WsError.Protocol { message: "close frame reason is not valid UTF-8" },
+    }
+    .Some(CloseFrame { code: code, reason: move reason })
+}
+
+/// Encode one RFC 6455 frame using 7-bit, 16-bit, or 64-bit length encoding and optional 4-byte mask.
+pub fn encode_frame(
+    fin: bool,
+    opcode: u8,
+    payload: [u8],
+    mask: Option<[u8; 4]>,
+) -> Vec<u8> fails { WsError } {
+    if opcode > 0x0fu8 {
+        fail WsError.Protocol { message: "invalid WebSocket opcode: ${opcode}" }
+    }
+    let n = payload.len()
+    if is_control_opcode(opcode) {
+        if !fin {
+            fail WsError.Protocol { message: "control frames cannot be fragmented" }
+        }
+        if n > MAX_CONTROL_PAYLOAD {
+            fail WsError.Protocol { message: "control frame payload exceeds 125 bytes" }
+        }
+    }
+    if n > MAX_MESSAGE {
+        fail WsError.TooLarge { message: "WebSocket frame exceeds ${MAX_MESSAGE} bytes" }
+    }
+    let fin_bit: u8 = if fin { 0x80u8 } else { 0u8 }
+    let mask_bit: u8 = if mask.is_some() { 0x80u8 } else { 0u8 }
+    let out = std.bytes.Bytes.with_capacity(14u64 + n)
+    out.push_byte(fin_bit | opcode)
+    if n < 126u64 {
+        out.push_byte(mask_bit | n.to_u8())
+    } else if n < 65_536u64 {
+        out.push_byte(mask_bit | 126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(mask_bit | 127u8)
+        out.push_u64_be(n)
+    }
+    match mask {
+        .Some(mk) => {
+            out.push_bytes(mk[0u64..4u64])
+            for i in 0u64..n {
+                out.push_byte(payload[i] ^ mk[i & 3u64])
+            }
+        }
+        .None => {
+            if n > 0u64 {
+                out.push_bytes(payload)
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode one RFC 6455 frame from `bytes`, returning `.None` if incomplete.
+pub fn decode_frame(bytes: [u8]) -> Option<(DecodedFrame, u64)> fails { WsError } {
+    if bytes.len() < 2u64 {
+        return .None
+    }
+    let b0 = bytes[0u64]
+    let b1 = bytes[1u64]
+    let fin = (b0 & 0x80u8) != 0u8
+    let rsv = (b0 >> 4u8) & 0x07u8
+    let opcode = b0 & 0x0fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len_code = b1 & 0x7fu8
+
+    if rsv != 0u8 {
+        fail WsError.Protocol { message: "unexpected WebSocket RSV bits: ${rsv}" }
+    }
+    if !is_known_opcode(opcode) {
+        fail WsError.Protocol { message: "unknown WebSocket opcode: ${opcode}" }
+    }
+    if is_control_opcode(opcode) && !fin {
+        fail WsError.Protocol { message: "fragmented WebSocket control frame" }
+    }
+
+    let (payload_len, hdr_len): (u64, u64) = match len_code {
+        126u8 => {
+            if bytes.len() < 4u64 {
+                return .None
+            }
+            let l = std.bytes.load_u16_be(bytes, 2u64).to_u64()
+            if l < 126u64 {
+                fail WsError.Protocol { message: "non-minimal 16-bit WebSocket length" }
+            }
+            (l, 4u64)
+        }
+        127u8 => {
+            if bytes.len() < 10u64 {
+                return .None
+            }
+            let l = std.bytes.load_u64_be(bytes, 2u64)
+            if (l & 0x8000_0000_0000_0000u64) != 0u64 {
+                fail WsError.Protocol { message: "WebSocket 64-bit length MSB set" }
+            }
+            if l < 65_536u64 {
+                fail WsError.Protocol { message: "non-minimal 64-bit WebSocket length" }
+            }
+            (l, 10u64)
+        }
+        _ => (len_code.to_u64(), 2u64),
+    }
+
+    if is_control_opcode(opcode) && payload_len > MAX_CONTROL_PAYLOAD {
+        fail WsError.Protocol { message: "control frame payload exceeds 125 bytes" }
+    }
+    if payload_len > MAX_MESSAGE {
+        fail WsError.TooLarge { message: "WebSocket frame exceeds ${MAX_MESSAGE} bytes" }
+    }
+
+    let mask_bytes: u64 = if masked { 4u64 } else { 0u64 }
+    let total_len = hdr_len + mask_bytes + payload_len
+    if bytes.len() < total_len {
+        return .None
+    }
+
+    let data_start = hdr_len + mask_bytes
+    let payload: Vec<u8> = if masked {
+        let m0 = bytes[hdr_len]
+        let m1 = bytes[hdr_len + 1u64]
+        let m2 = bytes[hdr_len + 2u64]
+        let m3 = bytes[hdr_len + 3u64]
+        let out = Vec.with_capacity<u8>(payload_len)
+        for i in 0u64..payload_len {
+            let mb: u8 = match i & 3u64 {
+                0u64 => m0,
+                1u64 => m1,
+                2u64 => m2,
+                _ => m3,
+            }
+            out.push(bytes[data_start + i] ^ mb)
+        }
+        move out
+    } else {
+        bytes[data_start..total_len].to_vec()
+    }
+
+    .Some((
+        DecodedFrame {
+            fin: fin,
+            rsv: rsv,
+            opcode: opcode,
+            masked: masked,
+            payload: move payload,
+        },
+        total_len,
+    ))
+}
+
+/// Create an empty `FrameAssembler`.
+pub fn FrameAssembler.new() -> FrameAssembler {
+    FrameAssembler { buf: std.bytes.Bytes.new() }
+}
+
+/// Feed one decoded frame into `a`, returning a complete `Message` when ready.
+pub fn FrameAssembler.push(mut a: FrameAssembler, move frame: DecodedFrame) -> Option<Message> fails { WsError } {
+    if is_control_opcode(frame.opcode) {
+        return match frame.opcode {
+            0x9u8 => .Some(Message.Ping { data: move frame.payload }),
+            0xau8 => .Some(Message.Pong { data: move frame.payload }),
+            _ => .Some(Message.Close { frame: decode_close_payload(frame.payload.view_of())? }),
+        }
+    }
+    if frame.opcode == OP_CONT {
+        if a.kind == 0u8 {
+            fail WsError.Protocol { message: "unexpected WebSocket continuation frame" }
+        }
+        if a.buf.len() + frame.payload.len() > MAX_MESSAGE {
+            a.kind = 0u8
+            a.buf.clear()
+            fail WsError.TooLarge { message: "WebSocket message exceeds ${MAX_MESSAGE} bytes" }
+        }
+        a.buf.push_bytes(frame.payload.view_of())
+        if !frame.fin {
+            return .None
+        }
+        let kind = a.kind
+        a.kind = 0u8
+        let raw = std.mem.replace(mut a.buf, std.bytes.Bytes.new())
+        return .Some(finish_data_message(kind, std.bytes.Bytes.into_vec(move raw))?)
+    }
+    if a.kind != 0u8 {
+        a.kind = 0u8
+        a.buf.clear()
+        fail WsError.Protocol { message: "new data frame started before continuation finished" }
+    }
+    if frame.fin {
+        return .Some(finish_data_message(frame.opcode, move frame.payload)?)
+    }
+    a.kind = frame.opcode
+    a.buf.clear()
+    a.buf.push_bytes(frame.payload.view_of())
+    .None
+}
+
+/// Build an HTTP/1.1 WebSocket Upgrade request.
+pub fn build_upgrade_request(
+    host: str,
+    target: str,
+    key: str,
+    protocols: [str],
+    headers: [(str, str)],
+) -> Vec<u8> {
+    let req = "GET ${target} HTTP/1.1\r\n"
+    req.push("Host: ${host}\r\n")
+    req.push("Upgrade: websocket\r\n")
+    req.push("Connection: Upgrade\r\n")
+    req.push("Sec-WebSocket-Version: 13\r\n")
+    req.push("Sec-WebSocket-Key: ${key}\r\n")
+    if !protocols.is_empty() {
+        let joined = ""
+        for i in 0u64..protocols.len() {
+            if i > 0u64 {
+                joined.push(", ")
+            }
+            joined.push(protocols[i])
+        }
+        req.push("Sec-WebSocket-Protocol: ${joined}\r\n")
+    }
+    for i in 0u64..headers.len() {
+        req.push("${headers[i].0}: ${headers[i].1}\r\n")
+    }
+    req.push("\r\n")
+    std.bytes.of_str(req)
+}
+
+/// Verify an HTTP/1.1 `101` WebSocket Upgrade response and return the negotiated subprotocol.
+pub fn verify_upgrade_response(
+    head: pi_env_daemon.http1.Head,
+    expected_accept: str,
+    offered_protocols: [str],
+) -> Option<str> fails { ConnectError } {
+    if head.status != 101u16 {
+        fail ConnectError.Failed { message: "expected HTTP 101 Switching Protocols, got ${head.status}" }
+    }
+    let upgrade = pi_env_daemon.http1.header_ci(head.headers.view_of(), "upgrade")
+    let upgrade_ok = match upgrade {
+        .Some(v) => std.text.eq_ignore_ascii_case(v.trim(), "websocket"),
+        .None => false,
+    }
+    if !upgrade_ok {
+        fail ConnectError.Failed { message: "missing or invalid Upgrade header" }
+    }
+    let connection = pi_env_daemon.http1.header_ci(head.headers.view_of(), "connection")
+    let conn_ok = match connection {
+        .Some(v) => has_token_ci(v, "upgrade"),
+        .None => false,
+    }
+    if !conn_ok {
+        fail ConnectError.Failed { message: "missing Upgrade token in Connection header" }
+    }
+    let accept = pi_env_daemon.http1.header_ci(head.headers.view_of(), "sec-websocket-accept")
+    let accept_ok = match accept {
+        .Some(v) => v.trim() == expected_accept,
+        .None => false,
+    }
+    if !accept_ok {
+        fail ConnectError.Failed { message: "invalid Sec-WebSocket-Accept header" }
+    }
+    let negotiated = pi_env_daemon.http1.header_ci(head.headers.view_of(), "sec-websocket-protocol")
+    match negotiated {
+        .Some(proto_raw) => {
+            let proto = proto_raw.trim().clone()
+            if !offered_protocols.is_empty() {
+                let matched = for i in 0u64..offered_protocols.len() {
+                    if offered_protocols[i] == proto {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !matched {
+                    fail ConnectError.Failed { message: "server selected unoffered subprotocol: ${proto}" }
+                }
+            }
+            .Some(move proto)
+        }
+        .None => .None,
+    }
+}
+
+/// Complete an RFC 6455 client handshake over `conn`, returning the socket and chosen subprotocol.
+/// On failure, `conn` is closed before returning `ConnectError`.
+pub fn connect(
+    move conn: pi_env_daemon.net.ConnStream,
+    host: str,
+    target: str,
+    protocols: [str],
+    headers: [(str, str)],
+    deadline_ns: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> (Socket, Option<str>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } fails { ConnectError } {
+    let nonce = std.sys.Random.bytes(16u64) catch {
+        _ => {
+            pi_env_daemon.net.ConnStream.close(move conn)
+            fail ConnectError.Failed { message: "failed generating WebSocket key" }
+        }
+    }
+    let key = std.enc.base64_str(nonce.view_of()[0u64..16u64], .Standard)
+    let want_accept = accept_value(key)
+    let req_bytes = build_upgrade_request(host, target, key, protocols, headers)
+
+    let (c1, wr) = pi_env_daemon.net.ConnStream.write_all(move conn, req_bytes.view_of(), deadline_ns, controls, req_id)
+    if wr is .Err(f) {
+        pi_env_daemon.net.ConnStream.close(move c1)
+        fail ConnectError.Failed { message: f.message }
+    }
+
+    let rx = std.bytes.Bytes.new()
+    let (c2, hr) = pi_env_daemon.http1.read_head(move c1, mut rx, 4096u64, deadline_ns, controls, req_id)
+    let head = match move hr {
+        .Ok(h) => move h,
+        .Err(f) => {
+            pi_env_daemon.net.ConnStream.close(move c2)
+            fail ConnectError.Failed { message: f.message }
+        }
+    }
+
+    if head.status != 101u16 {
+        let body = read_refused_body(move c2, mut rx, head, deadline_ns, controls, req_id)
+        fail ConnectError.Refused { status: head.status, body: move body }
+    }
+
+    let proto = verify_upgrade_response(head, want_accept, protocols) catch {
+        err => {
+            pi_env_daemon.net.ConnStream.close(move c2)
+            fail err
+        }
+    }
+
+    (
+        Socket {
+            conn: move c2,
+            rx: move rx,
+            asm: FrameAssembler.new(),
+            controls: controls.share(),
+            req_id: req_id,
+            read_timeout_ms: 0u64,
+            close_sent: false,
+        },
+        move proto,
+    )
+}
+
+/// Read the next WebSocket message, auto-answering `Ping` with a masked `Pong` and echoing `Close` once.
+pub fn Socket.recv(
+    move s: Socket,
+) -> (Socket, Result<Message, WsError>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    let cur = move s
+    let deadline_ns = deadline_from_ms(cur.read_timeout_ms)
+    loop {
+        let (next, res) = read_step(move cur, deadline_ns)
+        cur = move next
+        match move res {
+            .Some(r) => return (move cur, move r),
+            .None => continue,
+        }
+    }
+}
+
+/// Poll for one message up to `wait_ms` milliseconds without losing buffered bytes on timeout.
+pub fn Socket.poll_recv(
+    move s: Socket,
+    wait_ms: u64,
+) -> (Socket, Option<Result<Message, WsError>>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    let deadline_ns = deadline_from_ms(wait_ms)
+    read_step(move s, deadline_ns)
+}
+
+/// Send one masked client message over `s`.
+pub fn Socket.send(
+    move s: Socket,
+    move msg: Message,
+) -> (Socket, Result<(), WsError>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    let cur = move s
+    let (opcode, payload, is_close): (u8, Vec<u8>, bool) = match move msg {
+        .Text { text } => (OP_TEXT, std.bytes.of_str(text), false),
+        .Binary { data } => (OP_BINARY, move data, false),
+        .Ping { data } => (OP_PING, move data, false),
+        .Pong { data } => (OP_PONG, move data, false),
+        .Close { frame } => {
+            let body: Vec<u8> = match move frame {
+                .Some(cf) => encode_close_payload(sendable_code(cf.code), cf.reason),
+                .None => [],
+            }
+            (OP_CLOSE, move body, true)
+        }
+    }
+    let (next, res) = send_raw_frame(move cur, opcode, payload.view_of())
+    cur = move next
+    if is_close && res.is_ok() {
+        cur.close_sent = true
+    }
+    (move cur, move res)
+}
+
+/// Send a closing handshake frame with `code` and `reason` (if not already sent).
+pub fn Socket.close(
+    move s: Socket,
+    code: u16,
+    reason: str,
+) -> Socket needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    if s.close_sent {
+        return move s
+    }
+    let payload = encode_close_payload(sendable_code(code), reason)
+    let (next, res) = send_raw_frame(move s, OP_CLOSE, payload.view_of())
+    let cur = move next
+    if res.is_ok() {
+        cur.close_sent = true
+    }
+    move cur
+}
+
+/// Bound subsequent `Socket.recv` calls to `timeout_ms` (`0` = wait forever).
+pub fn Socket.set_read_timeout(move s: Socket, timeout_ms: u64) -> Socket {
+    s.read_timeout_ms = timeout_ms
+    move s
+}
+
+/// Immediately close the underlying TCP or TLS connection and release the shared `Controls` handle.
+pub fn Socket.terminate(move s: Socket) needs { std.sys.Net, tls.Tls } {
+    let Socket { conn, controls, .. } = move s
+    pi_env_daemon.net.ConnStream.close(move conn)
+    pi_env_daemon.exec.Controls.release(move controls)
+}
+
+fn read_step(
+    move s: Socket,
+    deadline_ns: u64,
+) -> (Socket, Option<Result<Message, WsError>>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    let Socket { conn, rx, asm, controls, req_id, read_timeout_ms, close_sent } = move s
+    if rx.len() >= 2u64 {
+        let dec_res = try decode_frame(rx.view_of())
+        match move dec_res {
+            .Err(err) => {
+                let out = Socket { conn: move conn, rx: move rx, asm: move asm, controls: move controls, req_id, read_timeout_ms, close_sent }
+                return (move out, .Some(.Err(err)))
+            }
+            .Ok(.Some((frame, consumed))) => {
+                rx.consume(consumed)
+                if frame.masked {
+                    let out = Socket { conn: move conn, rx: move rx, asm: move asm, controls: move controls, req_id, read_timeout_ms, close_sent }
+                    return (move out, .Some(.Err(WsError.Protocol { message: "server WebSocket frame must not be masked" })))
+                }
+                let push_res = try asm.push(move frame)
+                let cur = Socket { conn: move conn, rx: move rx, asm: move asm, controls: move controls, req_id, read_timeout_ms, close_sent }
+                match move push_res {
+                    .Err(err) => return (move cur, .Some(.Err(err))),
+                    .Ok(.None) => return (move cur, .None),
+                    .Ok(.Some(msg)) => {
+                        match move msg {
+                            .Ping { data } => {
+                                let (n1, sr) = send_raw_frame(move cur, OP_PONG, data.view_of())
+                                if sr is .Err(err) {
+                                    return (move n1, .Some(.Err(err)))
+                                }
+                                return (move n1, .Some(.Ok(Message.Ping { data: move data })))
+                            }
+                            .Close { frame: cf } => {
+                                if !cur.close_sent {
+                                    let (code, reason) = close_of(cf.clone())
+                                    let body = encode_close_payload(sendable_code(code), reason)
+                                    let (n1, _) = send_raw_frame(move cur, OP_CLOSE, body.view_of())
+                                    n1.close_sent = true
+                                    return (move n1, .Some(.Ok(Message.Close { frame: move cf })))
+                                }
+                                return (move cur, .Some(.Ok(Message.Close { frame: move cf })))
+                            }
+                            other => return (move cur, .Some(.Ok(move other))),
+                        }
+                    }
+                }
+            }
+            .Ok(.None) => {}
+        }
+    }
+    let (next_conn, outcome) = pi_env_daemon.net.ConnStream.read_upto(
+        move conn,
+        mut rx,
+        READ_CHUNK_BYTES,
+        deadline_ns,
+        controls,
+        req_id,
+    )
+    let out = Socket { conn: move next_conn, rx: move rx, asm: move asm, controls: move controls, req_id, read_timeout_ms, close_sent }
+    match move outcome {
+        .Bytes { n: _ } => (move out, .None),
+        .Eof => (move out, .Some(.Err(WsError.Closed))),
+        .Failed { err } => {
+            if err.code == "ETIMEDOUT" && deadline_ns > 0u64 {
+                return (move out, .Some(.Err(WsError.Io { message: "WebSocket read timed out" })))
+            }
+            (move out, .Some(.Err(WsError.Io { message: err.message })))
+        }
+    }
+}
+
+fn send_raw_frame(
+    move s: Socket,
+    opcode: u8,
+    payload: [u8],
+) -> (Socket, Result<(), WsError>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    let mask_vec = std.sys.Random.bytes(4u64) catch {
+        _ => return (move s, .Err(WsError.Io { message: "failed generating WebSocket mask" })),
+    }
+    let mask: [u8; 4] = [mask_vec[0u64], mask_vec[1u64], mask_vec[2u64], mask_vec[3u64]]
+    let wire = encode_frame(true, opcode, payload, .Some(mask)) catch {
+        err => return (move s, .Err(err)),
+    }
+    let Socket { conn, rx, asm, controls, req_id, read_timeout_ms, close_sent } = move s
+    let (next_conn, wr) = pi_env_daemon.net.ConnStream.write_all(move conn, wire.view_of(), 0u64, controls, req_id)
+    let out = Socket { conn: move next_conn, rx: move rx, asm: move asm, controls: move controls, req_id, read_timeout_ms, close_sent }
+    match move wr {
+        .Ok(()) => (move out, .Ok(())),
+        .Err(f) => (move out, .Err(WsError.Io { message: f.message })),
+    }
+}
+
+fn read_refused_body(
+    move conn: pi_env_daemon.net.ConnStream,
+    mut rx: std.bytes.Bytes,
+    head: pi_env_daemon.http1.Head,
+    deadline_ns: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> str needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } {
+    let cur = move conn
+    let out = std.bytes.Bytes.new()
+    let framing = pi_env_daemon.http1.framing("GET", head)
+    let dec = pi_env_daemon.http1.BodyDecoder.new(framing)
+    let _ = deadline_ns
+    if !dec.done && out.len() < MAX_REFUSED_BODY {
+        let want = MAX_REFUSED_BODY - out.len()
+        let (next, _) = dec.read_some(move cur, mut rx, mut out, want, controls, req_id)
+        cur = move next
+    }
+    pi_env_daemon.net.ConnStream.close(move cur)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    if timeout_ms == 0u64 {
+        return 0u64
+    }
+    std.sys.Clock.now() + timeout_ms * 1_000_000u64
+}
+
+fn is_control_opcode(op: u8) -> bool {
+    op >= 0x8u8
+}
+
+fn is_known_opcode(op: u8) -> bool {
+    op == OP_CONT || op == OP_TEXT || op == OP_BINARY || op == OP_CLOSE || op == OP_PING || op == OP_PONG
+}
+
+fn finish_data_message(opcode: u8, move payload: Vec<u8>) -> Message fails { WsError } {
+    if opcode == OP_TEXT {
+        let text = std.text.from_utf8(payload) catch {
+            std.Malformed { .. } => fail WsError.Protocol { message: "WebSocket text message is not valid UTF-8" },
+        }
+        return Message.Text { text: move text }
+    }
+    Message.Binary { data: move payload }
+}
+
+fn has_token_ci(header_val: str, target: str) -> bool {
+    let parts = header_val.split(",")
+    for i in 0u64..parts.len() {
+        if std.text.eq_ignore_ascii_case(parts[i].trim(), target) {
+            return true
+        }
+    }
+    false
+}

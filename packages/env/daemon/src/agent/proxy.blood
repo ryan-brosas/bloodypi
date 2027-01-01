@@ -1,0 +1,952 @@
+// Forward reverse-proxy for HTTP/1.1 credit-flow channels and WebSocket 101 tunnels (`upstream-pi/packages/env/daemon/src/agent/proxy.rs`).
+namespace pi_env_daemon.agent.proxy
+
+/// Default relay response-body credit window when `connection_open` omits it (256 KiB).
+pub const DEFAULT_WINDOW: u64 = 262_144u64
+/// Largest response body data frame sent to the relay (256 KiB).
+pub const BODY_CHUNK: u64 = 262_144u64
+/// Connect timeout for `localhost:<port>` (10 seconds).
+pub const LOCAL_TIMEOUT_MS: u64 = 10_000u64
+/// Relay host-socket frame kind carrying binary HTTP body bytes.
+pub const FRAME_BINARY: u8 = 1u8
+/// Relay host-socket frame kind terminating an HTTP body stream.
+pub const FRAME_END: u8 = 3u8
+/// Largest control JSON message sent to Radius (15 KiB, inside its 16 KiB limit).
+pub const MAX_CONTROL_BYTES: u64 = 15_360u64
+/// Error body returned for unknown forwards (HTTP 404).
+pub const UNKNOWN_FORWARD: str = "This port forward does not exist (any more).\n"
+/// Error body returned for requests that cannot be forwarded (HTTP 400).
+pub const INVALID_REQUEST: str = "This request cannot be passed on to the forwarded port.\n"
+
+const MAX_HEAD_BYTES: u64 = 65_536u64
+const POLL_SLEEP_MS: i64 = 1i64
+
+/// How a forwarded HTTP request body is framed toward `localhost:<port>`.
+@derive(Copy, std.Eq, std.Show)
+pub enum BodyFraming {
+    Length { len: u64 },
+    Chunked,
+    None,
+}
+
+/// Forward request metadata parsed from `connection_open`.
+@derive(std.Eq, std.Show)
+pub struct RequestHead {
+    pub method: str,
+    pub path: str,
+    pub headers: Vec<(str, str)>,
+}
+
+/// Destination local port and its public tunnel origin.
+@derive(std.Eq, std.Show)
+pub struct Target {
+    pub port: u16,
+    pub public_origin: str,
+}
+
+/// One queued request-body item delivered by the relay host socket.
+pub enum BodyChunk {
+    Data { bytes: Vec<u8> },
+    End,
+}
+
+/// Event emitted by forward proxy channels back to `relay.blood`'s host-socket writer.
+pub enum HostEvent {
+    Control { json: str },
+    Data { id: str, kind: u8, payload: Vec<u8> },
+    RespondText { id: str, status: u16, body: str },
+    Refuse { id: str, code: Option<u16> },
+    Remove { id: str },
+}
+
+priv struct HttpChannelState {
+    chunks: Vec<BodyChunk>,
+    chunk_head: u64,
+    body_ended: bool,
+    credit: u64,
+    ended: bool,
+    local_raw: i32,
+}
+
+/// Shared state for one HTTP forward channel carrying relay body chunks and response credits.
+pub linear struct HttpChannel {
+    priv state: std.sync.Shared<std.sync.Mutex<HttpChannelState>>,
+}
+
+@derive(Copy)
+priv enum RelayFailure {
+    Invalid,
+    BeforeResponse,
+    Unrelayable,
+    AfterResponse,
+}
+
+/// Return whether `h` can be written verbatim on HTTP/1.1 without request smuggling.
+pub fn RequestHead.valid(h: RequestHead) -> bool {
+    if h.method.is_empty() || h.method.len() > 16u64 {
+        return false
+    }
+    for i in 0u64..h.method.len() {
+        let b = h.method.byte(i)
+        if b < 65u8 || b > 90u8 {
+            return false
+        }
+    }
+    for i in 0u64..h.path.len() {
+        let b = h.path.byte(i)
+        if b < 0x21u8 || b >= 0x7fu8 {
+            return false
+        }
+    }
+    for i in 0u64..h.headers.len() {
+        let (name, value) = h.headers[i]
+        if name.is_empty() {
+            return false
+        }
+        for j in 0u64..name.len() {
+            if !pi_env_daemon.http1.is_token(name.byte(j)) {
+                return false
+            }
+        }
+        for j in 0u64..value.len() {
+            let b = value.byte(j)
+            if b == 13u8 || b == 10u8 || b == 0u8 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Determine request body framing (`.None` for conflicting or malformed `Content-Length`).
+pub fn RequestHead.framing(h: RequestHead) -> Option<BodyFraming> {
+    let first: Option<str> = .None
+    let parsed: u64 = 0u64
+    for i in 0u64..h.headers.len() {
+        let (name, value) = h.headers[i]
+        if !std.text.eq_ignore_ascii_case(name, "content-length") {
+            continue
+        }
+        let trimmed = value.trim()
+        match first {
+            .None => {
+                if trimmed.is_empty() {
+                    return .None
+                }
+                for j in 0u64..trimmed.len() {
+                    let b = trimmed.byte(j)
+                    if b < 48u8 || b > 57u8 {
+                        return .None
+                    }
+                }
+                let p_opt: Option<u64> = try std.num.parse_u64(trimmed)
+                let .Some(p) = p_opt else {
+                    return .None
+                }
+                parsed = p
+                first = .Some(trimmed.clone())
+            }
+            .Some(prev) => {
+                if trimmed != prev {
+                    return .None
+                }
+            }
+        }
+    }
+    if first.is_some() {
+        return .Some(.Length { len: parsed })
+    }
+    if h.method == "GET" || h.method == "HEAD" {
+        .Some(.None)
+    } else {
+        .Some(.Chunked)
+    }
+}
+
+/// Return all values of headers matching `name` ASCII case-insensitively.
+pub fn RequestHead.values(h: RequestHead, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..h.headers.len() {
+        if std.text.eq_ignore_ascii_case(h.headers[i].0, name) {
+            out.push(h.headers[i].1.clone())
+        }
+    }
+    out
+}
+
+/// Parse a `RequestHead` from a `connection_open` JSON object (`path` must start with `/`).
+pub fn RequestHead.from_json(value: std.json.Value) -> Option<RequestHead> {
+    let method = pi_env_daemon.frame.json_str(value, "method")?
+    let path = pi_env_daemon.frame.json_str(value, "path")?
+    if !path.starts_with("/") {
+        return .None
+    }
+    let headers_val = value.get_view("headers")?
+    if !headers_val.is_array() {
+        return .None
+    }
+    let n = headers_val.len()
+    let headers: Vec<(str, str)> = Vec.with_capacity<(str, str)>(n)
+    for i in 0u64..n {
+        let pair = headers_val.at_view(i)?
+        if !pair.is_array() || pair.len() < 2u64 {
+            return .None
+        }
+        let k = pair.at_view(0u64)?.as_str()?
+        let v = pair.at_view(1u64)?.as_str()?
+        headers.push((k, v))
+    }
+    .Some(RequestHead { method: method, path: path, headers: move headers })
+}
+
+/// Create a fresh `HttpChannel` initialized with response-body credit `window`.
+pub fn HttpChannel.new(window: u64) -> HttpChannel {
+    HttpChannel {
+        state: std.sync.Shared.new_mutex<HttpChannelState>(HttpChannelState {
+            chunks: [],
+            chunk_head: 0u64,
+            body_ended: false,
+            credit: window,
+            ended: false,
+            local_raw: -1i32,
+        }),
+    }
+}
+
+/// Share a handle to `c`.
+pub fn HttpChannel.share(c: HttpChannel) -> HttpChannel {
+    HttpChannel { state: c.state.share() }
+}
+
+/// Release one handle to `c`.
+pub fn HttpChannel.release(move c: HttpChannel) {
+    let HttpChannel { state } = move c
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Append one relay request-body frame (`FRAME_END` marks end of body).
+pub fn HttpChannel.data(c: HttpChannel, payload: [u8], kind: u8) {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.ended || st.body_ended {
+            return
+        }
+        if kind == FRAME_END {
+            st.body_ended = true
+            st.chunks.push(BodyChunk.End)
+        } else {
+            st.chunks.push(BodyChunk.Data { bytes: payload.to_vec() })
+        }
+    }
+}
+
+/// Add response-body credit bytes granted by the relay.
+pub fn HttpChannel.credit(c: HttpChannel, bytes: u64) {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.credit += bytes
+    }
+}
+
+/// Mark the channel ended and shut down any attached local socket descriptor while holding the mutex
+/// so `clear_and_close` cannot close and allow OS reuse of the fd before `shutdown` finishes.
+pub fn HttpChannel.end(c: HttpChannel) needs { pi_env_daemon.sys.DaemonPosix } {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.ended = true
+        st.body_ended = true
+        if st.local_raw >= 0i32 {
+            let _ = pi_env_daemon.sys.DaemonPosix.shutdown(st.local_raw, pi_env_daemon.sys.SHUT_RDWR)
+            st.local_raw = -1i32
+        }
+    }
+}
+
+/// Return whether the channel has ended.
+pub fn HttpChannel.is_ended(c: HttpChannel) -> bool {
+    std.sync.Shared.with_mutex(c.state) { mut st => st.ended }
+}
+
+/// Rewrite request headers for `localhost:<port>`, dropping hop-by-hop and spoofable client headers.
+pub fn local_headers(headers: [(str, str)], target: Target) -> Vec<(str, str)> {
+    let local_origin = "http://localhost:${target.port}"
+    let (scheme, public_host) = split_scheme_host(target.public_origin)
+    let out: Vec<(str, str)> = []
+    for i in 0u64..headers.len() {
+        let (name, value) = headers[i]
+        let low = std.text.ascii_lower_str(name)
+        if is_dropped_request_header(low) {
+            continue
+        }
+        let next_val = if low == "origin" && value == target.public_origin {
+            local_origin.clone()
+        } else {
+            value.clone()
+        }
+        out.push((name.clone(), move next_val))
+    }
+    out.push(("X-Forwarded-Host", public_host))
+    out.push(("X-Forwarded-Proto", scheme))
+    out
+}
+
+/// Return request headers for a local WebSocket upgrade (strips `sec-websocket-*`).
+pub fn local_ws_headers(headers: [(str, str)], target: Target) -> Vec<(str, str)> {
+    let base = local_headers(headers, target)
+    let out: Vec<(str, str)> = []
+    for i in 0u64..base.len() {
+        let (name, value) = base[i]
+        if !std.text.ascii_lower_str(name).starts_with("sec-websocket-") {
+            out.push((name.clone(), value.clone()))
+        }
+    }
+    out
+}
+
+/// Return the first non-empty subprotocol offered in `Sec-WebSocket-Protocol`.
+pub fn first_ws_subprotocol(headers: [(str, str)]) -> Option<str> {
+    let offered = pi_env_daemon.http1.header_ci(headers, "sec-websocket-protocol")?
+    let parts = offered.split(",")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Rewrite a `Location` pointing at `http://localhost:<port>` or `http://127.0.0.1:<port>` to `target.public_origin`.
+pub fn rewrite_location(value: str, target: Target) -> str {
+    let prefixes: Vec<str> = [
+        "http://localhost:${target.port}",
+        "http://127.0.0.1:${target.port}",
+    ]
+    for i in 0u64..prefixes.len() {
+        let p = prefixes[i]
+        if value.starts_with(p) {
+            let rest = value[p.len()..value.len()]
+            if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") {
+                return "${target.public_origin}${rest}"
+            }
+        }
+    }
+    value.clone()
+}
+
+/// Serialize a Radius v2 `response` control message (`.None` for statuses outside `200..=599` or over `MAX_CONTROL_BYTES`).
+pub fn response_control(id: str, head: pi_env_daemon.http1.Head, target: Target) -> Option<str> {
+    if head.status < 200u16 || head.status > 599u16 {
+        return .None
+    }
+    let hdr_vals: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(head.headers.len())
+    for i in 0u64..head.headers.len() {
+        let (name, raw_val) = head.headers[i]
+        let val = if std.text.eq_ignore_ascii_case(name, "location") {
+            rewrite_location(raw_val, target)
+        } else {
+            raw_val.clone()
+        }
+        let pair: Vec<std.json.Value> = [
+            std.json.Value.Str { value: name.clone() },
+            std.json.Value.Str { value: move val },
+        ]
+        hdr_vals.push(std.json.Value.List { items: pair.items })
+    }
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_u64(mut obj, "version", 2u64)
+    pi_env_daemon.frame.obj_str(mut obj, "type", "response")
+    pi_env_daemon.frame.obj_str(mut obj, "connection_id", id)
+    pi_env_daemon.frame.obj_u64(mut obj, "status", head.status.to_u64())
+    obj.push("headers", std.json.Value.List { items: hdr_vals.items })
+    let encoded = obj.finish().encode()
+    if encoded.len() > MAX_CONTROL_BYTES {
+        .None
+    } else {
+        .Some(move encoded)
+    }
+}
+
+/// Serialize a Radius v2 `credit` control message for request body bytes accepted by the local server.
+pub fn credit_control(id: str, bytes: u64) -> str {
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_u64(mut obj, "version", 2u64)
+    pi_env_daemon.frame.obj_str(mut obj, "type", "credit")
+    pi_env_daemon.frame.obj_str(mut obj, "connection_id", id)
+    pi_env_daemon.frame.obj_u64(mut obj, "bytes", bytes)
+    obj.finish().encode()
+}
+
+/// Format the HTTP/1.1 request head written to `localhost:<port>`.
+pub fn build_local_request_head(request: RequestHead, target: Target, framing: BodyFraming) -> Vec<u8> {
+    let head = "${request.method} ${request.path} HTTP/1.1\r\n"
+    let hdrs = local_headers(request.headers.view_of(), target)
+    for i in 0u64..hdrs.len() {
+        head.push("${hdrs[i].0}: ${hdrs[i].1}\r\n")
+    }
+    head.push("Host: localhost:${target.port}\r\nConnection: close\r\n")
+    match framing {
+        .Length { len } => head.push("Content-Length: ${len}\r\n"),
+        .Chunked => head.push("Transfer-Encoding: chunked\r\n"),
+        .None => {}
+    }
+    head.push("\r\n")
+    std.bytes.of_str(head)
+}
+
+/// Connect non-blocking to `localhost:<port>` (`127.0.0.1` then `::1`).
+pub fn connect_local(
+    port: u16,
+    timeout_ms: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { pi_env_daemon.frame.Failure } {
+    let addrs: Vec<std.sys.SocketAddr> = []
+    let v4_opt: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse("127.0.0.1")
+    if v4_opt is .Some(v4) {
+        addrs.push(std.sys.SocketAddr.from_ip(v4, port))
+    }
+    let v6_opt: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse("::1")
+    if v6_opt is .Some(v6) {
+        addrs.push(std.sys.SocketAddr.from_ip(v6, port))
+    }
+    let deadline_ns = if timeout_ms > 0u64 {
+        std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    } else {
+        0u64
+    }
+    pi_env_daemon.net.connect_any(addrs.view_of(), "localhost", port, deadline_ns, controls, req_id)?
+}
+
+/// Relay one HTTP forward channel on a single non-blocking local socket.
+/// Always emits `HostEvent.Remove { id }` and ends `channel` before returning.
+pub fn relay_http(
+    id: str,
+    channel: HttpChannel,
+    request: RequestHead,
+    target: Target,
+    host_tx: std.sync.Sink<HostEvent>,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } {
+    let res = try run_http_relay(id, channel, request, target, host_tx, controls, req_id)
+    match res {
+        .Ok(()) => {
+            host_tx.send(HostEvent.Data { id: id.clone(), kind: FRAME_END, payload: [] })
+        }
+        .Err(.Invalid) => {
+            host_tx.send(HostEvent.RespondText { id: id.clone(), status: 400u16, body: INVALID_REQUEST })
+        }
+        .Err(.Unrelayable) => {
+            if !channel.is_ended() {
+                host_tx.send(HostEvent.RespondText {
+                    id: id.clone(),
+                    status: 502u16,
+                    body: "The server on port ${target.port} of this machine answered with a response that cannot be passed on.\n",
+                })
+            }
+        }
+        .Err(.BeforeResponse) => {
+            if !channel.is_ended() {
+                host_tx.send(HostEvent.RespondText {
+                    id: id.clone(),
+                    status: 502u16,
+                    body: "Nothing is listening on port ${target.port} of this machine.\n",
+                })
+            }
+        }
+        .Err(.AfterResponse) => {
+            if !channel.is_ended() {
+                host_tx.send(HostEvent.Refuse { id: id.clone(), code: .None })
+            }
+        }
+    }
+    host_tx.send(HostEvent.Remove { id: id.clone() })
+    channel.end()
+}
+
+/// Dial `ws://localhost:<port><request.path>` and complete the RFC 6455 client handshake.
+pub fn open_ws_local(
+    target: Target,
+    request: RequestHead,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> pi_env_daemon.agent.ws.Socket needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } fails { pi_env_daemon.agent.ws.ConnectError } {
+    let fd = connect_local(target.port, LOCAL_TIMEOUT_MS, controls, req_id) catch {
+        f => fail pi_env_daemon.agent.ws.ConnectError.Failed { message: f.message },
+    }
+    let deadline_ns = std.sys.Clock.now() + LOCAL_TIMEOUT_MS * 1_000_000u64
+    let proto_opt = first_ws_subprotocol(request.headers.view_of())
+    let protos: Vec<str> = match proto_opt {
+        .Some(p) => [p],
+        .None => [],
+    }
+    let hdrs = local_ws_headers(request.headers.view_of(), target)
+    let conn = pi_env_daemon.net.ConnStream.plain(move fd)
+    let (sock, _) = pi_env_daemon.agent.ws.connect(
+        move conn,
+        "localhost:${target.port}",
+        request.path,
+        protos.view_of(),
+        hdrs.view_of(),
+        deadline_ns,
+        controls,
+        req_id,
+    )?
+    move sock
+}
+
+/// Relay messages both ways between `local` and `channel` until either side closes or fails.
+/// Both sockets are terminated before returning.
+pub fn pipe_ws_pair(
+    move local: pi_env_daemon.agent.ws.Socket,
+    move channel: pi_env_daemon.agent.ws.Socket,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    let lcur = move local
+    let ccur = move channel
+    loop {
+        let (l1, l_ev) = pi_env_daemon.agent.ws.Socket.poll_recv(move lcur, 1u64)
+        lcur = move l1
+        if l_ev is .Some(ev) {
+            let (l2, c2, cont) = forward_ws_event(move lcur, move ccur, move ev)
+            lcur = move l2
+            ccur = move c2
+            if !cont {
+                break
+            }
+        }
+        let (c1, c_ev) = pi_env_daemon.agent.ws.Socket.poll_recv(move ccur, 1u64)
+        ccur = move c1
+        if c_ev is .Some(ev) {
+            let (c2, l2, cont) = forward_ws_event(move ccur, move lcur, move ev)
+            ccur = move c2
+            lcur = move l2
+            if !cont {
+                break
+            }
+        }
+    }
+    pi_env_daemon.agent.ws.Socket.terminate(move lcur)
+    pi_env_daemon.agent.ws.Socket.terminate(move ccur)
+}
+
+fn forward_ws_event(
+    move from: pi_env_daemon.agent.ws.Socket,
+    move to: pi_env_daemon.agent.ws.Socket,
+    move ev: Result<pi_env_daemon.agent.ws.Message, pi_env_daemon.agent.ws.WsError>,
+) -> (pi_env_daemon.agent.ws.Socket, pi_env_daemon.agent.ws.Socket, bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } {
+    match move ev {
+        .Ok(.Text { text }) => {
+            let (next_to, sr) = pi_env_daemon.agent.ws.Socket.send(move to, .Text { text: move text })
+            if sr is .Err(_) {
+                let next_from = pi_env_daemon.agent.ws.Socket.close(move from, 1011u16, "")
+                return (move next_from, move next_to, false)
+            }
+            (move from, move next_to, true)
+        }
+        .Ok(.Binary { data }) => {
+            let (next_to, sr) = pi_env_daemon.agent.ws.Socket.send(move to, .Binary { data: move data })
+            if sr is .Err(_) {
+                let next_from = pi_env_daemon.agent.ws.Socket.close(move from, 1011u16, "")
+                return (move next_from, move next_to, false)
+            }
+            (move from, move next_to, true)
+        }
+        .Ok(.Close { frame }) => {
+            let (code, reason) = pi_env_daemon.agent.ws.close_of(frame)
+            let next_to = pi_env_daemon.agent.ws.Socket.close(move to, pi_env_daemon.agent.ws.sendable_code(code), reason)
+            (move from, move next_to, false)
+        }
+        .Ok(.Ping { .. }) | .Ok(.Pong { .. }) => (move from, move to, true),
+        .Err(err) => {
+            if err.to_message() == "WebSocket read timed out" {
+                return (move from, move to, true)
+            }
+            let next_to = pi_env_daemon.agent.ws.Socket.close(move to, 1011u16, "")
+            (move from, move next_to, false)
+        }
+    }
+}
+
+fn run_http_relay(
+    id: str,
+    channel: HttpChannel,
+    request: RequestHead,
+    target: Target,
+    host_tx: std.sync.Sink<HostEvent>,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } fails { RelayFailure } {
+    if !request.valid() {
+        fail RelayFailure.Invalid
+    }
+    let .Some(framing) = request.framing() else {
+        fail RelayFailure.Invalid
+    }
+    let fd = connect_local(target.port, LOCAL_TIMEOUT_MS, controls, req_id) catch {
+        _ => fail RelayFailure.BeforeResponse,
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    let attached = attach_local_fd(channel, raw_fd)
+    if !attached {
+        let _ = pi_env_daemon.sys.DaemonPosix.shutdown(raw_fd, pi_env_daemon.sys.SHUT_RDWR)
+        std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+        fail RelayFailure.AfterResponse
+    }
+    let local_fd = std.os.from_raw(raw_fd)
+    let head_bytes = build_local_request_head(request, target, framing)
+    let conn = pi_env_daemon.net.ConnStream.plain(move local_fd)
+    let deadline_ns = std.sys.Clock.now() + LOCAL_TIMEOUT_MS * 1_000_000u64
+    let (c1, hwr) = pi_env_daemon.net.ConnStream.write_all(move conn, head_bytes.view_of(), deadline_ns, controls, req_id)
+    if hwr is .Err(_) {
+        clear_and_close(channel, move c1)
+        fail RelayFailure.BeforeResponse
+    }
+
+    let rx = std.bytes.Bytes.new()
+    let remaining_req: u64 = match framing {
+        .Length { len } => len,
+        _ => 0u64,
+    }
+    // Keep draining body chunks even for `.None` so unexpected payloads on GET/HEAD fail the channel.
+    let req_done = false
+    let head_opt: Option<pi_env_daemon.http1.Head> = .None
+    let dec = pi_env_daemon.http1.BodyDecoder.new(.Empty)
+    let cur = move c1
+    let body_out = std.bytes.Bytes.new()
+
+    loop {
+        if channel.is_ended() {
+            clear_and_close(channel, move cur)
+            fail RelayFailure.AfterResponse
+        }
+        let did_work = false
+
+        // Drain queued request body chunks first so uploads proceed even when response credit is 0.
+        if !req_done {
+            if pop_body_chunk(channel) is .Some(chunk) {
+                did_work = true
+                match move chunk {
+                    .Data { bytes } => {
+                        if !bytes.is_empty() {
+                            match framing {
+                                .Chunked => {
+                                    let framed = std.bytes.Bytes.with_capacity(bytes.len() + 24u64)
+                                    framed.push_str("${hex_u64(bytes.len())}\r\n")
+                                    framed.push_bytes(bytes.view_of())
+                                    framed.push_str("\r\n")
+                                    let (nc, wr) = pi_env_daemon.net.ConnStream.write_all(move cur, framed.view_of(), 0u64, controls, req_id)
+                                    cur = move nc
+                                    if wr is .Err(_) {
+                                        req_done = true
+                                    } else {
+                                        host_tx.send(HostEvent.Control { json: credit_control(id, bytes.len()) })
+                                    }
+                                }
+                                .Length { len: _ } => {
+                                    if bytes.len() > remaining_req {
+                                        clear_and_close(channel, move cur)
+                                        fail RelayFailure.AfterResponse
+                                    }
+                                    remaining_req -= bytes.len()
+                                    let (nc, wr) = pi_env_daemon.net.ConnStream.write_all(move cur, bytes.view_of(), 0u64, controls, req_id)
+                                    cur = move nc
+                                    if wr is .Err(_) {
+                                        req_done = true
+                                    } else {
+                                        host_tx.send(HostEvent.Control { json: credit_control(id, bytes.len()) })
+                                    }
+                                }
+                                .None => {
+                                    clear_and_close(channel, move cur)
+                                    fail RelayFailure.AfterResponse
+                                }
+                            }
+                        }
+                    }
+                    .End => {
+                        req_done = true
+                        match framing {
+                            .Chunked => {
+                                let (nc, _) = pi_env_daemon.net.ConnStream.write_all(move cur, std.bytes.of_str("0\r\n\r\n").view_of(), 0u64, controls, req_id)
+                                cur = move nc
+                            }
+                            .Length { len: _ } => {
+                                if remaining_req != 0u64 {
+                                    clear_and_close(channel, move cur)
+                                    fail RelayFailure.AfterResponse
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Poll response head (until parsed) or credit-gated response body bytes.
+        match head_opt {
+            .None => {
+                if try_find_head_end(rx.view_of()) is .None {
+                    let poll_dl = std.sys.Clock.now() + 1_000_000u64
+                    let (nc, outcome) = pi_env_daemon.net.ConnStream.read_upto(move cur, mut rx, 4096u64, poll_dl, controls, req_id)
+                    cur = move nc
+                    match move outcome {
+                        .Bytes { n: _ } => {
+                            did_work = true
+                            if rx.len() > MAX_HEAD_BYTES {
+                                clear_and_close(channel, move cur)
+                                fail RelayFailure.BeforeResponse
+                            }
+                        }
+                        .Eof => {
+                            clear_and_close(channel, move cur)
+                            fail RelayFailure.BeforeResponse
+                        }
+                        .Failed { err } => {
+                            if err.code != "ETIMEDOUT" {
+                                clear_and_close(channel, move cur)
+                                fail RelayFailure.BeforeResponse
+                            }
+                        }
+                    }
+                }
+                if try_find_head_end(rx.view_of()) is .Some(end_idx) {
+                    if end_idx + 4u64 > MAX_HEAD_BYTES {
+                        clear_and_close(channel, move cur)
+                        fail RelayFailure.BeforeResponse
+                    }
+                    // Consume interim 1xx (except 101) without entering blocking `http1.read_head`
+                    // so multi-chunk `Expect: 100-continue` uploads keep draining on this same task.
+                    if is_interim_head(rx.view_of(), end_idx) {
+                        rx.consume(end_idx + 4u64)
+                        did_work = true
+                    } else {
+                        let head_buf = std.bytes.Bytes.from_vec(rx.view_of()[0u64..(end_idx + 4u64)].to_vec())
+                        rx.consume(end_idx + 4u64)
+                        let (nc2, hr) = pi_env_daemon.http1.read_head(move cur, mut head_buf, 1u64, 0u64, controls, req_id)
+                        cur = move nc2
+                        let head = match move hr {
+                            .Ok(h) => move h,
+                            .Err(_) => {
+                                clear_and_close(channel, move cur)
+                                fail RelayFailure.BeforeResponse
+                            }
+                        }
+                        let .Some(ctrl) = response_control(id, head, target) else {
+                            clear_and_close(channel, move cur)
+                            fail RelayFailure.Unrelayable
+                        }
+                        host_tx.send(HostEvent.Control { json: move ctrl })
+                        dec = pi_env_daemon.http1.BodyDecoder.new(pi_env_daemon.http1.framing(request.method, head))
+                        head_opt = .Some(move head)
+                        if dec.done {
+                            clear_and_close(channel, move cur)
+                            return
+                        }
+                    }
+                }
+            }
+            .Some(_) => {
+                if dec.done {
+                    clear_and_close(channel, move cur)
+                    return
+                }
+                let credit = try_take_credit(channel, BODY_CHUNK)
+                if credit > 0u64 {
+                    body_out.clear()
+                    let (nc, br) = dec.read_some(move cur, mut rx, mut body_out, credit, controls, req_id)
+                    cur = move nc
+                    match move br {
+                        .Ok(0u64) => {
+                            refund_credit(channel, credit)
+                            if dec.done {
+                                clear_and_close(channel, move cur)
+                                return
+                            }
+                        }
+                        .Ok(n) => {
+                            did_work = true
+                            if n < credit {
+                                refund_credit(channel, credit - n)
+                            }
+                            host_tx.send(HostEvent.Data {
+                                id: id.clone(),
+                                kind: FRAME_BINARY,
+                                payload: body_out.view_of().to_vec(),
+                            })
+                            if dec.done {
+                                clear_and_close(channel, move cur)
+                                return
+                            }
+                        }
+                        .Err(_) => {
+                            refund_credit(channel, credit)
+                            clear_and_close(channel, move cur)
+                            fail RelayFailure.AfterResponse
+                        }
+                    }
+                }
+            }
+        }
+
+        if !did_work {
+            if (try std.tasks.sleep(std.time.millis(POLL_SLEEP_MS))) is .Err(_) {
+                clear_and_close(channel, move cur)
+                fail RelayFailure.AfterResponse
+            }
+        }
+    }
+}
+
+fn attach_local_fd(c: HttpChannel, raw_fd: i32) -> bool {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.ended {
+            false
+        } else {
+            st.local_raw = raw_fd
+            true
+        }
+    }
+}
+
+fn clear_and_close(c: HttpChannel, move conn: pi_env_daemon.net.ConnStream) needs { std.sys.Net, tls.Tls } {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.local_raw = -1i32
+    }
+    pi_env_daemon.net.ConnStream.close(move conn)
+}
+
+fn pop_body_chunk(c: HttpChannel) -> Option<BodyChunk> {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.chunk_head >= st.chunks.len() {
+            Option<BodyChunk>.None
+        } else {
+            let idx = st.chunk_head
+            let item = match st.chunks[idx] {
+                .Data { bytes } => BodyChunk.Data { bytes: bytes.clone() },
+                .End => BodyChunk.End,
+            }
+            // Drop the consumed chunk buffer immediately rather than retaining it until the queue empties.
+            st.chunks[idx] = BodyChunk.End
+            st.chunk_head += 1u64
+            if st.chunk_head >= st.chunks.len() {
+                st.chunks.clear()
+                st.chunk_head = 0u64
+            } else if st.chunk_head >= 16u64 && st.chunk_head * 2u64 >= st.chunks.len() {
+                let rem: Vec<BodyChunk> = Vec.with_capacity<BodyChunk>(st.chunks.len() - st.chunk_head)
+                for i in st.chunk_head..st.chunks.len() {
+                    let next_item = match st.chunks[i] {
+                        .Data { bytes } => BodyChunk.Data { bytes: bytes.clone() },
+                        .End => BodyChunk.End,
+                    }
+                    rem.push(move next_item)
+                }
+                st.chunks = move rem
+                st.chunk_head = 0u64
+            }
+            Option<BodyChunk>.Some(move item)
+        }
+    }
+}
+
+fn try_take_credit(c: HttpChannel, wanted: u64) -> u64 {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.ended || st.credit == 0u64 {
+            0u64
+        } else {
+            let take = if wanted < st.credit { wanted } else { st.credit }
+            st.credit -= take
+            take
+        }
+    }
+}
+
+fn refund_credit(c: HttpChannel, amount: u64) {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.credit += amount
+    }
+}
+
+fn is_dropped_request_header(low: str) -> bool {
+    low == "host"
+        || low == "connection"
+        || low == "upgrade"
+        || low == "content-length"
+        || low == "transfer-encoding"
+        || low == "keep-alive"
+        || low == "proxy-connection"
+        || low == "te"
+        || low == "trailer"
+        || low == "x-radius-shell-origin"
+        || low == "forwarded"
+        || low == "x-forwarded-for"
+        || low == "x-real-ip"
+        || low == "x-forwarded-host"
+        || low == "x-forwarded-proto"
+}
+
+fn split_scheme_host(origin: str) -> (str, str) {
+    match try origin.find("://") {
+        .Ok(pos) => (origin[0u64..pos].clone(), origin[(pos + 3u64)..origin.len()].clone()),
+        .Err(_) => ("https", origin.clone()),
+    }
+}
+
+fn is_interim_head(raw: [u8], end: u64) -> bool {
+    let text = std.text.from_utf8_lossy(raw[0u64..end])
+    let line = match try text.find("\r\n") {
+        .Ok(pos) => text[0u64..pos].clone(),
+        .Err(_) => text.clone(),
+    }
+    let sp1 = match try line.find(" ") {
+        .Ok(pos) => pos,
+        .Err(_) => return false,
+    }
+    let ver = line[0u64..sp1]
+    if ver != "HTTP/1.1" && ver != "HTTP/1.0" {
+        return false
+    }
+    let rest = line[(sp1 + 1u64)..line.len()]
+    let code_s = match try rest.find(" ") {
+        .Ok(sp2) => rest[0u64..sp2].clone(),
+        .Err(_) => rest.clone(),
+    }
+    let status_opt: Option<u64> = try std.num.parse_u64(code_s)
+    match status_opt {
+        .Some(code) => code >= 100u64 && code < 200u64 && code != 101u64,
+        .None => false,
+    }
+}
+
+fn try_find_head_end(hay: [u8]) -> Option<u64> {
+    if hay.len() < 4u64 {
+        return .None
+    }
+    let last = hay.len() - 4u64
+    let i: u64 = 0u64
+    while i <= last {
+        if hay[i] == 13u8 && hay[i + 1u64] == 10u8 && hay[i + 2u64] == 13u8 && hay[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    if v == 0u64 {
+        return "0"
+    }
+    let rev: Vec<u8> = []
+    let n = v
+    while n > 0u64 {
+        rev.push(digits.byte(n % 16u64))
+        n = n / 16u64
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
