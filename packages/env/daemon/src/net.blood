@@ -1,7 +1,9 @@
 // Origins, DNS/TCP connect, TLS 1.3 (`tls.awslc` + `tls.io`) handshake, and Node-style error mapping for `pi-env http`.
 namespace pi_env_daemon.net
 
-const POLL_BACKOFF_MS: i64 = 2i64
+const POLL_BACKOFF_INITIAL_NS: u64 = 50_000u64
+const POLL_BACKOFF_MID_NS: u64 = 250_000u64
+const POLL_BACKOFF_MAX_NS: u64 = 1_000_000u64
 
 /// An HTTP/HTTPS origin: scheme flag, lowercase host (IPv6 without brackets), and port.
 @derive(std.Eq, std.Show)
@@ -309,6 +311,7 @@ pub fn tls_handshake(
         .Ok(hs) => move hs,
         .Err(err) => fail tls_error_failure(err),
     }
+    let backoff: u64 = 0u64
     loop {
         if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
             tls.io.Handshake.close(move cur)
@@ -324,7 +327,9 @@ pub fn tls_handshake(
                 .Open { stream } => return ConnStream.Tls { stream: move stream, extra: std.bytes.Bytes.new() },
                 .Waiting { hs: next } => {
                     cur = move next
-                    if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                    let (nb, ok) = backoff_wait(backoff, deadline_ns)
+                    backoff = nb
+                    if !ok {
                         tls.io.Handshake.close(move cur)
                         fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
                     }
@@ -354,6 +359,7 @@ pub fn ConnStream.write_all(
     match move conn {
         .Plain { fd } => {
             let pos: u64 = 0u64
+            let backoff: u64 = 0u64
             let tx = std.bytes.Bytes.from_vec(data.to_vec())
             while pos < data.len() {
                 if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
@@ -369,10 +375,13 @@ pub fn ConnStream.write_all(
                             return (ConnStream.Plain { fd: move fd }, .Err(pi_env_daemon.frame.Failure.new("EPIPE", "socket closed during write")))
                         }
                         pos += n
+                        backoff = 0u64
                     }
                     .Err(err) => {
                         if err.kind == .WouldBlock {
-                            if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                            let (nb, ok) = backoff_wait(backoff, deadline_ns)
+                            backoff = nb
+                            if !ok {
                                 return (ConnStream.Plain { fd: move fd }, .Err(pi_env_daemon.frame.Failure.new("aborted", "aborted")))
                             }
                         } else {
@@ -387,6 +396,7 @@ pub fn ConnStream.write_all(
         .Tls { stream, extra } => {
             let cur = move stream
             let pos: u64 = 0u64
+            let backoff: u64 = 0u64
             while pos < data.len() {
                 if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
                     return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(pi_env_daemon.frame.Failure.new("aborted", "aborted")))
@@ -397,9 +407,14 @@ pub fn ConnStream.write_all(
                 let (next, fl) = cur.write(data[pos..data.len()])
                 cur = move next
                 match move fl {
-                    .Moved { n } => pos += n,
+                    .Moved { n } => {
+                        pos += n
+                        backoff = 0u64
+                    }
                     .Blocked => {
-                        if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                        let (nb, ok) = backoff_wait(backoff, deadline_ns)
+                        backoff = nb
+                        if !ok {
                             return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(pi_env_daemon.frame.Failure.new("aborted", "aborted")))
                         }
                     }
@@ -407,6 +422,7 @@ pub fn ConnStream.write_all(
                     .Failed { error } => return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(tls_error_failure(error))),
                 }
             }
+            backoff = 0u64
             while cur.wants_write() {
                 if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
                     return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(pi_env_daemon.frame.Failure.new("aborted", "aborted")))
@@ -417,7 +433,9 @@ pub fn ConnStream.write_all(
                 match cur.flush() {
                     .Done => break,
                     .Pending => {
-                        if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                        let (nb, ok) = backoff_wait(backoff, deadline_ns)
+                        backoff = nb
+                        if !ok {
                             return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(pi_env_daemon.frame.Failure.new("aborted", "aborted")))
                         }
                     }
@@ -425,6 +443,88 @@ pub fn ConnStream.write_all(
                 }
             }
             (ConnStream.Tls { stream: move cur, extra: move extra }, .Ok(()))
+        }
+    }
+}
+
+/// Wait up to `timeout_ms` milliseconds for `events` (`std.os.POLLIN` or `std.os.POLLOUT`) on `conn`.
+/// Returns `true` immediately when TLS already holds buffered bytes for a read wait.
+pub fn ConnStream.wait_ready(
+    conn: ConnStream,
+    events: i16,
+    timeout_ms: i32,
+) -> bool needs { std.os.Libc } {
+    match conn {
+        .Plain { fd } => {
+            let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+            std.os.term_poll(raw, events, timeout_ms) > 0i32
+        }
+        .Tls { stream, extra } => {
+            if events == std.os.POLLIN && (!extra.is_empty() || stream.buffered_read() > 0u64) {
+                return true
+            }
+            let raw = std.os.BorrowedFd.raw_fd(stream.borrow_fd())
+            std.os.term_poll(raw, events, timeout_ms) > 0i32
+        }
+    }
+}
+
+/// Perform one non-blocking read of at most `max_bytes` from `conn` into `into`.
+/// Returns `.None` when no bytes are immediately available (`WouldBlock` or TLS `Blocked`).
+pub fn ConnStream.read_once_nb(
+    move conn: ConnStream,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> (ConnStream, Option<ReadOutcome>) needs { std.sys.Net, tls.Tls } {
+    if max_bytes == 0u64 {
+        return (move conn, .Some(ReadOutcome.Bytes { n: 0u64 }))
+    }
+    match move conn {
+        .Plain { fd } => {
+            let res = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+            match res {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        (ConnStream.Plain { fd: move fd }, .Some(ReadOutcome.Eof))
+                    } else {
+                        (ConnStream.Plain { fd: move fd }, .Some(ReadOutcome.Bytes { n: n }))
+                    }
+                }
+                .Err(err) => {
+                    if err.kind == .WouldBlock {
+                        (ConnStream.Plain { fd: move fd }, .None)
+                    } else {
+                        let code = network_code(err)
+                        (ConnStream.Plain { fd: move fd }, .Some(ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new(code, "${code}: read failed") }))
+                    }
+                }
+            }
+        }
+        .Tls { stream, extra } => {
+            if !extra.is_empty() {
+                let take = if max_bytes < extra.len() { max_bytes } else { extra.len() }
+                into.push_bytes(extra.view_of()[0u64..take])
+                extra.consume(take)
+                return (ConnStream.Tls { stream: move stream, extra: move extra }, .Some(ReadOutcome.Bytes { n: take }))
+            }
+            let tmp = std.bytes.Bytes.new()
+            let (next, fl) = stream.read(mut tmp)
+            match move fl {
+                .Moved { n: _ } => {
+                    let got = tmp.len()
+                    if got <= max_bytes {
+                        into.push_bytes(tmp.view_of())
+                        (ConnStream.Tls { stream: move next, extra: move extra }, .Some(ReadOutcome.Bytes { n: got }))
+                    } else {
+                        into.push_bytes(tmp.view_of()[0u64..max_bytes])
+                        extra.push_bytes(tmp.view_of()[max_bytes..got])
+                        (ConnStream.Tls { stream: move next, extra: move extra }, .Some(ReadOutcome.Bytes { n: max_bytes }))
+                    }
+                }
+                .Blocked => (ConnStream.Tls { stream: move next, extra: move extra }, .None),
+                .Ended => (ConnStream.Tls { stream: move next, extra: move extra }, .Some(ReadOutcome.Eof)),
+                .Failed { error } => (ConnStream.Tls { stream: move next, extra: move extra }, .Some(ReadOutcome.Failed { err: tls_error_failure(error) })),
+            }
         }
     }
 }
@@ -443,6 +543,7 @@ pub fn ConnStream.read_upto(
     }
     match move conn {
         .Plain { fd } => {
+            let backoff: u64 = 0u64
             loop {
                 if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
                     return (ConnStream.Plain { fd: move fd }, ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new("aborted", "aborted") })
@@ -460,7 +561,9 @@ pub fn ConnStream.read_upto(
                     }
                     .Err(err) => {
                         if err.kind == .WouldBlock {
-                            if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                            let (nb, ok) = backoff_wait(backoff, deadline_ns)
+                            backoff = nb
+                            if !ok {
                                 return (ConnStream.Plain { fd: move fd }, ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new("aborted", "aborted") })
                             }
                         } else {
@@ -479,6 +582,7 @@ pub fn ConnStream.read_upto(
                 return (ConnStream.Tls { stream: move stream, extra: move extra }, ReadOutcome.Bytes { n: take })
             }
             let cur = move stream
+            let backoff: u64 = 0u64
             loop {
                 if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
                     return (ConnStream.Tls { stream: move cur, extra: move extra }, ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new("aborted", "aborted") })
@@ -501,7 +605,9 @@ pub fn ConnStream.read_upto(
                         return (ConnStream.Tls { stream: move cur, extra: move extra }, ReadOutcome.Bytes { n: max_bytes })
                     }
                     .Blocked => {
-                        if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                        let (nb, ok) = backoff_wait(backoff, deadline_ns)
+                        backoff = nb
+                        if !ok {
                             return (ConnStream.Tls { stream: move cur, extra: move extra }, ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new("aborted", "aborted") })
                         }
                     }
@@ -519,6 +625,31 @@ pub fn ConnStream.close(move conn: ConnStream) needs { std.sys.Net, tls.Tls } {
         .Plain { fd } => std.sys.Net.close_quiet(move fd),
         .Tls { stream, extra: _ } => tls.io.Stream.close(move stream),
     }
+}
+
+fn backoff_wait(step: u64, deadline_ns: u64) -> (u64, bool) needs { std.sys.Clock, std.tasks.Tasks } {
+    let raw = if step == 0u64 {
+        POLL_BACKOFF_INITIAL_NS
+    } else if step == 1u64 {
+        POLL_BACKOFF_MID_NS
+    } else {
+        POLL_BACKOFF_MAX_NS
+    }
+    let wait_ns = if deadline_ns > 0u64 {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return (step, true)
+        }
+        let rem = deadline_ns - now
+        if rem < raw { rem } else { raw }
+    } else {
+        raw
+    }
+    if (try std.tasks.sleep(std.time.nanos(wait_ns))) is .Err(_) {
+        return (step, false)
+    }
+    let next_step = if step < 2u64 { step + 1u64 } else { 2u64 }
+    (next_step, true)
 }
 
 fn bracketed(host: str) -> str {
