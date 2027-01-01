@@ -213,6 +213,9 @@ def analyze(root: pathlib.Path) -> dict[str, object]:
         sccs.append({"size": len(comp), "nodes": comp, "edges": edges})
 
     downstream_roots: set[str] = set()
+    # The package root namespace (src/lib.blood) is a public entry point even when callers import submodules directly.
+    if PKG in declared:
+        downstream_roots.add(PKG)
     downstream_files_scanned = 0
     packages_dir = root / "packages"
     for pkg_dir in sorted(packages_dir.iterdir()) if packages_dir.is_dir() else []:

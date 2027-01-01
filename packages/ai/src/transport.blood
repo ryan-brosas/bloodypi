@@ -189,15 +189,17 @@ fn new_error_message(
     reason: pi_ai.types.StopReason,
     move detail: str,
 ) -> pi_ai.types.Message {
+    let api_name = pi_ai.model_types.chat_api_to_str(model.api)
+    let normalized = pi_ai.utils.diagnostics.extract_diagnostic_error(.Some(api_name.clone()), detail).message
     pi_ai.types.Message {
         role: .Assistant,
         content: [],
         timestamp: timestamp,
         stop_reason: .Some(reason),
-        error_message: .Some(move detail),
+        error_message: .Some(move normalized),
         provider: .Some(model.provider.clone()),
         model: .Some(model.id.clone()),
-        api: .Some(pi_ai.model_types.chat_api_to_str(model.api)),
+        api: .Some(move api_name),
     }
 }
 
@@ -265,23 +267,6 @@ priv fn lookup_env_override(overrides: [(str, str)], name: str) -> Option<str> n
     }
 }
 
-priv fn resolve_cloudflare_url(base_url: str, auth_env: [(str, str)]) -> Result<str, str> needs { std.sys.Env } {
-    let url = base_url.clone()
-    if url.contains("{CLOUDFLARE_ACCOUNT_ID}") {
-        match lookup_env_override(auth_env, "CLOUDFLARE_ACCOUNT_ID") {
-            .Some(aid) => { url = url.replace("{CLOUDFLARE_ACCOUNT_ID}", aid) },
-            .None => return .Err("Missing CLOUDFLARE_ACCOUNT_ID required to expand URL placeholder in ${base_url}"),
-        }
-    }
-    if url.contains("{CLOUDFLARE_GATEWAY_ID}") {
-        match lookup_env_override(auth_env, "CLOUDFLARE_GATEWAY_ID") {
-            .Some(gid) => { url = url.replace("{CLOUDFLARE_GATEWAY_ID}", gid) },
-            .None => return .Err("Missing CLOUDFLARE_GATEWAY_ID required to expand URL placeholder in ${base_url}"),
-        }
-    }
-    .Ok(move url)
-}
-
 priv fn remove_header_ci(mut headers: Vec<(str, str)>, name_lower: str) {
     let kept: Vec<(str, str)> = []
     for h in headers {
@@ -323,10 +308,15 @@ priv fn apply_auth_headers(
         if !has_cf {
             let tok = auth_secret.expose().trim()
             if !tok.is_empty() {
-                headers = pi_ai.utils.headers.merge_headers_ci(
-                    headers.view_of(),
-                    [("cf-aig-authorization", "Bearer ${tok}")],
-                )
+                let gw_headers = pi_ai.providers.cloudflare_auth.ai_gateway_auth_headers(auth_secret)
+                for h in gw_headers {
+                    if h.0.lower() == "cf-aig-authorization" {
+                        headers = pi_ai.utils.headers.merge_headers_ci(
+                            headers.view_of(),
+                            [(h.0.clone(), h.1.expose().to_owned())],
+                        )
+                    }
+                }
             }
         }
         remove_header_ci(mut headers, "authorization")
@@ -626,7 +616,7 @@ pub fn stream_chat_cancellable(
     std.tasks.Tasks,
 } {
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-    let effective_url = match resolve_cloudflare_url(model.base_url, auth_env) {
+    let effective_url = match pi_ai.providers.cloudflare_stream.resolve_cloudflare_url(model.base_url, auth_env) {
         .Ok(u) => move u,
         .Err(detail) => {
             if move session_resources is .Some(reg) {
@@ -669,31 +659,212 @@ pub fn stream_chat_cancellable(
         return codex_res.message
     }
 
+    let is_strict_fallback_api = effective_model.api == .AnthropicMessages
+        || effective_model.api == .BedrockConverseStream
+    let disable_preferred_strict = if is_strict_fallback_api {
+        has_strict_rejection(session_resources, effective_opts.session_id)
+    } else {
+        false
+    }
+    let has_preferred_strict = !disable_preferred_strict && match effective_model.api {
+        .AnthropicMessages => pi_ai.api.anthropic.has_preferred_strict_tools(effective_model, ctx, false),
+        .BedrockConverseStream => has_bedrock_preferred_strict_tools(effective_model, ctx),
+        _ => false,
+    }
+
+    let spec = match build_http_chat_spec(
+        model,
+        effective_model,
+        ctx,
+        effective_opts,
+        auth_secret,
+        is_oauth,
+        auth_headers,
+        auth_env,
+        opts.headers.view_of(),
+        disable_preferred_strict,
+        now_ms,
+    ) {
+        .Ok(s) => move s,
+        .Err(err) => {
+            if move session_resources is .Some(reg) {
+                reg.close()
+            }
+            let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
+            return err
+        },
+    }
+
+    let result = run_http_chat_loop(
+        model,
+        effective_model,
+        ctx,
+        effective_opts,
+        auth_secret,
+        is_oauth,
+        auth_headers,
+        auth_env,
+        opts.headers.view_of(),
+        session_resources,
+        mut disable_preferred_strict,
+        has_preferred_strict,
+        mut spec,
+        now_ms,
+        cancel,
+        on_event,
+    )
     if move session_resources is .Some(reg) {
         reg.close()
     }
+    result
+}
 
+priv fn has_strict_rejection(
+    reg_opt: Option<pi_ai.session_resources.SessionResourceRegistry>,
+    session_id: Option<str>,
+) -> bool {
+    if reg_opt is .Some(reg) {
+        return pi_ai.api.strict_tool_rejections.has_session_strict_tool_rejection(reg, session_id)
+    }
+    false
+}
+
+priv fn record_strict_rejection(
+    reg_opt: Option<pi_ai.session_resources.SessionResourceRegistry>,
+    session_id: Option<str>,
+    reason: pi_ai.api.strict_tool_rejections.StrictToolRejectionReason,
+    timestamp_ms: i64,
+) {
+    if reg_opt is .Some(reg) {
+        pi_ai.api.strict_tool_rejections.record_session_strict_tool_rejection(
+            reg,
+            session_id,
+            reason,
+            timestamp_ms,
+        )
+    }
+}
+
+priv fn has_bedrock_preferred_strict_tools(
+    model: pi_ai.model_types.ChatModel,
+    ctx: pi_ai.types.ModelContext,
+) -> bool {
+    let allow_strict = model.compat.supports_strict_tools == .Some(true)
+        || model.compat.supports_strict_mode == .Some(true)
+    if !allow_strict {
+        return false
+    }
+    for t in ctx.tools {
+        if t.constrained_sampling is .Some(.StrictJsonSchema { .. }) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_strict_sampling(ctx: pi_ai.types.ModelContext) -> pi_ai.types.ModelContext {
+    let tools: Vec<pi_ai.types.ToolSpec> = []
+    for t in ctx.tools {
+        let next = t.clone()
+        if next.constrained_sampling is .Some(.StrictJsonSchema { .. }) {
+            next.constrained_sampling = .None
+        }
+        tools.push(move next)
+    }
+    pi_ai.types.ModelContext {
+        system_prompt: ctx.system_prompt.clone(),
+        messages: ctx.messages.clone(),
+        tools: move tools,
+    }
+}
+
+priv fn classify_non_2xx_strict_tool_fallback(
+    api: pi_ai.model_types.ChatApi,
+    status: u16,
+    headers: http.ClientHeaders,
+    raw_body: str,
+) -> Option<pi_ai.api.strict_tool_rejections.StrictToolRejectionReason> {
+    if api == .AnthropicMessages {
+        let err_type = ""
+        let err_msg = raw_body.clone()
+        if pi_ai.utils.json.parse_json_obj(raw_body) is .Some(doc) {
+            if doc.get_view("error") is .Some(err_obj) {
+                err_type = pi_ai.utils.json.json_str(err_obj, "type") ?? ""
+                err_msg = pi_ai.utils.json.json_str(err_obj, "message") ?? raw_body.clone()
+            } else {
+                err_type = pi_ai.utils.json.json_str(doc, "type") ?? ""
+                err_msg = pi_ai.utils.json.json_str(doc, "message") ?? raw_body.clone()
+            }
+        }
+        return pi_ai.api.anthropic.classify_strict_tool_fallback(status, err_type, err_msg)
+    }
+    if api == .BedrockConverseStream {
+        let err_name = match headers.get("x-amzn-errortype") {
+            .Some(v) => match (try v.find(":")) {
+                .Ok(idx) => v[0u64..idx].clone(),
+                .Err(_) => v.clone(),
+            },
+            .None => "",
+        }
+        let err_msg = raw_body.clone()
+        if pi_ai.utils.json.parse_json_obj(raw_body) is .Some(doc) {
+            if err_name.is_empty() {
+                if pi_ai.utils.json.json_str(doc, "__type") is .Some(t) {
+                    err_name = match (try t.find("#")) {
+                        .Ok(idx) => t[(idx + 1u64)..t.len()].clone(),
+                        .Err(_) => t.clone(),
+                    }
+                }
+            }
+            if pi_ai.utils.json.json_str(doc, "message") is .Some(m) {
+                err_msg = move m
+            } else if pi_ai.utils.json.json_str(doc, "Message") is .Some(m) {
+                err_msg = move m
+            }
+        }
+        return pi_ai.api.bedrock.classify_strict_tool_fallback(err_name, err_msg)
+    }
+    .None
+}
+
+priv fn build_http_chat_spec(
+    model: pi_ai.model_types.ChatModel,
+    effective_model: pi_ai.model_types.ChatModel,
+    ctx: pi_ai.types.ModelContext,
+    effective_opts: pi_ai.model_types.StreamOptions,
+    auth_secret: std.Redacted<str>,
+    is_oauth: bool,
+    auth_headers: [(str, std.Redacted<str>)],
+    auth_env: [(str, str)],
+    opts_headers: [(str, str)],
+    disable_preferred_strict: bool,
+    now_ms: i64,
+) -> Result<pi_ai.utils.http.HttpRequestSpec, pi_ai.types.Message> needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    http.Client,
+} {
     let spec = match effective_model.api {
-        .AnthropicMessages => pi_ai.api.anthropic.build_request(
+        .AnthropicMessages => pi_ai.api.anthropic.build_request_with_strict_fallback(
             effective_model,
             ctx,
             effective_opts,
             auth_secret,
             is_oauth,
             auth_headers,
+            if disable_preferred_strict { .DisablePreferred } else { .AllowPreferred },
         ),
         .OpenAICompletions => {
             if effective_model.provider == "azure" {
                 let azure_cfg = pi_ai.api.azure_openai_config.resolve_config_from_env(effective_model, auth_env)
                 if azure_cfg.base_url.trim().is_empty() {
-                    let err = new_error_message(
+                    return .Err(new_error_message(
                         model,
                         now_ms,
                         .Error,
                         "Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME.",
-                    )
-                    let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
-                    return err
+                    ))
                 }
                 let az_model = effective_model.clone()
                 az_model.base_url = azure_cfg.base_url.clone()
@@ -755,34 +926,28 @@ pub fn stream_chat_cancellable(
             let needs_project_location = !effective_model.base_url.contains("/projects/")
                 && !effective_model.base_url.contains(":streamGenerateContent")
             if effective_model.base_url.contains("{location}") && location.is_none() {
-                let err = new_error_message(
+                return .Err(new_error_message(
                     model,
                     now_ms,
                     .Error,
                     "Vertex AI requires GOOGLE_CLOUD_LOCATION to expand {location} in base_url.",
-                )
-                let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
-                return err
+                ))
             }
             if needs_project_location && project.is_none() {
-                let err = new_error_message(
+                return .Err(new_error_message(
                     model,
                     now_ms,
                     .Error,
                     "Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT.",
-                )
-                let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
-                return err
+                ))
             }
             if needs_project_location && location.is_none() {
-                let err = new_error_message(
+                return .Err(new_error_message(
                     model,
                     now_ms,
                     .Error,
                     "Vertex AI requires a location. Set GOOGLE_CLOUD_LOCATION.",
-                )
-                let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
-                return err
+                ))
             }
             if pi_ai.api.google_vertex.should_use_vertex_adc(auth_secret.expose()) {
                 let adc_res: Result<pi_ai.api.google_vertex.VertexAccessToken, pi_ai.api.google_vertex.VertexAdcError> = try {
@@ -806,9 +971,7 @@ pub fn stream_chat_cancellable(
                         location,
                     ),
                     .Err(adc_err) => {
-                        let err = new_error_message(model, now_ms, .Error, adc_err.describe())
-                        let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
-                        return err
+                        return .Err(new_error_message(model, now_ms, .Error, adc_err.describe()))
                     },
                 }
             } else {
@@ -840,9 +1003,14 @@ pub fn stream_chat_cancellable(
         .BedrockConverseStream => {
             let wall_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
             let amz_date = pi_ai.api.bedrock.format_amz_date(wall_secs)
+            let effective_ctx = if disable_preferred_strict {
+                strip_strict_sampling(ctx)
+            } else {
+                ctx.clone()
+            }
             match pi_ai.api.bedrock.build_request_from_env(
                 effective_model,
-                ctx,
+                effective_ctx,
                 effective_opts,
                 auth_secret,
                 amz_date,
@@ -850,9 +1018,7 @@ pub fn stream_chat_cancellable(
             ) {
                 .Ok(s) => move s,
                 .Err(detail) => {
-                    let err = new_error_message(model, now_ms, .Error, move detail)
-                    let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
-                    return err
+                    return .Err(new_error_message(model, now_ms, .Error, move detail))
                 },
             }
         },
@@ -861,13 +1027,40 @@ pub fn stream_chat_cancellable(
         effective_model.provider,
         auth_secret,
         auth_headers,
-        opts.headers.view_of(),
+        opts_headers,
         effective_model.api != .AnthropicMessages,
         mut spec.headers,
     )
     attach_default_user_agent(mut spec.headers)
+    .Ok(move spec)
+}
 
+priv fn run_http_chat_loop(
+    model: pi_ai.model_types.ChatModel,
+    effective_model: pi_ai.model_types.ChatModel,
+    ctx: pi_ai.types.ModelContext,
+    effective_opts: pi_ai.model_types.StreamOptions,
+    auth_secret: std.Redacted<str>,
+    is_oauth: bool,
+    auth_headers: [(str, std.Redacted<str>)],
+    auth_env: [(str, str)],
+    opts_headers: [(str, str)],
+    session_resources: Option<pi_ai.session_resources.SessionResourceRegistry>,
+    mut disable_preferred_strict: bool,
+    has_preferred_strict: bool,
+    mut spec: pi_ai.utils.http.HttpRequestSpec,
+    now_ms: i64,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> pi_ai.types.Message needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
     let attempt = 0u64
+    let strict_retried = false
     loop {
         if cancel.is_cancelled() {
             let aborted = new_error_message(model, now_ms, .Aborted, "Request cancelled")
@@ -917,14 +1110,69 @@ pub fn stream_chat_cancellable(
                     let retry_hdrs = extract_retry_headers(headers)
                     let raw_body = read_error_snippet(move body)
                     let check_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                    if !disable_preferred_strict && has_preferred_strict && !strict_retried {
+                        let strict_reason = classify_non_2xx_strict_tool_fallback(
+                            effective_model.api,
+                            status,
+                            headers,
+                            raw_body,
+                        )
+                        if strict_reason is .Some(reason) {
+                            disable_preferred_strict = true
+                            strict_retried = true
+                            record_strict_rejection(
+                                session_resources,
+                                effective_opts.session_id,
+                                reason,
+                                check_ms,
+                            )
+                            match build_http_chat_spec(
+                                model,
+                                effective_model,
+                                ctx,
+                                effective_opts,
+                                auth_secret,
+                                is_oauth,
+                                auth_headers,
+                                auth_env,
+                                opts_headers,
+                                true,
+                                now_ms,
+                            ) {
+                                .Ok(next_spec) => {
+                                    spec = move next_spec
+                                    continue
+                                },
+                                .Err(err) => {
+                                    let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
+                                    return err
+                                },
+                            }
+                        }
+                    }
                     let is_overflow = pi_ai.utils.overflow.is_overflow_error_message(raw_body)
+                    let gi_classified: Option<pi_ai.api.google_interactions_errors.GoogleInteractionsError> =
+                        if effective_model.api == .GoogleInteractions {
+                            .Some(pi_ai.api.google_interactions.classify_http_error(
+                                status,
+                                retry_hdrs.view_of(),
+                                raw_body,
+                                effective_model.id,
+                            ))
+                        } else {
+                            .None
+                        }
+                    let gi_final = match gi_classified {
+                        .Some(c) => c.is_final,
+                        .None => false,
+                    }
                     let decision = pi_ai.utils.provider_retry.classify_http_retry(
                         status,
                         retry_hdrs.view_of(),
                         raw_body,
                         check_ms,
                     )
-                    if !is_overflow && decision.retryable && attempt < effective_opts.max_retries {
+                    if !is_overflow && !gi_final && decision.retryable && attempt < effective_opts.max_retries {
                         let delay_ns = retry_delay_ns(effective_opts.retry_base_ms, attempt, decision.retry_after_ms)
                         attempt = attempt + 1u64
                         if cancel.wait_timeout(delay_ns) {
@@ -934,32 +1182,76 @@ pub fn stream_chat_cancellable(
                         }
                         continue
                     }
-                    let base_msg = format_http_error(status, raw_body)
-                    let msg = if model.api == .OpenAIResponses || model.api == .AzureOpenAIResponses {
-                        pi_ai.api.openai_responses_shared.format_openai_responses_error(base_msg)
-                    } else {
-                        move base_msg
+                    let msg = match gi_classified {
+                        .Some(c) => c.message.clone(),
+                        .None => {
+                            let base_msg = format_http_error(status, raw_body)
+                            if model.api == .OpenAIResponses || model.api == .AzureOpenAIResponses {
+                                pi_ai.api.openai_responses_shared.format_openai_responses_error(base_msg)
+                            } else {
+                                move base_msg
+                            }
+                        },
                     }
                     let err = new_error_message(model, now_ms, .Error, move msg)
                     let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
                     return err
                 }
 
-                if model.api == .BedrockConverseStream
+                let stream_msg = if model.api == .BedrockConverseStream
                     && !pi_ai.api.bedrock_eventstream.is_sse_content_type(headers.get("content-type"))
                 {
-                    return pump_bedrock_eventstream_body(model, now_ms, move body, cancel, on_event)
+                    pump_bedrock_eventstream_body(model, now_ms, move body, cancel, on_event)
+                } else {
+                    pump_sse_body(
+                        model,
+                        now_ms,
+                        ctx.tools.view_of(),
+                        effective_opts.service_tier,
+                        move body,
+                        cancel,
+                        on_event,
+                    )
                 }
-
-                return pump_sse_body(
-                    model,
-                    now_ms,
-                    ctx.tools.view_of(),
-                    effective_opts.service_tier,
-                    move body,
-                    cancel,
-                    on_event,
-                )
+                if !disable_preferred_strict
+                    && has_preferred_strict
+                    && !strict_retried
+                    && !cancel.is_cancelled()
+                    && stream_msg.raw_stop_reason == .Some(pi_ai.api.strict_tool_rejections.SCHEMA_ENFORCEMENT_FAILED)
+                {
+                    disable_preferred_strict = true
+                    strict_retried = true
+                    let check_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                    record_strict_rejection(
+                        session_resources,
+                        effective_opts.session_id,
+                        .SchemaEnforcementFailed,
+                        check_ms,
+                    )
+                    match build_http_chat_spec(
+                        model,
+                        effective_model,
+                        ctx,
+                        effective_opts,
+                        auth_secret,
+                        is_oauth,
+                        auth_headers,
+                        auth_env,
+                        opts_headers,
+                        true,
+                        now_ms,
+                    ) {
+                        .Ok(next_spec) => {
+                            spec = move next_spec
+                            continue
+                        },
+                        .Err(err) => {
+                            let _ = on_event(.Error { reason: .Error, error: err.clone() }, pi_ai.types.Usage {})
+                            return err
+                        },
+                    }
+                }
+                return stream_msg
             },
         }
     }
@@ -977,6 +1269,21 @@ pub fn generate_images_cancellable(
     auth_headers: [(str, std.Redacted<str>)] = [],
     auth_env: [(str, str)] = [],
 ) -> pi_ai.model_types.AssistantImages needs { http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    generate_images_with_registry(model, ctx, opts, auth_secret, cancel, .None, timeout_ms, auth_headers, auth_env)
+}
+
+/// Dispatches an image generation request, checking `registry` before built-in codecs.
+pub fn generate_images_with_registry(
+    model: pi_ai.model_types.ImageModel,
+    ctx: pi_ai.model_types.ImagesContext,
+    opts: pi_ai.model_types.ImagesOptions,
+    auth_secret: std.Redacted<str>,
+    cancel: std.tasks.CancelToken,
+    registry: Option<pi_ai.images_api_registry.ImagesApiRegistry>,
+    timeout_ms: Option<u64> = .None,
+    auth_headers: [(str, std.Redacted<str>)] = [],
+    auth_env: [(str, str)] = [],
+) -> pi_ai.model_types.AssistantImages needs { http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
     if cancel.is_cancelled() || std.tasks.scope_cancelled() {
         return pi_ai.model_types.AssistantImages {
@@ -988,7 +1295,7 @@ pub fn generate_images_cancellable(
             timestamp: now_ms,
         }
     }
-    let effective_url = match resolve_cloudflare_url(model.base_url, auth_env) {
+    let effective_url = match pi_ai.providers.cloudflare_stream.resolve_cloudflare_url(model.base_url, auth_env) {
         .Ok(u) => move u,
         .Err(detail) => return pi_ai.model_types.AssistantImages {
             api: pi_ai.model_types.image_api_to_str(model.api),
@@ -1003,10 +1310,17 @@ pub fn generate_images_cancellable(
     effective_model.base_url = move effective_url
     let raw_key = ""
     raw_key.push(auth_secret.expose())
-    let spec = match effective_model.api {
-        .OpenRouterImages => pi_ai.api.openrouter_images.build_request(effective_model, ctx, opts, raw_key),
-        .OpenRouterChatImages => pi_ai.api.openrouter_chat_images.build_request(effective_model, ctx, opts, raw_key),
-        .PiImage => pi_ai.api.pi_image.build_request(effective_model, ctx, opts, raw_key),
+    let custom_opt: Option<pi_ai.images_api_registry.ImagesApiProvider> = match registry {
+        .Some(reg) => reg.get(effective_model.api),
+        .None => .None,
+    }
+    let spec = match custom_opt {
+        .Some(codec) => call_image_builder(codec, effective_model, ctx, opts, raw_key),
+        .None => match effective_model.api {
+            .OpenRouterImages => pi_ai.api.openrouter_images.build_request(effective_model, ctx, opts, raw_key),
+            .OpenRouterChatImages => pi_ai.api.openrouter_chat_images.build_request(effective_model, ctx, opts, raw_key),
+            .PiImage => pi_ai.api.pi_image.build_request(effective_model, ctx, opts, raw_key),
+        },
     }
     apply_auth_headers(
         effective_model.provider,
@@ -1028,7 +1342,7 @@ pub fn generate_images_cancellable(
                 timestamp: now_ms,
             }
         },
-        .Ok((status, body)) => finish_images_response(model, status, body, now_ms),
+        .Ok((status, body)) => finish_images_response(model, status, body, now_ms, move custom_opt),
     }
 }
 
@@ -1040,6 +1354,21 @@ pub fn classify_cancellable(
     opts: pi_ai.model_types.ClassifierOptions,
     auth_secret: std.Redacted<str>,
     cancel: std.tasks.CancelToken,
+    timeout_ms: Option<u64> = .None,
+    auth_headers: [(str, std.Redacted<str>)] = [],
+    auth_env: [(str, str)] = [],
+) -> pi_ai.model_types.ClassifierResult needs { http.Client, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    classify_with_registry(model, ctx, opts, auth_secret, cancel, .None, timeout_ms, auth_headers, auth_env)
+}
+
+/// Dispatches a classification request, checking `registry` before built-in codecs.
+pub fn classify_with_registry(
+    model: pi_ai.model_types.ClassifierModel,
+    ctx: pi_ai.model_types.ClassifierContext,
+    opts: pi_ai.model_types.ClassifierOptions,
+    auth_secret: std.Redacted<str>,
+    cancel: std.tasks.CancelToken,
+    registry: Option<pi_ai.classifier_api_registry.ClassifierApiRegistry>,
     timeout_ms: Option<u64> = .None,
     auth_headers: [(str, std.Redacted<str>)] = [],
     auth_env: [(str, str)] = [],
@@ -1066,7 +1395,7 @@ pub fn classify_cancellable(
         }
     }
     let effective_model = pi_ai.providers.behaviors.rewrite_classifier_model_url(model)
-    let effective_url = match resolve_cloudflare_url(effective_model.base_url, auth_env) {
+    let effective_url = match pi_ai.providers.cloudflare_stream.resolve_cloudflare_url(effective_model.base_url, auth_env) {
         .Ok(u) => move u,
         .Err(detail) => return pi_ai.model_types.ClassifierResult {
             api: pi_ai.model_types.classifier_api_to_str(effective_model.api),
@@ -1080,12 +1409,19 @@ pub fn classify_cancellable(
     effective_model.base_url = move effective_url
     let raw_key = ""
     raw_key.push(auth_secret.expose())
-    let spec = match effective_model.api {
-        .OpenAIDecisions => pi_ai.api.openai_decisions.build_request(effective_model, ctx, opts, raw_key),
-        .PiDecision => pi_ai.api.pi_decision.build_request(effective_model, ctx, opts, raw_key),
-        .LlamaCppClassify => pi_ai.api.llama_cpp_classify.build_request(effective_model, ctx.state_json, 256u64, opts, raw_key),
-        .CloudflareWorkersAISystemOne => pi_ai.api.cloudflare_workers_ai_system_one.build_request(effective_model, ctx, opts, raw_key),
-        .TypesafeSystemOne => pi_ai.api.typesafe_system_one.build_request(effective_model, ctx, opts, raw_key),
+    let custom_opt: Option<pi_ai.classifier_api_registry.ClassifierApiProvider> = match registry {
+        .Some(reg) => reg.get(effective_model.api),
+        .None => .None,
+    }
+    let spec = match custom_opt {
+        .Some(codec) => call_classifier_builder(codec, effective_model, ctx, opts, raw_key),
+        .None => match effective_model.api {
+            .OpenAIDecisions => pi_ai.api.openai_decisions.build_request(effective_model, ctx, opts, raw_key),
+            .PiDecision => pi_ai.api.pi_decision.build_request(effective_model, ctx, opts, raw_key),
+            .LlamaCppClassify => pi_ai.api.llama_cpp_classify.build_request(effective_model, ctx.state_json, 256u64, opts, raw_key),
+            .CloudflareWorkersAISystemOne => pi_ai.api.cloudflare_workers_ai_system_one.build_request(effective_model, ctx, opts, raw_key),
+            .TypesafeSystemOne => pi_ai.api.typesafe_system_one.build_request(effective_model, ctx, opts, raw_key),
+        },
     }
     apply_auth_headers(
         effective_model.provider,
@@ -1107,7 +1443,7 @@ pub fn classify_cancellable(
                 timestamp: now_ms,
             }
         },
-        .Ok((status, body)) => finish_classifier_response(effective_model, ctx, status, body, now_ms),
+        .Ok((status, body)) => finish_classifier_response(effective_model, ctx, status, body, now_ms, move custom_opt),
     }
 }
 
@@ -1116,6 +1452,7 @@ priv fn finish_images_response(
     status: u16,
     body: str,
     now_ms: i64,
+    move custom_opt: Option<pi_ai.images_api_registry.ImagesApiProvider>,
 ) -> pi_ai.model_types.AssistantImages {
     if status < 200u16 || status >= 300u16 {
         return pi_ai.model_types.AssistantImages {
@@ -1127,10 +1464,13 @@ priv fn finish_images_response(
             timestamp: now_ms,
         }
     }
-    let res = match model.api {
-        .OpenRouterImages => pi_ai.api.openrouter_images.parse_response(model, body, now_ms),
-        .OpenRouterChatImages => pi_ai.api.openrouter_chat_images.parse_response(model, body, now_ms),
-        .PiImage => pi_ai.api.pi_image.parse_response(model, body, now_ms),
+    let res: pi_ai.model_types.AssistantImages = match move custom_opt {
+        .Some(codec) => call_image_parser(codec, model, body, now_ms),
+        .None => match model.api {
+            .OpenRouterImages => pi_ai.api.openrouter_images.parse_response(model, body, now_ms),
+            .OpenRouterChatImages => pi_ai.api.openrouter_chat_images.parse_response(model, body, now_ms),
+            .PiImage => pi_ai.api.pi_image.parse_response(model, body, now_ms),
+        },
     }
     if res.usage is .Some(u) && u.cost.total == 0.0 {
         let computed = pi_ai.model_types.compute_usage_cost(u, model.cost)
@@ -1149,6 +1489,7 @@ priv fn finish_classifier_response(
     status: u16,
     body: str,
     now_ms: i64,
+    move custom_opt: Option<pi_ai.classifier_api_registry.ClassifierApiProvider>,
 ) -> pi_ai.model_types.ClassifierResult {
     if status < 200u16 || status >= 300u16 {
         return pi_ai.model_types.ClassifierResult {
@@ -1160,12 +1501,15 @@ priv fn finish_classifier_response(
             timestamp: now_ms,
         }
     }
-    let res = match model.api {
-        .OpenAIDecisions => pi_ai.api.openai_decisions.parse_response(model, ctx, body, now_ms),
-        .PiDecision => pi_ai.api.pi_decision.parse_response(model, ctx, body, now_ms),
-        .LlamaCppClassify => pi_ai.api.llama_cpp_classify.parse_response(model, ctx, body, now_ms),
-        .CloudflareWorkersAISystemOne => pi_ai.api.cloudflare_workers_ai_system_one.parse_response(model, ctx, body, now_ms),
-        .TypesafeSystemOne => pi_ai.api.typesafe_system_one.parse_response(model, ctx, body, now_ms),
+    let res: pi_ai.model_types.ClassifierResult = match move custom_opt {
+        .Some(codec) => call_classifier_parser(codec, model, ctx, body, now_ms),
+        .None => match model.api {
+            .OpenAIDecisions => pi_ai.api.openai_decisions.parse_response(model, ctx, body, now_ms),
+            .PiDecision => pi_ai.api.pi_decision.parse_response(model, ctx, body, now_ms),
+            .LlamaCppClassify => pi_ai.api.llama_cpp_classify.parse_response(model, ctx, body, now_ms),
+            .CloudflareWorkersAISystemOne => pi_ai.api.cloudflare_workers_ai_system_one.parse_response(model, ctx, body, now_ms),
+            .TypesafeSystemOne => pi_ai.api.typesafe_system_one.parse_response(model, ctx, body, now_ms),
+        },
     }
     if res.usage is .Some(u) && u.cost.total == 0.0 {
         let computed = pi_ai.model_types.compute_usage_cost(u, model.cost)
@@ -1176,4 +1520,47 @@ priv fn finish_classifier_response(
         }
     }
     res
+}
+
+priv fn call_image_builder(
+    codec: pi_ai.images_api_registry.ImagesApiProvider,
+    model: pi_ai.model_types.ImageModel,
+    ctx: pi_ai.model_types.ImagesContext,
+    opts: pi_ai.model_types.ImagesOptions,
+    raw_key: str,
+) -> pi_ai.utils.http.HttpRequestSpec {
+    let build = codec.build_request
+    build(model.clone(), ctx.clone(), opts.clone(), raw_key.clone()).clone()
+}
+
+priv fn call_classifier_builder(
+    codec: pi_ai.classifier_api_registry.ClassifierApiProvider,
+    model: pi_ai.model_types.ClassifierModel,
+    ctx: pi_ai.model_types.ClassifierContext,
+    opts: pi_ai.model_types.ClassifierOptions,
+    raw_key: str,
+) -> pi_ai.utils.http.HttpRequestSpec {
+    let build = codec.build_request
+    build(model.clone(), ctx.clone(), opts.clone(), raw_key.clone()).clone()
+}
+
+priv fn call_image_parser(
+    codec: pi_ai.images_api_registry.ImagesApiProvider,
+    model: pi_ai.model_types.ImageModel,
+    body: str,
+    now_ms: i64,
+) -> pi_ai.model_types.AssistantImages {
+    let parse = codec.parse_response
+    parse(model.clone(), body.clone(), now_ms).clone()
+}
+
+priv fn call_classifier_parser(
+    codec: pi_ai.classifier_api_registry.ClassifierApiProvider,
+    model: pi_ai.model_types.ClassifierModel,
+    ctx: pi_ai.model_types.ClassifierContext,
+    body: str,
+    now_ms: i64,
+) -> pi_ai.model_types.ClassifierResult {
+    let parse = codec.parse_response
+    parse(model.clone(), ctx.clone(), body.clone(), now_ms).clone()
 }
