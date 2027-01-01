@@ -1,0 +1,173 @@
+// Captures the user's POSIX login shell environment once at agent startup (`$SHELL -l -c env -0`).
+namespace pi_env_daemon.agent.login_env
+
+const TIMEOUT_NS: u64 = 10_000_000_000u64
+const EXIT_GRACE_NS: u64 = 200_000_000u64
+const POLL_NS: u64 = 20_000_000u64
+const MARKER: str = "__PI_ENV_LOGIN_ENVIRONMENT__"
+
+/// Replace this process's environment with the login shell's; call before spawning any threads.
+pub fn adopt() -> Result<u64, str> needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let shell = login_shell()
+    let vars = capture(shell)?
+    let keep: Set<str> = Set.new()
+    for i in 0u64..vars.len() {
+        keep.insert(vars[i].0.clone())
+    }
+    let stale: Vec<str> = []
+    let current = std.sys.Env.vars_bytes()
+    for i in 0u64..current.len() {
+        let k_res = try std.text.from_utf8(current[i].key.clone().into_vec())
+        if k_res is .Ok(k) {
+            if !keep.contains(k) {
+                stale.push(k)
+            }
+        }
+    }
+    for i in 0u64..stale.len() {
+        let _ = pi_env_daemon.sys.unset_env(stale[i])
+    }
+    for i in 0u64..vars.len() {
+        let _ = pi_env_daemon.sys.set_env(vars[i].0, vars[i].1)
+    }
+    .Ok(vars.len())
+}
+
+/// Resolve `$SHELL`, else the calling UID's shell in `/etc/passwd`, else `"/bin/sh"`.
+fn login_shell() -> str needs { pi_env_daemon.sys.DaemonPosix, std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SHELL") is .Some(sh) {
+        if !sh.is_empty() {
+            return sh
+        }
+    }
+    let uid_text = "${pi_env_daemon.sys.current_uid()}"
+    let passwd_res: Option<str> = try std.sys.Fs.read_text("/etc/passwd")
+    if passwd_res is .Some(text) {
+        let lines = text.split("\n")
+        for i in 0u64..lines.len() {
+            let fields = lines[i].split(":")
+            if fields.len() >= 7u64 && fields[2u64] == uid_text {
+                let sh = fields[6u64].trim()
+                if !sh.is_empty() {
+                    return sh.clone()
+                }
+            }
+        }
+    }
+    "/bin/sh"
+}
+
+fn capture(shell: str) -> Result<Vec<(str, str)>, str> needs { std.sys.Clock, std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: shell.clone(),
+        args: ["-l", "-c", "printf '%s' ${MARKER}; env -0"],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: TIMEOUT_NS,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        err => return .Err("${shell}: ${err.kind}"),
+    }
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + TIMEOUT_NS
+    let exited_at_ns: Option<u64> = .None
+    let buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    loop {
+        if exited_at_ns.is_none() {
+            let tw = try child.try_wait()
+            if tw is .Ok(opt) {
+                if opt.is_some() {
+                    exited_at_ns = .Some(std.sys.Clock.now())
+                }
+            }
+        }
+        let now_ns = std.sys.Clock.now()
+        let until_ns = match exited_at_ns {
+            .Some(ex) => {
+                let g = ex + EXIT_GRACE_NS
+                if g < deadline_ns { g } else { deadline_ns }
+            }
+            .None => deadline_ns,
+        }
+        if now_ns >= until_ns {
+            break
+        }
+        let rem_ns = until_ns - now_ns
+        let wait_ns = if rem_ns < POLL_NS { rem_ns } else { POLL_NS }
+        chunk.clear()
+        let r = try child.read_stdout_within(mut chunk, wait_ns)
+        match r {
+            .Ok(0u64) => break,
+            .Ok(_) => buf.push_bytes(chunk.view_of()),
+            .Err(err) => {
+                if !(err.kind is .TimedOut) {
+                    break
+                }
+            }
+        }
+    }
+    if exited_at_ns.is_none() {
+        child.abort()
+    } else {
+        let close_res = try child.close()
+        let _ = match close_res {
+            .Ok(_) => 0i32,
+            .Err(_) => -1i32,
+        }
+    }
+    match parse(buf.view_of()) {
+        .Some(vars) => .Ok(move vars),
+        .None => .Err("${shell} -l printed no environment within 10 s"),
+    }
+}
+
+fn parse(bytes: [u8]) -> Option<Vec<(str, str)>> {
+    let text = std.text.from_utf8_lossy(bytes)
+    let marker_pos = rfind_sub(text, MARKER)?
+    let env_part = text[(marker_pos + MARKER.len())..text.len()].clone()
+    let entries = env_part.split("\0")
+    let out: Vec<(str, str)> = []
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        let eq_opt: Option<u64> = try entry.find("=")
+        if eq_opt is .Some(eq_idx) {
+            let key = entry[0u64..eq_idx]
+            if !key.is_empty() && !key.contains("\n") {
+                out.push((key.clone(), entry[(eq_idx + 1u64)..entry.len()].clone()))
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+fn rfind_sub(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return .None
+    }
+    let last: Option<u64> = .None
+    let i: u64 = 0u64
+    let limit = hay.len() - needle.len()
+    while i <= limit {
+        if hay.matches_at(i, needle) {
+            last = .Some(i)
+        }
+        i += 1u64
+    }
+    last
+}

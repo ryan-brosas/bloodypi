@@ -1,0 +1,2132 @@
+// Radius relay host (`pi-server.host.v5`): env channels, forward HTTP/WS proxy, token refresh, reconnect, and signal shutdown (`upstream-pi/packages/env/daemon/src/agent/relay.rs`).
+namespace pi_env_daemon.agent.relay
+
+const HOST_SUBPROTOCOL: str = "pi-server.host.v5"
+const CHANNEL_SUBPROTOCOL: str = "pi-server.channel.v1"
+const PROTOCOL_VERSION: u8 = 2u8
+const DATA_HEADER_BYTES: u64 = 18u64
+const HEARTBEAT_IDLE_MS: u64 = 20_000u64
+const HEARTBEAT_TIMEOUT_MS: u64 = 60_000u64
+const HEARTBEAT_TICK_MS: u64 = 5_000u64
+const HANDSHAKE_TIMEOUT_MS: u64 = 30_000u64
+const RETRY_INITIAL_MS: u64 = 1_000u64
+const RETRY_MAX_MS: u64 = 30_000u64
+const REVOKED_RETRY_MS: u64 = 300_000u64
+const REFRESH_MARGIN_MS: u64 = 300_000u64
+const REPLACED_CODE: u16 = 1012u16
+const REPLACED_REASON: str = "Server host replaced"
+const POLICY_CODE: u16 = 1008u16
+const LOG_LIMIT: u64 = 1_048_576u64
+const OWNER_HTTP_TEXT: str = "This machine runs pi-env without Pi.\n"
+const FOREIGN_ORIGIN_TEXT: str = "This page may not send requests to this port forward.\n"
+const BUSY_TEXT: str = "This port forward has too many visitors right now; try again later.\n"
+
+struct RelayLogState {
+    path: str,
+    rotated_path: str,
+    size: u64,
+}
+
+/// Shareable rotating logger for `agent.log` (1 MiB rotation, appends + stderr).
+pub linear struct RelayLog {
+    priv state: std.sync.Shared<std.sync.Mutex<RelayLogState>>,
+}
+
+linear struct RawGroups {
+    sid: u64,
+    map: std.sync.Shared<std.sync.Mutex<Map<u64, i32>>>,
+    next: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+linear struct SessionTable {
+    next_id: u64,
+    active: Vec<RawGroups>,
+}
+
+struct TokensState {
+    credentials: pi_env_daemon.agent.state.Credentials,
+    refreshing: bool,
+}
+
+/// Shared OAuth token refresher protecting `credentials.json` against overwriting a newer enrollment.
+pub linear struct Tokens {
+    priv state: pi_env_daemon.agent.state.State,
+    priv gateway: pi_env_daemon.net.Origin,
+    priv inner: std.sync.Shared<std.sync.Mutex<TokensState>>,
+    priv logger: RelayLog,
+}
+
+/// Reason no usable access token could be obtained.
+pub enum TokenFailure {
+    Revoked { message: str },
+    Replaced,
+    Failed { message: str },
+}
+
+/// Shared runtime state owned by one running `pi-env agent`.
+pub linear struct Agent {
+    pub state: pi_env_daemon.agent.state.State,
+    pub config: pi_env_daemon.agent.state.AgentConfig,
+    pub gateway: pi_env_daemon.net.Origin,
+    pub version: str,
+    pub tokens: Tokens,
+    pub forwards: pi_env_daemon.agent.forwards.Forwards,
+    pub logger: RelayLog,
+    priv sessions: std.sync.Shared<std.sync.Mutex<SessionTable>>,
+}
+
+linear struct SocketChannel {
+    ended: std.sync.Shared<std.sync.Atomic<bool>>,
+    controls: pi_env_daemon.exec.Controls,
+}
+
+linear enum Channel {
+    Http { ch: pi_env_daemon.agent.proxy.HttpChannel },
+    Sockets { sc: SocketChannel },
+}
+
+linear struct ChannelEntry {
+    id: str,
+    ch: Channel,
+}
+
+linear enum SpawnJob {
+    Env {
+        agent: Agent,
+        id: str,
+        ended: std.sync.Shared<std.sync.Atomic<bool>>,
+        controls: pi_env_daemon.exec.Controls,
+    },
+    Http {
+        id: str,
+        ch: pi_env_daemon.agent.proxy.HttpChannel,
+        request: pi_env_daemon.agent.proxy.RequestHead,
+        target: Option<pi_env_daemon.agent.proxy.Target>,
+        visit: Option<pi_env_daemon.agent.visitors.Visit>,
+    },
+    Ws {
+        agent: Agent,
+        id: str,
+        request: pi_env_daemon.agent.proxy.RequestHead,
+        target: Option<pi_env_daemon.agent.proxy.Target>,
+        visit: Option<pi_env_daemon.agent.visitors.Visit>,
+        ended: std.sync.Shared<std.sync.Atomic<bool>>,
+        controls: pi_env_daemon.exec.Controls,
+    },
+}
+
+linear struct SigInit {
+    watcher: Option<std.sys.SignalWatcher>,
+    agent: Agent,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+linear struct SessionInit {
+    in_rx: std.sync.Receiver<Vec<u8>>,
+    out_tx: std.sync.Sink<Vec<u8>>,
+    end_tx: std.sync.Sink<u8>,
+    groups: pi_env_daemon.exec.Groups,
+    forwards: pi_env_daemon.agent.forwards.Forwards,
+    kick_tx: std.sync.Sink<str>,
+}
+
+/// Open a shareable rotating logger at `path`.
+pub fn RelayLog.open(path: str) -> RelayLog needs { std.sys.Fs } {
+    let size = try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let rotated = if path.ends_with(".log") {
+        "${path[0u64..path.len() - 4u64]}.log.1"
+    } else {
+        "${path}.1"
+    }
+    RelayLog {
+        state: std.sync.Shared.new_mutex<RelayLogState>(RelayLogState {
+            path: path.clone(),
+            rotated_path: rotated,
+            size,
+        }),
+    }
+}
+
+/// Share another handle to the same `RelayLog`.
+pub fn RelayLog.share(l: RelayLog) -> RelayLog {
+    RelayLog { state: l.state.share() }
+}
+
+/// Release one handle to `RelayLog`.
+pub fn RelayLog.release(move l: RelayLog) {
+    let RelayLog { state } = move l
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Append one RFC 3339 UTC timestamped line to stderr and `agent.log` (rotating at 1 MiB).
+pub fn RelayLog.line(l: RelayLog, text: str) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let entry = "${pi_env_daemon.agent.log.timestamp(pi_env_daemon.agent.log.now_ms())} ${text}\n"
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(entry)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let entry_bytes = std.bytes.of_str(entry)
+    std.sync.Shared.with_mutex(l.state) { mut st =>
+        if st.size + entry_bytes.len() > LOG_LIMIT {
+            let _ = try {
+                std.sys.Fs.rename(st.path, st.rotated_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            st.size = 0u64
+        }
+        let open_res = try std.sys.Fs.open(st.path, .Append)
+        match move open_res {
+            .Ok(fd) => {
+                let wrote = try {
+                    std.sys.Fs.write_all(fd, entry_bytes.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                std.sys.Fs.close_quiet(move fd)
+                if wrote {
+                    st.size += entry_bytes.len()
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Atomically persist `credentials.json` with owner-only mode `0600`.
+pub fn write_credentials(
+    state: pi_env_daemon.agent.state.State,
+    creds: pi_env_daemon.agent.state.Credentials,
+) -> Result<(), str> needs { std.os.Libc, std.sys.Fs } {
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut obj, "access_token", creds.access_token.expose().to_owned())
+    pi_env_daemon.frame.obj_str(mut obj, "refresh_token", creds.refresh_token.expose().to_owned())
+    pi_env_daemon.frame.obj_u64(mut obj, "expires_at", creds.expires_at)
+    state.write_json("credentials.json", obj.finish(), true)
+}
+
+/// Format an `Origin` as `http(s)://host[:port]`.
+pub fn origin_text(origin: pi_env_daemon.net.Origin) -> str {
+    let scheme = if origin.secure { "https" } else { "http" }
+    "${scheme}://${origin.authority()}"
+}
+
+/// Format `err` into the diagnostic string written to logs and `status.json`.
+pub fn TokenFailure.to_message(err: TokenFailure) -> str {
+    match err {
+        .Revoked { message } => "revoked: ${message}",
+        .Replaced => "credentials.json changed: enrolled again",
+        .Failed { message } => message.clone(),
+    }
+}
+
+/// Create a shared `Tokens` handle initialized from `credentials`.
+pub fn Tokens.new(
+    state: pi_env_daemon.agent.state.State,
+    gateway: pi_env_daemon.net.Origin,
+    credentials: pi_env_daemon.agent.state.Credentials,
+    move logger: RelayLog,
+) -> Tokens {
+    Tokens {
+        state: clone_state(state),
+        gateway: clone_origin(gateway),
+        inner: std.sync.Shared.new_mutex<TokensState>(TokensState {
+            credentials: clone_creds(credentials),
+            refreshing: false,
+        }),
+        logger: move logger,
+    }
+}
+
+/// Share another handle to the same `Tokens` refresher.
+pub fn Tokens.share(t: Tokens) -> Tokens {
+    Tokens {
+        state: clone_state(t.state),
+        gateway: clone_origin(t.gateway),
+        inner: t.inner.share(),
+        logger: t.logger.share(),
+    }
+}
+
+/// Release one handle to `Tokens`.
+pub fn Tokens.release(move t: Tokens) {
+    let Tokens { state: _, gateway: _, inner, logger } = move t
+    RelayLog.release(move logger)
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Return a valid access token, refreshing when within 5 minutes of expiry or when `refused` matches it.
+pub fn Tokens.access(
+    t: Tokens,
+    refused: Option<str>,
+) -> Result<str, TokenFailure> needs {
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let now = pi_env_daemon.agent.log.now_ms()
+    let seen = std.sync.Shared.with_mutex(t.inner) { mut st => clone_creds(st.credentials) }
+    let is_refused = match refused {
+        .Some(bad) => bad == seen.access_token.expose(),
+        .None => false,
+    }
+    if !is_refused && seen.expires_at > now + REFRESH_MARGIN_MS {
+        return .Ok(seen.access_token.expose().to_owned())
+    }
+    loop {
+        let acquired = std.sync.Shared.with_mutex(t.inner) { mut st =>
+            if !st.refreshing {
+                st.refreshing = true
+                true
+            } else {
+                false
+            }
+        }
+        if acquired {
+            break
+        }
+        if !is_refused && seen.expires_at > now {
+            return .Ok(seen.access_token.expose().to_owned())
+        }
+        if (try std.tasks.sleep(std.time.millis(10i64))) is .Err(_) {
+            return .Err(.Failed { message: "refreshing the access token: interrupted" })
+        }
+    }
+    let res = refresh_locked(t, seen, is_refused, now)
+    std.sync.Shared.with_mutex(t.inner) { mut st =>
+        st.refreshing = false
+    }
+    res
+}
+
+fn refresh_locked(
+    t: Tokens,
+    seen: pi_env_daemon.agent.state.Credentials,
+    is_refused: bool,
+    now: u64,
+) -> Result<str, TokenFailure> needs {
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let current = std.sync.Shared.with_mutex(t.inner) { mut st => clone_creds(st.credentials) }
+    if current.access_token.expose() != seen.access_token.expose()
+        && current.expires_at > now + REFRESH_MARGIN_MS
+    {
+        return .Ok(current.access_token.expose().to_owned())
+    }
+    let on_disk_opt = match t.state.credentials() {
+        .Ok(opt) => opt,
+        .Err(err) => return .Err(.Failed { message: err }),
+    }
+    let matches_disk = match on_disk_opt {
+        .Some(disk) => disk.refresh_token.expose() == current.refresh_token.expose(),
+        .None => false,
+    }
+    if !matches_disk {
+        return .Err(.Replaced)
+    }
+    let cur_refresh = std.Redacted.new(current.refresh_token.expose().to_owned())
+    match pi_env_daemon.agent.oauth.refresh(t.gateway, cur_refresh) {
+        .Ok(grant) => {
+            let next_refresh = match grant.refresh_token {
+                .Some(rt) => rt,
+                .None => std.Redacted.new(current.refresh_token.expose().to_owned()),
+            }
+            let refreshed = pi_env_daemon.agent.state.Credentials {
+                access_token: grant.access_token,
+                refresh_token: move next_refresh,
+                expires_at: now + grant.expires_in * 1_000u64,
+            }
+            if write_credentials(t.state, refreshed) is .Err(err) {
+                t.logger.line("writing credentials.json: ${err}")
+            }
+            let access_out = refreshed.access_token.expose().to_owned()
+            std.sync.Shared.with_mutex(t.inner) { mut st =>
+                st.credentials = move refreshed
+            }
+            .Ok(move access_out)
+        }
+        .Err(.Rejected { message }) => .Err(.Revoked { message: message }),
+        .Err(err) => {
+            let is_revoke_only = err is .Claimed || err is .Mismatch { .. }
+            if is_revoke_only {
+                .Err(.Revoked { message: err.describe() })
+            } else if is_refused || current.expires_at <= now {
+                .Err(.Failed { message: "refreshing the access token: ${err.describe()}" })
+            } else {
+                t.logger.line("refreshing the access token: ${err.describe()}")
+                .Ok(current.access_token.expose().to_owned())
+            }
+        }
+    }
+}
+
+fn Agent.share(a: Agent) -> Agent {
+    Agent {
+        state: clone_state(a.state),
+        config: clone_config(a.config),
+        gateway: clone_origin(a.gateway),
+        version: a.version.clone(),
+        tokens: a.tokens.share(),
+        forwards: a.forwards.share(),
+        logger: a.logger.share(),
+        sessions: a.sessions.share(),
+    }
+}
+
+fn Agent.release(move a: Agent) {
+    let Agent { state: _, config: _, gateway: _, version: _, tokens, forwards, logger, sessions } = move a
+    Tokens.release(move tokens)
+    pi_env_daemon.agent.forwards.Forwards.close(move forwards)
+    RelayLog.release(move logger)
+    std.sync.Shared.release_mutex_with(move sessions) { move tbl =>
+        let SessionTable { next_id: _, active } = move tbl
+        active.drain_with { move rg =>
+            let RawGroups { sid: _, map, next } = move rg
+            std.sync.Shared.release_mutex(move map)
+            std.sync.Shared.release(move next)
+        }
+    }
+}
+
+/// Run the relay host until terminated by `SIGTERM`, `SIGINT`, or credential replacement.
+pub fn run(
+    state: pi_env_daemon.agent.state.State,
+    config: pi_env_daemon.agent.state.AgentConfig,
+    gateway: pi_env_daemon.net.Origin,
+    credentials: pi_env_daemon.agent.state.Credentials,
+    move forwards: pi_env_daemon.agent.forwards.Forwards,
+    move logger: RelayLog,
+    version: str,
+) -> Result<(), str> needs {
+    pi_env_daemon.sys.DaemonPosix,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let tok_log = logger.share()
+    let tokens = Tokens.new(state, gateway, credentials, move tok_log)
+    let agent = Agent {
+        state: clone_state(state),
+        config: clone_config(config),
+        gateway: clone_origin(gateway),
+        version: version.clone(),
+        tokens: move tokens,
+        forwards: move forwards,
+        logger: move logger,
+        sessions: std.sync.Shared.new_mutex<SessionTable>(SessionTable {
+            next_id: 1u64,
+            active: Vec.new_linear<RawGroups>(),
+        }),
+    }
+    let scale = read_time_scale()
+    provide { std.sys.Signals.Live } {
+        // Open the signal watcher before spawning any task so Linux threads inherit the blocked mask.
+        let sig_list: Vec<std.sys.Signal> = [.Term, .Int, .Hup]
+        let sig_res = try std.sys.Signals.open(sig_list)
+        let watcher_opt: Option<std.sys.SignalWatcher> = match move sig_res {
+            .Ok(w) => .Some(move w),
+            .Err(_) => .None,
+        }
+        let sig_stop = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        let sig_init_ch = std.sync.Channel.new<SigInit>(1u64)
+        let sig_init_tx = sig_init_ch.sink()
+        let sig_agent = agent.share()
+        match sig_init_tx.send(SigInit { watcher: move watcher_opt, agent: move sig_agent, stop: sig_stop.share() }) {
+            .Ok(()) => {}
+            .Err(.Full { item: init }) | .Err(.Closed { item: init }) => {
+                let SigInit { watcher, agent: a, stop: st } = move init
+                if move watcher is .Some(w) {
+                    close_signal_watcher(move w)
+                }
+                std.sync.Shared.release(move st)
+                Agent.release(move a)
+            }
+        }
+        std.sync.Channel.with_receiver(sig_init_ch) { sig_init_rx =>
+            scope {
+                let sig_task = fork {
+                    run_signal_watcher(sig_init_rx.share())
+                }
+                run_loop(agent, scale)
+                std.sync.Shared.with(sig_stop) { a => a.store(true, .SeqCst) }
+                let _ = std.tasks.Task.join_ok(move sig_task)
+            }
+        }
+        std.sync.Sink.release(move sig_init_tx)
+        std.sync.Channel.close_drain(move sig_init_ch) { move init =>
+            let SigInit { watcher, agent: a, stop: st } = move init
+            if move watcher is .Some(w) {
+                close_signal_watcher(move w)
+            }
+            std.sync.Shared.release(move st)
+            Agent.release(move a)
+        }
+        std.sync.Shared.release(move sig_stop)
+    }
+    Agent.release(move agent)
+    .Ok(())
+}
+
+fn run_signal_watcher(
+    move sig_init_rx: std.sync.Receiver<SigInit>,
+) needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let rec = try sig_init_rx.recv()
+    std.sync.Receiver.release(move sig_init_rx)
+    if move rec is .Ok(init) {
+        let SigInit { watcher: w_opt, agent, stop } = move init
+        if move w_opt is .Some(watcher) {
+            loop {
+                if (std.sync.Shared.with(stop) { a => a.load(.SeqCst) }) {
+                    break
+                }
+                let sig_opt = try std.sys.Signals.wait(watcher, .Some(100_000_000u64))
+                match sig_opt {
+                    .Ok(.Some(.Term)) => exit_agent(agent, "signal 15", 143u8),
+                    .Ok(.Some(.Int)) => exit_agent(agent, "signal 2", 130u8),
+                    .Ok(.Some(.Hup)) => exit_agent(agent, "signal 1", 129u8),
+                    .Ok(.Some(_)) | .Ok(.None) => continue,
+                    .Err(_) => break,
+                }
+            }
+            close_signal_watcher(move watcher)
+        }
+        std.sync.Shared.release(move stop)
+        Agent.release(move agent)
+    }
+}
+
+fn close_signal_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    match try std.sys.Signals.close(move w) {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+fn run_loop(
+    agent: Agent,
+    scale: f64,
+) needs {
+    pi_env_daemon.sys.DaemonPosix,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let retry_ms = scale_ms(RETRY_INITIAL_MS, scale)
+    let replace = true
+    let refused: Option<str> = .None
+    loop {
+        report_status(agent, "connecting", .None)
+        let bad = move refused
+        refused = .None
+        let token_res = agent.tokens.access(bad)
+        let token = match move token_res {
+            .Ok(tok) => move tok,
+            .Err(.Revoked { message }) => {
+                agent.logger.line("the gateway refused this machine's grant: ${message}")
+                report_status(agent, "revoked", .Some(message))
+                if (try std.tasks.sleep(std.time.millis(REVOKED_RETRY_MS.to_i64()))) is .Err(_) {
+                    return
+                }
+                continue
+            }
+            .Err(.Replaced) => {
+                exit_agent(agent, "credentials.json changed: enrolled again", 0u8)
+                return
+            }
+            .Err(.Failed { message }) => {
+                retry_ms = wait_retry(agent, message, retry_ms, scale)
+                continue
+            }
+        }
+        let conn_res = connect_host(agent, token, replace)
+        let socket = match move conn_res {
+            .Ok(sock) => move sock,
+            .Err(.Refused { status: 401u16, body }) => {
+                refused = .Some(token)
+                retry_ms = wait_retry(agent, "401: ${body}", retry_ms, scale)
+                continue
+            }
+            .Err(err) => {
+                retry_ms = wait_retry(agent, err.to_message(), retry_ms, scale)
+                continue
+            }
+        }
+        retry_ms = scale_ms(RETRY_INITIAL_MS, scale)
+        replace = true
+        agent.logger.line("connected to the relay")
+        report_status(agent, "connected", .None)
+        let (code, reason) = serve_host(agent, move socket, scale)
+        let msg = if code == REPLACED_CODE && reason == REPLACED_REASON {
+            replace = false
+            "another agent with this server ID took over; waiting for it to disconnect"
+        } else {
+            let sep = if reason.is_empty() { "" } else { " " }
+            "relay closed (${code}${sep}${reason})"
+        }
+        retry_ms = wait_retry(agent, msg, retry_ms, scale)
+    }
+}
+
+fn wait_retry(
+    agent: Agent,
+    message: str,
+    retry_ms: u64,
+    scale: f64,
+) -> u64 needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    agent.logger.line("relay: ${message}; retrying in ${retry_ms / 1_000u64} s")
+    report_status(agent, "retrying", .Some(message.clone()))
+    if (try std.tasks.sleep(std.time.millis(retry_ms.to_i64()))) is .Err(_) {
+        return retry_ms
+    }
+    let doubled = retry_ms * 2u64
+    let max_ms = scale_ms(RETRY_MAX_MS, scale)
+    if doubled < max_ms { doubled } else { max_ms }
+}
+
+/// Kill every running session's command groups, log/report `why`, and terminate with `code`.
+pub fn exit_agent(
+    agent: Agent,
+    why: str,
+    code: u8,
+) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let maps = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Map<u64, i32>>>>()
+    let nexts = Vec.new_linear<std.sync.Shared<std.sync.Atomic<u64>>>()
+    std.sync.Shared.with_mutex(agent.sessions) { mut tbl =>
+        let old = std.mem.replace(mut tbl.active, Vec.new_linear<RawGroups>())
+        while !old.is_empty_linear() {
+            if (try old.pop_linear()) is .Ok(rg) {
+                maps.push_linear(rg.map.share())
+                nexts.push_linear(rg.next.share())
+                tbl.active.push_linear(move rg)
+            }
+        }
+        old.drain_with { move rg =>
+            let RawGroups { sid: _, map, next } = move rg
+            std.sync.Shared.release_mutex(move map)
+            std.sync.Shared.release(move next)
+        }
+    }
+    while !maps.is_empty_linear() {
+        let m_res = try maps.pop_linear()
+        let n_res = try nexts.pop_linear()
+        match (move m_res, move n_res) {
+            (.Ok(m), .Ok(n)) => {
+                let groups = pi_env_daemon.exec.Groups.from_raw(move m, move n)
+                pi_env_daemon.exec.Groups.kill_all(groups)
+                pi_env_daemon.exec.Groups.release(move groups)
+            }
+            (.Ok(m), .Err(_)) => std.sync.Shared.release_mutex(move m),
+            (.Err(_), .Ok(n)) => std.sync.Shared.release(move n),
+            (.Err(_), .Err(_)) => {}
+        }
+    }
+    maps.drain_with { move m => std.sync.Shared.release_mutex(move m) }
+    nexts.drain_with { move n => std.sync.Shared.release(move n) }
+    agent.logger.line("stopping: ${why}")
+    report_status(agent, "stopped", .Some(why.clone()))
+    std.sys.Process.exit(code)
+}
+
+fn report_status(
+    agent: Agent,
+    relay_state: str,
+    error_opt: Option<str>,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut obj, "relay", relay_state)
+    if error_opt is .Some(err) {
+        pi_env_daemon.frame.obj_str(mut obj, "error", err)
+    }
+    pi_env_daemon.frame.obj_u64(mut obj, "pid", std.sys.Process.pid().to_u64())
+    pi_env_daemon.frame.obj_str(mut obj, "serverId", agent.config.server_id)
+    pi_env_daemon.frame.obj_str(mut obj, "updatedAt", pi_env_daemon.agent.log.timestamp(pi_env_daemon.agent.log.now_ms()))
+    let path = std.path.join(agent.state.state_dir, "status.json")
+    let text = "${std.json.encode(obj.finish())}\n"
+    if pi_env_daemon.agent.state.write_atomic(path, std.bytes.of_str(text).view_of(), false) is .Err(err) {
+        agent.logger.line("writing status.json: ${err}")
+    }
+}
+
+fn connect_host(
+    agent: Agent,
+    token: str,
+    replace: bool,
+) -> Result<pi_env_daemon.agent.ws.Socket, pi_env_daemon.agent.ws.ConnectError> needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let name = match agent.config.name {
+        .Some(n) => n.clone(),
+        .None => pi_env_daemon.sys.host_name(),
+    }
+    let rep = if replace { "replace=1&" } else { "" }
+    let path = "/v1/servers/${agent.config.server_id}/connect?${rep}name=${pi_env_daemon.agent.oauth.encode(name)}"
+    let controls = pi_env_daemon.exec.Controls.new()
+    let res = try open_socket(agent, path, HOST_SUBPROTOCOL, token, controls, 0u32)
+    pi_env_daemon.exec.Controls.release(move controls)
+    match move res {
+        .Ok((sock, proto)) => {
+            if proto != .Some(HOST_SUBPROTOCOL) {
+                pi_env_daemon.agent.ws.Socket.terminate(move sock)
+                return .Err(.Failed { message: "the relay does not speak ${HOST_SUBPROTOCOL}" })
+            }
+            .Ok(move sock)
+        }
+        .Err(err) => .Err(err),
+    }
+}
+
+fn open_socket(
+    agent: Agent,
+    path: str,
+    protocol: str,
+    token: str,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> (pi_env_daemon.agent.ws.Socket, Option<str>) needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} fails { pi_env_daemon.agent.ws.ConnectError } {
+    let conn_res = try pi_env_daemon.agent.net.connect(agent.gateway, HANDSHAKE_TIMEOUT_MS, controls, req_id)
+    let conn = match move conn_res {
+        .Ok(c) => move c,
+        .Err(f) => fail pi_env_daemon.agent.ws.ConnectError.Failed { message: f.message },
+    }
+    let deadline_ns = std.sys.Clock.now() + HANDSHAKE_TIMEOUT_MS * 1_000_000u64
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}")]
+    let protos: Vec<str> = [protocol.clone()]
+    let ws_res = try pi_env_daemon.agent.ws.connect(
+        move conn,
+        agent.gateway.authority(),
+        path,
+        protos.view_of(),
+        headers.view_of(),
+        deadline_ns,
+        controls,
+        req_id,
+    )
+    match move ws_res {
+        .Ok((sock, proto)) => (move sock, proto),
+        .Err(err) => fail err,
+    }
+}
+
+fn open_channel_socket(
+    agent: Agent,
+    id: str,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> Result<pi_env_daemon.agent.ws.Socket, str> needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let path = "/v1/servers/${agent.config.server_id}/channels/${id}"
+    let tok_res = agent.tokens.access(.None)
+    let token = match move tok_res {
+        .Ok(tok) => tok.clone(),
+        .Err(.Replaced) => {
+            exit_agent(agent, "credentials.json changed: enrolled again", 0u8)
+            return .Err("replaced")
+        }
+        .Err(err) => return .Err(err.to_message()),
+    }
+    let first = try open_socket(agent, path, CHANNEL_SUBPROTOCOL, token, controls, req_id)
+    let retry_token = match move first {
+        .Ok((sock, _)) => return .Ok(move sock),
+        .Err(.Refused { status: 401u16, .. }) => token.clone(),
+        .Err(err) => return .Err(err.to_message()),
+    }
+    let tok2_res = agent.tokens.access(.Some(retry_token))
+    let token2 = match move tok2_res {
+        .Ok(tok) => tok.clone(),
+        .Err(.Replaced) => {
+            exit_agent(agent, "credentials.json changed: enrolled again", 0u8)
+            return .Err("replaced")
+        }
+        .Err(err) => return .Err(err.to_message()),
+    }
+    let second = try open_socket(agent, path, CHANNEL_SUBPROTOCOL, token2, controls, req_id)
+    match move second {
+        .Ok((sock, _)) => .Ok(move sock),
+        .Err(err) => .Err(err.to_message()),
+    }
+}
+
+fn serve_host(
+    agent: Agent,
+    move socket: pi_env_daemon.agent.ws.Socket,
+    scale: f64,
+) -> (u16, str) needs {
+    pi_env_daemon.sys.DaemonPosix,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let host_ch = std.sync.Channel.new<pi_env_daemon.agent.proxy.HostEvent>(0u64)
+    let host_tx = host_ch.sink()
+    let kick_ch = std.sync.Channel.new<str>(0u64)
+    let kick_tx = kick_ch.sink()
+    let spawn_ch = std.sync.Channel.new<SpawnJob>(0u64)
+    let spawn_tx = spawn_ch.sink()
+    let channels = Vec.new_linear<ChannelEntry>()
+    let cur = move socket
+    let last_received = pi_env_daemon.agent.log.now_ms()
+    let last_ping: u64 = 0u64
+    let tick_ms = scale_ms(HEARTBEAT_TICK_MS, scale)
+    let next_tick = last_received + tick_ms
+    let close_code: u16 = 1006u16
+    let close_reason: str = "closed"
+
+    std.sync.Channel.with_receiver(host_ch) { host_rx =>
+        std.sync.Channel.with_receiver(kick_ch) { kick_rx =>
+            std.sync.Channel.with_receiver(spawn_ch) { spawn_rx =>
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    let running = true
+                    while running {
+                        let (n1, ok1) = drain_host_events(move cur, host_rx, mut channels)
+                        cur = move n1
+                        if !ok1 {
+                            close_code = 1006u16
+                            close_reason = "send failed"
+                            break
+                        }
+                        let (n2, ok2) = drain_kicks(move cur, kick_rx, mut channels)
+                        cur = move n2
+                        if !ok2 {
+                            close_code = 1006u16
+                            close_reason = "send failed"
+                            break
+                        }
+                        let now = pi_env_daemon.agent.log.now_ms()
+                        if now >= next_tick {
+                            next_tick = now + tick_ms
+                            let bound = if last_received > last_ping { last_received } else { last_ping }
+                            if now < bound {
+                                last_received = now
+                                last_ping = now
+                            } else if now - last_received >= HEARTBEAT_TIMEOUT_MS {
+                                agent.logger.line("no message from the relay for ${(now - last_received) / 1_000u64} s")
+                                close_code = 1006u16
+                                close_reason = "heartbeat timeout"
+                                break
+                            } else if now - bound >= HEARTBEAT_IDLE_MS {
+                                last_ping = now
+                                let (np, sr) = send_control(move cur, ping_json("ping"))
+                                cur = move np
+                                if sr is .Err(err) {
+                                    close_code = 1006u16
+                                    close_reason = err
+                                    break
+                                }
+                            }
+                        }
+                        let (n3, ev_opt) = pi_env_daemon.agent.ws.Socket.poll_recv(move cur, 1u64)
+                        cur = move n3
+                        if move ev_opt is .Some(ev) {
+                            match move ev {
+                                .Ok(.Text { text }) => {
+                                    last_received = pi_env_daemon.agent.log.now_ms()
+                                    let parsed = try std.json.decode<std.json.Value>(text)
+                                    match parsed {
+                                        .Ok(ctrl) => {
+                                            let (nc, ok, job_opt) = handle_control(
+                                                agent,
+                                                move cur,
+                                                ctrl,
+                                                mut channels,
+                                            )
+                                            cur = move nc
+                                            if move job_opt is .Some(job) {
+                                                match spawn_tx.send(move job) {
+                                                    .Ok(()) => {
+                                                        let t = fork {
+                                                            run_spawn_job(spawn_rx.share(), host_tx.share(), kick_tx.share())
+                                                        }
+                                                        tasks.push_linear(move t)
+                                                    }
+                                                    .Err(.Full { item: unsent }) | .Err(.Closed { item: unsent }) => {
+                                                        drop_spawn_job(move unsent)
+                                                    }
+                                                }
+                                            }
+                                            if !ok {
+                                                close_code = 1006u16
+                                                close_reason = "send failed"
+                                                running = false
+                                            }
+                                        }
+                                        .Err(_) => {
+                                            close_code = 1006u16
+                                            close_reason = "invalid relay message"
+                                            running = false
+                                        }
+                                    }
+                                }
+                                .Ok(.Binary { data }) => {
+                                    last_received = pi_env_daemon.agent.log.now_ms()
+                                    handle_data(mut channels, data.view_of())
+                                }
+                                .Ok(.Close { frame }) => {
+                                    let (c, r) = pi_env_daemon.agent.ws.close_of(frame)
+                                    close_code = c
+                                    close_reason = r
+                                    running = false
+                                }
+                                .Ok(.Ping { .. }) | .Ok(.Pong { .. }) => {
+                                    last_received = pi_env_daemon.agent.log.now_ms()
+                                }
+                                .Err(err) => {
+                                    let msg = err.to_message()
+                                    if msg != "WebSocket read timed out" {
+                                        close_code = 1006u16
+                                        close_reason = msg
+                                        running = false
+                                    }
+                                }
+                            }
+                        }
+                        tasks = reap_finished(move tasks)
+                    }
+                    pi_env_daemon.agent.ws.Socket.terminate(move cur)
+                    end_all_channels(mut channels)
+                    tasks.drain_with { move t =>
+                        let _ = std.tasks.Task.join_ok(move t)
+                    }
+                }
+            }
+        }
+    }
+    end_all_channels(mut channels)
+    channels.drain_with { move ce =>
+        let ChannelEntry { id: _, ch } = move ce
+        end_and_release_channel(move ch)
+    }
+    std.sync.Sink.close(spawn_tx)
+    std.sync.Sink.release(move spawn_tx)
+    std.sync.Channel.close_drain(move spawn_ch) { move job =>
+        drop_spawn_job(move job)
+    }
+    std.sync.Sink.close(host_tx)
+    std.sync.Sink.release(move host_tx)
+    std.sync.Channel.release(move host_ch)
+    std.sync.Sink.close(kick_tx)
+    std.sync.Sink.release(move kick_tx)
+    std.sync.Channel.release(move kick_ch)
+    (close_code, close_reason)
+}
+
+fn run_spawn_job(
+    move spawn_rx: std.sync.Receiver<SpawnJob>,
+    move host_tx: std.sync.Sink<pi_env_daemon.agent.proxy.HostEvent>,
+    move kick_tx: std.sync.Sink<str>,
+) needs {
+    pi_env_daemon.sys.DaemonPosix,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let rec = try spawn_rx.recv()
+    std.sync.Receiver.release(move spawn_rx)
+    match move rec {
+        .Ok(.Env { agent, id, ended, controls }) => {
+            run_env_channel(move agent, id, move ended, move controls, move host_tx, move kick_tx)
+        }
+        .Ok(.Http { id, ch, request, target, visit }) => {
+            std.sync.Sink.release(move kick_tx)
+            run_http_forward(id, move ch, request, target, move visit, move host_tx)
+        }
+        .Ok(.Ws { agent, id, request, target, visit, ended, controls }) => {
+            std.sync.Sink.release(move kick_tx)
+            run_ws_forward(move agent, id, request, target, move visit, move ended, move controls, move host_tx)
+        }
+        .Err(_) => {
+            std.sync.Sink.release(move kick_tx)
+            std.sync.Sink.release(move host_tx)
+        }
+    }
+}
+
+fn handle_control(
+    agent: Agent,
+    move socket: pi_env_daemon.agent.ws.Socket,
+    ctrl: std.json.Value,
+    mut channels: Vec<ChannelEntry>,
+) -> (pi_env_daemon.agent.ws.Socket, bool, Option<SpawnJob>) needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let kind = pi_env_daemon.frame.json_str(ctrl, "type") ?? ""
+    let id = pi_env_daemon.frame.json_str(ctrl, "connection_id") ?? ""
+    match kind {
+        "ping" => {
+            let (ns, sr) = send_control(move socket, ping_json("pong"))
+            (move ns, sr.is_ok(), .None)
+        }
+        "connection_close" => {
+            if remove_channel(mut channels, id) is .Some(ch) {
+                end_and_release_channel(move ch)
+            }
+            (move socket, true, .None)
+        }
+        "credit" => {
+            if pi_env_daemon.frame.json_u64(ctrl, "bytes") is .Some(bytes) {
+                if remove_channel(mut channels, id) is .Some(ch) {
+                    match move ch {
+                        .Http { ch: hc } => {
+                            hc.credit(bytes)
+                            channels.push_linear(ChannelEntry { id, ch: Channel.Http { ch: move hc } })
+                        }
+                        other => channels.push_linear(ChannelEntry { id, ch: move other }),
+                    }
+                }
+            }
+            (move socket, true, .None)
+        }
+        "connection_open" => {
+            if !valid_connection_id(id) {
+                return (move socket, true, .None)
+            }
+            handle_open(agent, move socket, id, ctrl, mut channels)
+        }
+        _ => (move socket, true, .None),
+    }
+}
+
+fn handle_open(
+    agent: Agent,
+    move socket: pi_env_daemon.agent.ws.Socket,
+    id: str,
+    open: std.json.Value,
+    mut channels: Vec<ChannelEntry>,
+) -> (pi_env_daemon.agent.ws.Socket, bool, Option<SpawnJob>) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let is_owner = match open.get_view("principal") {
+        .Some(pv) => {
+            let p = pv.to_owned()
+            pi_env_daemon.frame.json_str(p, "kind") == .Some("user")
+                && pi_env_daemon.frame.json_str(p, "id") == .Some(agent.config.principal_id.clone())
+                && pi_env_daemon.frame.json_str(p, "organization_id") == .Some(agent.config.organization_id.clone())
+        }
+        .None => false,
+    }
+    let is_anon = match open.get_view("principal") {
+        .Some(pv) => pv.is_null(),
+        .None => true,
+    }
+    let req_null = match open.get_view("request") {
+        .Some(rv) => rv.is_null(),
+        .None => true,
+    }
+    let origin_null = match open.get_view("public_origin") {
+        .Some(ov) => ov.is_null(),
+        .None => true,
+    }
+    let kind = pi_env_daemon.frame.json_str(open, "kind") ?? ""
+    let fwd_opt = pi_env_daemon.frame.json_str(open, "forward")
+
+    match (kind, fwd_opt) {
+        ("ws", .None) if is_owner && req_null && origin_null => {
+            let ended = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+            let controls = pi_env_daemon.exec.Controls.new()
+            channels.push_linear(ChannelEntry {
+                id: id.clone(),
+                ch: Channel.Sockets {
+                    sc: SocketChannel { ended: ended.share(), controls: controls.share() },
+                },
+            })
+            (move socket, true, .Some(SpawnJob.Env { agent: agent.share(), id: id.clone(), ended: move ended, controls: move controls }))
+        }
+        ("http", .Some(fwd)) | ("ws", .Some(fwd)) if is_owner || is_anon => {
+            open_forward(agent, move socket, id, kind, fwd, is_owner, open, mut channels)
+        }
+        ("http", .None) if is_owner => {
+            let (ns, ok) = send_respond_text(move socket, id, 404u16, OWNER_HTTP_TEXT)
+            (move ns, ok, .None)
+        }
+        _ => {
+            let (ns, sr) = send_refuse(move socket, id, .Some(POLICY_CODE))
+            (move ns, sr.is_ok(), .None)
+        }
+    }
+}
+
+fn open_forward(
+    agent: Agent,
+    move socket: pi_env_daemon.agent.ws.Socket,
+    id: str,
+    kind: str,
+    fwd_id: str,
+    is_owner: bool,
+    open: std.json.Value,
+    mut channels: Vec<ChannelEntry>,
+) -> (pi_env_daemon.agent.ws.Socket, bool, Option<SpawnJob>) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let req_opt: Option<pi_env_daemon.agent.proxy.RequestHead> = match open.get_view("request") {
+        .Some(rv) => pi_env_daemon.agent.proxy.RequestHead.from_json(rv.to_owned()),
+        .None => .None,
+    }
+    let pub_origin_opt = pi_env_daemon.frame.json_str(open, "public_origin")
+    let (.Some(request), .Some(public_origin)) = (req_opt, pub_origin_opt) else {
+        let (ns, sr) = send_refuse(move socket, id, .Some(POLICY_CODE))
+        return (move ns, sr.is_ok(), .None)
+    }
+    if !request.valid() {
+        let (ns, ok) = refuse_forward(move socket, id, kind, 400u16, pi_env_daemon.agent.proxy.INVALID_REQUEST)
+        return (move ns, ok, .None)
+    }
+    if is_owner {
+        let origins = request.values("origin")
+        if !pi_env_daemon.agent.origin.admits(kind, request.method, origins.view_of(), public_origin) {
+            let (ns, ok) = refuse_forward(move socket, id, kind, 403u16, FOREIGN_ORIGIN_TEXT)
+            return (move ns, ok, .None)
+        }
+    }
+    let (fwd_opt, visit_opt): (Option<pi_env_daemon.agent.forwards.Forward>, Option<pi_env_daemon.agent.visitors.Visit>) = if is_owner {
+        (agent.forwards.get(fwd_id), .None)
+    } else {
+        let vk = if kind == "http" {
+            pi_env_daemon.agent.visitors.VisitKind.Request
+        } else {
+            pi_env_daemon.agent.visitors.VisitKind.Socket
+        }
+        let adm = agent.forwards.admit(fwd_id, vk, id)
+        match pi_env_daemon.agent.forwards.Admission.into_result(move adm) {
+            .Ok((forward, visit)) => (.Some(move forward), .Some(move visit)),
+            .Err(true) => {
+                let (ns, ok) = refuse_forward(move socket, id, kind, 503u16, BUSY_TEXT)
+                return (move ns, ok, .None)
+            }
+            .Err(false) => (.None, .None),
+        }
+    }
+    let target_opt: Option<pi_env_daemon.agent.proxy.Target> = match fwd_opt {
+        .Some(fw) => .Some(pi_env_daemon.agent.proxy.Target {
+            port: fw.port,
+            public_origin: public_origin,
+        }),
+        .None => .None,
+    }
+    if kind == "http" {
+        let window = pi_env_daemon.frame.json_u64(open, "window") ?? pi_env_daemon.agent.proxy.DEFAULT_WINDOW
+        let ch = pi_env_daemon.agent.proxy.HttpChannel.new(window)
+        channels.push_linear(ChannelEntry {
+            id: id.clone(),
+            ch: Channel.Http { ch: ch.share() },
+        })
+        (move socket, true, .Some(SpawnJob.Http { id: id.clone(), ch: move ch, request, target: target_opt, visit: move visit_opt }))
+    } else {
+        let ended = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        let controls = pi_env_daemon.exec.Controls.new()
+        channels.push_linear(ChannelEntry {
+            id: id.clone(),
+            ch: Channel.Sockets {
+                sc: SocketChannel { ended: ended.share(), controls: controls.share() },
+            },
+        })
+        (move socket, true, .Some(SpawnJob.Ws { agent: agent.share(), id: id.clone(), request, target: target_opt, visit: move visit_opt, ended: move ended, controls: move controls }))
+    }
+}
+
+fn run_http_forward(
+    id: str,
+    move ch: pi_env_daemon.agent.proxy.HttpChannel,
+    request: pi_env_daemon.agent.proxy.RequestHead,
+    target_opt: Option<pi_env_daemon.agent.proxy.Target>,
+    move visit_opt: Option<pi_env_daemon.agent.visitors.Visit>,
+    move host_tx: std.sync.Sink<pi_env_daemon.agent.proxy.HostEvent>,
+) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Clock, std.sys.Net, std.tasks.Tasks, tls.Tls } {
+    match target_opt {
+        .Some(target) => {
+            let controls = pi_env_daemon.exec.Controls.new()
+            pi_env_daemon.agent.proxy.relay_http(id, ch, request, target, host_tx, controls, 0u32)
+            pi_env_daemon.exec.Controls.release(move controls)
+        }
+        .None => {
+            let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.RespondText {
+                id: id.clone(),
+                status: 404u16,
+                body: pi_env_daemon.agent.proxy.UNKNOWN_FORWARD,
+            })
+            let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Remove { id: id.clone() })
+            ch.end()
+        }
+    }
+    if move visit_opt is .Some(v) {
+        pi_env_daemon.agent.visitors.Visit.close(move v)
+    }
+    pi_env_daemon.agent.proxy.HttpChannel.release(move ch)
+    std.sync.Sink.release(move host_tx)
+}
+
+fn run_ws_forward(
+    move agent: Agent,
+    id: str,
+    request: pi_env_daemon.agent.proxy.RequestHead,
+    target_opt: Option<pi_env_daemon.agent.proxy.Target>,
+    move visit_opt: Option<pi_env_daemon.agent.visitors.Visit>,
+    move ended: std.sync.Shared<std.sync.Atomic<bool>>,
+    move controls: pi_env_daemon.exec.Controls,
+    move host_tx: std.sync.Sink<pi_env_daemon.agent.proxy.HostEvent>,
+) needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let .Some(target) = target_opt else {
+        let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Refuse { id: id.clone(), code: .Some(POLICY_CODE) })
+        let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Remove { id: id.clone() })
+        cleanup_ws_forward(move agent, move visit_opt, move ended, move controls, move host_tx)
+        return
+    }
+    pi_env_daemon.exec.Controls.register(controls, 1u32)
+    let local_res = try pi_env_daemon.agent.proxy.open_ws_local(target, request, controls, 1u32)
+    let local_sock = match move local_res {
+        .Ok(s) => move s,
+        .Err(err) => {
+            agent.logger.line("forward ws ${id}: ${err.to_message()}")
+            let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Refuse { id: id.clone(), code: .Some(1011u16) })
+            let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Remove { id: id.clone() })
+            cleanup_ws_forward(move agent, move visit_opt, move ended, move controls, move host_tx)
+            return
+        }
+    }
+    let ch_res = open_channel_socket(agent, id, controls, 1u32)
+    let ch_sock = match move ch_res {
+        .Ok(s) => move s,
+        .Err(err) => {
+            agent.logger.line("forward ws ${id}: ${err}")
+            pi_env_daemon.agent.ws.Socket.terminate(move local_sock)
+            let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Refuse { id: id.clone(), code: .Some(1011u16) })
+            let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Remove { id: id.clone() })
+            cleanup_ws_forward(move agent, move visit_opt, move ended, move controls, move host_tx)
+            return
+        }
+    }
+    let lcur = move local_sock
+    let ccur = move ch_sock
+    loop {
+        if (std.sync.Shared.with(ended) { a => a.load(.SeqCst) }) {
+            break
+        }
+        let visit_gone = match move visit_opt {
+            .Some(v) => {
+                let g = v.ended()
+                visit_opt = .Some(move v)
+                g
+            }
+            .None => {
+                visit_opt = .None
+                false
+            }
+        }
+        if visit_gone {
+            break
+        }
+        let (l1, l_ev) = pi_env_daemon.agent.ws.Socket.poll_recv(move lcur, 1u64)
+        lcur = move l1
+        if move l_ev is .Some(ev) {
+            let (l2, c2, cont) = forward_ws_msg(move lcur, move ccur, move ev)
+            lcur = move l2
+            ccur = move c2
+            if !cont {
+                break
+            }
+        }
+        let (c1, c_ev) = pi_env_daemon.agent.ws.Socket.poll_recv(move ccur, 1u64)
+        ccur = move c1
+        if move c_ev is .Some(ev) {
+            let (c2, l2, cont) = forward_ws_msg(move ccur, move lcur, move ev)
+            ccur = move c2
+            lcur = move l2
+            if !cont {
+                break
+            }
+        }
+    }
+    pi_env_daemon.agent.ws.Socket.terminate(move lcur)
+    pi_env_daemon.agent.ws.Socket.terminate(move ccur)
+    let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Remove { id: id.clone() })
+    cleanup_ws_forward(move agent, move visit_opt, move ended, move controls, move host_tx)
+}
+
+fn forward_ws_msg(
+    move from: pi_env_daemon.agent.ws.Socket,
+    move to: pi_env_daemon.agent.ws.Socket,
+    move ev: Result<pi_env_daemon.agent.ws.Message, pi_env_daemon.agent.ws.WsError>,
+) -> (pi_env_daemon.agent.ws.Socket, pi_env_daemon.agent.ws.Socket, bool) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    match move ev {
+        .Ok(.Text { text }) => {
+            let (next_to, sr) = pi_env_daemon.agent.ws.Socket.send(move to, .Text { text: move text })
+            if sr is .Err(_) {
+                let next_from = pi_env_daemon.agent.ws.Socket.close(move from, 1011u16, "")
+                return (move next_from, move next_to, false)
+            }
+            (move from, move next_to, true)
+        }
+        .Ok(.Binary { data }) => {
+            let (next_to, sr) = pi_env_daemon.agent.ws.Socket.send(move to, .Binary { data: move data })
+            if sr is .Err(_) {
+                let next_from = pi_env_daemon.agent.ws.Socket.close(move from, 1011u16, "")
+                return (move next_from, move next_to, false)
+            }
+            (move from, move next_to, true)
+        }
+        .Ok(.Close { frame }) => {
+            let (code, reason) = pi_env_daemon.agent.ws.close_of(frame)
+            let next_to = pi_env_daemon.agent.ws.Socket.close(move to, pi_env_daemon.agent.ws.sendable_code(code), reason)
+            (move from, move next_to, false)
+        }
+        .Ok(.Ping { .. }) | .Ok(.Pong { .. }) => (move from, move to, true),
+        .Err(err) => {
+            if err.to_message() == "WebSocket read timed out" {
+                return (move from, move to, true)
+            }
+            let next_to = pi_env_daemon.agent.ws.Socket.close(move to, 1011u16, "")
+            (move from, move next_to, false)
+        }
+    }
+}
+
+fn cleanup_ws_forward(
+    move agent: Agent,
+    move visit_opt: Option<pi_env_daemon.agent.visitors.Visit>,
+    move ended: std.sync.Shared<std.sync.Atomic<bool>>,
+    move controls: pi_env_daemon.exec.Controls,
+    move host_tx: std.sync.Sink<pi_env_daemon.agent.proxy.HostEvent>,
+) {
+    if move visit_opt is .Some(v) {
+        pi_env_daemon.agent.visitors.Visit.close(move v)
+    }
+    pi_env_daemon.exec.Controls.release(move controls)
+    std.sync.Shared.release(move ended)
+    std.sync.Sink.release(move host_tx)
+    Agent.release(move agent)
+}
+
+fn run_env_channel(
+    move agent: Agent,
+    id: str,
+    move ended: std.sync.Shared<std.sync.Atomic<bool>>,
+    move controls: pi_env_daemon.exec.Controls,
+    move host_tx: std.sync.Sink<pi_env_daemon.agent.proxy.HostEvent>,
+    move kick_tx: std.sync.Sink<str>,
+) needs {
+    pi_env_daemon.sys.DaemonPosix,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    pi_env_daemon.exec.Controls.register(controls, 1u32)
+    let ch_res = open_channel_socket(agent, id, controls, 1u32)
+    let raw_sock = match move ch_res {
+        .Ok(s) => move s,
+        .Err(err) => {
+            agent.logger.line("env channel ${id}: ${err}")
+            let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Refuse { id: id.clone(), code: .Some(1011u16) })
+            let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Remove { id: id.clone() })
+            pi_env_daemon.exec.Controls.release(move controls)
+            std.sync.Shared.release(move ended)
+            std.sync.Sink.release(move kick_tx)
+            std.sync.Sink.release(move host_tx)
+            Agent.release(move agent)
+            return
+        }
+    }
+    let (sock, head_res) = pi_env_daemon.agent.channel.accept_head(move raw_sock)
+    if head_res is .Err(_) {
+        let closed = pi_env_daemon.agent.ws.Socket.close(move sock, 1000u16, "")
+        pi_env_daemon.agent.ws.Socket.terminate(move closed)
+        let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Remove { id: id.clone() })
+        pi_env_daemon.exec.Controls.release(move controls)
+        std.sync.Shared.release(move ended)
+        std.sync.Sink.release(move kick_tx)
+        std.sync.Sink.release(move host_tx)
+        Agent.release(move agent)
+        return
+    }
+    let groups = pi_env_daemon.exec.Groups.new()
+    let (grp_map, grp_next) = pi_env_daemon.exec.Groups.into_raw(move groups)
+    let sid = std.sync.Shared.with_mutex(agent.sessions) { mut tbl =>
+        let next = tbl.next_id
+        tbl.next_id += 1u64
+        tbl.active.push_linear(RawGroups { sid: next, map: grp_map.share(), next: grp_next.share() })
+        next
+    }
+    let in_ch = std.sync.Channel.new<Vec<u8>>(0u64)
+    let in_tx = in_ch.sink()
+    let out_ch = std.sync.Channel.new<Vec<u8>>(0u64)
+    let out_tx = out_ch.sink()
+    let end_ch = std.sync.Channel.new<u8>(4u64)
+    let end_tx = end_ch.sink()
+    let srv_groups = pi_env_daemon.exec.Groups.from_raw(move grp_map, move grp_next)
+    let srv_fw = agent.forwards.share()
+    let srv_kick = kick_tx.share()
+    let srv_ver = agent.version.clone()
+
+    let srv_init_ch = std.sync.Channel.new<SessionInit>(1u64)
+    let srv_init_tx = srv_init_ch.sink()
+    std.sync.Channel.with_receiver(in_ch) { in_rx =>
+        std.sync.Channel.with_receiver(out_ch) { out_rx =>
+            std.sync.Channel.with_receiver(end_ch) { end_rx =>
+                match srv_init_tx.send(SessionInit {
+                    in_rx: in_rx.share(),
+                    out_tx: move out_tx,
+                    end_tx: move end_tx,
+                    groups: move srv_groups,
+                    forwards: move srv_fw,
+                    kick_tx: move srv_kick,
+                }) {
+                    .Ok(()) => {}
+                    .Err(.Full { item: init }) | .Err(.Closed { item: init }) => {
+                        let SessionInit { in_rx: ir, out_tx: ot, end_tx: et, groups: gs, forwards: fw, kick_tx: kt } = move init
+                        std.sync.Receiver.release(move ir)
+                        std.sync.Sink.release(move ot)
+                        std.sync.Sink.release(move et)
+                        pi_env_daemon.exec.Groups.release(move gs)
+                        pi_env_daemon.agent.forwards.Forwards.close(move fw)
+                        std.sync.Sink.release(move kt)
+                    }
+                }
+                std.sync.Channel.with_receiver(srv_init_ch) { srv_init_rx =>
+                    scope {
+                        let t_srv = fork {
+                            run_channel_task(srv_ver, srv_init_rx.share())
+                        }
+                        let cur = move sock
+                        let running = true
+                        while running {
+                            if (std.sync.Shared.with(ended) { a => a.load(.SeqCst) }) {
+                                break
+                            }
+                            if end_rx.try_recv() is .Ok(_) {
+                                break
+                            }
+                            loop {
+                                let next_out = out_rx.try_recv()
+                                match move next_out {
+                                    .Ok(bytes) => {
+                                        let (ns, sr) = pi_env_daemon.agent.ws.Socket.send(
+                                            move cur,
+                                            pi_env_daemon.agent.ws.Message.Binary { data: bytes.clone() },
+                                        )
+                                        cur = move ns
+                                        if sr is .Err(_) {
+                                            running = false
+                                            break
+                                        }
+                                    }
+                                    .Err(.Empty) => break,
+                                    .Err(.Closed) => {
+                                        running = false
+                                        break
+                                    }
+                                }
+                            }
+                            if !running {
+                                break
+                            }
+                            let (ns, ev_opt) = pi_env_daemon.agent.ws.Socket.poll_recv(move cur, 1u64)
+                            cur = move ns
+                            if move ev_opt is .Some(ev) {
+                                match move ev {
+                                    .Ok(msg) => match pi_env_daemon.agent.channel.classify_message(move msg) {
+                                        .Data { bytes } => {
+                                            if in_tx.send(move bytes) is .Err(_) {
+                                                running = false
+                                            }
+                                        }
+                                        .Ignore => {}
+                                        .PolicyViolation { reason } => {
+                                            cur = pi_env_daemon.agent.ws.Socket.close(
+                                                move cur,
+                                                pi_env_daemon.agent.channel.POLICY_CODE,
+                                                reason,
+                                            )
+                                            running = false
+                                        }
+                                        .End => {
+                                            running = false
+                                        }
+                                    },
+                                    .Err(err) => {
+                                        if err.to_message() != "WebSocket read timed out" {
+                                            running = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        std.sync.Sink.close(in_tx)
+                        cur = pi_env_daemon.agent.ws.Socket.close(move cur, 1000u16, "")
+                        pi_env_daemon.agent.ws.Socket.terminate(move cur)
+                        let _ = std.tasks.Task.join_ok(move t_srv)
+                    }
+                }
+            }
+        }
+    }
+    std.sync.Sink.release(move srv_init_tx)
+    std.sync.Channel.close_drain(move srv_init_ch) { move init =>
+        let SessionInit { in_rx, out_tx, end_tx, groups, forwards, kick_tx: init_kick } = move init
+        std.sync.Receiver.release(move in_rx)
+        std.sync.Sink.release(move out_tx)
+        std.sync.Sink.release(move end_tx)
+        pi_env_daemon.exec.Groups.release(move groups)
+        pi_env_daemon.agent.forwards.Forwards.close(move forwards)
+        std.sync.Sink.release(move init_kick)
+    }
+    std.sync.Shared.with_mutex(agent.sessions) { mut tbl =>
+        let old = std.mem.replace(mut tbl.active, Vec.new_linear<RawGroups>())
+        while !old.is_empty_linear() {
+            if (try old.pop_linear()) is .Ok(rg) {
+                if rg.sid == sid {
+                    let RawGroups { sid: _, map, next } = move rg
+                    std.sync.Shared.release_mutex(move map)
+                    std.sync.Shared.release(move next)
+                } else {
+                    tbl.active.push_linear(move rg)
+                }
+            }
+        }
+        old.drain_with { move rg =>
+            let RawGroups { sid: _, map, next } = move rg
+            std.sync.Shared.release_mutex(move map)
+            std.sync.Shared.release(move next)
+        }
+    }
+    std.sync.Sink.close(in_tx)
+    std.sync.Sink.release(move in_tx)
+    std.sync.Channel.release(move in_ch)
+    std.sync.Channel.release(move out_ch)
+    std.sync.Channel.release(move end_ch)
+    let _ = host_tx.send(pi_env_daemon.agent.proxy.HostEvent.Remove { id: id.clone() })
+    pi_env_daemon.exec.Controls.release(move controls)
+    std.sync.Shared.release(move ended)
+    std.sync.Sink.release(move kick_tx)
+    std.sync.Sink.release(move host_tx)
+    Agent.release(move agent)
+}
+
+fn run_channel_task(
+    version: str,
+    move srv_init_rx: std.sync.Receiver<SessionInit>,
+) needs {
+    pi_env_daemon.sys.DaemonPosix,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let rec = try srv_init_rx.recv()
+    std.sync.Receiver.release(move srv_init_rx)
+    if move rec is .Ok(init) {
+        let SessionInit { in_rx, out_tx, end_tx, groups, forwards, kick_tx } = move init
+        let _ = pi_env_daemon.serve.run_channel_session(
+            version,
+            move in_rx,
+            move out_tx,
+            move end_tx,
+            move groups,
+            move forwards,
+            move kick_tx,
+        )
+    }
+}
+
+fn handle_data(mut channels: Vec<ChannelEntry>, frame: [u8]) needs { pi_env_daemon.sys.DaemonPosix } {
+    if frame.len() < DATA_HEADER_BYTES || frame[0u64] != PROTOCOL_VERSION {
+        return
+    }
+    let id = format_uuid(frame[2u64..DATA_HEADER_BYTES])
+    if remove_channel(mut channels, id) is .Some(ch) {
+        match move ch {
+            .Http { ch: hc } => {
+                hc.data(frame[DATA_HEADER_BYTES..frame.len()], frame[1u64])
+                channels.push_linear(ChannelEntry { id, ch: Channel.Http { ch: move hc } })
+            }
+            other => channels.push_linear(ChannelEntry { id, ch: move other }),
+        }
+    }
+}
+
+fn drain_host_events(
+    move socket: pi_env_daemon.agent.ws.Socket,
+    host_rx: std.sync.Receiver<pi_env_daemon.agent.proxy.HostEvent>,
+    mut channels: Vec<ChannelEntry>,
+) -> (pi_env_daemon.agent.ws.Socket, bool) needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let cur = move socket
+    loop {
+        let next = host_rx.try_recv()
+        match move next {
+            .Err(_) => return (move cur, true),
+            .Ok(.Control { json }) => {
+                let (ns, sr) = send_control(move cur, move json)
+                cur = move ns
+                if sr is .Err(_) {
+                    return (move cur, false)
+                }
+            }
+            .Ok(.Data { id, kind, payload }) => {
+                let (ns, sr) = send_data(move cur, id, kind, payload.view_of())
+                cur = move ns
+                if sr is .Err(_) {
+                    return (move cur, false)
+                }
+            }
+            .Ok(.RespondText { id, status, body }) => {
+                let (ns, ok) = send_respond_text(move cur, id, status, body)
+                cur = move ns
+                if !ok {
+                    return (move cur, false)
+                }
+            }
+            .Ok(.Refuse { id, code }) => {
+                let (ns, sr) = send_refuse(move cur, id, code)
+                cur = move ns
+                if sr is .Err(_) {
+                    return (move cur, false)
+                }
+            }
+            .Ok(.Remove { id }) => {
+                if remove_channel(mut channels, id) is .Some(ch) {
+                    end_and_release_channel(move ch)
+                }
+            }
+        }
+    }
+}
+
+fn drain_kicks(
+    move socket: pi_env_daemon.agent.ws.Socket,
+    kick_rx: std.sync.Receiver<str>,
+    mut channels: Vec<ChannelEntry>,
+) -> (pi_env_daemon.agent.ws.Socket, bool) needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let cur = move socket
+    loop {
+        let next = kick_rx.try_recv()
+        match move next {
+            .Err(_) => return (move cur, true),
+            .Ok(id) => {
+                if remove_channel(mut channels, id) is .Some(ch) {
+                    end_and_release_channel(move ch)
+                    let (ns, sr) = send_refuse(move cur, id, .Some(POLICY_CODE))
+                    cur = move ns
+                    if sr is .Err(_) {
+                        return (move cur, false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn remove_channel(mut channels: Vec<ChannelEntry>, target: str) -> Option<Channel> needs { pi_env_daemon.sys.DaemonPosix } {
+    let found: Option<Channel> = .None
+    let kept = Vec.new_linear<ChannelEntry>()
+    while !channels.is_empty_linear() {
+        if (try channels.pop_linear()) is .Ok(ce) {
+            let ChannelEntry { id, ch } = move ce
+            match move found {
+                .Some(prev) => {
+                    found = .Some(move prev)
+                    kept.push_linear(ChannelEntry { id, ch: move ch })
+                }
+                .None => {
+                    if id == target {
+                        found = .Some(move ch)
+                    } else {
+                        found = .None
+                        kept.push_linear(ChannelEntry { id, ch: move ch })
+                    }
+                }
+            }
+        }
+    }
+    while !kept.is_empty_linear() {
+        if (try kept.pop_linear()) is .Ok(ce) {
+            channels.push_linear(move ce)
+        }
+    }
+    kept.drain_with { move ce =>
+        let ChannelEntry { id: _, ch } = move ce
+        end_and_release_channel(move ch)
+    }
+    move found
+}
+
+fn refuse_forward(
+    move socket: pi_env_daemon.agent.ws.Socket,
+    id: str,
+    kind: str,
+    status: u16,
+    text: str,
+) -> (pi_env_daemon.agent.ws.Socket, bool) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    if kind == "http" {
+        send_respond_text(move socket, id, status, text)
+    } else {
+        let (ns, sr) = send_refuse(move socket, id, .Some(POLICY_CODE))
+        (move ns, sr.is_ok())
+    }
+}
+
+fn send_control(
+    move socket: pi_env_daemon.agent.ws.Socket,
+    move json: str,
+) -> (pi_env_daemon.agent.ws.Socket, Result<(), str>) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let (ns, sr) = pi_env_daemon.agent.ws.Socket.send(
+        move socket,
+        pi_env_daemon.agent.ws.Message.Text { text: move json },
+    )
+    match move sr {
+        .Ok(()) => (move ns, .Ok(())),
+        .Err(err) => (move ns, .Err(err.to_message())),
+    }
+}
+
+fn send_data(
+    move socket: pi_env_daemon.agent.ws.Socket,
+    id: str,
+    kind: u8,
+    payload: [u8],
+) -> (pi_env_daemon.agent.ws.Socket, Result<(), str>) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let frame = std.bytes.Bytes.with_capacity(DATA_HEADER_BYTES + payload.len())
+    frame.push_byte(PROTOCOL_VERSION)
+    frame.push_byte(kind)
+    let uuid = parse_uuid(id)
+    frame.push_bytes(uuid.view_of())
+    if !payload.is_empty() {
+        frame.push_bytes(payload)
+    }
+    let (ns, sr) = pi_env_daemon.agent.ws.Socket.send(
+        move socket,
+        pi_env_daemon.agent.ws.Message.Binary { data: std.bytes.Bytes.into_vec(move frame) },
+    )
+    match move sr {
+        .Ok(()) => (move ns, .Ok(())),
+        .Err(err) => (move ns, .Err(err.to_message())),
+    }
+}
+
+fn send_refuse(
+    move socket: pi_env_daemon.agent.ws.Socket,
+    id: str,
+    code_opt: Option<u16>,
+) -> (pi_env_daemon.agent.ws.Socket, Result<(), str>) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_u64(mut obj, "version", PROTOCOL_VERSION.to_u64())
+    pi_env_daemon.frame.obj_str(mut obj, "type", "connection_close")
+    pi_env_daemon.frame.obj_str(mut obj, "connection_id", id)
+    if code_opt is .Some(code) {
+        pi_env_daemon.frame.obj_u64(mut obj, "code", code.to_u64())
+    }
+    send_control(move socket, obj.finish().encode())
+}
+
+fn send_respond_text(
+    move socket: pi_env_daemon.agent.ws.Socket,
+    id: str,
+    status: u16,
+    body: str,
+) -> (pi_env_daemon.agent.ws.Socket, bool) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let pair: Vec<std.json.Value> = [
+        std.json.Value.Str { value: "content-type" },
+        std.json.Value.Str { value: "text/plain; charset=utf-8" },
+    ]
+    let hdrs: Vec<std.json.Value> = [std.json.Value.List { items: pair.items }]
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_u64(mut obj, "version", PROTOCOL_VERSION.to_u64())
+    pi_env_daemon.frame.obj_str(mut obj, "type", "response")
+    pi_env_daemon.frame.obj_str(mut obj, "connection_id", id)
+    pi_env_daemon.frame.obj_u64(mut obj, "status", status.to_u64())
+    obj.push("headers", std.json.Value.List { items: hdrs.items })
+    let (n1, r1) = send_control(move socket, obj.finish().encode())
+    if r1 is .Err(_) {
+        return (move n1, false)
+    }
+    let body_bytes = std.bytes.of_str(body)
+    let (n2, r2) = send_data(move n1, id, pi_env_daemon.agent.proxy.FRAME_BINARY, body_bytes.view_of())
+    if r2 is .Err(_) {
+        return (move n2, false)
+    }
+    let (n3, r3) = send_data(move n2, id, pi_env_daemon.agent.proxy.FRAME_END, [])
+    (move n3, r3.is_ok())
+}
+
+fn ping_json(kind: str) -> str {
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_u64(mut obj, "version", PROTOCOL_VERSION.to_u64())
+    pi_env_daemon.frame.obj_str(mut obj, "type", kind)
+    obj.finish().encode()
+}
+
+fn end_all_channels(mut channels: Vec<ChannelEntry>) needs { pi_env_daemon.sys.DaemonPosix } {
+    while !channels.is_empty_linear() {
+        if (try channels.pop_linear()) is .Ok(ce) {
+            let ChannelEntry { id: _, ch } = move ce
+            end_and_release_channel(move ch)
+        }
+    }
+}
+
+fn drop_spawn_job(move job: SpawnJob) {
+    match move job {
+        .Env { agent, id: _, ended, controls } => {
+            Agent.release(move agent)
+            std.sync.Shared.release(move ended)
+            pi_env_daemon.exec.Controls.release(move controls)
+        }
+        .Http { id: _, ch, request: _, target: _, visit } => {
+            pi_env_daemon.agent.proxy.HttpChannel.release(move ch)
+            if move visit is .Some(v) {
+                pi_env_daemon.agent.visitors.Visit.close(move v)
+            }
+        }
+        .Ws { agent, id: _, request: _, target: _, visit, ended, controls } => {
+            Agent.release(move agent)
+            if move visit is .Some(v) {
+                pi_env_daemon.agent.visitors.Visit.close(move v)
+            }
+            std.sync.Shared.release(move ended)
+            pi_env_daemon.exec.Controls.release(move controls)
+        }
+    }
+}
+
+fn end_and_release_channel(move ch: Channel) needs { pi_env_daemon.sys.DaemonPosix } {
+    match move ch {
+        .Http { ch: hc } => {
+            hc.end()
+            pi_env_daemon.agent.proxy.HttpChannel.release(move hc)
+        }
+        .Sockets { sc } => {
+            let SocketChannel { ended, controls } = move sc
+            std.sync.Shared.with(ended) { a => a.store(true, .SeqCst) }
+            pi_env_daemon.exec.Controls.cancel_all(controls)
+            pi_env_daemon.exec.Controls.release(move controls)
+            std.sync.Shared.release(move ended)
+        }
+    }
+}
+
+fn reap_finished(
+    move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
+) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let keep = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    while !tasks.is_empty_linear() {
+        if (try tasks.pop_linear()) is .Ok(t) {
+            if t.is_finished() {
+                let _ = std.tasks.Task.join_ok(move t)
+            } else {
+                keep.push_linear(move t)
+            }
+        }
+    }
+    tasks.drain_with { move t =>
+        let _ = std.tasks.Task.join_ok(move t)
+    }
+    keep
+}
+
+fn valid_connection_id(id: str) -> bool {
+    if id.len() != 36u64 {
+        return false
+    }
+    for i in 0u64..36u64 {
+        let b = id.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' {
+                return false
+            }
+        } else {
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn format_uuid(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte('-')
+        }
+        let b = bytes[i]
+        out.push_byte(digits.byte(((b >> 4u8) & 0x0fu8).to_u64()))
+        out.push_byte(digits.byte((b & 0x0fu8).to_u64()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn parse_uuid(id: str) -> Vec<u8> {
+    let hex = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if b != '-' {
+            hex.push_byte(b)
+        }
+    }
+    let hv = hex.view_of()
+    let out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for i in 0u64..16u64 {
+        let hi = if i * 2u64 < hv.len() { hex_val(hv[i * 2u64]) } else { 0u8 }
+        let lo = if i * 2u64 + 1u64 < hv.len() { hex_val(hv[i * 2u64 + 1u64]) } else { 0u8 }
+        out.push((hi << 4u8) | lo)
+    }
+    out
+}
+
+fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10u8
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10u8
+    } else {
+        0u8
+    }
+}
+
+fn read_time_scale() -> f64 needs { std.sys.Env } {
+    if std.sys.Env.var("PI_ENV_AGENT_TIME_SCALE") is .Some(raw) {
+        let parsed: Option<f64> = try std.num.parse_f64(raw.trim())
+        if parsed is .Some(v) && v > 0.0 {
+            return v
+        }
+    }
+    1.0
+}
+
+fn scale_ms(ms: u64, scale: f64) -> u64 {
+    let scaled = (ms.to_f64() * scale).to_u64()
+    if scaled == 0u64 { 1u64 } else { scaled }
+}
+
+fn clone_state(s: pi_env_daemon.agent.state.State) -> pi_env_daemon.agent.state.State {
+    pi_env_daemon.agent.state.State {
+        dir: s.dir.clone(),
+        state_dir: s.state_dir.clone(),
+        one: s.one,
+    }
+}
+
+fn clone_origin(o: pi_env_daemon.net.Origin) -> pi_env_daemon.net.Origin {
+    pi_env_daemon.net.Origin {
+        secure: o.secure,
+        host: o.host.clone(),
+        port: o.port,
+    }
+}
+
+fn clone_creds(c: pi_env_daemon.agent.state.Credentials) -> pi_env_daemon.agent.state.Credentials {
+    pi_env_daemon.agent.state.Credentials {
+        access_token: std.Redacted.new(c.access_token.expose().to_owned()),
+        refresh_token: std.Redacted.new(c.refresh_token.expose().to_owned()),
+        expires_at: c.expires_at,
+    }
+}
+
+fn clone_config(c: pi_env_daemon.agent.state.AgentConfig) -> pi_env_daemon.agent.state.AgentConfig {
+    let svc: Option<pi_env_daemon.agent.state.ServiceRecord> = match c.service {
+        .Some(r) => .Some(pi_env_daemon.agent.state.ServiceRecord { kind: r.kind.clone(), name: r.name.clone() }),
+        .None => .None,
+    }
+    pi_env_daemon.agent.state.AgentConfig {
+        gateway: c.gateway.clone(),
+        server_id: c.server_id.clone(),
+        organization_id: c.organization_id.clone(),
+        principal_id: c.principal_id.clone(),
+        public_origin: c.public_origin.clone(),
+        name: c.name.clone(),
+        service: svc,
+        managed_by: c.managed_by.clone(),
+        version: c.version.clone(),
+    }
+}
