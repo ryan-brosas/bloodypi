@@ -246,17 +246,16 @@ pub fn HttpChannel.credit(c: HttpChannel, bytes: u64) {
     }
 }
 
-/// Mark the channel ended and shut down any attached local socket descriptor.
+/// Mark the channel ended and shut down any attached local socket descriptor while holding the mutex
+/// so `clear_and_close` cannot close and allow OS reuse of the fd before `shutdown` finishes.
 pub fn HttpChannel.end(c: HttpChannel) needs { pi_env_daemon.sys.DaemonPosix } {
-    let raw_to_shut: i32 = std.sync.Shared.with_mutex(c.state) { mut st =>
+    std.sync.Shared.with_mutex(c.state) { mut st =>
         st.ended = true
         st.body_ended = true
-        let r = st.local_raw
-        st.local_raw = -1i32
-        r
-    }
-    if raw_to_shut >= 0i32 {
-        let _ = pi_env_daemon.sys.DaemonPosix.shutdown(raw_to_shut, pi_env_daemon.sys.SHUT_RDWR)
+        if st.local_raw >= 0i32 {
+            let _ = pi_env_daemon.sys.DaemonPosix.shutdown(st.local_raw, pi_env_daemon.sys.SHUT_RDWR)
+            st.local_raw = -1i32
+        }
     }
 }
 
@@ -685,48 +684,63 @@ fn run_http_relay(
         // Poll response head (until parsed) or credit-gated response body bytes.
         match head_opt {
             .None => {
-                let poll_dl = std.sys.Clock.now() + 1_000_000u64
-                let (nc, outcome) = pi_env_daemon.net.ConnStream.read_upto(move cur, mut rx, 4096u64, poll_dl, controls, req_id)
-                cur = move nc
-                match move outcome {
-                    .Bytes { n: _ } => {
-                        did_work = true
-                        if rx.len() > MAX_HEAD_BYTES {
+                if try_find_head_end(rx.view_of()) is .None {
+                    let poll_dl = std.sys.Clock.now() + 1_000_000u64
+                    let (nc, outcome) = pi_env_daemon.net.ConnStream.read_upto(move cur, mut rx, 4096u64, poll_dl, controls, req_id)
+                    cur = move nc
+                    match move outcome {
+                        .Bytes { n: _ } => {
+                            did_work = true
+                            if rx.len() > MAX_HEAD_BYTES {
+                                clear_and_close(channel, move cur)
+                                fail RelayFailure.BeforeResponse
+                            }
+                        }
+                        .Eof => {
                             clear_and_close(channel, move cur)
                             fail RelayFailure.BeforeResponse
                         }
-                    }
-                    .Eof => {
-                        clear_and_close(channel, move cur)
-                        fail RelayFailure.BeforeResponse
-                    }
-                    .Failed { err } => {
-                        if err.code != "ETIMEDOUT" {
-                            clear_and_close(channel, move cur)
-                            fail RelayFailure.BeforeResponse
+                        .Failed { err } => {
+                            if err.code != "ETIMEDOUT" {
+                                clear_and_close(channel, move cur)
+                                fail RelayFailure.BeforeResponse
+                            }
                         }
                     }
                 }
-                if try_find_head_end(rx.view_of()) is .Some(_) {
-                    let (nc2, hr) = pi_env_daemon.http1.read_head(move cur, mut rx, 1u64, 0u64, controls, req_id)
-                    cur = move nc2
-                    let head = match move hr {
-                        .Ok(h) => move h,
-                        .Err(_) => {
-                            clear_and_close(channel, move cur)
-                            fail RelayFailure.BeforeResponse
+                if try_find_head_end(rx.view_of()) is .Some(end_idx) {
+                    if end_idx + 4u64 > MAX_HEAD_BYTES {
+                        clear_and_close(channel, move cur)
+                        fail RelayFailure.BeforeResponse
+                    }
+                    // Consume interim 1xx (except 101) without entering blocking `http1.read_head`
+                    // so multi-chunk `Expect: 100-continue` uploads keep draining on this same task.
+                    if is_interim_head(rx.view_of(), end_idx) {
+                        rx.consume(end_idx + 4u64)
+                        did_work = true
+                    } else {
+                        let head_buf = std.bytes.Bytes.from_vec(rx.view_of()[0u64..(end_idx + 4u64)].to_vec())
+                        rx.consume(end_idx + 4u64)
+                        let (nc2, hr) = pi_env_daemon.http1.read_head(move cur, mut head_buf, 1u64, 0u64, controls, req_id)
+                        cur = move nc2
+                        let head = match move hr {
+                            .Ok(h) => move h,
+                            .Err(_) => {
+                                clear_and_close(channel, move cur)
+                                fail RelayFailure.BeforeResponse
+                            }
                         }
-                    }
-                    let .Some(ctrl) = response_control(id, head, target) else {
-                        clear_and_close(channel, move cur)
-                        fail RelayFailure.Unrelayable
-                    }
-                    host_tx.send(HostEvent.Control { json: move ctrl })
-                    dec = pi_env_daemon.http1.BodyDecoder.new(pi_env_daemon.http1.framing(request.method, head))
-                    head_opt = .Some(move head)
-                    if dec.done {
-                        clear_and_close(channel, move cur)
-                        return
+                        let .Some(ctrl) = response_control(id, head, target) else {
+                            clear_and_close(channel, move cur)
+                            fail RelayFailure.Unrelayable
+                        }
+                        host_tx.send(HostEvent.Control { json: move ctrl })
+                        dec = pi_env_daemon.http1.BodyDecoder.new(pi_env_daemon.http1.framing(request.method, head))
+                        head_opt = .Some(move head)
+                        if dec.done {
+                            clear_and_close(channel, move cur)
+                            return
+                        }
                     }
                 }
             }
@@ -805,13 +819,27 @@ fn pop_body_chunk(c: HttpChannel) -> Option<BodyChunk> {
         if st.chunk_head >= st.chunks.len() {
             Option<BodyChunk>.None
         } else {
-            let item = match st.chunks[st.chunk_head] {
+            let idx = st.chunk_head
+            let item = match st.chunks[idx] {
                 .Data { bytes } => BodyChunk.Data { bytes: bytes.clone() },
                 .End => BodyChunk.End,
             }
+            // Drop the consumed chunk buffer immediately rather than retaining it until the queue empties.
+            st.chunks[idx] = BodyChunk.End
             st.chunk_head += 1u64
             if st.chunk_head >= st.chunks.len() {
                 st.chunks.clear()
+                st.chunk_head = 0u64
+            } else if st.chunk_head >= 16u64 && st.chunk_head * 2u64 >= st.chunks.len() {
+                let rem: Vec<BodyChunk> = Vec.with_capacity<BodyChunk>(st.chunks.len() - st.chunk_head)
+                for i in st.chunk_head..st.chunks.len() {
+                    let next_item = match st.chunks[i] {
+                        .Data { bytes } => BodyChunk.Data { bytes: bytes.clone() },
+                        .End => BodyChunk.End,
+                    }
+                    rem.push(move next_item)
+                }
+                st.chunks = move rem
                 st.chunk_head = 0u64
             }
             Option<BodyChunk>.Some(move item)
@@ -859,6 +887,32 @@ fn split_scheme_host(origin: str) -> (str, str) {
     match try origin.find("://") {
         .Ok(pos) => (origin[0u64..pos].clone(), origin[(pos + 3u64)..origin.len()].clone()),
         .Err(_) => ("https", origin.clone()),
+    }
+}
+
+fn is_interim_head(raw: [u8], end: u64) -> bool {
+    let text = std.text.from_utf8_lossy(raw[0u64..end])
+    let line = match try text.find("\r\n") {
+        .Ok(pos) => text[0u64..pos].clone(),
+        .Err(_) => text.clone(),
+    }
+    let sp1 = match try line.find(" ") {
+        .Ok(pos) => pos,
+        .Err(_) => return false,
+    }
+    let ver = line[0u64..sp1]
+    if ver != "HTTP/1.1" && ver != "HTTP/1.0" {
+        return false
+    }
+    let rest = line[(sp1 + 1u64)..line.len()]
+    let code_s = match try rest.find(" ") {
+        .Ok(sp2) => rest[0u64..sp2].clone(),
+        .Err(_) => rest.clone(),
+    }
+    let status_opt: Option<u64> = try std.num.parse_u64(code_s)
+    match status_opt {
+        .Some(code) => code >= 100u64 && code < 200u64 && code != 101u64,
+        .None => false,
     }
 }
 
