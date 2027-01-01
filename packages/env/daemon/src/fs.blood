@@ -1,0 +1,946 @@
+// Filesystem operations matching Node/`docs/semantics.md` and `upstream-pi/packages/env/daemon/src/fs.rs`.
+namespace pi_env_daemon.fs
+
+const SCAN_CHUNK_BYTES: u64 = 65_536u64
+const BASE62: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+const NEWLINE_BYTE: u8 = 0x0Au8
+
+/// Options for `write_open_and_write` and `write_all_close`.
+@derive(Copy, std.Eq, std.Show)
+pub struct WriteOpts {
+    pub append: bool = false,
+    pub parents: bool = true,
+}
+
+/// Options for `rm` (matching Node `fs.rm`).
+@derive(Copy, std.Eq, std.Show)
+pub struct RmOpts {
+    pub recursive: bool = false,
+    pub force: bool = false,
+}
+
+/// Build `{ name, kind, size, mtimeSec, mtimeNsec, dev, ino }` from a `std.sys.Stat`.
+pub fn info_json(path: str, st: std.sys.Stat) -> std.json.Value {
+    let kind = match st.kind {
+        .File => "file",
+        .Dir => "directory",
+        .Symlink => "symlink",
+        .Other => "other",
+    }
+    let mtime_sec = st.modified.ns / 1_000_000_000i64
+    let mtime_nsec = st.modified.ns % 1_000_000_000i64
+    if mtime_nsec < 0i64 {
+        mtime_sec -= 1i64
+        mtime_nsec += 1_000_000_000i64
+    }
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut obj, "name", basename_of(path))
+    pi_env_daemon.frame.obj_str(mut obj, "kind", kind)
+    pi_env_daemon.frame.obj_u64(mut obj, "size", st.len)
+    pi_env_daemon.frame.obj_i64(mut obj, "mtimeSec", mtime_sec)
+    pi_env_daemon.frame.obj_i64(mut obj, "mtimeNsec", mtime_nsec)
+    pi_env_daemon.frame.obj_u64(mut obj, "dev", st.dev)
+    pi_env_daemon.frame.obj_u64(mut obj, "ino", st.inode)
+    obj.finish()
+}
+
+/// Convert a `std.sys.IoError` to a wire `Failure` with libuv-style code and message.
+pub fn io_failure(err: std.sys.IoError, syscall: str, path: str) -> pi_env_daemon.frame.Failure {
+    let code = io_error_code(err)
+    let desc = uv_describe(code)
+    let msg = "${code}: ${desc}, ${syscall} '${path}'"
+    pi_env_daemon.frame.Failure.new(code, msg)
+        .with_syscall(syscall)
+        .with_path(path)
+}
+
+/// Convert a two-path `std.sys.IoError` (e.g. `rename`) to a wire `Failure`.
+pub fn io_failure_between(
+    err: std.sys.IoError,
+    syscall: str,
+    from_path: str,
+    to_path: str,
+) -> pi_env_daemon.frame.Failure {
+    let code = io_error_code(err)
+    let desc = uv_describe(code)
+    let msg = "${code}: ${desc}, ${syscall} '${from_path}' -> '${to_path}'"
+    pi_env_daemon.frame.Failure.new(code, msg)
+        .with_syscall(syscall)
+        .with_path(from_path)
+}
+
+/// `lstat { path }` -> `info`.
+pub fn lstat(path: str) -> std.json.Value needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        err => fail io_failure(err, "lstat", path)
+    }
+    info_json(path, st)
+}
+
+/// `realpath { path }` -> `{ path }`.
+pub fn realpath(path: str) -> std.json.Value needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let resolved = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        err => fail io_failure(err, "realpath", path)
+    }
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut obj, "path", resolved)
+    obj.finish()
+}
+
+/// Recursive `mkdir` with Node semantics: existing dir OK, existing file `EEXIST`, file in parent `ENOTDIR`.
+pub fn mkdir_recursive(path: str) needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let res = try {
+        std.sys.Fs.create_dir(path)?
+        Result<(), std.sys.IoError>.Ok(())
+    } catch {
+        err => Result<(), std.sys.IoError>.Err(err)
+    }
+    match res {
+        .Ok(()) => {},
+        .Err(std.sys.IoError { kind: .Exists, .. }) => {
+            if !is_dir_following(path) {
+                fail io_failure(res_err_exists(path), "mkdir", path)
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            let parent_opt: Option<str> = try {
+                Option<str>.Some(std.path.parent(path)?)
+            } catch {
+                NotFound { .. } => .None
+            }
+            let .Some(parent) = parent_opt else {
+                fail pi_env_daemon.frame.Failure.new("ENOENT", "ENOENT: no such file or directory, mkdir '${path}'")
+                    .with_syscall("mkdir")
+                    .with_path(path)
+            }
+            if parent.is_empty() || parent == path {
+                fail pi_env_daemon.frame.Failure.new("ENOENT", "ENOENT: no such file or directory, mkdir '${path}'")
+                    .with_syscall("mkdir")
+                    .with_path(path)
+            }
+            let p_res: Result<(), pi_env_daemon.frame.Failure> = try {
+                mkdir_recursive(parent)?
+                Result<(), pi_env_daemon.frame.Failure>.Ok(())
+            } catch {
+                e => Result<(), pi_env_daemon.frame.Failure>.Err(e)
+            }
+            if p_res is .Err(pe) {
+                if pe.code == "EEXIST" {
+                    fail pi_env_daemon.frame.Failure.new("ENOTDIR", "ENOTDIR: not a directory, mkdir '${path}'")
+                        .with_syscall("mkdir")
+                        .with_path(path)
+                }
+                fail pe
+            }
+            try {
+                std.sys.Fs.create_dir(path)?
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => {
+                    if !is_dir_following(path) {
+                        fail io_failure(res_err_exists(path), "mkdir", path)
+                    }
+                }
+                err => fail io_failure(err, "mkdir", path)
+            }
+        }
+        .Err(err) => fail io_failure(err, "mkdir", path),
+    }
+}
+
+/// `mkdir { path, recursive }` -> `{}`.
+pub fn mkdir(path: str, recursive: bool) -> std.json.Value needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    if recursive {
+        mkdir_recursive(path)?
+    } else {
+        try {
+            std.sys.Fs.create_dir(path)?
+        } catch {
+            err => fail io_failure(err, "mkdir", path)
+        }
+    }
+    pi_env_daemon.frame.empty_obj()
+}
+
+/// Open `path` (creating parents when `opts.parents` is true), write `content`, and return the open `Fd`.
+pub fn write_open_and_write(
+    path: str,
+    opts: WriteOpts,
+    content: [u8],
+) -> std.os.Fd needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    if opts.parents {
+        let parent_opt: Option<str> = try {
+            Option<str>.Some(std.path.parent(path)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if parent_opt is .Some(parent) {
+            if !parent.is_empty() && parent != path {
+                mkdir_recursive(parent)?
+            }
+        }
+    }
+    let how = if opts.append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
+    let fd = try {
+        std.sys.Fs.open(path, how)?
+    } catch {
+        err => fail io_failure(err, "open", path)
+    }
+    if content.len() > 0u64 {
+        let w_res: Result<(), pi_env_daemon.frame.Failure> = try {
+            write_chunk(fd, path, content)?
+            Result<(), pi_env_daemon.frame.Failure>.Ok(())
+        } catch {
+            err => Result<(), pi_env_daemon.frame.Failure>.Err(err)
+        }
+        if w_res is .Err(err) {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        }
+    }
+    fd
+}
+
+/// Write `content` to `path` and close immediately.
+pub fn write_all_close(
+    path: str,
+    opts: WriteOpts,
+    content: [u8],
+) needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let fd = write_open_and_write(path, opts, content)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Append `content` to an already-open write/append file descriptor.
+pub fn write_chunk(
+    fd: std.os.Fd,
+    path: str,
+    content: [u8],
+) needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    try {
+        std.sys.Fs.write_all(fd, content)?
+    } catch {
+        err => fail io_failure(err, "write", path)
+    }
+}
+
+/// `truncate { path, size }` -> `{}`.
+pub fn truncate(path: str, size: u64) -> std.json.Value needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadWrite)?
+    } catch {
+        err => fail io_failure(err, "open", path)
+    }
+    let res: Result<(), pi_env_daemon.frame.Failure> = try {
+        try {
+            std.sys.Fs.truncate(fd, size)?
+        } catch {
+            err => fail io_failure(err, "ftruncate", path)
+        }
+        Result<(), pi_env_daemon.frame.Failure>.Ok(())
+    } catch {
+        err => Result<(), pi_env_daemon.frame.Failure>.Err(err)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if res is .Err(e) {
+        fail e
+    }
+    pi_env_daemon.frame.empty_obj()
+}
+
+/// `fsync { path }` -> `{}`; fails `EISDIR` on directories.
+pub fn fsync(path: str) -> std.json.Value needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    if is_dir_following(path) {
+        fail pi_env_daemon.frame.Failure.new("EISDIR", "EISDIR: illegal operation on a directory, open '${path}'")
+            .with_path(path)
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .ReadWrite)?
+    } catch {
+        err => fail io_failure(err, "open", path)
+    }
+    let res: Result<(), pi_env_daemon.frame.Failure> = try {
+        try {
+            std.sys.Fs.sync(fd, .Stable)?
+        } catch {
+            err => fail io_failure(err, "fsync", path)
+        }
+        Result<(), pi_env_daemon.frame.Failure>.Ok(())
+    } catch {
+        err => Result<(), pi_env_daemon.frame.Failure>.Err(err)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if res is .Err(e) {
+        fail e
+    }
+    pi_env_daemon.frame.empty_obj()
+}
+
+/// `fsyncdir { path }` -> `{}`; fails `ENOTDIR` for non-directories.
+pub fn fsync_dir(path: str) -> std.json.Value needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => fail io_failure(err, "open", path)
+    }
+    if st.kind != .Dir {
+        fail pi_env_daemon.frame.Failure.new("ENOTDIR", "ENOTDIR: not a directory, open '${path}'")
+            .with_syscall("open")
+            .with_path(path)
+    }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+    } catch {
+        err => fail io_failure(err, "fsync", path)
+    }
+    pi_env_daemon.frame.empty_obj()
+}
+
+/// `rename { path, to }` -> `{}`.
+pub fn rename(from_path: str, to_path: str) -> std.json.Value needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    try {
+        std.sys.Fs.rename(from_path, to_path)?
+    } catch {
+        err => fail io_failure_between(err, "rename", from_path, to_path)
+    }
+    pi_env_daemon.frame.empty_obj()
+}
+
+/// `rm { path, recursive, force }` -> `{}`; directory without `recursive` fails `ERR_FS_EISDIR`.
+pub fn rm(
+    path: str,
+    opts: RmOpts,
+) -> std.json.Value needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let st_res = try {
+        Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        err => Result<std.sys.Stat, std.sys.IoError>.Err(err)
+    }
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            if opts.force {
+                return pi_env_daemon.frame.empty_obj()
+            }
+            fail io_failure(res_err_not_found(path), "lstat", path)
+        }
+        .Err(err) => fail io_failure(err, "lstat", path),
+    }
+    if st.kind == .Dir {
+        if !opts.recursive {
+            fail pi_env_daemon.frame.Failure.new(
+                "ERR_FS_EISDIR",
+                "Path is a directory: rm returned EISDIR (is a directory) ${path}",
+            )
+            .with_path(path)
+        }
+        try {
+            std.sys.Fs.remove_tree(path)?
+        } catch {
+            err => fail io_failure(err, "rm", path)
+        }
+    } else {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            err => fail io_failure(err, "rm", path)
+        }
+    }
+    pi_env_daemon.frame.empty_obj()
+}
+
+/// `mkdtemp { path: prefix }` -> `{ path }`: appends 6 random `[A-Za-z0-9]` characters with mode `0700`.
+pub fn mkdtemp(prefix: str) -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi_env_daemon.frame.Failure } {
+    for _attempt in 0u64..64u64 {
+        let suffix = std.bytes.Bytes.with_capacity(6u64)
+        for _i in 0u64..6u64 {
+            let idx = try {
+                std.rand.below(62u64)?
+            } catch {
+                std.os.Errno { .. } => 0u64
+            }
+            suffix.push_byte(BASE62.byte(idx))
+        }
+        let s = suffix.into_str_lossy()
+        let candidate = "${prefix}${s}"
+        let created = try {
+            std.sys.Fs.create_dir_mode(candidate, 448u32)?
+            Result<(), std.sys.IoError>.Ok(())
+        } catch {
+            err => Result<(), std.sys.IoError>.Err(err)
+        }
+        match created {
+            .Ok(()) => {
+                let obj = pi_env_daemon.frame.new_obj()
+                pi_env_daemon.frame.obj_str(mut obj, "path", candidate)
+                return obj.finish()
+            }
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue,
+            .Err(err) => fail io_failure(err, "mkdtemp", "${prefix}XXXXXX"),
+        }
+    }
+    fail pi_env_daemon.frame.Failure.new("EEXIST", "EEXIST: file already exists, mkdtemp '${prefix}XXXXXX'")
+        .with_syscall("mkdtemp")
+        .with_path("${prefix}XXXXXX")
+}
+
+/// Node `open(path, "r")`: returns open `Fd` plus either `{ stat }` or `{ statError }` JSON.
+pub fn open_read(path: str) -> (std.os.Fd, std.json.Value) needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        err => fail io_failure(err, "open", path)
+    }
+    let obj = pi_env_daemon.frame.new_obj()
+    let st_res = try {
+        Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        err => Result<std.sys.Stat, std.sys.IoError>.Err(err)
+    }
+    match st_res {
+        .Ok(st) => obj.push("stat", info_json(path, st)),
+        .Err(err) => obj.push("statError", io_failure(err, "fstat", path).to_json()),
+    }
+    (move fd, obj.finish())
+}
+
+/// Open a regular file for positional reads (`EISDIR`, `NOT_REGULAR`, `SYMLINK` with `no_follow`).
+pub fn open_reader(
+    path: str,
+    no_follow: bool,
+) -> (std.os.Fd, std.json.Value) needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let how = if no_follow {
+        std.sys.OpenHow.ReadNonBlockNoFollow
+    } else {
+        std.sys.OpenHow.ReadNonBlock
+    }
+    let fd = try {
+        std.sys.Fs.open(path, how)?
+    } catch {
+        err => {
+            if no_follow && is_symlink_io_error(err) {
+                fail pi_env_daemon.frame.Failure.new("SYMLINK", "Refusing to follow a symbolic link")
+                    .with_path(path)
+            }
+            fail io_failure(err, "open", path)
+        }
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_failure(err, "fstat", path)
+        }
+    }
+    if st.kind == .Dir {
+        std.sys.Fs.close_quiet(move fd)
+        fail pi_env_daemon.frame.Failure.new("EISDIR", "EISDIR: illegal operation on a directory, read")
+            .with_path(path)
+    }
+    if st.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        fail pi_env_daemon.frame.Failure.new("NOT_REGULAR", "Not a regular file")
+            .with_path(path)
+    }
+    (move fd, info_json(path, st))
+}
+
+/// `fstat { handle }` -> `info`.
+pub fn fstat(fd: std.os.Fd, path: str) -> std.json.Value needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => fail io_failure(err, "fstat", path)
+    }
+    info_json(path, st)
+}
+
+/// Read up to `length` bytes at `offset` (short only at EOF).
+pub fn pread(
+    fd: std.os.Fd,
+    path: str,
+    offset: u64,
+    length: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    if length == 0u64 {
+        return []
+    }
+    let out = std.bytes.Bytes.with_capacity(length)
+    let filled: u64 = 0u64
+    while filled < length {
+        let want = length - filled
+        let n = try {
+            std.sys.Fs.read_at(fd, offset + filled, want, mut out)?
+        } catch {
+            err => fail io_failure(err, "read", path)
+        }
+        if n == 0u64 {
+            break
+        }
+        filled += n
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Single sequential `read(2)` call for unknown-size files (FIFOs, devices).
+pub fn read_seq(
+    fd: std.os.Fd,
+    path: str,
+    length: u64,
+) -> Vec<u8> needs { std.os.Libc } fails { pi_env_daemon.frame.Failure } {
+    if length == 0u64 {
+        return []
+    }
+    let buf = Vec.filled<u8>(length, 0u8)
+    let n = try {
+        std.os.Fd.read(fd, mut buf.items.slice_mut(0u64, length))?
+    } catch {
+        err => fail errno_failure(err.code, "read", path)
+    }
+    if n < length {
+        buf.slice(0u64, n)
+    } else {
+        buf
+    }
+}
+
+/// Read all entries of `dir` preserving non-UTF-8 names as `raw` byte arrays (`daemon/src/fs.rs:dir_entry`).
+pub fn list_dir_entries(
+    dir: str,
+) -> Vec<std.json.Value> needs { std.sys.Fs, std.os.Libc } fails { pi_env_daemon.frame.Failure } {
+    let listing = try {
+        std.os.list_dir_lossless(dir)?
+    } catch {
+        err => fail errno_failure(err.code, "opendir", dir)
+    }
+    let out = Vec.with_capacity<std.json.Value>(listing.entries.len() + listing.invalid.len())
+    for i in 0u64..listing.entries.len() {
+        let name = listing.entries[i].name
+        out.push(dir_entry_json(dir, name, .None))
+    }
+    for i in 0u64..listing.invalid.len() {
+        let raw = listing.invalid[i].view_of()
+        let decoded = std.text.from_utf8_lossy(raw)
+        out.push(dir_entry_json(dir, decoded, .Some(raw)))
+    }
+    out
+}
+
+/// Port of `daemon/src/scan.rs`: compute byte offsets and BOM-aware decoded UTF-8 sizes for `[start_line, end_line)`.
+pub fn scan_lines(
+    fd: std.os.Fd,
+    path: str,
+    start_line: u64,
+    end_line: Option<u64>,
+    is_aborted: || -> bool,
+) -> std.json.Value needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    if end_line is .Some(end_l) {
+        if end_l <= start_line {
+            fail pi_env_daemon.frame.Failure.new("EINVAL", "Invalid line range")
+        }
+    }
+    let scanner = LineScanner.new(start_line, end_line)
+    let buf = std.bytes.Bytes.with_capacity(SCAN_CHUNK_BYTES)
+    let pos: u64 = 0u64
+    loop {
+        if is_aborted() {
+            fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+        }
+        buf.clear()
+        let n = try {
+            std.sys.Fs.read_at(fd, pos, SCAN_CHUNK_BYTES, mut buf)?
+        } catch {
+            err => fail io_failure(err, "read", path)
+        }
+        if n == 0u64 {
+            return scanner.finish()
+        }
+        scanner.push(buf.view_of())
+        pos += n
+    }
+}
+
+struct RangeDecoder {
+    priv pending: Vec<u8> = [],
+}
+
+fn RangeDecoder.decode_len(mut d: RangeDecoder, chunk: [u8]) -> u64 {
+    if chunk.len() == 0u64 {
+        return 0u64
+    }
+    if d.pending.is_empty() {
+        let safe = std.bytes.utf8_safe_prefix_len(chunk, chunk.len())
+        if safe < chunk.len() {
+            for i in safe..chunk.len() {
+                d.pending.push(chunk[i])
+            }
+        }
+        if safe == 0u64 {
+            return 0u64
+        }
+        return std.text.from_utf8_lossy(chunk[0u64..safe]).len()
+    }
+    let combined = Vec.with_capacity<u8>(d.pending.len() + chunk.len())
+    for i in 0u64..d.pending.len() {
+        combined.push(d.pending[i])
+    }
+    for i in 0u64..chunk.len() {
+        combined.push(chunk[i])
+    }
+    d.pending.clear()
+    let view = combined.view_of()
+    let safe = std.bytes.utf8_safe_prefix_len(view, view.len())
+    if safe < view.len() {
+        for i in safe..view.len() {
+            d.pending.push(view[i])
+        }
+    }
+    if safe == 0u64 {
+        return 0u64
+    }
+    std.text.from_utf8_lossy(view[0u64..safe]).len()
+}
+
+fn RangeDecoder.finish_len(mut d: RangeDecoder) -> u64 {
+    if d.pending.is_empty() {
+        return 0u64
+    }
+    let n = std.text.from_utf8_lossy(d.pending.view_of()).len()
+    d.pending.clear()
+    n
+}
+
+struct LineScanner {
+    priv start_line: u64,
+    priv end_line: Option<u64>,
+    priv position: u64 = 0u64,
+    priv newlines: u64 = 0u64,
+    priv line_start: u64 = 0u64,
+    priv start: Option<u64> = .None,
+    priv end: Option<u64> = .None,
+    priv first_line_end: Option<u64> = .None,
+    priv last_line_start: Option<u64> = .None,
+    priv selected_bytes: u64 = 0u64,
+    priv first_line_bytes: u64 = 0u64,
+    priv selection: Option<RangeDecoder> = .None,
+    priv first_line: Option<RangeDecoder> = .None,
+    priv head_pending: bool = true,
+    priv head: Vec<u8> = [],
+    priv bom: bool = false,
+}
+
+fn LineScanner.new(start_line: u64, end_line: Option<u64>) -> LineScanner {
+    let s = LineScanner { start_line: start_line, end_line: end_line }
+    if start_line == 0u64 {
+        scan_begin(mut s, 0u64)
+    }
+    s
+}
+
+fn LineScanner.push(mut s: LineScanner, chunk: [u8]) {
+    if chunk.len() == 0u64 {
+        return
+    }
+    if s.head_pending {
+        let need = 3u64 - s.head.len()
+        let take = if chunk.len() < need { chunk.len() } else { need }
+        for i in 0u64..take {
+            s.head.push(chunk[i])
+        }
+        if s.head.len() < 3u64 {
+            return
+        }
+        scan_release_head(mut s)
+        if take < chunk.len() {
+            scan_process(mut s, chunk[take..chunk.len()])
+        }
+        return
+    }
+    scan_process(mut s, chunk)
+}
+
+fn LineScanner.finish(mut s: LineScanner) -> std.json.Value {
+    if s.head_pending {
+        scan_release_head(mut s)
+    }
+    let size = s.position
+    let obj = pi_env_daemon.frame.new_obj()
+    let .Some(sel_start) = s.start else {
+        pi_env_daemon.frame.obj_u64(mut obj, "newlines", s.newlines)
+        pi_env_daemon.frame.obj_u64(mut obj, "start", size)
+        pi_env_daemon.frame.obj_u64(mut obj, "end", size)
+        pi_env_daemon.frame.obj_u64(mut obj, "firstLineEnd", size)
+        pi_env_daemon.frame.obj_u64(mut obj, "lastLineStart", size)
+        pi_env_daemon.frame.obj_u64(mut obj, "selectedBytes", 0u64)
+        pi_env_daemon.frame.obj_u64(mut obj, "firstLineBytes", 0u64)
+        return obj.finish()
+    }
+    if s.first_line_end.is_none() {
+        scan_end_first_line(mut s, size)
+    }
+    if s.end.is_none() {
+        scan_end_selection(mut s, size)
+    }
+    pi_env_daemon.frame.obj_u64(mut obj, "newlines", s.newlines)
+    pi_env_daemon.frame.obj_u64(mut obj, "start", sel_start)
+    pi_env_daemon.frame.obj_u64(mut obj, "end", s.end ?? size)
+    pi_env_daemon.frame.obj_u64(mut obj, "firstLineEnd", s.first_line_end ?? size)
+    pi_env_daemon.frame.obj_u64(mut obj, "lastLineStart", s.last_line_start ?? s.line_start)
+    pi_env_daemon.frame.obj_u64(mut obj, "selectedBytes", s.selected_bytes)
+    pi_env_daemon.frame.obj_u64(mut obj, "firstLineBytes", s.first_line_bytes)
+    obj.finish()
+}
+
+fn scan_release_head(mut s: LineScanner) {
+    let head = std.mem.replace(mut s.head, [])
+    s.head_pending = false
+    let hv = head.view_of()
+    s.bom = hv.len() >= 3u64 && hv[0u64] == 0xEFu8 && hv[1u64] == 0xBBu8 && hv[2u64] == 0xBFu8
+    scan_process(mut s, hv)
+}
+
+fn scan_process(mut s: LineScanner, chunk: [u8]) {
+    let base = s.position
+    let from: u64 = 0u64
+    let n = chunk.len()
+    for i in 0u64..n {
+        if chunk[i] == NEWLINE_BYTE {
+            scan_feed(mut s, chunk, base, from, i)
+            let line = s.newlines
+            let pos = base + i
+            if line == s.start_line {
+                scan_end_first_line(mut s, pos)
+            }
+            if s.end_line is .Some(end_l) {
+                if line + 1u64 == end_l {
+                    scan_end_selection(mut s, pos)
+                }
+            }
+            scan_feed(mut s, chunk, base, i, i + 1u64)
+            from = i + 1u64
+            s.newlines += 1u64
+            s.line_start = pos + 1u64
+            if s.newlines == s.start_line {
+                scan_begin(mut s, s.line_start)
+            }
+            if s.end_line is .Some(end_l) {
+                if s.newlines + 1u64 == end_l {
+                    s.last_line_start = .Some(s.line_start)
+                }
+            }
+        }
+    }
+    scan_feed(mut s, chunk, base, from, n)
+    s.position += n
+}
+
+fn scan_begin(mut s: LineScanner, start_pos: u64) {
+    s.start = .Some(start_pos)
+    if s.end_line is .Some(end_l) {
+        if s.start_line + 1u64 == end_l {
+            s.last_line_start = .Some(start_pos)
+        }
+    }
+    s.selection = .Some(RangeDecoder {})
+    s.first_line = .Some(RangeDecoder {})
+}
+
+fn scan_end_first_line(mut s: LineScanner, pos: u64) {
+    s.first_line_end = .Some(pos)
+    let fl = std.mem.replace(mut s.first_line, .None)
+    if fl is .Some(dec) {
+        s.first_line_bytes += dec.finish_len()
+    }
+}
+
+fn scan_end_selection(mut s: LineScanner, pos: u64) {
+    s.end = .Some(pos)
+    let sel = std.mem.replace(mut s.selection, .None)
+    if sel is .Some(dec) {
+        s.selected_bytes += dec.finish_len()
+    }
+}
+
+fn scan_feed(mut s: LineScanner, chunk: [u8], base: u64, from_in: u64, to: u64) {
+    let from = from_in
+    if s.bom && base + from < 3u64 {
+        let bom_skip = 3u64 - base
+        from = if to < bom_skip { to } else { bom_skip }
+    }
+    if to <= from {
+        return
+    }
+    if s.selection.is_none() && s.first_line.is_none() {
+        return
+    }
+    let slice = chunk[from..to]
+    let sel = std.mem.replace(mut s.selection, .None)
+    if sel is .Some(dec) {
+        s.selected_bytes += dec.decode_len(slice)
+        s.selection = .Some(move dec)
+    }
+    let fl = std.mem.replace(mut s.first_line, .None)
+    if fl is .Some(dec) {
+        s.first_line_bytes += dec.decode_len(slice)
+        s.first_line = .Some(move dec)
+    }
+}
+
+fn dir_entry_json(
+    dir: str,
+    name: str,
+    raw: Option<[u8]>,
+) -> std.json.Value needs { std.sys.Fs } {
+    let entry_path = std.path.join(dir, name)
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut obj, "name", name)
+    let st_res = try {
+        Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(entry_path)?)
+    } catch {
+        err => Result<std.sys.Stat, std.sys.IoError>.Err(err)
+    }
+    match st_res {
+        .Ok(st) => obj.push("info", info_json(entry_path, st)),
+        .Err(err) => obj.push("error", io_failure(err, "lstat", entry_path).to_json()),
+    }
+    if raw is .Some(bytes) {
+        let items = std.buf.new<std.json.Value>()
+        for i in 0u64..bytes.len() {
+            items.push(std.json.Value.from_u64(bytes[i].to_u64()))
+        }
+        obj.push("raw", std.json.Value.List { items: move items })
+    }
+    obj.finish()
+}
+
+fn is_dir_following(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind == .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn is_symlink_io_error(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } => code == 40 || code == 62 || code == 31,
+        _ => false,
+    }
+}
+
+fn res_err_exists(path: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Exists, path: path.clone() }
+}
+
+fn res_err_not_found(path: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .NotFound, path: path.clone() }
+}
+
+fn io_error_code(err: std.sys.IoError) -> str {
+    match err.kind {
+        .NotFound => "ENOENT",
+        .Denied => "EACCES",
+        .NotPermitted => "EPERM",
+        .Exists => "EEXIST",
+        .NotDir => "ENOTDIR",
+        .IsDir => "EISDIR",
+        .Invalid => "EINVAL",
+        .NotEmpty => "ENOTEMPTY",
+        .WouldBlock => "EAGAIN",
+        .TimedOut => "ETIMEDOUT",
+        .BrokenPipe => "EPIPE",
+        .UnexpectedEof => "ECONNRESET",
+        .Other { code } => errno_code_name(code),
+    }
+}
+
+fn errno_failure(code: i32, syscall: str, path: str) -> pi_env_daemon.frame.Failure {
+    let name = errno_code_name(code)
+    let desc = uv_describe(name)
+    pi_env_daemon.frame.Failure.new(name, "${name}: ${desc}, ${syscall} '${path}'")
+        .with_syscall(syscall)
+        .with_path(path)
+}
+
+fn errno_code_name(code: i32) -> str {
+    // Match Linux/macOS standard errno values where identical; handle EAGAIN/ENOTEMPTY/ELOOP/ENAMETOOLONG/ENOTSUP.
+    match code {
+        1 => "EPERM",
+        2 => "ENOENT",
+        5 => "EIO",
+        9 => "EBADF",
+        11 | 35 => "EAGAIN",
+        12 => "ENOMEM",
+        13 => "EACCES",
+        16 => "EBUSY",
+        17 => "EEXIST",
+        18 => "EXDEV",
+        20 => "ENOTDIR",
+        21 => "EISDIR",
+        22 => "EINVAL",
+        23 => "ENFILE",
+        24 => "EMFILE",
+        26 => "ETXTBSY",
+        27 => "EFBIG",
+        28 => "ENOSPC",
+        30 => "EROFS",
+        31 => "EMLINK",
+        32 => "EPIPE",
+        36 | 63 => "ENAMETOOLONG",
+        38 | 78 => "ENOSYS",
+        39 | 66 => "ENOTEMPTY",
+        40 | 62 => "ELOOP",
+        45 | 95 => "ENOTSUP",
+        _ => "UNKNOWN",
+    }
+}
+
+fn uv_describe(code: str) -> str {
+    match code {
+        "EACCES" => "permission denied",
+        "EAGAIN" => "resource temporarily unavailable",
+        "EBADF" => "bad file descriptor",
+        "EBUSY" => "resource busy or locked",
+        "EEXIST" => "file already exists",
+        "EFBIG" => "file too large",
+        "EINVAL" => "invalid argument",
+        "EIO" => "i/o error",
+        "EISDIR" => "illegal operation on a directory",
+        "ELOOP" => "too many symbolic links encountered",
+        "EMFILE" => "too many open files",
+        "EMLINK" => "too many links",
+        "ENAMETOOLONG" => "name too long",
+        "ENFILE" => "file table overflow",
+        "ENOENT" => "no such file or directory",
+        "ENOMEM" => "not enough memory",
+        "ENOSPC" => "no space left on device",
+        "ENOSYS" => "function not implemented",
+        "ENOTDIR" => "not a directory",
+        "ENOTEMPTY" => "directory not empty",
+        "ENOTSUP" => "operation not supported on socket",
+        "EPERM" => "operation not permitted",
+        "EPIPE" => "broken pipe",
+        "EROFS" => "read-only file system",
+        "ETXTBSY" => "text file is busy",
+        "EXDEV" => "cross-device link not permitted",
+        _ => "unknown error",
+    }
+}
+
+fn basename_of(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let start: u64 = 0u64
+    for i in 0u64..end {
+        if path.byte(i) == 47u8 {
+            start = i + 1u64
+        }
+    }
+    path[start..end].clone()
+}

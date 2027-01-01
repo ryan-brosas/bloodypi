@@ -1,0 +1,578 @@
+// Plain-pipe long-lived `process` handler with ordered `processWrite` and `processCloseStdin`.
+namespace pi_env_daemon.process
+
+const EXIT_STDIO_GRACE_MS: u64 = 100u64
+const IO_POLL_NS: u64 = 5_000_000u64
+const IDLE_SLEEP_MS: i64 = 5i64
+const READ_CAP_BYTES: u64 = 65_536u64
+const STDOUT_NAME: str = "stdout"
+const STDERR_NAME: str = "stderr"
+
+struct StdinQueue {
+    chunks: Vec<Vec<u8>>,
+    head: u64,
+    close_requested: bool,
+    closed: bool,
+}
+
+/// Registry of active `process` stdin queues keyed by request id.
+pub linear struct Processes {
+    priv map: std.sync.Shared<std.sync.Mutex<Map<u32, StdinQueue>>>,
+}
+
+/// Parsed `process` request parameters matching `upstream-pi/packages/env/daemon/src/process.rs`.
+pub struct ProcessRequest {
+    pub argv: Vec<str>,
+    pub cwd: str,
+    pub env: Vec<(str, str)>,
+    pub inherit_env: bool,
+}
+
+/// Construct a `Processes` handle from its shared map.
+pub fn Processes.from_raw(
+    move map: std.sync.Shared<std.sync.Mutex<Map<u32, StdinQueue>>>,
+) -> Processes {
+    Processes { map }
+}
+
+/// Extract the underlying shared map from a `Processes` handle.
+pub fn Processes.into_raw(
+    move p: Processes,
+) -> std.sync.Shared<std.sync.Mutex<Map<u32, StdinQueue>>> {
+    let Processes { map } = move p
+    map
+}
+
+/// Create an empty `Processes` registry.
+pub fn Processes.new() -> Processes {
+    Processes {
+        map: std.sync.Shared.new_mutex<Map<u32, StdinQueue>>(Map.new<u32, StdinQueue>()),
+    }
+}
+
+/// Duplicate a handle to the shared `Processes` registry.
+pub fn Processes.share(p: Processes) -> Processes {
+    Processes { map: p.map.share() }
+}
+
+/// Release one handle to the shared `Processes` registry.
+pub fn Processes.release(move p: Processes) {
+    let Processes { map } = move p
+    std.sync.Shared.release_mutex(move map)
+}
+
+/// Queue raw stdin bytes for a running `process` request without blocking other requests.
+pub fn Processes.write(
+    p: Processes,
+    json: std.json.Value,
+    payload: Vec<u8>,
+) -> std.json.Value fails { pi_env_daemon.frame.Failure } {
+    let target = parse_target(json)?
+    let ok = std.sync.Shared.with_mutex(p.map) { mut m =>
+        match m.remove(target) {
+            .Some(q) => {
+                let cur = q
+                if cur.closed || cur.close_requested {
+                    m.insert(target, cur)
+                    false
+                } else {
+                    if !payload.is_empty() {
+                        cur.chunks.push(payload.clone())
+                    }
+                    m.insert(target, cur)
+                    true
+                }
+            }
+            .None => false,
+        }
+    }
+    if !ok {
+        fail pi_env_daemon.frame.Failure.new("EBADF", "the program's stdin is closed")
+    }
+    pi_env_daemon.frame.empty_obj()
+}
+
+/// Request closing a running `process` request's stdin after all previously queued bytes drain.
+pub fn Processes.close_stdin(
+    p: Processes,
+    json: std.json.Value,
+) -> std.json.Value fails { pi_env_daemon.frame.Failure } {
+    let target = parse_target(json)?
+    let ok = std.sync.Shared.with_mutex(p.map) { mut m =>
+        match m.remove(target) {
+            .Some(q) => {
+                let cur = q
+                if cur.closed || cur.close_requested {
+                    m.insert(target, cur)
+                    false
+                } else {
+                    cur.close_requested = true
+                    m.insert(target, cur)
+                    true
+                }
+            }
+            .None => false,
+        }
+    }
+    if !ok {
+        fail pi_env_daemon.frame.Failure.new("EBADF", "the program's stdin is closed")
+    }
+    pi_env_daemon.frame.empty_obj()
+}
+
+/// Close and remove all registered stdin queues (called on session EOF).
+pub fn Processes.close_all(p: Processes) {
+    std.sync.Shared.with_mutex(p.map) { mut m =>
+        let ids: Vec<u32> = []
+        for k in m.keys_view() {
+            ids.push(k)
+        }
+        for id in ids {
+            let _ = m.remove(id)
+        }
+    }
+}
+
+/// Parse a `process` request JSON object (`argv`, `cwd`, optional `env` and `inheritEnv`).
+pub fn ProcessRequest.from_json(json: std.json.Value) -> ProcessRequest fails { pi_env_daemon.frame.Failure } {
+    let argv = parse_argv(json)?
+    let cwd = pi_env_daemon.frame.json_str(json, "cwd") ?? {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "process needs cwd")
+    }
+    let env = parse_env_map(json)
+    let inherit_env = pi_env_daemon.frame.json_bool(json, "inheritEnv") ?? true
+    ProcessRequest {
+        argv,
+        cwd,
+        env,
+        inherit_env,
+    }
+}
+
+/// Run a plain-pipe program, emitting `started`, raw byte `output` events, and `{ exitCode }`.
+pub fn run(
+    id: u32,
+    req: ProcessRequest,
+    output: pi_env_daemon.exec.Output,
+    controls: pi_env_daemon.exec.Controls,
+    groups: pi_env_daemon.exec.Groups,
+    processes: Processes,
+) -> std.json.Value needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.tasks.Tasks,
+} fails { pi_env_daemon.frame.Failure } {
+    if pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+        fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+    }
+    if req.argv.is_empty() {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "process needs non-empty argv")
+    }
+    let cwd_exists = (try std.sys.Fs.exists(req.cwd)).unwrap_or(false)
+    if !cwd_exists {
+        fail pi_env_daemon.frame.Failure.new(
+            "spawn_error",
+            "Working directory does not exist: ${req.cwd}",
+        )
+    }
+    let cmd = std.sys.command(req.argv[0u64])
+    cmd.args = req.argv.slice(1u64, req.argv.len())
+    cmd.cwd = req.cwd.clone()
+    cmd.env = build_child_env(req.env.view_of(), req.inherit_env)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        err => fail pi_env_daemon.frame.Failure.new(
+            "spawn_error",
+            pi_env_daemon.fs.io_failure(err, "spawn", req.cwd).message,
+        ),
+    }
+    let pid = child.pid()
+    let token = pi_env_daemon.exec.Groups.register(groups, pid.to_i32())
+    // Register stdin before `started` goes out so writes sent right after `started` always find it.
+    std.sync.Shared.with_mutex(processes.map) { mut m =>
+        m.insert(id, StdinQueue {
+            chunks: [],
+            head: 0u64,
+            close_requested: false,
+            closed: false,
+        })
+    }
+    let started_json = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut started_json, "kind", "started")
+    pi_env_daemon.frame.obj_u64(mut started_json, "pid", pid.to_u64())
+    pi_env_daemon.exec.Output.control(output, pi_env_daemon.frame.Frame {
+        kind: pi_env_daemon.frame.EVENT,
+        id,
+        json: started_json.finish(),
+        payload: [],
+    })
+
+    let timer = std.time.Timer.start()
+    let cur_chunk: Vec<u8> = []
+    let cur_off: u64 = 0u64
+    let stdin_closed = false
+    let stdout_eof = false
+    let stderr_eof = false
+    let exit_opt: Option<std.sys.Exit> = .None
+    let idle_deadline_ms: Option<u64> = .None
+    let aborted = false
+    let killed = false
+    let out_buf = std.bytes.Bytes.with_capacity(READ_CAP_BYTES)
+    let err_buf = std.bytes.Bytes.with_capacity(READ_CAP_BYTES)
+
+    if pi_env_daemon.exec.Controls.is_killed(controls, id) {
+        killed = true
+        pi_env_daemon.exec.Groups.kill(groups, token)
+    }
+
+    loop {
+        let now_ms = timer.elapsed_ms()
+        if !aborted && pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+            aborted = true
+            if !killed {
+                killed = true
+                pi_env_daemon.exec.Groups.kill(groups, token)
+            }
+        }
+        if !killed && pi_env_daemon.exec.Controls.is_killed(controls, id) {
+            killed = true
+            pi_env_daemon.exec.Groups.kill(groups, token)
+        }
+        if exit_opt.is_some() && stdout_eof && stderr_eof {
+            break
+        }
+        if idle_deadline_ms is .Some(idle_ms) {
+            if now_ms >= idle_ms {
+                break
+            }
+        }
+
+        let stdin_progressed = false
+        if !stdin_closed {
+            let (next_chunk, next_off, next_closed, progressed) = pump_stdin(
+                mut child,
+                processes,
+                id,
+                move cur_chunk,
+                cur_off,
+            )
+            cur_chunk = next_chunk
+            cur_off = next_off
+            stdin_closed = next_closed
+            stdin_progressed = progressed
+        }
+
+        let wait_ns = if stdin_progressed { 0u64 } else { IO_POLL_NS }
+        let got_out = false
+        if !stdout_eof {
+            out_buf.clear()
+            let r = try child.read_stdout_within(mut out_buf, wait_ns)
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        stdout_eof = true
+                    } else {
+                        got_out = true
+                        emit_raw_output(id, STDOUT_NAME, out_buf.view_of(), output)
+                    }
+                }
+                .Err(e) => {
+                    if !(e.kind is .TimedOut) {
+                        stdout_eof = true
+                    }
+                }
+            }
+        }
+        let got_err = false
+        if !stderr_eof {
+            err_buf.clear()
+            let err_wait_ns = if stdout_eof { wait_ns } else { 0u64 }
+            let r = try child.read_stderr_within(mut err_buf, err_wait_ns)
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        stderr_eof = true
+                    } else {
+                        got_err = true
+                        emit_raw_output(id, STDERR_NAME, err_buf.view_of(), output)
+                    }
+                }
+                .Err(e) => {
+                    if !(e.kind is .TimedOut) {
+                        stderr_eof = true
+                    }
+                }
+            }
+        }
+        if (got_out || got_err) && exit_opt.is_some() {
+            idle_deadline_ms = .Some(timer.elapsed_ms() + EXIT_STDIO_GRACE_MS)
+        }
+        if exit_opt.is_none() {
+            let tw = try child.try_wait()
+            if tw is .Ok(opt) {
+                if opt is .Some(ex) {
+                    exit_opt = .Some(ex)
+                    idle_deadline_ms = .Some(timer.elapsed_ms() + EXIT_STDIO_GRACE_MS)
+                }
+            } else {
+                break
+            }
+        }
+        if got_out || got_err {
+            pi_env_daemon.exec.Output.wait_for_room(output, controls, id)
+        } else if stdout_eof && stderr_eof && !stdin_progressed {
+            std.tasks.sleep(std.time.millis(IDLE_SLEEP_MS)) catch {
+                std.tasks.Cancelled { .. } => break,
+            }
+        }
+    }
+
+    // Remove the stdin entry before returning so subsequent writes fail with `EBADF`.
+    std.sync.Shared.with_mutex(processes.map) { mut m =>
+        let _ = m.remove(id)
+    }
+    // Kill surviving descendants in the session before forgetting and reaping the leader.
+    if !killed {
+        pi_env_daemon.exec.Groups.kill(groups, token)
+    }
+    pi_env_daemon.exec.Groups.forget(groups, token)
+    child.abort()
+
+    if aborted {
+        fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+    }
+    let ex = exit_opt ?? {
+        fail pi_env_daemon.frame.Failure.new("spawn_error", "process did not report its exit")
+    }
+    let res = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_i64(mut res, "exitCode", exit_code_of(ex))
+    res.finish()
+}
+
+fn pump_stdin(
+    mut child: std.sys.IoChild,
+    processes: Processes,
+    id: u32,
+    move cur_chunk: Vec<u8>,
+    cur_off: u64,
+) -> (Vec<u8>, u64, bool, bool) needs { std.sys.Process } {
+    let chunk = cur_chunk
+    let off = cur_off
+    let close_now = false
+    if off >= chunk.len() {
+        let popped = pop_stdin_job(processes, id)
+        match popped {
+            .Chunk(bytes) => {
+                chunk = bytes
+                off = 0u64
+            }
+            .Close => {
+                close_now = true
+            }
+            .Empty => {
+                return ([], 0u64, false, false)
+            }
+        }
+    }
+    if close_now {
+        child.close_stdin()
+        mark_stdin_closed(processes, id)
+        return ([], 0u64, true, false)
+    }
+    let progressed = false
+    while off < chunk.len() {
+        let slice = chunk.view_of()[off..chunk.len()]
+        let wr = try child.write_some(slice)
+        match wr {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                off += n
+                progressed = true
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                break
+            }
+            .Err(_) => {
+                child.close_stdin()
+                mark_stdin_closed(processes, id)
+                return ([], 0u64, true, false)
+            }
+        }
+    }
+    if off >= chunk.len() {
+        chunk = []
+        off = 0u64
+    }
+    (chunk, off, false, progressed)
+}
+
+enum StdinJob {
+    Empty,
+    Chunk(Vec<u8>),
+    Close,
+}
+
+fn pop_stdin_job(processes: Processes, id: u32) -> StdinJob {
+    std.sync.Shared.with_mutex(processes.map) { mut m =>
+        match m.remove(id) {
+            .Some(q) => {
+                let cur = q
+                if cur.head < cur.chunks.len() {
+                    let idx = cur.head
+                    cur.head += 1u64
+                    let bytes = cur.chunks[idx].clone()
+                    if cur.head == cur.chunks.len() {
+                        cur.chunks.clear()
+                        cur.head = 0u64
+                    }
+                    m.insert(id, cur)
+                    StdinJob.Chunk(bytes)
+                } else if cur.close_requested {
+                    cur.closed = true
+                    m.insert(id, cur)
+                    StdinJob.Close
+                } else {
+                    m.insert(id, cur)
+                    StdinJob.Empty
+                }
+            }
+            .None => StdinJob.Close,
+        }
+    }
+}
+
+fn mark_stdin_closed(processes: Processes, id: u32) {
+    std.sync.Shared.with_mutex(processes.map) { mut m =>
+        match m.remove(id) {
+            .Some(q) => {
+                let cur = q
+                cur.closed = true
+                cur.chunks.clear()
+                cur.head = 0u64
+                m.insert(id, cur)
+            }
+            .None => {}
+        }
+    }
+}
+
+fn emit_raw_output(
+    id: u32,
+    stream: str,
+    bytes: [u8],
+    output: pi_env_daemon.exec.Output,
+) {
+    let json = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut json, "kind", "output")
+    pi_env_daemon.frame.obj_str(mut json, "stream", stream)
+    pi_env_daemon.exec.Output.bulk(
+        output,
+        pi_env_daemon.frame.Frame {
+            kind: pi_env_daemon.frame.EVENT,
+            id,
+            json: json.finish(),
+            payload: bytes.to_vec(),
+        },
+        0u32,
+    )
+}
+
+fn parse_target(json: std.json.Value) -> u32 fails { pi_env_daemon.frame.Failure } {
+    let raw = pi_env_daemon.frame.json_u64(json, "target") ?? {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "missing field target")
+    }
+    if raw > std.u32.MAX.to_u64() {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field target")
+    }
+    raw.to_u32()
+}
+
+fn parse_argv(json: std.json.Value) -> Vec<str> fails { pi_env_daemon.frame.Failure } {
+    let .Some(arr) = json.get_view("argv") else {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "process needs argv")
+    }
+    if !arr.is_array() || arr.len() == 0u64 {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "process needs non-empty argv")
+    }
+    let out: Vec<str> = Vec.with_capacity(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let item = arr.at_view(i) ?? {
+            fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field argv")
+        }
+        let s = item.as_str() ?? {
+            fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field argv")
+        }
+        out.push(s)
+        i += 1u64
+    }
+    out
+}
+
+fn parse_env_map(json: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if json is .Object { keys, values } {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i] == "env" {
+                if values[i] is .Object { keys: ek, values: ev } {
+                    let j: u64 = 0u64
+                    while j < ek.len() {
+                        if ev[j] is .Str { value } {
+                            out.push((ek[j].clone(), value.clone()))
+                        }
+                        j += 1u64
+                    }
+                }
+                return out
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn build_child_env(extra: [(str, str)], inherit_env: bool) -> Option<Vec<str>> needs { std.sys.Env } {
+    if inherit_env && extra.len() == 0u64 {
+        return .None
+    }
+    let merged: Map<str, str> = Map.new<str, str>()
+    if inherit_env {
+        let base = std.sys.Env.vars()
+        for pair in base {
+            merged.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    for pair in extra {
+        merged.insert(pair.0.clone(), pair.1.clone())
+    }
+    let entries: Vec<str> = []
+    let keys = merged.keys_view()
+    for k in keys {
+        if merged.lookup(k) is .Some(v) {
+            entries.push("${k}=${v}")
+        }
+    }
+    .Some(entries)
+}
+
+fn exit_code_of(ex: std.sys.Exit) -> i64 {
+    match ex {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => 1i64,
+    }
+}

@@ -1,0 +1,1706 @@
+// Kept terminals (`pty` with `keep`, `ptyAttach`, `ptyList`, `ptyClose`) and `pi-env hold` holder.
+namespace pi_env_daemon.kept
+
+const PROTOCOL: u64 = 1u64
+const ID_ALPHABET: str = "abcdefghijklmnopqrstuvwxyz234567"
+const ID_LENGTH: u64 = 12u64
+const HASH_PREFIX_BYTES: u64 = 6u64
+const RING_BYTES: u64 = 4_194_304u64
+const CHUNK_BYTES: u64 = 262_144u64
+const EXIT_GRACE_MS: u64 = 100u64
+const ENDED_LIFETIME_MS: u64 = 86_400_000u64
+const CHECK_INTERVAL_MS: u64 = 5_000u64
+const INFO_LIMIT_MS: u64 = 5_000u64
+const CLOSE_LIMIT_MS: u64 = 30_000u64
+const KILL_LIMIT_MS: u64 = 10_000u64
+const DRAIN_LIMIT_MS: u64 = 5_000u64
+const POLL_SLEEP_MS: i64 = 5i64
+const ACCEPT_SLEEP_MS: i64 = 20i64
+const READ_BUF_BYTES: u64 = 65_536u64
+const S_IFMT: u16 = 0o170000u16
+const S_IFDIR: u16 = 0o040000u16
+const GROUP_OTHER_MASK: u16 = 0o000077u16
+
+struct Ring {
+    start: u64,
+    bytes: Vec<u8>,
+    head: u64,
+    len: u64,
+}
+
+struct HolderState {
+    ring: Ring,
+    cols: u16,
+    rows: u16,
+    pid: u32,
+    master_fd: i32,
+    input_chunks: Vec<Vec<u8>>,
+    input_head: u64,
+    pending_resize: Option<(u16, u16)>,
+    exit_code: Option<i64>,
+    sending: u64,
+    closing: bool,
+    listener_inode: u64,
+    folder: str,
+    id: str,
+    scope: str,
+    tag: std.json.Value,
+    started_at: u64,
+}
+
+/// Start a detached `pi-env hold` process for `pty { keep }` and attach from offset 0.
+pub fn start(
+    id: u32,
+    json: std.json.Value,
+    output: pi_env_daemon.exec.Output,
+    controls: pi_env_daemon.exec.Controls,
+    terminals: pi_env_daemon.pty.Terminals,
+) -> std.json.Value needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Random,
+    std.tasks.Tasks,
+} fails { pi_env_daemon.frame.Failure } {
+    let _ = pi_env_daemon.pty.PtyRequest.from_json(json)?
+    let scope = extract_keep_scope(json)?
+    let folder = scope_path(scope)
+    let term_id = new_id()?
+    check_address(folder, term_id)?
+    start_holder(folder, term_id, json)?
+    let fd = connect_holder(folder, term_id) catch {
+        err => fail pi_env_daemon.frame.Failure.new(
+            "spawn_error",
+            "the kept terminal's holder does not answer: ${err.code}",
+        ),
+    }
+    let req = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_u64(mut req, "protocol", PROTOCOL)
+    pi_env_daemon.frame.obj_str(mut req, "scope", scope)
+    pi_env_daemon.frame.obj_str(mut req, "op", "attach")
+    pi_env_daemon.frame.obj_u64(mut req, "from", 0u64)
+    follow(id, move fd, req.finish(), .Some(term_id), output, controls, terminals)?
+}
+
+/// Attach to an existing kept terminal (`ptyAttach { scope, id, from? }`).
+pub fn attach(
+    id: u32,
+    json: std.json.Value,
+    output: pi_env_daemon.exec.Output,
+    controls: pi_env_daemon.exec.Controls,
+    terminals: pi_env_daemon.pty.Terminals,
+) -> std.json.Value needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} fails { pi_env_daemon.frame.Failure } {
+    let scope = req_scope(json)?
+    let term_id = pi_env_daemon.frame.json_str(json, "id") ?? {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "missing field id")
+    }
+    let from = pi_env_daemon.frame.json_u64(json, "from") ?? 0u64
+    let (_, fd) = open_holder(scope, term_id)?
+    let req = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_u64(mut req, "protocol", PROTOCOL)
+    pi_env_daemon.frame.obj_str(mut req, "scope", scope)
+    pi_env_daemon.frame.obj_str(mut req, "op", "attach")
+    pi_env_daemon.frame.obj_u64(mut req, "from", from)
+    follow(id, move fd, req.finish(), .None, output, controls, terminals)?
+}
+
+/// List all live or ended kept terminals in `scope` (`ptyList { scope }`), oldest first.
+pub fn list(json: std.json.Value) -> std.json.Value needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+} fails { pi_env_daemon.frame.Failure } {
+    let scope = req_scope(json)?
+    let folder_opt = scope_folder_existing(scope)?
+    let .Some(folder) = folder_opt else {
+        let empty = pi_env_daemon.frame.new_obj()
+        empty.push("terminals", std.json.Value.List { items: std.buf.new<std.json.Value>() })
+        return empty.finish()
+    }
+    let term_ids = list_ids(folder)
+    let entries: Vec<std.json.Value> = []
+    for tid in term_ids {
+        let conn = try connect_holder(folder, tid)
+        match move conn {
+            .Ok(fd) => {
+                let req = pi_env_daemon.frame.new_obj()
+                pi_env_daemon.frame.obj_u64(mut req, "protocol", PROTOCOL)
+                pi_env_daemon.frame.obj_str(mut req, "scope", scope)
+                pi_env_daemon.frame.obj_str(mut req, "op", "info")
+                if (try ask_holder(move fd, req.finish(), INFO_LIMIT_MS)) is .Ok(info) {
+                    entries.push(info)
+                }
+            }
+            .Err(err) => {
+                if is_gone(err) {
+                    remove_files(folder, tid)
+                }
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        let sa = pi_env_daemon.frame.json_u64(a, "startedAt") ?? 0u64
+        let sb = pi_env_daemon.frame.json_u64(b, "startedAt") ?? 0u64
+        if sa < sb {
+            .Less
+        } else if sa > sb {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    let items = std.buf.new<std.json.Value>()
+    for e in entries {
+        items.push(e.clone())
+    }
+    let out = pi_env_daemon.frame.new_obj()
+    out.push("terminals", std.json.Value.List { items: move items })
+    out.finish()
+}
+
+/// Kill a kept terminal's program session and stop its holder (`ptyClose { scope, id }`).
+pub fn close(json: std.json.Value) -> std.json.Value needs {
+    pi_env_daemon.sys.DaemonPosix,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+} fails { pi_env_daemon.frame.Failure } {
+    let scope = req_scope(json)?
+    let term_id = pi_env_daemon.frame.json_str(json, "id") ?? {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "missing field id")
+    }
+    let (_, fd) = open_holder(scope, term_id)?
+    let req = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_u64(mut req, "protocol", PROTOCOL)
+    pi_env_daemon.frame.obj_str(mut req, "scope", scope)
+    pi_env_daemon.frame.obj_str(mut req, "op", "close")
+    let _ = ask_holder(move fd, req.finish(), CLOSE_LIMIT_MS)?
+    pi_env_daemon.frame.empty_obj()
+}
+
+/// CLI entrypoint for `pi-env hold <folder> <id>`, started detached by `kept.start`.
+pub fn hold(args: [str]) -> u8 needs {
+    pi_env_daemon.sys.DaemonPosix,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: pi-env hold <folder> <id> (started by pi-env serve)")
+        return 2u8
+    }
+    let folder = args[0u64]
+    let term_id = args[1u64]
+    if !valid_id(term_id) {
+        return 2u8
+    }
+    let raw_req = std.sys.Stdio.read_all_bytes(pi_env_daemon.frame.MAX_FRAME) catch {
+        std.sys.IoError { .. } => std.bytes.Bytes.new(),
+    }
+    let req_text = std.text.from_utf8_lossy(raw_req.view_of())
+    let json = std.json.decode<std.json.Value>(req_text) catch {
+        std.json.Bad { .. } => {
+            emit_holder_error(pi_env_daemon.frame.Failure.new("EINVAL", "invalid request JSON"))
+            return 1u8
+        }
+    }
+    let scope = extract_keep_scope(json) catch {
+        f => {
+            emit_holder_error(f)
+            return 1u8
+        }
+    }
+    if scope.is_empty() {
+        emit_holder_error(pi_env_daemon.frame.Failure.new("EINVAL", "keep needs scope"))
+        return 1u8
+    }
+    let pty_req = pi_env_daemon.pty.PtyRequest.from_json(json) catch {
+        f => {
+            emit_holder_error(f)
+            return 1u8
+        }
+    }
+    let listener_pair = bind_listener(folder, term_id, scope) catch {
+        f => {
+            emit_holder_error(f)
+            return 1u8
+        }
+    }
+    let (listen_raw, listen_ino) = listener_pair
+    let started_res = try pi_env_daemon.pty.spawn_pty(pty_req)
+    let started = match move started_res {
+        .Ok(s) => s,
+        .Err(f) => {
+            close_raw(listen_raw)
+            remove_files(folder, term_id)
+            emit_holder_error(f)
+            return 1u8
+        }
+    }
+    let p = started.pty
+    let pid = started.pid
+    let master_fd = started.master_fd
+    let tag: std.json.Value = match json.get_view("keep") {
+        .Some(k) => match k.get_view("tag") {
+            .Some(tv) => tv.to_owned(),
+            .None => std.json.Value.Null,
+        },
+        .None => std.json.Value.Null,
+    }
+    let started_at_ns = std.time.wall_ns()
+    let started_at = if started_at_ns > 0i64 { (started_at_ns / 1_000_000i64).to_u64() } else { 0u64 }
+    let groups = pi_env_daemon.exec.Groups.new()
+    let token = pi_env_daemon.exec.Groups.register(groups, pid.to_i32())
+    let state = std.sync.Shared.new_mutex<HolderState>(HolderState {
+        ring: Ring.new(),
+        cols: pty_req.cols,
+        rows: pty_req.rows,
+        pid,
+        master_fd,
+        input_chunks: [],
+        input_head: 0u64,
+        pending_resize: .None,
+        exit_code: .None,
+        sending: 0u64,
+        closing: false,
+        listener_inode: listen_ino,
+        folder: folder.clone(),
+        id: term_id.clone(),
+        scope: scope.clone(),
+        tag: move tag,
+        started_at,
+    })
+    write_metadata(state)
+    let ok_obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_u64(mut ok_obj, "pid", pid.to_u64())
+    write_stdout_line("${std.json.encode(ok_obj.finish())}\n")
+    detach_stdio()
+
+    let (grp_map, grp_next) = pi_env_daemon.exec.Groups.into_raw(move groups)
+    scope {
+        let t_accept = fork {
+            accept_loop(
+                state.share(),
+                grp_map.share(),
+                grp_next.share(),
+                token,
+                listen_raw,
+            )
+        }
+        collect_pty(
+            state.share(),
+            pi_env_daemon.exec.Groups.from_raw(grp_map.share(), grp_next.share()),
+            token,
+            move p,
+        )
+        linger_after_exit(state.share())
+        let _ = std.tasks.Task.join_ok(move t_accept)
+    }
+    let groups_end = pi_env_daemon.exec.Groups.from_raw(move grp_map, move grp_next)
+    pi_env_daemon.exec.Groups.release(move groups_end)
+    std.sync.Shared.release_mutex(move state)
+    0u8
+}
+
+fn collect_pty(
+    move state: std.sync.Shared<std.sync.Mutex<HolderState>>,
+    move groups: pi_env_daemon.exec.Groups,
+    token: u64,
+    move p: pty.Pty,
+) needs { pi_env_daemon.sys.DaemonPosix, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let cur_p = p
+    let cur_chunk: Vec<u8> = []
+    let cur_off: u64 = 0u64
+    let exit_opt: Option<i64> = .None
+    let idle_deadline_ms: Option<u64> = .None
+    let eof = false
+    let buf = std.bytes.Bytes.with_capacity(READ_BUF_BYTES)
+    let timer = std.time.Timer.start()
+    loop {
+        let closing = std.sync.Shared.with_mutex(state) { mut st => st.closing }
+        if closing {
+            pi_env_daemon.exec.Groups.kill(groups, token)
+            break
+        }
+        if exit_opt.is_some() && eof {
+            break
+        }
+        if idle_deadline_ms is .Some(idle_ms) {
+            if timer.elapsed_ms() >= idle_ms {
+                break
+            }
+        }
+        let resize_opt = std.sync.Shared.with_mutex(state) { mut st =>
+            let sz = st.pending_resize
+            st.pending_resize = .None
+            sz
+        }
+        if resize_opt is .Some((cols, rows)) {
+            if (try cur_p.resize(pty.WinSize.new(rows, cols))) is .Ok(()) {
+                std.sync.Shared.with_mutex(state) { mut st =>
+                    st.cols = cols
+                    st.rows = rows
+                }
+                write_metadata(state)
+            }
+        }
+        let (next_chunk, next_off, progressed) = pump_holder_input(
+            mut cur_p,
+            state,
+            move cur_chunk,
+            cur_off,
+        )
+        cur_chunk = next_chunk
+        cur_off = next_off
+        let got_out = false
+        if !eof {
+            buf.clear()
+            let wait_ms = if progressed { 0i64 } else { POLL_SLEEP_MS }
+            let r = try cur_p.read_within(mut buf, std.time.millis(wait_ms))
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        if cur_p.is_eof() {
+                            eof = true
+                        }
+                    } else {
+                        got_out = true
+                        std.sync.Shared.with_mutex(state) { mut st =>
+                            st.ring.push(buf.view_of())
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if !(e.kind is .TimedOut) {
+                        eof = true
+                    }
+                }
+            }
+        }
+        if got_out && exit_opt.is_some() {
+            idle_deadline_ms = .Some(timer.elapsed_ms() + EXIT_GRACE_MS)
+        }
+        if exit_opt.is_none() {
+            if cur_p.try_wait() is .Some(st) {
+                exit_opt = .Some(pi_env_daemon.pty.exit_code_of(st))
+                idle_deadline_ms = .Some(timer.elapsed_ms() + EXIT_GRACE_MS)
+            }
+        }
+        if !got_out && eof && !progressed {
+            std.tasks.sleep(std.time.millis(POLL_SLEEP_MS)) catch {
+                std.tasks.Cancelled { .. } => break,
+            }
+        }
+    }
+    pi_env_daemon.exec.Groups.kill(groups, token)
+    pi_env_daemon.exec.Groups.forget(groups, token)
+    let final_st = cur_p.kill_and_close()
+    let code = match exit_opt {
+        .Some(c) => c,
+        .None => pi_env_daemon.pty.exit_code_of(final_st),
+    }
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.master_fd = -1i32
+        st.exit_code = .Some(code)
+    }
+    write_metadata(state)
+    pi_env_daemon.exec.Groups.release(move groups)
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn linger_after_exit(move state: std.sync.Shared<std.sync.Mutex<HolderState>>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    loop {
+        let (closing, folder, id) = std.sync.Shared.with_mutex(state) { mut st =>
+            (st.closing, st.folder.clone(), st.id.clone())
+        }
+        if closing {
+            std.sync.Shared.release_mutex(move state)
+            return
+        }
+        if timer.elapsed_ms() >= ENDED_LIFETIME_MS {
+            remove_files(folder, id)
+            std.sync.Shared.release_mutex(move state)
+            return
+        }
+        std.tasks.sleep(std.time.millis(200i64)) catch {
+            std.tasks.Cancelled { .. } => {
+                std.sync.Shared.release_mutex(move state)
+                return
+            }
+        }
+    }
+}
+
+fn accept_loop(
+    move state: std.sync.Shared<std.sync.Mutex<HolderState>>,
+    move grp_map: std.sync.Shared<std.sync.Mutex<Map<u64, i32>>>,
+    move grp_next: std.sync.Shared<std.sync.Atomic<u64>>,
+    token: u64,
+    listen_raw: i32,
+) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let cur_listen = listen_raw
+    set_nonblock_quiet(cur_listen)
+    let my_uid = pi_env_daemon.sys.current_uid()
+    let check_timer = std.time.Timer.start()
+    scope {
+        let conns = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let closing = std.sync.Shared.with_mutex(state) { mut st => st.closing }
+            if closing {
+                break
+            }
+            conns = reap_tasks(move conns)
+            let lf = std.os.from_raw(cur_listen)
+            let acc_res = try std.os.accept_nonblocking(lf)
+            let _ = std.os.into_raw(move lf)
+            match move acc_res {
+                .Ok(client_fd) => {
+                    let peer_ok = match try std.os.unix_peer(client_fd) {
+                        .Ok(peer) => peer.uid() == my_uid,
+                        .Err(_) => false,
+                    }
+                    if !peer_ok {
+                        std.os.close_quiet(move client_fd)
+                    } else {
+                        let client_raw = std.os.into_raw(move client_fd)
+                        let t = fork {
+                            serve_connection(
+                                state.share(),
+                                pi_env_daemon.exec.Groups.from_raw(grp_map.share(), grp_next.share()),
+                                token,
+                                client_raw,
+                            )
+                        }
+                        conns.push_linear(move t)
+                    }
+                }
+                .Err(_) => {
+                    std.tasks.sleep(std.time.millis(ACCEPT_SLEEP_MS)) catch {
+                        std.tasks.Cancelled { .. } => break,
+                    }
+                }
+            }
+            if check_timer.elapsed_ms() >= CHECK_INTERVAL_MS {
+                check_timer = std.time.Timer.start()
+                let repaired = repair_files(state)
+                if repaired is .Some(new_listen) {
+                    close_raw(cur_listen)
+                    cur_listen = new_listen
+                    set_nonblock_quiet(cur_listen)
+                }
+            }
+        }
+        conns.drain_with { move t =>
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+    close_raw(cur_listen)
+    std.sync.Shared.release_mutex(move grp_map)
+    std.sync.Shared.release(move grp_next)
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn serve_connection(
+    move state: std.sync.Shared<std.sync.Mutex<HolderState>>,
+    move groups: pi_env_daemon.exec.Groups,
+    token: u64,
+    client_raw: i32,
+) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    set_nonblock_quiet(client_raw)
+    let sr = pi_env_daemon.frame.StreamReader.new()
+    let first_opt = read_one_frame(client_raw, mut sr, INFO_LIMIT_MS)
+    let .Some(first) = first_opt else {
+        close_raw(client_raw)
+        pi_env_daemon.exec.Groups.release(move groups)
+        std.sync.Shared.release_mutex(move state)
+        return
+    }
+    let proto = pi_env_daemon.frame.json_u64(first.json, "protocol") ?? 0u64
+    if proto != PROTOCOL {
+        send_raw_frame(client_raw, pi_env_daemon.frame.ERROR, first.id, pi_env_daemon.frame.Failure.new("EPROTO", "the kept terminal's holder speaks another version").to_json(), [])
+        close_raw(client_raw)
+        pi_env_daemon.exec.Groups.release(move groups)
+        std.sync.Shared.release_mutex(move state)
+        return
+    }
+    let expected_scope = std.sync.Shared.with_mutex(state) { mut st => st.scope.clone() }
+    let req_sc = pi_env_daemon.frame.json_str(first.json, "scope") ?? ""
+    if req_sc != expected_scope {
+        send_raw_frame(client_raw, pi_env_daemon.frame.ERROR, first.id, pi_env_daemon.frame.Failure.new("ENOENT", "no kept terminal with this id").to_json(), [])
+        close_raw(client_raw)
+        pi_env_daemon.exec.Groups.release(move groups)
+        std.sync.Shared.release_mutex(move state)
+        return
+    }
+    let op = pi_env_daemon.frame.json_str(first.json, "op") ?? ""
+    match op {
+        "info" => {
+            let info = build_info(state)
+            send_raw_frame(client_raw, pi_env_daemon.frame.RESULT, first.id, info, [])
+        }
+        "close" => {
+            close_holder(state, groups, token)
+            send_raw_frame(client_raw, pi_env_daemon.frame.RESULT, first.id, pi_env_daemon.frame.empty_obj(), [])
+            close_raw(client_raw)
+            std.sys.Process.exit(0u8)
+        }
+        "attach" => {
+            let from_req = pi_env_daemon.frame.json_u64(first.json, "from") ?? 0u64
+            serve_attachment(state, client_raw, mut sr, from_req)
+        }
+        _ => {
+            send_raw_frame(client_raw, pi_env_daemon.frame.ERROR, first.id, pi_env_daemon.frame.Failure.new("EINVAL", "unknown holder operation").to_json(), [])
+        }
+    }
+    close_raw(client_raw)
+    pi_env_daemon.exec.Groups.release(move groups)
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn serve_attachment(
+    state: std.sync.Shared<std.sync.Mutex<HolderState>>,
+    client_raw: i32,
+    mut sr: pi_env_daemon.frame.StreamReader,
+    requested: u64,
+) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let attached = std.sync.Shared.with_mutex(state) { mut st =>
+        st.sending += 1u64
+        let start = st.ring.start
+        let end = st.ring.end()
+        let from = if requested < start {
+            start
+        } else if requested > end {
+            end
+        } else {
+            requested
+        }
+        let skipped = if start > requested { start - requested } else { 0u64 }
+        let obj = pi_env_daemon.frame.new_obj()
+        pi_env_daemon.frame.obj_str(mut obj, "kind", "attached")
+        pi_env_daemon.frame.obj_u64(mut obj, "pid", st.pid.to_u64())
+        pi_env_daemon.frame.obj_u64(mut obj, "cols", st.cols.to_u64())
+        pi_env_daemon.frame.obj_u64(mut obj, "rows", st.rows.to_u64())
+        pi_env_daemon.frame.obj_u64(mut obj, "from", from)
+        pi_env_daemon.frame.obj_u64(mut obj, "skipped", skipped)
+        pi_env_daemon.frame.obj_u64(mut obj, "end", end)
+        (obj.finish(), from)
+    }
+    let (att_json, offset) = attached
+    if !send_raw_frame(client_raw, pi_env_daemon.frame.EVENT, 0u32, att_json, []) {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            if st.sending > 0u64 {
+                st.sending -= 1u64
+            }
+        }
+        return
+    }
+    let ended_sent = false
+    let buf = Vec.filled<u8>(READ_BUF_BYTES, 0u8)
+    let write_failed = false
+    loop {
+        // Send pending output or ended event.
+        let sent_any = false
+        loop {
+            let next_act: (u8, i64, u64, Vec<u8>) = std.sync.Shared.with_mutex(state) { mut st =>
+                if st.exit_code is .Some(code) && !ended_sent {
+                    (1u8, code, st.ring.end(), [])
+                } else if offset < st.ring.end() {
+                    let at = if offset < st.ring.start { st.ring.start } else { offset }
+                    let chunk = st.ring.read(at)
+                    (2u8, 0i64, at, chunk)
+                } else if st.exit_code.is_some() {
+                    (3u8, 0i64, 0u64, [])
+                } else {
+                    (0u8, 0i64, 0u64, [])
+                }
+            }
+            let (tag, code, pos, chunk) = next_act
+            if tag == 0u8 {
+                break
+            }
+            if tag == 3u8 {
+                let fd = std.os.from_raw(client_raw)
+                let sh = try std.os.shutdown_write(fd)
+                let _ = match sh {
+                    .Ok(()) => 0i32,
+                    .Err(e) => e.code,
+                }
+                let _ = std.os.into_raw(move fd)
+                std.sync.Shared.with_mutex(state) { mut st =>
+                    if st.sending > 0u64 {
+                        st.sending -= 1u64
+                    }
+                }
+                return
+            }
+            if tag == 1u8 {
+                ended_sent = true
+                let obj = pi_env_daemon.frame.new_obj()
+                pi_env_daemon.frame.obj_str(mut obj, "kind", "ended")
+                pi_env_daemon.frame.obj_i64(mut obj, "exitCode", code)
+                pi_env_daemon.frame.obj_u64(mut obj, "end", pos)
+                if !send_raw_frame(client_raw, pi_env_daemon.frame.EVENT, 0u32, obj.finish(), []) {
+                    write_failed = true
+                    break
+                }
+                sent_any = true
+            } else {
+                let obj = pi_env_daemon.frame.new_obj()
+                pi_env_daemon.frame.obj_str(mut obj, "kind", "output")
+                pi_env_daemon.frame.obj_u64(mut obj, "offset", pos)
+                let chunk_len = chunk.len()
+                if !send_raw_frame(client_raw, pi_env_daemon.frame.EVENT, 0u32, obj.finish(), chunk.view_of()) {
+                    write_failed = true
+                    break
+                }
+                offset = pos + chunk_len
+                sent_any = true
+            }
+        }
+        if write_failed {
+            break
+        }
+        // Drain frames already buffered by `read_one_frame` before polling the socket.
+        let (drained_req, req_err) = drain_attachment_requests(state, client_raw, mut sr)
+        if req_err {
+            break
+        }
+        let got_in = drained_req
+        let fd = std.os.from_raw(client_raw)
+        let r = try std.os.read(fd, mut buf.items.slice_mut(0u64, buf.len()))
+        let _ = std.os.into_raw(move fd)
+        match r {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                got_in = true
+                sr.push(buf.view_of()[0u64..n])
+                let (_, post_err) = drain_attachment_requests(state, client_raw, mut sr)
+                if post_err {
+                    write_failed = true
+                }
+            }
+            .Err(err) => {
+                if err.code != std.os.EAGAIN && err.code != std.os.EINTR {
+                    break
+                }
+            }
+        }
+        if write_failed {
+            break
+        }
+        if !sent_any && !got_in {
+            std.tasks.sleep(std.time.millis(POLL_SLEEP_MS)) catch {
+                std.tasks.Cancelled { .. } => break,
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if st.sending > 0u64 {
+            st.sending -= 1u64
+        }
+    }
+}
+
+fn close_holder(
+    state: std.sync.Shared<std.sync.Mutex<HolderState>>,
+    groups: pi_env_daemon.exec.Groups,
+    token: u64,
+) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let (folder, id) = std.sync.Shared.with_mutex(state) { mut st =>
+        st.closing = true
+        (st.folder.clone(), st.id.clone())
+    }
+    pi_env_daemon.exec.Groups.kill(groups, token)
+    let kill_timer = std.time.Timer.start()
+    while kill_timer.elapsed_ms() < KILL_LIMIT_MS {
+        let done = std.sync.Shared.with_mutex(state) { mut st => st.exit_code.is_some() }
+        if done {
+            break
+        }
+        std.tasks.sleep(std.time.millis(10i64)) catch {
+            std.tasks.Cancelled { .. } => break,
+        }
+    }
+    let drain_timer = std.time.Timer.start()
+    while drain_timer.elapsed_ms() < DRAIN_LIMIT_MS {
+        let sending = std.sync.Shared.with_mutex(state) { mut st => st.sending }
+        if sending == 0u64 {
+            break
+        }
+        std.tasks.sleep(std.time.millis(10i64)) catch {
+            std.tasks.Cancelled { .. } => break,
+        }
+    }
+    remove_files(folder, id)
+}
+
+fn follow(
+    id: u32,
+    move fd: std.os.Fd,
+    request: std.json.Value,
+    kept_id: Option<str>,
+    output: pi_env_daemon.exec.Output,
+    controls: pi_env_daemon.exec.Controls,
+    terminals: pi_env_daemon.pty.Terminals,
+) -> std.json.Value needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } fails { pi_env_daemon.frame.Failure } {
+    let raw_fd = std.os.into_raw(move fd)
+    set_nonblock_quiet(raw_fd)
+    if pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+        close_raw(raw_fd)
+        fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+    }
+    if !send_raw_frame(raw_fd, pi_env_daemon.frame.REQUEST, 0u32, request, []) {
+        close_raw(raw_fd)
+        fail pi_env_daemon.frame.Failure.new("ECONNRESET", "the kept terminal's holder ended")
+    }
+    let sr = pi_env_daemon.frame.StreamReader.new()
+    let first_opt = read_one_frame(raw_fd, mut sr, INFO_LIMIT_MS)
+    let .Some(first) = first_opt else {
+        close_raw(raw_fd)
+        fail pi_env_daemon.frame.Failure.new("ECONNRESET", "the kept terminal's holder ended")
+    }
+    if first.kind == pi_env_daemon.frame.ERROR {
+        close_raw(raw_fd)
+        let code = pi_env_daemon.frame.json_str(first.json, "code") ?? "unknown"
+        let msg = pi_env_daemon.frame.json_str(first.json, "message") ?? ""
+        fail pi_env_daemon.frame.Failure.new(code, msg)
+    }
+    pi_env_daemon.pty.Terminals.register_kept(terminals, id)
+    let first_event = match kept_id {
+        .Some(kid) => {
+            let ev = pi_env_daemon.frame.new_obj()
+            pi_env_daemon.frame.obj_str(mut ev, "kind", "started")
+            pi_env_daemon.frame.obj_u64(mut ev, "pid", pi_env_daemon.frame.json_u64(first.json, "pid") ?? 0u64)
+            pi_env_daemon.frame.obj_str(mut ev, "kept", kid)
+            ev.finish()
+        }
+        .None => first.json,
+    }
+    pi_env_daemon.exec.Output.control(output, pi_env_daemon.frame.Frame {
+        kind: pi_env_daemon.frame.EVENT,
+        id,
+        json: first_event,
+        payload: [],
+    })
+
+    let buf = Vec.filled<u8>(READ_BUF_BYTES, 0u8)
+    let exit_opt: Option<i64> = .None
+    let aborted = false
+    let loop_done = false
+    while !loop_done {
+        if pi_env_daemon.exec.Controls.is_aborted(controls, id) || pi_env_daemon.exec.Controls.is_killed(controls, id) {
+            aborted = true
+            break
+        }
+        let cmds = pi_env_daemon.pty.Terminals.drain_kept(terminals, id)
+        let wrote_any = false
+        for cmd in cmds {
+            if send_raw_frame(raw_fd, cmd.kind, cmd.id, cmd.json, cmd.payload.view_of()) {
+                wrote_any = true
+            } else {
+                loop_done = true
+                break
+            }
+        }
+        if loop_done {
+            break
+        }
+        // Drain frames already buffered by `read_one_frame` before polling the socket.
+        let (drained_in, drain_err) = drain_follow_frames(id, mut sr, output, terminals, mut exit_opt)
+        if drain_err {
+            loop_done = true
+            break
+        }
+        let got_in = drained_in
+        let hfd = std.os.from_raw(raw_fd)
+        let r = try std.os.read(hfd, mut buf.items.slice_mut(0u64, buf.len()))
+        let _ = std.os.into_raw(move hfd)
+        match r {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                got_in = true
+                sr.push(buf.view_of()[0u64..n])
+                let (_, post_err) = drain_follow_frames(id, mut sr, output, terminals, mut exit_opt)
+                if post_err {
+                    loop_done = true
+                }
+            }
+            .Err(err) => {
+                if err.code != std.os.EAGAIN && err.code != std.os.EINTR {
+                    break
+                }
+            }
+        }
+        if !got_in && !wrote_any && !loop_done {
+            std.tasks.sleep(std.time.millis(POLL_SLEEP_MS)) catch {
+                std.tasks.Cancelled { .. } => {
+                    aborted = true
+                    break
+                }
+            }
+        }
+    }
+    close_raw(raw_fd)
+    let pending_asks = pi_env_daemon.pty.Terminals.remove_kept(terminals, id)
+    for asked in pending_asks {
+        pi_env_daemon.exec.Output.control(output, pi_env_daemon.frame.Frame {
+            kind: pi_env_daemon.frame.ERROR,
+            id: asked,
+            json: pi_env_daemon.frame.Failure.new("EBADF", "the terminal has ended").to_json(),
+            payload: [],
+        })
+    }
+    if aborted {
+        fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+    }
+    let code = exit_opt ?? {
+        fail pi_env_daemon.frame.Failure.new("ECONNRESET", "the kept terminal's holder ended before its program")
+    }
+    let res = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_i64(mut res, "exitCode", code)
+    res.finish()
+}
+
+fn start_holder(
+    folder: str,
+    term_id: str,
+    json: std.json.Value,
+) needs { std.sys.Clock, std.sys.Process } fails { pi_env_daemon.frame.Failure } {
+    let exe = pi_env_daemon.sys.self_exe() ?? {
+        fail pi_env_daemon.frame.Failure.new("spawn_error", "cannot locate pi-env executable")
+    }
+    let cmd = std.sys.command(exe)
+    cmd.args = ["hold", folder.clone(), term_id.clone()]
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        err => fail pi_env_daemon.frame.Failure.new(
+            "spawn_error",
+            pi_env_daemon.fs.io_failure(err, "spawn", exe).message,
+        ),
+    }
+    let body = std.json.encode(json)
+    let raw = std.bytes.of_str(body)
+    let wr_ok = (try child.write_all(raw.view_of())).is_ok()
+    child.close_stdin()
+    let line_buf = std.bytes.Bytes.new()
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < INFO_LIMIT_MS {
+        let r = try child.read_stdout_within(mut line_buf, 100_000_000u64)
+        match r {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                if contains_byte(line_buf.view_of(), 10u8) {
+                    break
+                }
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => {}
+            .Err(_) => break,
+        }
+    }
+    let det = child.detach()
+    match move det {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: ch, error: _ }) => ch.abort(),
+    }
+    let line = std.text.from_utf8_lossy(line_buf.view_of()).trim().clone()
+    let report = std.json.decode<std.json.Value>(line) catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    if pi_env_daemon.frame.json_u64(report, "pid").is_some() {
+        return
+    }
+    if report.get_view("error") is .Some(err_v) {
+        let err_owned = err_v.to_owned()
+        let code = pi_env_daemon.frame.json_str(err_owned, "code") ?? "spawn_error"
+        let msg = pi_env_daemon.frame.json_str(err_owned, "message") ?? ""
+        fail pi_env_daemon.frame.Failure.new(code, msg)
+    }
+    if !wr_ok {
+        fail pi_env_daemon.frame.Failure.new("spawn_error", "the kept terminal's holder took no request")
+    }
+    fail pi_env_daemon.frame.Failure.new("spawn_error", "the kept terminal's holder did not start")
+}
+
+fn open_holder(
+    scope: str,
+    term_id: str,
+) -> (str, std.os.Fd) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Env, std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let folder_opt = scope_folder_existing(scope)?
+    let .Some(folder) = folder_opt else {
+        fail unknown_terminal()
+    }
+    if !valid_id(term_id) {
+        fail unknown_terminal()
+    }
+    let fd = connect_holder(folder, term_id) catch {
+        err => {
+            if is_gone(err) {
+                remove_files(folder, term_id)
+            }
+            fail unknown_terminal()
+        }
+    }
+    (folder, move fd)
+}
+
+fn ask_holder(
+    move fd: std.os.Fd,
+    request: std.json.Value,
+    timeout_ms: u64,
+) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { pi_env_daemon.frame.Failure } {
+    let raw_fd = std.os.into_raw(move fd)
+    set_nonblock_quiet(raw_fd)
+    if !send_raw_frame(raw_fd, pi_env_daemon.frame.REQUEST, 1u32, request, []) {
+        close_raw(raw_fd)
+        fail pi_env_daemon.frame.Failure.new("ECONNRESET", "the kept terminal's holder ended")
+    }
+    let sr = pi_env_daemon.frame.StreamReader.new()
+    let reply_opt = read_one_frame(raw_fd, mut sr, timeout_ms)
+    close_raw(raw_fd)
+    let .Some(reply) = reply_opt else {
+        fail pi_env_daemon.frame.Failure.new("ECONNRESET", "the kept terminal's holder ended")
+    }
+    if reply.kind == pi_env_daemon.frame.ERROR {
+        let code = pi_env_daemon.frame.json_str(reply.json, "code") ?? "unknown"
+        let msg = pi_env_daemon.frame.json_str(reply.json, "message") ?? ""
+        fail pi_env_daemon.frame.Failure.new(code, msg)
+    }
+    reply.json
+}
+
+fn drain_attachment_requests(
+    state: std.sync.Shared<std.sync.Mutex<HolderState>>,
+    client_raw: i32,
+    mut sr: pi_env_daemon.frame.StreamReader,
+) -> (bool, bool) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Fs } {
+    let any = false
+    loop {
+        let nf = try sr.next_frame()
+        match nf {
+            .Err(_) => return (any, true),
+            .Ok(.None) => return (any, false),
+            .Ok(.Some(req)) => {
+                any = true
+                let op = pi_env_daemon.frame.json_str(req.json, "op") ?? ""
+                match op {
+                    "write" => {
+                        std.sync.Shared.with_mutex(state) { mut st =>
+                            if st.exit_code.is_none() && !req.payload.is_empty() {
+                                st.input_chunks.push(req.payload.clone())
+                            }
+                        }
+                    }
+                    "resize" => {
+                        if pi_env_daemon.frame.json_u64(req.json, "cols") is .Some(c) {
+                            if pi_env_daemon.frame.json_u64(req.json, "rows") is .Some(rows) {
+                                std.sync.Shared.with_mutex(state) { mut st =>
+                                    if st.exit_code.is_none() {
+                                        st.pending_resize = .Some((c.to_u16(), rows.to_u16()))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "foreground" => {
+                        let fg_pair = std.sync.Shared.with_mutex(state) { mut st =>
+                            if st.exit_code.is_some() {
+                                Option.None
+                            } else {
+                                Option.Some((st.master_fd, st.pid))
+                            }
+                        }
+                        match fg_pair {
+                            .Some((mfd, pid)) => {
+                                let fg = pi_env_daemon.pty.foreground_json(mfd, pid)
+                                if !send_raw_frame(client_raw, pi_env_daemon.frame.RESULT, req.id, fg, []) {
+                                    return (any, true)
+                                }
+                            }
+                            .None => {
+                                let err = pi_env_daemon.frame.Failure.new("EBADF", "the terminal has ended").to_json()
+                                if !send_raw_frame(client_raw, pi_env_daemon.frame.ERROR, req.id, err, []) {
+                                    return (any, true)
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (any, false)
+}
+
+fn drain_follow_frames(
+    id: u32,
+    mut sr: pi_env_daemon.frame.StreamReader,
+    output: pi_env_daemon.exec.Output,
+    terminals: pi_env_daemon.pty.Terminals,
+    mut exit_opt: Option<i64>,
+) -> (bool, bool) {
+    let any = false
+    loop {
+        let nf = try sr.next_frame()
+        match nf {
+            .Err(_) => return (any, true),
+            .Ok(.None) => return (any, false),
+            .Ok(.Some(frame)) => {
+                any = true
+                if frame.kind == pi_env_daemon.frame.EVENT {
+                    let ek = pi_env_daemon.frame.json_str(frame.json, "kind") ?? ""
+                    if ek == "output" {
+                        let obj = pi_env_daemon.frame.new_obj()
+                        pi_env_daemon.frame.obj_str(mut obj, "kind", "output")
+                        pi_env_daemon.frame.obj_u64(mut obj, "offset", pi_env_daemon.frame.json_u64(frame.json, "offset") ?? 0u64)
+                        pi_env_daemon.exec.Output.bulk(
+                            output,
+                            pi_env_daemon.frame.Frame {
+                                kind: pi_env_daemon.frame.EVENT,
+                                id,
+                                json: obj.finish(),
+                                payload: move frame.payload,
+                            },
+                            0u32,
+                        )
+                    } else if ek == "ended" {
+                        pi_env_daemon.pty.Terminals.mark_kept_ended(terminals, id)
+                        exit_opt = json_i64(frame.json, "exitCode")
+                    }
+                } else if frame.kind == pi_env_daemon.frame.RESULT || frame.kind == pi_env_daemon.frame.ERROR {
+                    pi_env_daemon.pty.Terminals.finish_kept_ask(terminals, id, frame.id)
+                    pi_env_daemon.exec.Output.control(output, move frame)
+                }
+            }
+        }
+    }
+    (any, false)
+}
+
+fn read_one_frame(
+    raw_fd: i32,
+    mut sr: pi_env_daemon.frame.StreamReader,
+    timeout_ms: u64,
+) -> Option<pi_env_daemon.frame.Frame> needs { std.os.Libc, std.sys.Clock } {
+    let buf = Vec.filled<u8>(READ_BUF_BYTES, 0u8)
+    let timer = std.time.Timer.start()
+    loop {
+        if (try sr.next_frame()) is .Ok(.Some(frame)) {
+            return .Some(move frame)
+        }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= timeout_ms {
+            return .None
+        }
+        let rem = timeout_ms - elapsed
+        let poll_ms = if rem < 100u64 { rem.to_i32() } else { 100i32 }
+        let ready = std.os.term_poll(raw_fd, std.os.POLLIN, poll_ms)
+        if ready < 0i32 {
+            return .None
+        }
+        if ready == 0i32 {
+            continue
+        }
+        let fd = std.os.from_raw(raw_fd)
+        let r = try std.os.read(fd, mut buf.items.slice_mut(0u64, buf.len()))
+        let _ = std.os.into_raw(move fd)
+        match r {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .None
+                }
+                sr.push(buf.view_of()[0u64..n])
+            }
+            .Err(err) => {
+                if err.code != std.os.EAGAIN && err.code != std.os.EINTR {
+                    return .None
+                }
+            }
+        }
+    }
+}
+
+fn send_raw_frame(
+    raw_fd: i32,
+    kind: u8,
+    id: u32,
+    json: std.json.Value,
+    payload: [u8],
+) -> bool needs { std.os.Libc } {
+    let bytes = pi_env_daemon.frame.encode_frame(kind, id, json, payload) catch {
+        pi_env_daemon.frame.FrameError { .. } => return false,
+    }
+    let wr = try std.os.write_raw_all(raw_fd, bytes.view_of())
+    wr is .Ok(())
+}
+
+fn pump_holder_input(
+    mut p: pty.Pty,
+    state: std.sync.Shared<std.sync.Mutex<HolderState>>,
+    move cur_chunk: Vec<u8>,
+    cur_off: u64,
+) -> (Vec<u8>, u64, bool) needs { pty.PtySys, std.os.Libc } {
+    let chunk = cur_chunk
+    let off = cur_off
+    if off >= chunk.len() {
+        let next_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(state) { mut st =>
+            if st.input_head < st.input_chunks.len() {
+                let idx = st.input_head
+                st.input_head += 1u64
+                let bytes = st.input_chunks[idx].clone()
+                if st.input_head == st.input_chunks.len() {
+                    st.input_chunks.clear()
+                    st.input_head = 0u64
+                }
+                Option.Some(bytes)
+            } else {
+                Option.None
+            }
+        }
+        let .Some(next) = next_opt else {
+            return ([], 0u64, false)
+        }
+        chunk = next
+        off = 0u64
+    }
+    let progressed = false
+    while off < chunk.len() {
+        let slice = chunk.view_of()[off..chunk.len()]
+        let wr = try p.write_some(slice)
+        match wr {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                off += n
+                progressed = true
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+            .Err(_) => return ([], 0u64, false),
+        }
+    }
+    if off >= chunk.len() {
+        chunk = []
+        off = 0u64
+    }
+    (chunk, off, progressed)
+}
+
+fn repair_files(state: std.sync.Shared<std.sync.Mutex<HolderState>>) -> Option<i32> needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let (closing, folder, id, scope, old_ino) = std.sync.Shared.with_mutex(state) { mut st =>
+        (st.closing, st.folder.clone(), st.id.clone(), st.scope.clone(), st.listener_inode)
+    }
+    if closing {
+        return .None
+    }
+    let sock = socket_path(folder, id)
+    let sock_ok = match try std.os.lstat(sock) {
+        .Ok(cst) => std.sys.stat_ino(cst) == old_ino,
+        .Err(_) => false,
+    }
+    let meta_ok = (try std.sys.Fs.exists(metadata_path(folder, id))).unwrap_or(false)
+    if sock_ok && meta_ok {
+        return .None
+    }
+    if sock_ok {
+        if (try claim_folder(folder, scope)).is_err() {
+            return .None
+        }
+        write_metadata(state)
+        return .None
+    }
+    let rebound = bind_listener(folder, id, scope) catch {
+        pi_env_daemon.frame.Failure { .. } => return .None,
+    }
+    let (new_raw, new_ino) = rebound
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.listener_inode = new_ino
+    }
+    write_metadata(state)
+    .Some(new_raw)
+}
+
+fn bind_listener(
+    folder: str,
+    term_id: str,
+    scope: str,
+) -> (i32, u64) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Env } fails { pi_env_daemon.frame.Failure } {
+    check_address(folder, term_id)?
+    let draft = "${folder}/${term_id}.bind"
+    let path = socket_path(folder, term_id)
+    loop {
+        claim_folder(folder, scope)?
+        std.os.unlink_quiet(draft)
+        let l_res = try std.os.unix_listen_with_mode(draft, 16i32, 0o600u32)
+        match move l_res {
+            .Ok(fd) => {
+                let ren = try std.os.rename(draft, path)
+                if ren is .Err(err) {
+                    std.os.close_quiet(move fd)
+                    std.os.unlink_quiet(draft)
+                    fail pi_env_daemon.frame.Failure.new("EIO", "rename ${path}: ${err.code}")
+                }
+                let st_res = try std.os.lstat(path)
+                let ino = match st_res {
+                    .Ok(cst) => std.sys.stat_ino(cst),
+                    .Err(_) => 0u64,
+                }
+                return (std.os.into_raw(move fd), ino)
+            }
+            .Err(err) => {
+                if err.code == std.os.ENOENT {
+                    continue
+                }
+                fail pi_env_daemon.frame.Failure.new("EIO", "bind ${path}: ${err.code}")
+            }
+        }
+    }
+}
+
+fn build_info(state: std.sync.Shared<std.sync.Mutex<HolderState>>) -> std.json.Value {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let obj = pi_env_daemon.frame.new_obj()
+        pi_env_daemon.frame.obj_str(mut obj, "id", st.id)
+        pi_env_daemon.frame.obj_u64(mut obj, "pid", st.pid.to_u64())
+        obj.push("tag", st.tag)
+        pi_env_daemon.frame.obj_u64(mut obj, "cols", st.cols.to_u64())
+        pi_env_daemon.frame.obj_u64(mut obj, "rows", st.rows.to_u64())
+        pi_env_daemon.frame.obj_u64(mut obj, "startedAt", st.started_at)
+        pi_env_daemon.frame.obj_u64(mut obj, "end", st.ring.end())
+        match st.exit_code {
+            .Some(c) => pi_env_daemon.frame.obj_i64(mut obj, "exitCode", c),
+            .None => obj.push("exitCode", std.json.Value.Null),
+        }
+        obj.finish()
+    }
+}
+
+fn write_metadata(state: std.sync.Shared<std.sync.Mutex<HolderState>>) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let (closing, folder, id, scope, text) = std.sync.Shared.with_mutex(state) { mut st =>
+        let obj = pi_env_daemon.frame.new_obj()
+        pi_env_daemon.frame.obj_u64(mut obj, "holder", pi_env_daemon.sys.current_pid().to_u64())
+        pi_env_daemon.frame.obj_u64(mut obj, "pid", st.pid.to_u64())
+        pi_env_daemon.frame.obj_str(mut obj, "scope", st.scope)
+        obj.push("tag", st.tag)
+        pi_env_daemon.frame.obj_u64(mut obj, "cols", st.cols.to_u64())
+        pi_env_daemon.frame.obj_u64(mut obj, "rows", st.rows.to_u64())
+        pi_env_daemon.frame.obj_u64(mut obj, "startedAt", st.started_at)
+        match st.exit_code {
+            .Some(c) => {
+                pi_env_daemon.frame.obj_i64(mut obj, "exitCode", c)
+                pi_env_daemon.frame.obj_u64(mut obj, "end", st.ring.end())
+            }
+            .None => {
+                obj.push("exitCode", std.json.Value.Null)
+                obj.push("end", std.json.Value.Null)
+            }
+        }
+        (st.closing, st.folder.clone(), st.id.clone(), st.scope.clone(), std.json.encode(obj.finish()))
+    }
+    let meta = metadata_path(folder, id)
+    let draft = "${folder}/${id}.temp"
+    let wr = try std.sys.write_text(draft, text)
+    if wr is .Ok(()) {
+        let ren = try std.os.rename(draft, meta)
+        if ren is .Ok(()) {
+            return
+        }
+    }
+    if !closing && (try claim_folder(folder, scope)).is_ok() {
+        let wr2 = try std.sys.write_text(draft, text)
+        if wr2 is .Ok(()) {
+            let ren2 = try std.os.rename(draft, meta)
+            if ren2 is .Ok(()) {
+                return
+            }
+        }
+    }
+    std.os.unlink_quiet(draft)
+}
+
+fn runtime_folder() -> str needs { pi_env_daemon.sys.DaemonPosix, std.sys.Env } {
+    "${pi_env_daemon.sys.tmpdir()}/pi-env-${pi_env_daemon.sys.current_uid()}"
+}
+
+fn scope_path(scope: str) -> str needs { pi_env_daemon.sys.DaemonPosix, std.sys.Env } {
+    "${runtime_folder()}/${hash_prefix(scope)}"
+}
+
+fn scope_folder_existing(scope: str) -> Option<str> needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Env } fails { pi_env_daemon.frame.Failure } {
+    let root = runtime_folder()
+    if !ensure_private(root, false)? {
+        return .None
+    }
+    let folder = "${root}/${hash_prefix(scope)}"
+    if !ensure_private(folder, false)? {
+        return .None
+    }
+    .Some(folder)
+}
+
+fn claim_folder(folder: str, scope: str) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Env } fails { pi_env_daemon.frame.Failure } {
+    loop {
+        let root = runtime_folder()
+        let ok_root = ensure_private(root, true)?
+        if !ok_root {
+            continue
+        }
+        let target = "${root}/${hash_prefix(scope)}"
+        let ok_scope = ensure_private(target, true)?
+        if !ok_scope {
+            continue
+        }
+        if target != folder {
+            fail pi_env_daemon.frame.Failure.new("EINVAL", "wrong folder for the terminal's scope")
+        }
+        return
+    }
+}
+
+fn ensure_private(path: str, create: bool) -> bool needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc } fails { pi_env_daemon.frame.Failure } {
+    if create {
+        let mk = try std.os.mkdir(path, 0o700u32)
+        if mk is .Err(err) {
+            if err.code != std.os.EEXIST {
+                fail pi_env_daemon.frame.Failure.new("EACCES", "mkdir ${path}: ${err.code}").with_path(path)
+            }
+        }
+    }
+    let cst = match try std.os.lstat(path) {
+        .Ok(s) => s,
+        .Err(err) => {
+            if err.code == std.os.ENOENT {
+                return false
+            }
+            fail pi_env_daemon.frame.Failure.new("EACCES", "lstat ${path}: ${err.code}").with_path(path)
+        }
+    }
+    let mode = std.sys.stat_mode(cst)
+    let is_dir = (mode & S_IFMT) == S_IFDIR
+    let uid_ok = std.sys.stat_uid(cst) == pi_env_daemon.sys.current_uid()
+    let perm_ok = (mode & GROUP_OTHER_MASK) == 0u16
+    if !is_dir || !uid_ok || !perm_ok {
+        fail pi_env_daemon.frame.Failure.new(
+            "EACCES",
+            "Refusing the kept terminals' folder ${path}: it must be a directory owned by this user with mode 0700",
+        ).with_path(path)
+    }
+    true
+}
+
+fn check_address(folder: str, term_id: str) fails { pi_env_daemon.frame.Failure } {
+    let sock = socket_path(folder, term_id)
+    if std.os.UNIX_PATH_MAX > 0u64 && sock.len() >= std.os.UNIX_PATH_MAX {
+        fail pi_env_daemon.frame.Failure.new(
+            "ENAMETOOLONG",
+            "The socket path ${sock} is longer than this system allows (${std.os.UNIX_PATH_MAX - 1u64} bytes); set a shorter TMPDIR",
+        ).with_path(sock)
+    }
+}
+
+fn hash_prefix(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let head = Vec.with_capacity<u8>(HASH_PREFIX_BYTES)
+    let i: u64 = 0u64
+    while i < HASH_PREFIX_BYTES {
+        head.push(digest[i])
+        i += 1u64
+    }
+    std.enc.hex_str(head.view_of())
+}
+
+fn new_id() -> str needs { std.sys.Random } fails { pi_env_daemon.frame.Failure } {
+    let raw = std.sys.Random.bytes(ID_LENGTH) catch {
+        err => fail pi_env_daemon.frame.Failure.new("EIO", "random bytes failed: ${err.code}"),
+    }
+    let out = ""
+    let i: u64 = 0u64
+    while i < ID_LENGTH {
+        let idx = (raw[i].to_u64()) % ID_ALPHABET.len()
+        out.push(ID_ALPHABET[idx..(idx + 1u64)])
+        i += 1u64
+    }
+    out
+}
+
+fn valid_id(id: str) -> bool {
+    if id.len() != ID_LENGTH {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 50u8 && b <= 55u8)
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn list_ids(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let seen: Set<str> = Set.new<str>()
+    for e in entries {
+        if e.name.ends_with(".sock") || e.name.ends_with(".json") {
+            let id = e.name[0u64..(e.name.len() - 5u64)]
+            if valid_id(id) {
+                let _ = seen.insert(id.clone())
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for id in seen.items_view() {
+        out.push(id.clone())
+    }
+    out.sort()
+    out
+}
+
+fn connect_holder(folder: str, term_id: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.unix_connect(socket_path(folder, term_id))?
+}
+
+fn is_gone(err: std.os.Errno) -> bool {
+    err.code == std.os.ENOENT || err.code == std.os.ECONNREFUSED
+}
+
+fn remove_files(folder: str, term_id: str) needs { std.os.Libc, std.sys.Fs } {
+    std.os.unlink_quiet(socket_path(folder, term_id))
+    std.os.unlink_quiet("${folder}/${term_id}.bind")
+    std.os.unlink_quiet(metadata_path(folder, term_id))
+    std.os.unlink_quiet("${folder}/${term_id}.temp")
+    let rm_res = try std.sys.Fs.remove(folder)
+    let _ = match rm_res {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+fn socket_path(folder: str, term_id: str) -> str {
+    "${folder}/${term_id}.sock"
+}
+
+fn metadata_path(folder: str, term_id: str) -> str {
+    "${folder}/${term_id}.json"
+}
+
+fn Ring.new() -> Ring {
+    Ring {
+        start: 0u64,
+        bytes: [],
+        head: 0u64,
+        len: 0u64,
+    }
+}
+
+fn Ring.end(r: Ring) -> u64 {
+    r.start + r.len
+}
+
+fn Ring.push(mut r: Ring, data: [u8]) {
+    let n = data.len()
+    if n == 0u64 {
+        return
+    }
+    if n >= RING_BYTES {
+        let drop_from = r.len + n - RING_BYTES
+        r.start += drop_from
+        r.bytes = data[(n - RING_BYTES)..n].to_vec()
+        r.head = 0u64
+        r.len = RING_BYTES
+        return
+    }
+    if r.bytes.len() < RING_BYTES {
+        let free = RING_BYTES - r.bytes.len()
+        let take = if n <= free { n } else { free }
+        let i: u64 = 0u64
+        while i < take {
+            r.bytes.push(data[i])
+            i += 1u64
+        }
+        r.len += take
+        let extra = n - take
+        if extra > 0u64 {
+            let j: u64 = 0u64
+            while j < extra {
+                r.bytes[j] = data[take + j]
+                j += 1u64
+            }
+            r.head = extra
+            r.start += extra
+        }
+        return
+    }
+    let j: u64 = 0u64
+    while j < n {
+        r.bytes[r.head] = data[j]
+        r.head += 1u64
+        if r.head >= RING_BYTES {
+            r.head = 0u64
+        }
+        j += 1u64
+    }
+    r.start += n
+}
+
+fn Ring.read(r: Ring, offset: u64) -> Vec<u8> {
+    if offset >= r.end() {
+        return []
+    }
+    let from = if offset < r.start { r.start } else { offset }
+    let skip = from - r.start
+    let avail = r.len - skip
+    let take = if avail < CHUNK_BYTES { avail } else { CHUNK_BYTES }
+    let out = Vec.with_capacity<u8>(take)
+    let phys = if r.bytes.len() < RING_BYTES {
+        skip
+    } else {
+        (r.head + skip) % RING_BYTES
+    }
+    let i: u64 = 0u64
+    while i < take {
+        out.push(r.bytes[phys])
+        phys += 1u64
+        if phys >= r.bytes.len() {
+            phys = 0u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn reap_tasks(
+    move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
+) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let keep = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    while !tasks.is_empty_linear() {
+        if (try tasks.pop_linear()) is .Ok(t) {
+            if t.is_finished() {
+                let _ = std.tasks.Task.join_ok(move t)
+            } else {
+                keep.push_linear(move t)
+            }
+        }
+    }
+    tasks.drain_with { move t =>
+        let _ = std.tasks.Task.join_ok(move t)
+    }
+    keep
+}
+
+fn detach_stdio() needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc } {
+    let devnull_res = try std.os.Libc.open("/dev/null", std.os.O_RDWR, 0u32)
+    match devnull_res {
+        .Ok(raw) => {
+            let _ = pi_env_daemon.sys.DaemonPosix.dup2(raw, 0i32)
+            let _ = pi_env_daemon.sys.DaemonPosix.dup2(raw, 1i32)
+            let _ = pi_env_daemon.sys.DaemonPosix.dup2(raw, 2i32)
+            if raw > 2i32 {
+                close_raw(raw)
+            }
+        }
+        .Err(_) => {
+            close_raw(0i32)
+            close_raw(1i32)
+            close_raw(2i32)
+        }
+    }
+}
+
+fn close_raw(raw_fd: i32) needs { std.os.Libc } {
+    if raw_fd >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(raw_fd))
+    }
+}
+
+fn set_nonblock_quiet(raw_fd: i32) needs { std.os.Libc } {
+    let r = try std.os.fcntl_nonblocking(raw_fd, true)
+    let _ = match r {
+        .Ok(()) => 0i32,
+        .Err(err) => err.code,
+    }
+}
+
+fn emit_holder_error(f: pi_env_daemon.frame.Failure) needs { std.sys.Stdio } {
+    let obj = pi_env_daemon.frame.new_obj()
+    obj.push("error", f.to_json())
+    write_stdout_line("${std.json.encode(obj.finish())}\n")
+}
+
+fn write_stdout_line(text: str) needs { std.sys.Stdio } {
+    let raw = std.bytes.of_str(text)
+    let wr = try std.sys.Stdio.write_out_no_sigpipe(raw.view_of())
+    let _ = match wr {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+fn contains_byte(b: [u8], needle: u8) -> bool {
+    for i in 0u64..b.len() {
+        if b[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn req_scope(json: std.json.Value) -> str fails { pi_env_daemon.frame.Failure } {
+    pi_env_daemon.frame.json_str(json, "scope") ?? {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "missing field scope")
+    }
+}
+
+fn extract_keep_scope(json: std.json.Value) -> str fails { pi_env_daemon.frame.Failure } {
+    if json.get_view("keep") is .Some(k) {
+        if k.get_view("scope") is .Some(sv) {
+            if sv.as_str() is .Some(s) {
+                return s
+            }
+        }
+    }
+    fail pi_env_daemon.frame.Failure.new("EINVAL", "missing field scope")
+}
+
+fn unknown_terminal() -> pi_env_daemon.frame.Failure {
+    pi_env_daemon.frame.Failure.new("ENOENT", "no kept terminal with this id")
+}
+
+fn json_i64(json: std.json.Value, key: str) -> Option<i64> {
+    json.get_view(key)?.as_i64()
+}

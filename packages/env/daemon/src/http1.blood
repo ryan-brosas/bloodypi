@@ -1,0 +1,406 @@
+// HTTP/1.1 client head and body framing parser (`upstream-pi/packages/env/daemon/src/http1.rs`).
+namespace pi_env_daemon.http1
+
+/// Maximum accepted response head (or chunked trailer block) size (64 KiB).
+pub const MAX_HEAD: u64 = 65_536u64
+/// Maximum accepted response header count.
+pub const MAX_HEADERS: u64 = 256u64
+/// Maximum chunk size line (with extensions) or single trailer line length (8 KiB).
+pub const MAX_LINE: u64 = 8_192u64
+
+/// Response status line and headers as received (name casing, order, and duplicates preserved).
+@derive(std.Eq, std.Show)
+pub struct Head {
+    pub status: u16,
+    pub version: u8,
+    pub headers: Vec<(str, str)>,
+}
+
+/// How an HTTP/1.1 response body terminates (RFC 9112 §6.3).
+@derive(Copy, std.Eq, std.Show)
+pub enum Framing {
+    Empty,
+    Length { len: u64 },
+    Chunked,
+    UntilClose,
+}
+
+/// Return the first of `headers` matching `name` ASCII case-insensitively.
+pub fn header_ci(headers: [(str, str)], name: str) -> Option<str> {
+    for i in 0u64..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].0, name) {
+            return .Some(headers[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Return whether `byte` is an RFC 9110 HTTP token character.
+pub fn is_token(b: u8) -> bool {
+    if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+        return true
+    }
+    b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8 || b == 42u8
+        || b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8 || b == 95u8 || b == 96u8
+        || b == 124u8 || b == 126u8
+}
+
+/// Determine response body framing for `method` and `head`.
+pub fn framing(method: str, head: Head) -> Framing {
+    if method == "HEAD" || head.status == 204u16 || head.status == 304u16 || head.status < 200u16 {
+        return .Empty
+    }
+    if header_ci(head.headers.view_of(), "transfer-encoding") is .Some(te) {
+        if std.text.ascii_lower_str(te).contains("chunked") {
+            return .Chunked
+        }
+    }
+    if header_ci(head.headers.view_of(), "content-length") is .Some(cl) {
+        let parsed: Option<u64> = try std.num.parse_u64(cl.trim())
+        if parsed is .Some(len) {
+            return .Length { len: len }
+        }
+    }
+    .UntilClose
+}
+
+/// Read one final HTTP/1.1 response head (skipping interim `1xx` except `101`), keeping trailing body bytes in `rx`.
+/// `max_read` can be set to `1` for proxy `CONNECT` so TLS bytes after `\r\n\r\n` remain unread on the socket.
+pub fn read_head(
+    move conn: pi_env_daemon.net.ConnStream,
+    mut rx: std.bytes.Bytes,
+    max_read: u64,
+    deadline_ns: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> (pi_env_daemon.net.ConnStream, Result<Head, pi_env_daemon.frame.Failure>) needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } {
+    let cur = move conn
+    let sep: Vec<u8> = [13u8, 10u8, 13u8, 10u8]
+    loop {
+        if find_sub(rx.view_of(), 0u64, sep.view_of()) is .Some(idx) {
+            if idx + 4u64 > MAX_HEAD {
+                return (move cur, .Err(pi_env_daemon.frame.Failure.new("EPROTO", "response head too large")))
+            }
+            let head_res = try parse_head_block(rx.view_of(), idx)
+            let tail = rx.view_of()[(idx + 4u64)..rx.len()].to_vec()
+            rx.clear()
+            rx.push_bytes(tail.view_of())
+            match move head_res {
+                .Ok(head) => {
+                    if head.status >= 100u16 && head.status < 200u16 && head.status != 101u16 {
+                        continue
+                    }
+                    return (move cur, .Ok(move head))
+                }
+                .Err(err) => return (move cur, .Err(err)),
+            }
+        }
+        if rx.len() >= MAX_HEAD {
+            return (move cur, .Err(pi_env_daemon.frame.Failure.new("EPROTO", "response head too large")))
+        }
+        let room = MAX_HEAD - rx.len()
+        let step = if max_read < room { max_read } else { room }
+        let (next, out) = pi_env_daemon.net.ConnStream.read_upto(move cur, mut rx, step, deadline_ns, controls, req_id)
+        cur = move next
+        match move out {
+            .Bytes { n: _ } => continue,
+            .Eof => return (move cur, .Err(pi_env_daemon.frame.Failure.new("ECONNRESET", "connection closed before a response"))),
+            .Failed { err } => return (move cur, .Err(err)),
+        }
+    }
+}
+
+/// Incremental response body decoder honoring exact `limit` bytes per call so credit windows never over-read.
+@derive(Copy)
+pub struct BodyDecoder {
+    pub framing: Framing,
+    pub remaining: u64,
+    pub done: bool,
+    pub trailers_bytes: u64,
+}
+
+/// Create a `BodyDecoder` for `framing`.
+pub fn BodyDecoder.new(f: Framing) -> BodyDecoder {
+    let rem: u64 = match f {
+        .Length { len } => len,
+        _ => 0u64,
+    }
+    let done = match f {
+        .Empty => true,
+        .Length { len } => len == 0u64,
+        _ => false,
+    }
+    BodyDecoder { framing: f, remaining: rem, done: done, trailers_bytes: 0u64 }
+}
+
+/// Read up to `limit` decoded body bytes into `out` (returning `0` at end of body).
+/// Never reads past `limit` on `Length`/`UntilClose` or past the current chunk when reading payload bytes.
+pub fn BodyDecoder.read_some(
+    mut dec: BodyDecoder,
+    move conn: pi_env_daemon.net.ConnStream,
+    mut rx: std.bytes.Bytes,
+    mut out: std.bytes.Bytes,
+    limit: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> (pi_env_daemon.net.ConnStream, Result<u64, pi_env_daemon.frame.Failure>) needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } {
+    let cur = move conn
+    if dec.done || limit == 0u64 {
+        return (move cur, .Ok(0u64))
+    }
+    match dec.framing {
+        .Empty => {
+            dec.done = true
+            (move cur, .Ok(0u64))
+        }
+        .Length { len: _ } => {
+            let want = if limit < dec.remaining { limit } else { dec.remaining }
+            let avail = rx.len()
+            if avail > 0u64 {
+                let take = if want < avail { want } else { avail }
+                out.push_bytes(rx.view_of()[0u64..take])
+                rx.consume(take)
+                dec.remaining -= take
+                if dec.remaining == 0u64 { dec.done = true }
+                return (move cur, .Ok(take))
+            }
+            let (next, ro) = pi_env_daemon.net.ConnStream.read_upto(move cur, mut out, want, 0u64, controls, req_id)
+            cur = move next
+            match move ro {
+                .Bytes { n } => {
+                    dec.remaining -= n
+                    if dec.remaining == 0u64 { dec.done = true }
+                    (move cur, .Ok(n))
+                }
+                .Eof => (move cur, .Err(pi_env_daemon.frame.Failure.new("ECONNRESET", "response body ended early"))),
+                .Failed { err } => (move cur, .Err(err)),
+            }
+        }
+        .UntilClose => {
+            let avail = rx.len()
+            if avail > 0u64 {
+                let take = if limit < avail { limit } else { avail }
+                out.push_bytes(rx.view_of()[0u64..take])
+                rx.consume(take)
+                return (move cur, .Ok(take))
+            }
+            let (next, ro) = pi_env_daemon.net.ConnStream.read_upto(move cur, mut out, limit, 0u64, controls, req_id)
+            cur = move next
+            match move ro {
+                .Bytes { n } => (move cur, .Ok(n)),
+                .Eof => {
+                    dec.done = true
+                    (move cur, .Ok(0u64))
+                }
+                .Failed { err } => (move cur, .Err(err)),
+            }
+        }
+        .Chunked => {
+            if dec.remaining == 0u64 {
+                let (n1, lr) = read_line(move cur, mut rx, controls, req_id)
+                cur = move n1
+                let line = match move lr {
+                    .Ok(s) => s,
+                    .Err(e) => return (move cur, .Err(e)),
+                }
+                let size_s = match try line.find(";") {
+                    .Ok(sc) => line[0u64..sc].trim(),
+                    .Err(_) => line.trim(),
+                }
+                let sz_res = try parse_hex_u64(size_s)
+                let .Ok(sz) = sz_res else {
+                    return (move cur, .Err(pi_env_daemon.frame.Failure.new("EPROTO", "invalid chunk size")))
+                }
+                if sz == 0u64 {
+                    loop {
+                        let (n2, tr) = read_line(move cur, mut rx, controls, req_id)
+                        cur = move n2
+                        let tl = match move tr {
+                            .Ok(s) => s,
+                            .Err(e) => return (move cur, .Err(e)),
+                        }
+                        if tl.is_empty() {
+                            dec.done = true
+                            return (move cur, .Ok(0u64))
+                        }
+                        dec.trailers_bytes += tl.len() + 2u64
+                        if dec.trailers_bytes > MAX_HEAD {
+                            return (move cur, .Err(pi_env_daemon.frame.Failure.new("EPROTO", "trailers too large")))
+                        }
+                    }
+                }
+                dec.remaining = sz
+            }
+            let want = if limit < dec.remaining { limit } else { dec.remaining }
+            let took: u64 = 0u64
+            if rx.len() > 0u64 {
+                let take = if want < rx.len() { want } else { rx.len() }
+                out.push_bytes(rx.view_of()[0u64..take])
+                rx.consume(take)
+                took = take
+            } else {
+                let (next, ro) = pi_env_daemon.net.ConnStream.read_upto(move cur, mut out, want, 0u64, controls, req_id)
+                cur = move next
+                match move ro {
+                    .Bytes { n } => took = n,
+                    .Eof => return (move cur, .Err(pi_env_daemon.frame.Failure.new("ECONNRESET", "response body ended early"))),
+                    .Failed { err } => return (move cur, .Err(err)),
+                }
+            }
+            dec.remaining -= took
+            if dec.remaining == 0u64 {
+                let (n3, er) = read_line(move cur, mut rx, controls, req_id)
+                cur = move n3
+                match move er {
+                    .Ok(s) => {
+                        if !s.is_empty() {
+                            return (move cur, .Err(pi_env_daemon.frame.Failure.new("EPROTO", "expected CRLF after chunk payload")))
+                        }
+                    }
+                    .Err(e) => return (move cur, .Err(e)),
+                }
+            }
+            (move cur, .Ok(took))
+        }
+    }
+}
+
+fn read_line(
+    move conn: pi_env_daemon.net.ConnStream,
+    mut rx: std.bytes.Bytes,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> (pi_env_daemon.net.ConnStream, Result<str, pi_env_daemon.frame.Failure>) needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } {
+    let cur = move conn
+    loop {
+        if find_byte(rx.view_of(), 10u8) is .Some(nl) {
+            if nl + 1u64 > MAX_LINE {
+                return (move cur, .Err(pi_env_daemon.frame.Failure.new("EPROTO", "chunk framing line too long")))
+            }
+            let s = std.text.from_utf8_lossy(rx.view_of()[0u64..nl]).trim().clone()
+            rx.consume(nl + 1u64)
+            return (move cur, .Ok(move s))
+        }
+        if rx.len() > MAX_LINE {
+            return (move cur, .Err(pi_env_daemon.frame.Failure.new("EPROTO", "chunk framing line too long")))
+        }
+        let room = (MAX_LINE + 1u64) - rx.len()
+        let (next, ro) = pi_env_daemon.net.ConnStream.read_upto(move cur, mut rx, room, 0u64, controls, req_id)
+        cur = move next
+        match move ro {
+            .Bytes { n: _ } => continue,
+            .Eof => return (move cur, .Err(pi_env_daemon.frame.Failure.new("ECONNRESET", "response body ended early"))),
+            .Failed { err } => return (move cur, .Err(err)),
+        }
+    }
+}
+
+fn parse_head_block(raw: [u8], end: u64) -> Head fails { pi_env_daemon.frame.Failure } {
+    let text = std.text.from_utf8_lossy(raw[0u64..end])
+    let lines = text.split("\r\n")
+    if lines.is_empty() {
+        fail pi_env_daemon.frame.Failure.new("EPROTO", "invalid response head")
+    }
+    let status_line = lines[0u64]
+    let sp1 = status_line.find(" ") catch {
+        std.NotFound { .. } => fail pi_env_daemon.frame.Failure.new("EPROTO", "invalid response head"),
+    }
+    let ver_s = status_line[0u64..sp1]
+    let version: u8 = match ver_s {
+        "HTTP/1.1" => 1u8,
+        "HTTP/1.0" => 0u8,
+        _ => fail pi_env_daemon.frame.Failure.new("EPROTO", "invalid response head"),
+    }
+    let rest = status_line[(sp1 + 1u64)..status_line.len()]
+    let code_s = match try rest.find(" ") {
+        .Ok(sp2) => rest[0u64..sp2],
+        .Err(_) => rest,
+    }
+    let status_opt: Option<u64> = try std.num.parse_u64(code_s)
+    let .Some(status_u64) = status_opt else {
+        fail pi_env_daemon.frame.Failure.new("EPROTO", "invalid response head")
+    }
+    if status_u64 < 100u64 || status_u64 > 999u64 {
+        fail pi_env_daemon.frame.Failure.new("EPROTO", "invalid response head")
+    }
+    let headers: Vec<(str, str)> = []
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        if headers.len() >= MAX_HEADERS {
+            fail pi_env_daemon.frame.Failure.new("EPROTO", "too many response headers")
+        }
+        let colon = line.find(":") catch {
+            std.NotFound { .. } => fail pi_env_daemon.frame.Failure.new("EPROTO", "invalid response head"),
+        }
+        let name = line[0u64..colon]
+        if name.is_empty() {
+            fail pi_env_daemon.frame.Failure.new("EPROTO", "invalid response head")
+        }
+        for j in 0u64..name.len() {
+            if !is_token(name.byte(j)) {
+                fail pi_env_daemon.frame.Failure.new("EPROTO", "invalid response head")
+            }
+        }
+        let value = line[(colon + 1u64)..line.len()].trim().clone()
+        headers.push((name.clone(), move value))
+    }
+    Head { status: status_u64.to_u16(), version: version, headers: move headers }
+}
+
+fn parse_hex_u64(s: str) -> u64 fails { pi_env_daemon.frame.Failure } {
+    if s.is_empty() {
+        fail pi_env_daemon.frame.Failure.new("EPROTO", "invalid chunk size")
+    }
+    let val: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            fail pi_env_daemon.frame.Failure.new("EPROTO", "invalid chunk size")
+        }
+        if val > (std.u64.MAX - d) / 16u64 {
+            fail pi_env_daemon.frame.Failure.new("EPROTO", "chunk size overflow")
+        }
+        val = val * 16u64 + d
+    }
+    val
+}
+
+fn find_byte(hay: [u8], needle: u8) -> Option<u64> {
+    for i in 0u64..hay.len() {
+        if hay[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_sub(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || hay.len() < from + needle.len() {
+        return .None
+    }
+    let last = hay.len() - needle.len()
+    let i = from
+    while i <= last {
+        let ok = for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}

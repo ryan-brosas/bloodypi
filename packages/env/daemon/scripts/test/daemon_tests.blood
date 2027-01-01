@@ -1,0 +1,787 @@
+// Unit and property-based fuzz tests for pi_env_daemon frame, paths, http_url, http_proxy, and http1 modules.
+namespace pi_env_daemon.daemon_tests
+
+priv fn gen_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n = t.pick(max_len + 1u64)
+    let out = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn gen_ascii_str(mut t: std.Tape, max_len: u64, alphabet: str) -> str {
+    let n = t.pick(max_len + 1u64)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alphabet.byte(t.pick(alphabet.len())))
+    }
+    out.to_str() catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn mk_header_vec(pairs: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0u64..pairs.len() {
+        out.push((pairs[i].0.clone(), pairs[i].1.clone()))
+    }
+    out
+}
+
+priv fn mk_u32_be_frame(body_len: u32, kind: u8, id: u32, json_len: u32, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(13u64 + body.len())
+    b.push_u32_be(body_len)
+    b.push_byte(kind)
+    b.push_u32_be(id)
+    b.push_u32_be(json_len)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv struct Loopback {
+    conn: pi_env_daemon.net.ConnStream,
+    server: std.os.Fd,
+    controls: pi_env_daemon.exec.Controls,
+}
+
+priv fn open_loopback(raw: [u8], close_after: bool) -> Loopback needs { std.sys.Net } fails { std.sys.IoError } {
+    let loopback = std.sys.IpAddr.parse("127.0.0.1") catch {
+        _ => fail std.sys.IoError { kind: .Invalid, path: "127.0.0.1" }
+    }
+    let bind_addr = std.sys.SocketAddr.from_ip(loopback, 0u16)
+    let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    let client = std.sys.Net.connect(
+        std.sys.SocketAddr.from_ip(loopback, port),
+        .None,
+    ) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    let server = std.sys.Net.accept(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move client)
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    if !raw.is_empty() {
+        std.sys.Net.send(server, raw) catch {
+            e => {
+                std.sys.Net.close_quiet(move server)
+                std.sys.Net.close_quiet(move client)
+                fail e
+            }
+        }
+    }
+    if close_after {
+        let _ = try std.sys.Net.shutdown_write(server)
+    }
+    std.sys.Net.set_nonblocking(client, true) catch {
+        e => {
+            std.sys.Net.close_quiet(move server)
+            std.sys.Net.close_quiet(move client)
+            fail e
+        }
+    }
+    let controls = pi_env_daemon.exec.Controls.new()
+    controls.register(1u32)
+    Loopback {
+        conn: pi_env_daemon.net.ConnStream.plain(move client),
+        server: move server,
+        controls: move controls,
+    }
+}
+
+priv fn close_loopback(move conn: pi_env_daemon.net.ConnStream, move server: std.os.Fd, move controls: pi_env_daemon.exec.Controls) needs { std.sys.Net, tls.Tls } {
+    pi_env_daemon.net.ConnStream.close(move conn)
+    controls.release()
+    std.sys.Net.close_quiet(move server)
+}
+
+priv fn hex_encode_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    if v == 0u64 {
+        return "0"
+    }
+    let rev: Vec<u8> = []
+    let n = v
+    while n > 0u64 {
+        rev.push(digits.byte(n % 16u64))
+        n = n / 16u64
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+priv fn encode_chunked_bytes(parts: [Vec<u8>], ext: str, trailers: [(str, str)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..parts.len() {
+        let part = parts[i].view_of()
+        if part.is_empty() {
+            continue
+        }
+        out.push_str(hex_encode_u64(part.len()))
+        if !ext.is_empty() {
+            out.push_str(ext)
+        }
+        out.push_str("\r\n")
+        out.push_bytes(part)
+        out.push_str("\r\n")
+    }
+    out.push_str("0\r\n")
+    for j in 0u64..trailers.len() {
+        out.push_str(trailers[j].0)
+        out.push_str(": ")
+        out.push_str(trailers[j].1)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn env_map_of(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from(pairs)?
+}
+
+priv fn mk_map(pairs: [(str, str)]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for i in 0u64..pairs.len() {
+        m.insert(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    m
+}
+
+// ---------------------------------------------------------------------------
+// pi_env_daemon.frame
+// ---------------------------------------------------------------------------
+
+test "frame: sync_line and encode/decode helpers roundtrip" {
+    assert pi_env_daemon.frame.sync_line("abc123") == std.bytes.of_str("PI-ENV abc123\n")
+
+    let fail_obj = pi_env_daemon.frame.Failure.new("EACCES", "denied")
+    fail_obj = pi_env_daemon.frame.Failure.with_syscall(move fail_obj, "open")
+    fail_obj = pi_env_daemon.frame.Failure.with_path(move fail_obj, "/tmp/x")
+    fail_obj = pi_env_daemon.frame.Failure.with_extra(move fail_obj, "exitCode", std.json.Value.from_i64(42i64))
+    let err_wire = pi_env_daemon.frame.encode_frame(pi_env_daemon.frame.ERROR, 7u32, fail_obj.to_json(), []) catch { _ => { assert false; return } }
+    let decoded_err = pi_env_daemon.frame.decode_frame(err_wire.view_of()) catch { _ => { assert false; return } }
+    let .Some((f_err, consumed_err)) = move decoded_err else { assert false; return }
+    assert consumed_err == err_wire.len()
+    assert f_err.kind == pi_env_daemon.frame.ERROR
+    assert f_err.id == 7u32
+    assert pi_env_daemon.frame.json_str(f_err.json, "code") == .Some("EACCES")
+    assert pi_env_daemon.frame.json_str(f_err.json, "message") == .Some("denied")
+    assert pi_env_daemon.frame.json_str(f_err.json, "syscall") == .Some("open")
+    assert pi_env_daemon.frame.json_str(f_err.json, "path") == .Some("/tmp/x")
+    assert pi_env_daemon.frame.json_u64(f_err.json, "exitCode") == .Some(42u64)
+    assert f_err.payload.is_empty()
+
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut obj, "op", "read")
+    pi_env_daemon.frame.obj_u64(mut obj, "n", 9u64)
+    pi_env_daemon.frame.obj_i64(mut obj, "off", -3i64)
+    pi_env_daemon.frame.obj_bool(mut obj, "ok", true)
+    let payload: Vec<u8> = [0u8, 1u8, 255u8, 128u8]
+    let res_wire = pi_env_daemon.frame.encode_frame(pi_env_daemon.frame.RESULT, 11u32, obj.finish(), payload.view_of()) catch { _ => { assert false; return } }
+    let decoded_res = pi_env_daemon.frame.decode_frame(res_wire.view_of()) catch { _ => { assert false; return } }
+    let .Some((f_res, consumed_res)) = move decoded_res else { assert false; return }
+    assert consumed_res == res_wire.len()
+    assert f_res.kind == pi_env_daemon.frame.RESULT
+    assert f_res.id == 11u32
+    assert pi_env_daemon.frame.json_str(f_res.json, "op") == .Some("read")
+    assert pi_env_daemon.frame.json_u64(f_res.json, "n") == .Some(9u64)
+    assert pi_env_daemon.frame.json_bool(f_res.json, "ok") == .Some(true)
+    assert f_res.payload == payload
+
+    let ev_wire = pi_env_daemon.frame.encode_frame(pi_env_daemon.frame.EVENT, 12u32, pi_env_daemon.frame.empty_obj(), [5u8, 6u8]) catch { _ => { assert false; return } }
+    let .Some((f_ev, _)) = (pi_env_daemon.frame.decode_frame(ev_wire.view_of()) catch { _ => { assert false; return } }) else { assert false; return }
+    assert f_ev.kind == pi_env_daemon.frame.EVENT
+    assert f_ev.id == 12u32
+    assert f_ev.payload == [5u8, 6u8]
+
+    let ping_wire = pi_env_daemon.frame.encode_frame(pi_env_daemon.frame.PING, 0u32, pi_env_daemon.frame.empty_obj(), []) catch { _ => { assert false; return } }
+    let .Some((f_ping, _)) = (pi_env_daemon.frame.decode_frame(ping_wire.view_of()) catch { _ => { assert false; return } }) else { assert false; return }
+    assert f_ping.kind == pi_env_daemon.frame.PING
+    assert f_ping.id == 0u32
+    assert f_ping.payload.is_empty()
+}
+
+test "frame: zero json_len, malformed JSON, invalid UTF-8 JSON preserve framing" {
+    let empty_json = mk_u32_be_frame(11u32, pi_env_daemon.frame.REQUEST, 3u32, 0u32, [9u8, 8u8])
+    let .Some((f0, n0)) = (pi_env_daemon.frame.decode_frame(empty_json.view_of()) catch { _ => { assert false; return } }) else { assert false; return }
+    assert n0 == empty_json.len()
+    assert f0.id == 3u32
+    assert f0.json.is_object()
+    assert f0.payload == [9u8, 8u8]
+
+    let bad_json_bytes = std.bytes.of_str("{bad")
+    let bad_json = mk_u32_be_frame(9u32 + bad_json_bytes.len().to_u32(), pi_env_daemon.frame.REQUEST, 4u32, bad_json_bytes.len().to_u32(), bad_json_bytes.view_of())
+
+    let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8, 0x80u8]
+    let bad_utf8_frame = mk_u32_be_frame(9u32 + 3u32, pi_env_daemon.frame.REQUEST, 5u32, 3u32, bad_utf8.view_of())
+
+    let good = pi_env_daemon.frame.encode_frame(pi_env_daemon.frame.RESULT, 6u32, pi_env_daemon.frame.empty_obj(), [1u8]) catch { _ => { assert false; return } }
+
+    let sr = pi_env_daemon.frame.StreamReader.new()
+    sr.push(bad_json.view_of())
+    sr.push(bad_utf8_frame.view_of())
+    sr.push(good.view_of())
+
+    let .Some(r1) = (sr.next_frame() catch { _ => { assert false; return } }) else { assert false; return }
+    assert r1.id == 4u32
+    assert r1.json.is_null()
+
+    let .Some(r2) = (sr.next_frame() catch { _ => { assert false; return } }) else { assert false; return }
+    assert r2.id == 5u32
+    assert r2.json.is_null()
+
+    let .Some(r3) = (sr.next_frame() catch { _ => { assert false; return } }) else { assert false; return }
+    assert r3.id == 6u32
+    assert r3.json.is_object()
+    assert r3.payload == [1u8]
+
+    let none_left = sr.next_frame() catch { _ => { assert false; return } }
+    assert none_left.is_none()
+}
+
+test "frame: rejects oversized (>16 MiB) and invalid header lengths" {
+    let huge_payload = Vec.filled<u8>(pi_env_daemon.frame.MAX_FRAME, 0u8)
+    let enc_res = try pi_env_daemon.frame.encode_frame(pi_env_daemon.frame.RESULT, 1u32, pi_env_daemon.frame.empty_obj(), huge_payload.view_of())
+    assert enc_res.is_err()
+
+    let too_big = std.bytes.Bytes.new()
+    too_big.push_u32_be((pi_env_daemon.frame.MAX_FRAME + 1u64).to_u32())
+    assert (try pi_env_daemon.frame.decode_frame(too_big.view_of())).is_err()
+
+    let too_small = std.bytes.Bytes.new()
+    too_small.push_u32_be(8u32)
+    assert (try pi_env_daemon.frame.decode_frame(too_small.view_of())).is_err()
+
+    let bad_json_len = mk_u32_be_frame(10u32, pi_env_daemon.frame.REQUEST, 1u32, 2u32, [0x7bu8])
+    assert (try pi_env_daemon.frame.decode_frame(bad_json_len.view_of())).is_err()
+
+    let partial = std.bytes.Bytes.new()
+    partial.push_u32_be(12u32)
+    assert (pi_env_daemon.frame.decode_frame(partial.view_of()) catch { _ => { assert false; return } }).is_none()
+}
+
+test "frame: StreamReader handles fragmented delivery and compacts past 64 KiB" {
+    let big_payload = Vec.filled<u8>(70_000u64, 0x42u8)
+    let f1 = pi_env_daemon.frame.encode_frame(pi_env_daemon.frame.RESULT, 100u32, pi_env_daemon.frame.empty_obj(), big_payload.view_of()) catch { _ => { assert false; return } }
+    let f2 = pi_env_daemon.frame.encode_frame(pi_env_daemon.frame.RESULT, 101u32, pi_env_daemon.frame.empty_obj(), [7u8, 8u8, 9u8]) catch { _ => { assert false; return } }
+
+    let sr = pi_env_daemon.frame.StreamReader.new()
+    // Push f1 + 3 bytes of f2 so compaction triggers (`offset >= 65_536 && offset * 2 >= len`).
+    sr.push(f1.view_of())
+    sr.push(f2.view_of()[0u64..3u64])
+    let .Some(got1) = (sr.next_frame() catch { _ => { assert false; return } }) else { assert false; return }
+    assert got1.id == 100u32
+    assert got1.payload.len() == 70_000u64
+    assert got1.payload[0u64] == 0x42u8
+    assert got1.payload[69_999u64] == 0x42u8
+    assert (sr.next_frame() catch { _ => { assert false; return } }).is_none()
+
+    // Feed remaining bytes of f2 one byte at a time.
+    for i in 3u64..f2.len() {
+        sr.push(f2.view_of()[i..(i + 1u64)])
+        let maybe = sr.next_frame() catch { _ => { assert false; return } }
+        if i + 1u64 < f2.len() {
+            assert maybe.is_none()
+        } else {
+            let .Some(got2) = move maybe else { assert false; return }
+            assert got2.id == 101u32
+            assert got2.payload == [7u8, 8u8, 9u8]
+        }
+    }
+}
+
+test "fuzz: frame StreamReader round-trips valid frames over arbitrary splits and survives hostile bytes" (_seed: u64, mut t: std.Tape) {
+    let sr = pi_env_daemon.frame.StreamReader.new()
+    let count = 1u64 + t.pick(4u64)
+    let expected_ids: Vec<u32> = []
+    let expected_kinds: Vec<u8> = []
+    let expected_payloads: Vec<Vec<u8>> = []
+    let stream = std.bytes.Bytes.new()
+    for _ in 0u64..count {
+        let id = t.pick(10_000u64).to_u32()
+        let kind: u8 = 1u8 + t.pick(6u64).to_u8()
+        let payload = gen_bytes(mut t, 96u64)
+        let obj = pi_env_daemon.frame.new_obj()
+        pi_env_daemon.frame.obj_u64(mut obj, "i", id.to_u64())
+        let wire = pi_env_daemon.frame.encode_frame(kind, id, obj.finish(), payload.view_of()) catch { _ => { assert false; return } }
+        stream.push_bytes(wire.view_of())
+        expected_ids.push(id)
+        expected_kinds.push(kind)
+        expected_payloads.push(move payload)
+    }
+    let all = std.bytes.Bytes.into_vec(move stream)
+    let got: Vec<pi_env_daemon.frame.Frame> = []
+    let pos: u64 = 0u64
+    while pos < all.len() {
+        let step = 1u64 + t.pick(24u64)
+        let end = if pos + step < all.len() { pos + step } else { all.len() }
+        sr.push(all.view_of()[pos..end])
+        pos = end
+        loop {
+            match sr.next_frame() catch { _ => { assert false; return } } {
+                .Some(f) => got.push(move f),
+                .None => break,
+            }
+        }
+    }
+    assert got.len() == count
+    for i in 0u64..count {
+        assert got[i].id == expected_ids[i]
+        assert got[i].kind == expected_kinds[i]
+        assert pi_env_daemon.frame.json_u64(got[i].json, "i") == .Some(expected_ids[i].to_u64())
+        assert got[i].payload == expected_payloads[i]
+    }
+
+    // Hostile bytes must never trap.
+    let hostile = gen_bytes(mut t, 128u64)
+    let _ = try pi_env_daemon.frame.decode_frame(hostile.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// pi_env_daemon.paths
+// ---------------------------------------------------------------------------
+
+test "paths: dirs and plain/json formatting match docs/paths.md" {
+    let posix = pi_env_daemon.paths.dirs(.Posix, "/home/alice///", mk_map([("XDG_DATA_HOME", "/custom/data")]))
+    assert posix.data == "/home/alice/.local/share/pi/env"
+    assert posix.state == "/home/alice/.local/state/pi/env"
+    assert posix.tools == "/home/alice/.local/share/pi/tools"
+
+    let mac = pi_env_daemon.paths.dirs(.MacOs, "/Users/alice/", mk_map([]))
+    assert mac.data == "/Users/alice/Library/Application Support/Pi/env"
+    assert mac.state == "/Users/alice/Library/Logs/Pi/env"
+    assert mac.tools == "/Users/alice/Library/Application Support/Pi/tools"
+
+    let win_env = pi_env_daemon.paths.dirs(.Windows, "C:\\Users\\alice\\", mk_map([("LOCALAPPDATA", "D:\\Local\\")]))
+    assert win_env.data == "D:\\Local\\Pi\\env"
+    assert win_env.state == "D:\\Local\\Pi\\logs\\env"
+    assert win_env.tools == "D:\\Local\\Pi\\tools"
+
+    let win_rel = pi_env_daemon.paths.dirs(.Windows, "C:\\Users\\alice", mk_map([("LOCALAPPDATA", "relative\\dir")]))
+    assert win_rel.data == "C:\\Users\\alice\\AppData\\Local\\Pi\\env"
+    assert win_rel.state == "C:\\Users\\alice\\AppData\\Local\\Pi\\logs\\env"
+    assert win_rel.tools == "C:\\Users\\alice\\AppData\\Local\\Pi\\tools"
+
+    let win_none = pi_env_daemon.paths.dirs(.Windows, "C:\\Users\\alice", mk_map([]))
+    assert win_none.data == "C:\\Users\\alice\\AppData\\Local\\Pi\\env"
+
+    let plain = pi_env_daemon.paths.format_paths_plain(posix)
+    assert plain == "data   /home/alice/.local/share/pi/env\nstate  /home/alice/.local/state/pi/env\ntools  /home/alice/.local/share/pi/tools\n"
+
+    let json_text = pi_env_daemon.paths.format_paths_json(posix)
+    assert json_text.ends_with("\n")
+    let parsed = std.json.Value.parse(json_text.trim()) catch { _ => { assert false; return } }
+    assert pi_env_daemon.frame.json_str(parsed, "data") == .Some("/home/alice/.local/share/pi/env")
+    assert pi_env_daemon.frame.json_str(parsed, "state") == .Some("/home/alice/.local/state/pi/env")
+    assert pi_env_daemon.frame.json_str(parsed, "tools") == .Some("/home/alice/.local/share/pi/tools")
+}
+
+// ---------------------------------------------------------------------------
+// pi_env_daemon.http_url
+// ---------------------------------------------------------------------------
+
+test "http_url: parses valid http/https URLs including IPv6 and strips fragments" {
+    let (o1, t1) = pi_env_daemon.http_url.parse("HTTP://Example.COM/a/b?x=1#frag") catch { _ => { assert false; return } }
+    assert !o1.secure
+    assert o1.host == "example.com"
+    assert o1.port == 80u16
+    assert t1 == "/a/b?x=1"
+
+    let (o2, t2) = pi_env_daemon.http_url.parse("https://api.example.com") catch { _ => { assert false; return } }
+    assert o2.secure
+    assert o2.host == "api.example.com"
+    assert o2.port == 443u16
+    assert t2 == "/"
+
+    let (o3, t3) = pi_env_daemon.http_url.parse("http://127.0.0.1:8080?k=v#sec") catch { _ => { assert false; return } }
+    assert !o3.secure
+    assert o3.host == "127.0.0.1"
+    assert o3.port == 8080u16
+    assert t3 == "/?k=v"
+
+    let (o4, t4) = pi_env_daemon.http_url.parse("https://[2001:DB8::1]:8443/v1") catch { _ => { assert false; return } }
+    assert o4.secure
+    assert o4.host == "2001:db8::1"
+    assert o4.port == 8443u16
+    assert t4 == "/v1"
+
+    let (o5, t5) = pi_env_daemon.http_url.parse("http://[::1]/") catch { _ => { assert false; return } }
+    assert o5.host == "::1"
+    assert o5.port == 80u16
+    assert t5 == "/"
+}
+
+test "http_url: rejects invalid URLs without echoing URL or credentials" {
+    let bad: Vec<str> = [
+        "/relative",
+        "ftp://example.com/file",
+        "https://user:s3cr3t@example.com/path",
+        "http://example.com:/x",
+        "http://example.com:70000/x",
+        "http://example.com:abc/x",
+        "http://[::1/x",
+        "http://[not-ipv6]/x",
+        "http://bad host/x",
+        "http:///empty",
+        "http://example.com/has space",
+    ]
+    for i in 0u64..bad.len() {
+        match try pi_env_daemon.http_url.parse(bad[i]) {
+            .Ok(_) => assert false,
+            .Err(f) => {
+                assert f.code == "EINVAL"
+                assert !f.message.contains("s3cr3t")
+                assert !f.message.contains("example.com")
+            }
+        }
+    }
+}
+
+test "fuzz: http_url.parse never traps and never echoes secret userinfo" (_seed: u64, mut t: std.Tape) {
+    let alpha = ":/?#@[]abcDEF0129.-_ %!\n"
+    let s = gen_ascii_str(mut t, 64u64, alpha)
+    let _ = try pi_env_daemon.http_url.parse(s)
+    let secret_url = "https://u:SUPERSECRET@${s}"
+    let res = try pi_env_daemon.http_url.parse(secret_url)
+    let leaked = match res {
+        .Ok(_) => true,
+        .Err(f) => f.message.contains("SUPERSECRET"),
+    }
+    assert !leaked
+}
+
+// ---------------------------------------------------------------------------
+// pi_env_daemon.http_proxy
+// ---------------------------------------------------------------------------
+
+test "http_proxy: precedence, loopback bypass, default port, IPv6, Basic auth, and no_proxy CIDR" {
+    let m = env_map_of([
+        ("http_proxy", "http://alice%40co:p%3Ass@proxy.local"),
+        ("HTTP_PROXY", "http://ignored.local:9999"),
+        ("HTTPS_PROXY", "[::1]:8443"),
+        ("no_proxy", ".internal.example, 10.20.0.0/16, 2001:db8::/32, exact.org"),
+    ]) catch { std.Malformed { .. } => { assert false; return } }
+    provide { std.sys.Env.Fixed(m) } {
+        let proxies = pi_env_daemon.http_proxy.Proxies.from_env()
+
+        let http_orig = pi_env_daemon.net.Origin { secure: false, host: "api.outside.org", port: 80u16 }
+        let .Some(hp) = (proxies.for_origin(http_orig) catch { _ => { assert false; return } }) else { assert false; return }
+        assert hp.host == "proxy.local"
+        assert hp.port == 1080u16
+        let expected_auth = "Basic ${std.enc.base64_str(std.bytes.of_str("alice@co:p:ss").view_of(), .Standard)}"
+        assert hp.authorization == .Some(expected_auth)
+
+        let https_orig = pi_env_daemon.net.Origin { secure: true, host: "api.outside.org", port: 443u16 }
+        let .Some(sp) = (proxies.for_origin(https_orig) catch { _ => { assert false; return } }) else { assert false; return }
+        assert sp.authority() == "[::1]:8443"
+        assert sp.authorization.is_none()
+
+        // Loopback always direct.
+        assert (proxies.for_origin(pi_env_daemon.net.Origin { secure: false, host: "localhost", port: 80u16 }) catch { _ => { assert false; return } }).is_none()
+        assert (proxies.for_origin(pi_env_daemon.net.Origin { secure: false, host: "127.4.5.6", port: 80u16 }) catch { _ => { assert false; return } }).is_none()
+        assert (proxies.for_origin(pi_env_daemon.net.Origin { secure: true, host: "::1", port: 443u16 }) catch { _ => { assert false; return } }).is_none()
+
+        // no_proxy matches domain suffix, exact host, IPv4 CIDR, IPv6 CIDR.
+        assert (proxies.for_origin(pi_env_daemon.net.Origin { secure: false, host: "svc.internal.example", port: 80u16 }) catch { _ => { assert false; return } }).is_none()
+        assert (proxies.for_origin(pi_env_daemon.net.Origin { secure: false, host: "exact.org", port: 80u16 }) catch { _ => { assert false; return } }).is_none()
+        assert (proxies.for_origin(pi_env_daemon.net.Origin { secure: false, host: "10.20.99.1", port: 80u16 }) catch { _ => { assert false; return } }).is_none()
+        assert (proxies.for_origin(pi_env_daemon.net.Origin { secure: false, host: "2001:db8:abcd::1", port: 80u16 }) catch { _ => { assert false; return } }).is_none()
+
+        // Non-matching domain suffix and outside CIDR still use proxy.
+        assert (proxies.for_origin(pi_env_daemon.net.Origin { secure: false, host: "notinternal.example", port: 80u16 }) catch { _ => { assert false; return } }).is_some()
+        assert (proxies.for_origin(pi_env_daemon.net.Origin { secure: false, host: "10.21.0.1", port: 80u16 }) catch { _ => { assert false; return } }).is_some()
+    }
+
+    // Wildcard no_proxy bypasses all non-loopback hosts.
+    let m_star = env_map_of([("http_proxy", "http://proxy:3128"), ("no_proxy", "*")]) catch { std.Malformed { .. } => { assert false; return } }
+    provide { std.sys.Env.Fixed(m_star) } {
+        let proxies = pi_env_daemon.http_proxy.Proxies.from_env()
+        assert (proxies.for_origin(pi_env_daemon.net.Origin { secure: false, host: "anywhere.io", port: 80u16 }) catch { _ => { assert false; return } }).is_none()
+    }
+
+    // Unsupported proxy scheme fails EINVAL without echoing secret value.
+    let m_bad = env_map_of([("https_proxy", "socks5://user:TOPSECRET@proxy:1080")]) catch { std.Malformed { .. } => { assert false; return } }
+    provide { std.sys.Env.Fixed(m_bad) } {
+        let proxies = pi_env_daemon.http_proxy.Proxies.from_env()
+        match try proxies.for_origin(pi_env_daemon.net.Origin { secure: true, host: "example.com", port: 443u16 }) {
+            .Ok(_) => assert false,
+            .Err(f) => {
+                assert f.code == "EINVAL"
+                assert f.message.contains("https_proxy")
+                assert !f.message.contains("TOPSECRET")
+            }
+        }
+    }
+}
+
+test "fuzz: http_proxy.Proxies never traps or leaks secrets on hostile env values" (_seed: u64, mut t: std.Tape) {
+    let alpha = ":/@[]., %019abcAB*\n"
+    let pv = gen_ascii_str(mut t, 48u64, alpha)
+    let np = gen_ascii_str(mut t, 32u64, alpha)
+    let m = env_map_of([("http_proxy", "socks5://tok:LEAKME@${pv}"), ("no_proxy", np)]) catch { std.Malformed { .. } => { assert false; return } }
+    provide { std.sys.Env.Fixed(m) } {
+        let proxies = pi_env_daemon.http_proxy.Proxies.from_env()
+        let leaked = match try proxies.for_origin(pi_env_daemon.net.Origin { secure: false, host: "api.example.org", port: 80u16 }) {
+            .Ok(_) => false,
+            .Err(f) => f.message.contains("LEAKME"),
+        }
+        assert !leaked
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pi_env_daemon.http1
+// ---------------------------------------------------------------------------
+
+test "http1: framing, header_ci, and is_token rules" {
+    assert pi_env_daemon.http1.is_token(65u8)
+    assert pi_env_daemon.http1.is_token(45u8)
+    assert pi_env_daemon.http1.is_token(126u8)
+    assert !pi_env_daemon.http1.is_token(32u8)
+    assert !pi_env_daemon.http1.is_token(58u8)
+    assert !pi_env_daemon.http1.is_token(13u8)
+
+    let h_chunk = pi_env_daemon.http1.Head {
+        status: 200u16,
+        version: 1u8,
+        headers: mk_header_vec([("Content-Length", "99"), ("Transfer-Encoding", "gzip, Chunked"), ("X-Dup", "first"), ("x-dup", "second")]),
+    }
+    assert pi_env_daemon.http1.header_ci(h_chunk.headers.view_of(), "x-dup") == .Some("first")
+    assert pi_env_daemon.http1.framing("GET", h_chunk) == .Chunked
+    assert pi_env_daemon.http1.framing("HEAD", h_chunk) == .Empty
+
+    let h_len = pi_env_daemon.http1.Head {
+        status: 200u16,
+        version: 1u8,
+        headers: mk_header_vec([("content-length", " 123 ")]),
+    }
+    assert pi_env_daemon.http1.framing("GET", h_len) == .Length { len: 123u64 }
+
+    let h_204 = pi_env_daemon.http1.Head { status: 204u16, version: 1u8, headers: mk_header_vec([("Content-Length", "5")]) }
+    assert pi_env_daemon.http1.framing("GET", h_204) == .Empty
+
+    let h_304 = pi_env_daemon.http1.Head { status: 304u16, version: 1u8, headers: mk_header_vec([("Transfer-Encoding", "chunked")]) }
+    assert pi_env_daemon.http1.framing("GET", h_304) == .Empty
+
+    let h_101 = pi_env_daemon.http1.Head { status: 101u16, version: 1u8, headers: [] }
+    assert pi_env_daemon.http1.framing("GET", h_101) == .Empty
+
+    let h_close = pi_env_daemon.http1.Head { status: 200u16, version: 0u8, headers: [] }
+    assert pi_env_daemon.http1.framing("GET", h_close) == .UntilClose
+}
+
+test "http1: BodyDecoder Empty, Length, UntilClose, Chunked with extensions/trailers, and errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
+        // Length: split between pre-buffered rx and socket, strictly honoring `limit`.
+        let Loopback { conn: conn1, server: srv1, controls: ctrl1 } = open_loopback(std.bytes.of_str("world").view_of(), true) catch { _ => { assert false; return } }
+        let rx1 = std.bytes.Bytes.from_vec(std.bytes.of_str("hello "))
+        let out1 = std.bytes.Bytes.new()
+        let dec1 = pi_env_daemon.http1.BodyDecoder.new(.Length { len: 11u64 })
+        let (c1a, r1a) = dec1.read_some(move conn1, mut rx1, mut out1, 4u64, ctrl1, 1u32)
+        assert r1a == .Ok(4u64)
+        let (c1b, r1b) = dec1.read_some(move c1a, mut rx1, mut out1, 4u64, ctrl1, 1u32)
+        assert r1b == .Ok(2u64)
+        let (c1c, r1c) = dec1.read_some(move c1b, mut rx1, mut out1, 10u64, ctrl1, 1u32)
+        assert r1c == .Ok(5u64)
+        assert dec1.done
+        let (c1d, r1d) = dec1.read_some(move c1c, mut rx1, mut out1, 10u64, ctrl1, 1u32)
+        assert r1d == .Ok(0u64)
+        assert (out1.to_str() catch { std.Malformed { .. } => { assert false; return } }) == "hello world"
+        close_loopback(move c1d, move srv1, move ctrl1)
+
+        // Length early EOF -> ECONNRESET.
+        let Loopback { conn: conn2, server: srv2, controls: ctrl2 } = open_loopback(std.bytes.of_str("abc").view_of(), true) catch { _ => { assert false; return } }
+        let rx2 = std.bytes.Bytes.new()
+        let out2 = std.bytes.Bytes.new()
+        let dec2 = pi_env_daemon.http1.BodyDecoder.new(.Length { len: 10u64 })
+        let (c2a, r2a) = dec2.read_some(move conn2, mut rx2, mut out2, 10u64, ctrl2, 1u32)
+        assert r2a == .Ok(3u64)
+        let (c2b, r2b) = dec2.read_some(move c2a, mut rx2, mut out2, 10u64, ctrl2, 1u32)
+        match r2b {
+            .Err(f) => assert f.code == "ECONNRESET",
+            .Ok(_) => assert false,
+        }
+        close_loopback(move c2b, move srv2, move ctrl2)
+
+        // UntilClose reads until EOF cleanly.
+        let Loopback { conn: conn3, server: srv3, controls: ctrl3 } = open_loopback(std.bytes.of_str("streamed").view_of(), true) catch { _ => { assert false; return } }
+        let rx3 = std.bytes.Bytes.new()
+        let out3 = std.bytes.Bytes.new()
+        let dec3 = pi_env_daemon.http1.BodyDecoder.new(.UntilClose)
+        let cur3 = move conn3
+        loop {
+            let (n, rr) = dec3.read_some(move cur3, mut rx3, mut out3, 3u64, ctrl3, 1u32)
+            cur3 = move n
+            match rr {
+                .Ok(0u64) => break,
+                .Ok(_) => continue,
+                .Err(_) => assert false,
+            }
+        }
+        assert dec3.done
+        assert (out3.to_str() catch { std.Malformed { .. } => { assert false; return } }) == "streamed"
+        close_loopback(move cur3, move srv3, move ctrl3)
+
+        // Chunked with uppercase/lowercase hex, extensions, trailers, and tiny limit = 2.
+        let chunked_raw = std.bytes.of_str("5;ext=foo\r\nhello\r\nA;bar=1;baz=2\r\n world!!!!\r\n0\r\nX-Trailer: ok\r\nX-End: 1\r\n\r\n")
+        let Loopback { conn: conn4, server: srv4, controls: ctrl4 } = open_loopback(chunked_raw.view_of(), true) catch { _ => { assert false; return } }
+        let rx4 = std.bytes.Bytes.new()
+        let out4 = std.bytes.Bytes.new()
+        let dec4 = pi_env_daemon.http1.BodyDecoder.new(.Chunked)
+        let cur4 = move conn4
+        loop {
+            let (n, rr) = dec4.read_some(move cur4, mut rx4, mut out4, 2u64, ctrl4, 1u32)
+            cur4 = move n
+            match rr {
+                .Ok(0u64) => break,
+                .Ok(k) => assert k <= 2u64,
+                .Err(_) => assert false,
+            }
+        }
+        assert dec4.done
+        assert dec4.trailers_bytes > 0u64
+        assert (out4.to_str() catch { std.Malformed { .. } => { assert false; return } }) == "hello world!!!!"
+        close_loopback(move cur4, move srv4, move ctrl4)
+
+        // Invalid chunk size -> EPROTO.
+        let Loopback { conn: conn5, server: srv5, controls: ctrl5 } = open_loopback(std.bytes.of_str("zz\r\n").view_of(), true) catch { _ => { assert false; return } }
+        let rx5 = std.bytes.Bytes.new()
+        let out5 = std.bytes.Bytes.new()
+        let dec5 = pi_env_daemon.http1.BodyDecoder.new(.Chunked)
+        let (c5a, r5a) = dec5.read_some(move conn5, mut rx5, mut out5, 8u64, ctrl5, 1u32)
+        match r5a {
+            .Err(f) => assert f.code == "EPROTO",
+            .Ok(_) => assert false,
+        }
+        close_loopback(move c5a, move srv5, move ctrl5)
+
+        // Truncated chunked body -> ECONNRESET.
+        let Loopback { conn: conn6, server: srv6, controls: ctrl6 } = open_loopback(std.bytes.of_str("5\r\nabc").view_of(), true) catch { _ => { assert false; return } }
+        let rx6 = std.bytes.Bytes.new()
+        let out6 = std.bytes.Bytes.new()
+        let dec6 = pi_env_daemon.http1.BodyDecoder.new(.Chunked)
+        let cur6 = move conn6
+        let saw_reset = false
+        loop {
+            let (n, rr) = dec6.read_some(move cur6, mut rx6, mut out6, 8u64, ctrl6, 1u32)
+            cur6 = move n
+            match rr {
+                .Ok(0u64) => break,
+                .Ok(_) => continue,
+                .Err(f) => {
+                    assert f.code == "ECONNRESET"
+                    saw_reset = true
+                    break
+                }
+            }
+        }
+        assert saw_reset
+        close_loopback(move cur6, move srv6, move ctrl6)
+    }
+}
+
+test "fuzz: http1 framing, header_ci, and is_token never trap on hostile headers" (_seed: u64, mut t: std.Tape) {
+    let name_alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-!#$%&'*+.^_`|~: \r\n"
+    let val_alpha = "0123456789 chunkedgzip,\t abc"
+    let n = t.pick(8u64)
+    let headers: Vec<(str, str)> = []
+    for _ in 0u64..n {
+        let name = match t.pick(4u64) {
+            0u64 => "Transfer-Encoding",
+            1u64 => "Content-Length",
+            _ => gen_ascii_str(mut t, 24u64, name_alpha),
+        }
+        let val = gen_ascii_str(mut t, 24u64, val_alpha)
+        headers.push((move name, move val))
+    }
+    let method = if t.pick(4u64) == 0u64 { "HEAD" } else { "GET" }
+    let status: u16 = match t.pick(5u64) {
+        0u64 => 101u16,
+        1u64 => 204u16,
+        2u64 => 304u16,
+        _ => 200u16,
+    }
+    let h = pi_env_daemon.http1.Head { status: status, version: 1u8, headers: move headers }
+    let f = pi_env_daemon.http1.framing(method, h)
+    if method == "HEAD" || status == 101u16 || status == 204u16 || status == 304u16 {
+        assert f == .Empty
+    } else {
+        assert f != .Empty
+    }
+}
+
+@overflow(wrap)
+priv fn lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "http1: BodyDecoder chunked round-trips 1000 generated cases across extensions, trailers, and read limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
+        let fd = std.sys.Net.socket(.V4, .Stream) catch { _ => { assert false; return } }
+        let controls = pi_env_daemon.exec.Controls.new()
+        let cur = pi_env_daemon.net.ConnStream.plain(move fd)
+        let rng: u64 = 0x9e37_79b9_7f4a_7c15u64
+        for case_idx in 0u64..1000u64 {
+            rng = lcg_next(rng)
+            let part_count = (rng >> 32u64) % 5u64
+            let parts: Vec<Vec<u8>> = []
+            let expected = std.bytes.Bytes.new()
+            for _ in 0u64..part_count {
+                rng = lcg_next(rng)
+                let plen = (rng >> 40u64) % 33u64
+                let p = Vec.with_capacity<u8>(plen)
+                for _ in 0u64..plen {
+                    rng = lcg_next(rng)
+                    p.push(((rng >> 48u64) & 0xffu64).to_u8())
+                }
+                expected.push_bytes(p.view_of())
+                parts.push(move p)
+            }
+            let ext = if (case_idx % 2u64) == 0u64 { ";e=1" } else { "" }
+            let trailers: Vec<(str, str)> = if (case_idx % 3u64) == 0u64 {
+                mk_header_vec([("X-T", "v")])
+            } else {
+                []
+            }
+            let wire = encode_chunked_bytes(parts.view_of(), ext, trailers.view_of())
+            rng = lcg_next(rng)
+            let limit = 1u64 + ((rng >> 32u64) % 16u64)
+            let rx = std.bytes.Bytes.from_vec(wire)
+            let out = std.bytes.Bytes.new()
+            let dec = pi_env_daemon.http1.BodyDecoder.new(.Chunked)
+            loop {
+                let (n, rr) = dec.read_some(move cur, mut rx, mut out, limit, controls, 1u32)
+                cur = move n
+                match rr {
+                    .Ok(0u64) => break,
+                    .Ok(k) => assert k <= limit,
+                    .Err(_) => {
+                        assert false
+                        break
+                    }
+                }
+            }
+            assert dec.done
+            assert out.view_of() == expected.view_of()
+        }
+        pi_env_daemon.net.ConnStream.close(move cur)
+        controls.release()
+    }
+}

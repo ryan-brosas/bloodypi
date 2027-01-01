@@ -1,0 +1,206 @@
+// `listFiles` handler using `walk`, matching `upstream-pi/packages/env/daemon/src/list.rs`.
+namespace pi_env_daemon.list_files
+
+/// Default maximum entry count returned by `listFiles`.
+pub const DEFAULT_MAX_ENTRIES: u64 = 50_000u64
+/// Default maximum payload size returned by `listFiles` (4 MiB).
+pub const DEFAULT_MAX_BYTES: u64 = 4_194_304u64
+/// Default traversal deadline for `listFiles` (10 s).
+pub const DEFAULT_TIMEOUT_MS: u64 = 10_000u64
+
+/// Parsed options for a `listFiles` wire request.
+@derive(std.Eq, std.Show)
+pub struct ListOptions {
+    pub hidden: bool = true,
+    pub gitignore: bool = true,
+    pub exclude: Vec<str> = [],
+    pub max_entries: u64 = DEFAULT_MAX_ENTRIES,
+    pub max_bytes: u64 = DEFAULT_MAX_BYTES,
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+}
+
+/// Result payload (`('f'|'d'|'l') + utf8_rel + '\0'`) and metadata of `list`.
+pub struct Listing {
+    pub payload: Vec<u8>,
+    pub count: u64,
+    pub truncated: bool,
+}
+
+/// Parse `ListOptions` from a `listFiles` request JSON object.
+pub fn ListOptions.from_json(json: std.json.Value) -> ListOptions fails { pi_env_daemon.frame.Failure } {
+    let hidden = pi_env_daemon.frame.json_bool(json, "hidden") ?? true
+    let gitignore = pi_env_daemon.frame.json_bool(json, "gitignore") ?? true
+    let exclude = parse_exclude(json)?
+    let max_entries = parse_count(json, "maxEntries", DEFAULT_MAX_ENTRIES)?
+    let raw_max_bytes = parse_count(json, "maxBytes", DEFAULT_MAX_BYTES)?
+    let max_bytes = if raw_max_bytes < pi_env_daemon.frame.MAX_PAYLOAD {
+        raw_max_bytes
+    } else {
+        pi_env_daemon.frame.MAX_PAYLOAD
+    }
+    let timeout_ms = parse_count(json, "timeoutMs", DEFAULT_TIMEOUT_MS)?
+    ListOptions {
+        hidden: hidden,
+        gitignore: gitignore,
+        exclude: move exclude,
+        max_entries: max_entries,
+        max_bytes: max_bytes,
+        timeout_ms: timeout_ms,
+    }
+}
+
+/// Traverse `root` depth-first in sibling name order, stopping with `truncated: true` at any bound.
+pub fn list(
+    root: str,
+    opts: ListOptions,
+    is_aborted: || -> bool,
+) -> Listing needs { std.sys.Fs, std.sys.Clock } fails { pi_env_daemon.frame.Failure } {
+    let st = try {
+        std.sys.Fs.stat(root)?
+    } catch {
+        err => fail pi_env_daemon.fs.io_failure(err, "scandir", root)
+    }
+    if st.kind != .Dir {
+        fail pi_env_daemon.frame.Failure.new("ENOTDIR", "ENOTDIR: not a directory, scandir '${root}'")
+            .with_path(root)
+    }
+
+    let roots: Vec<std.path.OsPath> = [std.path.OsPath.from_str(root)]
+    let excludes: Vec<walk.Glob> = Vec.with_capacity(opts.exclude.len())
+    for i in 0u64..opts.exclude.len() {
+        if !opts.exclude[i].is_empty() {
+            excludes.push(walk.Glob.parse(opts.exclude[i]))
+        }
+    }
+    let walk_opts = walk.Options {
+        roots: move roots,
+        hidden: opts.hidden,
+        no_ignore: !opts.gitignore,
+        gitignore: if opts.gitignore { .RepoOnly } else { .Never },
+        excludes: move excludes,
+        enter_git: false,
+        sorted: true,
+    }
+    let w = walk.Walk.new(move walk_opts)
+    let timer = std.time.Timer.start()
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+    let truncated = false
+
+    while w.next() is .Some(entry) {
+        if is_aborted() {
+            fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+        }
+        if entry.depth == 0u64 {
+            continue
+        }
+        let kind_byte: Option<u8> = match entry.kind {
+            .Symlink => .Some(108u8),
+            .Dir => .Some(100u8),
+            .File => .Some(102u8),
+            .Other => .None,
+        }
+        let .Some(kb) = kind_byte else {
+            continue
+        }
+        let rel = entry.rel.display_safe()
+        if rel.is_empty() || rel == "." {
+            continue
+        }
+        if has_excluded_segment(rel, opts.exclude.view_of()) {
+            continue
+        }
+        let rec_bytes = rel.len() + 2u64
+        if count >= opts.max_entries
+            || out.len() + rec_bytes > opts.max_bytes
+            || timer.elapsed_ms() > opts.timeout_ms
+        {
+            truncated = true
+            break
+        }
+        out.push_byte(kb)
+        out.push_str(rel)
+        out.push_byte(0u8)
+        count += 1u64
+    }
+
+    Listing {
+        payload: std.bytes.Bytes.into_vec(move out),
+        count: count,
+        truncated: truncated,
+    }
+}
+
+/// Dispatch a `listFiles` wire request returning `({ count, truncated }, payload)`.
+pub fn run(
+    json: std.json.Value,
+    is_aborted: || -> bool,
+) -> (std.json.Value, Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { pi_env_daemon.frame.Failure } {
+    let .Some(root) = pi_env_daemon.frame.json_str(json, "path") else {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "missing field path")
+    }
+    let opts = ListOptions.from_json(json)?
+    let listing = list(root, opts, is_aborted)?
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_u64(mut obj, "count", listing.count)
+    pi_env_daemon.frame.obj_bool(mut obj, "truncated", listing.truncated)
+    (obj.finish(), move listing.payload)
+}
+
+fn parse_count(
+    json: std.json.Value,
+    key: str,
+    fallback: u64,
+) -> u64 fails { pi_env_daemon.frame.Failure } {
+    match json.get_view(key) {
+        .None => fallback,
+        .Some(v) => {
+            if v.is_null() {
+                return fallback
+            }
+            let .Some(n) = v.as_u64() else {
+                fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field ${key}")
+            }
+            n
+        }
+    }
+}
+
+fn parse_exclude(json: std.json.Value) -> Vec<str> fails { pi_env_daemon.frame.Failure } {
+    match json.get_view("exclude") {
+        .None => [],
+        .Some(v) => {
+            if v.is_null() {
+                return []
+            }
+            if v.to_owned() is .List { items } {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0u64..items.len() {
+                    let .Some(s) = items[i].as_str() else {
+                        fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field exclude")
+                    }
+                    out.push(s.clone())
+                }
+                return out
+            }
+            fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field exclude")
+        }
+    }
+}
+
+fn has_excluded_segment(rel: str, excludes: [str]) -> bool {
+    let segs = rel.split("/")
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        if seg == ".git" {
+            return true
+        }
+        for j in 0u64..excludes.len() {
+            let ex = excludes[j]
+            if !ex.is_empty() && seg == ex {
+                return true
+            }
+        }
+    }
+    false
+}
