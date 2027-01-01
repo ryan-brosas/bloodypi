@@ -1,0 +1,578 @@
+// Origins, DNS/TCP connect, TLS 1.3 (`tls.awslc` + `tls.io`) handshake, and Node-style error mapping for `pi-env http`.
+namespace pi_env_daemon.net
+
+const POLL_BACKOFF_MS: i64 = 2i64
+
+/// An HTTP/HTTPS origin: scheme flag, lowercase host (IPv6 without brackets), and port.
+@derive(std.Eq, std.Show)
+pub struct Origin {
+    pub secure: bool,
+    pub host: str,
+    pub port: u16,
+}
+
+/// Outcome of one bounded read from a `ConnStream`.
+pub enum ReadOutcome {
+    Bytes { n: u64 },
+    Eof,
+    Failed { err: pi_env_daemon.frame.Failure },
+}
+
+/// Connected non-blocking TCP socket or TLS 1.3 stream (`tls.io.Stream`).
+pub linear enum ConnStream {
+    Plain { fd: std.os.Fd },
+    Tls { stream: tls.io.Stream, extra: std.bytes.Bytes },
+}
+
+/// Format `host[:port]` for the `Host` header, omitting the scheme's default port (80 or 443).
+pub fn Origin.authority(o: Origin) -> str {
+    let default_port: u16 = if o.secure { 443u16 } else { 80u16 }
+    if o.port == default_port {
+        bracketed(o.host)
+    } else {
+        host_port(o.host, o.port)
+    }
+}
+
+/// Format `o` as `http://...` or `https://...`.
+pub fn Origin.text(o: Origin) -> str {
+    let scheme = if o.secure { "https" } else { "http" }
+    "${scheme}://${o.authority()}"
+}
+
+/// Format `host:port`, bracketing IPv6 literals.
+pub fn host_port(host: str, port: u16) -> str {
+    "${bracketed(host)}:${port}"
+}
+
+/// Return whether `host` (lowercase, IPv6 without brackets) is loopback (`localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback(host: str) -> bool {
+    if host == "localhost" {
+        return true
+    }
+    let ip_opt: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    match ip_opt {
+        .Some(ip) => match ip {
+            .V4(v4) => v4.octets()[0u64] == 127u8,
+            .V6(v6) => {
+                let b = v6.octets()
+                let i: u64 = 0u64
+                while i < 15u64 {
+                    if b[i] != 0u8 {
+                        return false
+                    }
+                    i += 1u64
+                }
+                b[15u64] == 1u8
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Map a `std.sys.IoError` to Node's cross-platform error code string.
+pub fn network_code(err: std.sys.IoError) -> str {
+    match err.kind {
+        .TimedOut | .WouldBlock => "ETIMEDOUT",
+        .BrokenPipe => "EPIPE",
+        .UnexpectedEof => "ECONNRESET",
+        .NotFound => "ENOENT",
+        .Denied => "EACCES",
+        .NotPermitted => "EPERM",
+        .Invalid => "EINVAL",
+        .Other { code } => errno_name(code),
+        _ => "EIO",
+    }
+}
+
+/// Map a `tls.Error` to Node's TLS error codes (`ERR_TLS_CERT_ALTNAME_INVALID`, `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `EPROTO`).
+pub fn tls_error_failure(err: tls.Error) -> pi_env_daemon.frame.Failure {
+    match err {
+        .Cert { fault, depth } => {
+            let code = match fault {
+                .NameMismatch => "ERR_TLS_CERT_ALTNAME_INVALID",
+                .UnknownIssuer => "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+                _ => "EPROTO",
+            }
+            pi_env_daemon.frame.Failure.new(code, "TLS certificate error: ${fault} (depth ${depth})")
+        }
+        .Alert { code, at } => pi_env_daemon.frame.Failure.new("EPROTO", "TLS fatal alert ${code} at ${at}"),
+        .Protocol { rule, at } => pi_env_daemon.frame.Failure.new("EPROTO", "TLS protocol error: ${rule} at ${at}"),
+        .Truncated { .. } => pi_env_daemon.frame.Failure.new("ECONNRESET", "TLS connection closed unexpectedly"),
+        .Io { fault } => {
+            let code = network_code(fault)
+            pi_env_daemon.frame.Failure.new(code, "${code}: ${fault.path}")
+        }
+        .Disabled => pi_env_daemon.frame.Failure.new("EPROTO", "TLS backend disabled"),
+    }
+}
+
+const DNS_POLL_NS: u64 = 2_000_000u64
+
+/// Resolve `host:port` (IP literals fast-path) while honoring `deadline_ns` and `controls`/`req_id` cancellation.
+/// Invokes `on_early_err` immediately upon timeout or abort, before waiting for any blocked OS resolver task.
+pub fn resolve_with_deadline(
+    host: str,
+    port: u16,
+    deadline_ns: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+    on_early_err: |pi_env_daemon.frame.Failure| -> (),
+) -> Vec<std.sys.SocketAddr> needs { std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { pi_env_daemon.frame.Failure } {
+    if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+        fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+    }
+    if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+        fail pi_env_daemon.frame.Failure.new("ETIMEDOUT", "getaddrinfo ETIMEDOUT ${host_port(host, port)}")
+    }
+    let ip_opt: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    if ip_opt is .Some(ip) {
+        return [std.sys.SocketAddr.from_ip(ip, port)]
+    }
+    let ch = std.sync.Channel.new<Result<Vec<str>, str>>(1u64)
+    let tx = ch.sink()
+    let early_err: Option<pi_env_daemon.frame.Failure> = .None
+    let dns_res: Option<Result<Vec<str>, str>> = .None
+    std.sync.Channel.with_receiver(ch) { rx =>
+        scope {
+            let host_c = host.clone()
+            let t_dns = fork {
+                let tx_w = tx.share()
+                let r: Result<Vec<str>, str> = try {
+                    Result<Vec<str>, str>.Ok(std.sys.Dns.resolve(host_c)?)
+                } catch {
+                    err => Result<Vec<str>, str>.Err("${err}")
+                }
+                let _ = tx_w.send(move r)
+                std.sync.Sink.release(move tx_w)
+            }
+            loop {
+                if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+                    let f = pi_env_daemon.frame.Failure.new("aborted", "aborted")
+                    on_early_err(f.clone())
+                    early_err = .Some(move f)
+                    break
+                }
+                let now_ns = std.sys.Clock.now()
+                if deadline_ns > 0u64 && now_ns >= deadline_ns {
+                    let f = pi_env_daemon.frame.Failure.new("ETIMEDOUT", "getaddrinfo ETIMEDOUT ${host_port(host, port)}")
+                    on_early_err(f.clone())
+                    early_err = .Some(move f)
+                    break
+                }
+                let wait_ns = if deadline_ns > 0u64 {
+                    let rem = deadline_ns - now_ns
+                    if rem < DNS_POLL_NS { rem } else { DNS_POLL_NS }
+                } else {
+                    DNS_POLL_NS
+                }
+                let rr = rx.recv_timeout(wait_ns)
+                match move rr {
+                    .Ok(r) => {
+                        dns_res = match r {
+                            .Ok(addrs) => .Some(.Ok(addrs.clone())),
+                            .Err(msg) => .Some(.Err(msg.clone())),
+                        }
+                        break
+                    }
+                    .Err(.Timeout) => {}
+                    .Err(.Closed) => {
+                        dns_res = .Some(.Err("resolver closed"))
+                        break
+                    }
+                }
+            }
+            let _ = std.tasks.Task.join_ok(move t_dns)
+        }
+    }
+    std.sync.Sink.release(move tx)
+    std.sync.Channel.release(move ch)
+    if early_err is .Some(f) {
+        fail f
+    }
+    match move dns_res {
+        .Some(.Ok(resolved)) => parse_resolved_addrs(resolved.view_of(), host, port)?,
+        .Some(.Err(msg)) => fail pi_env_daemon.frame.Failure.new("ENOTFOUND", "getaddrinfo ENOTFOUND ${host} (${msg})"),
+        .None => fail pi_env_daemon.frame.Failure.new("ENOTFOUND", "getaddrinfo ENOTFOUND ${host}"),
+    }
+}
+
+fn parse_resolved_addrs(
+    resolved: [str],
+    host: str,
+    port: u16,
+) -> Vec<std.sys.SocketAddr> fails { pi_env_daemon.frame.Failure } {
+    if resolved.is_empty() {
+        fail pi_env_daemon.frame.Failure.new("ENOTFOUND", "getaddrinfo ENOTFOUND ${host}")
+    }
+    let out: Vec<std.sys.SocketAddr> = []
+    for i in 0u64..resolved.len() {
+        let parsed: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(resolved[i])
+        if parsed is .Some(ip) {
+            out.push(std.sys.SocketAddr.from_ip(ip, port))
+        }
+    }
+    if out.is_empty() {
+        fail pi_env_daemon.frame.Failure.new("ENOTFOUND", "getaddrinfo ENOTFOUND ${host}")
+    }
+    out
+}
+
+/// Dial the first reachable address in `addrs` before `deadline_ns` (non-blocking once connected).
+pub fn connect_any(
+    addrs: [std.sys.SocketAddr],
+    host: str,
+    port: u16,
+    deadline_ns: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { pi_env_daemon.frame.Failure } {
+    let last_err = pi_env_daemon.frame.Failure.new("ENOTFOUND", "no address for ${host_port(host, port)}")
+    for i in 0u64..addrs.len() {
+        if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+            fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+        }
+        let now_ns = std.sys.Clock.now()
+        if deadline_ns > 0u64 && now_ns >= deadline_ns {
+            fail pi_env_daemon.frame.Failure.new("ETIMEDOUT", "connect ETIMEDOUT ${host_port(host, port)}")
+        }
+        let timeout_opt: Option<std.os.Timespec> = if deadline_ns > 0u64 {
+            let rem_ns = deadline_ns - now_ns
+            let ms = if rem_ns < 1_000_000u64 { 1u64 } else { rem_ns / 1_000_000u64 }
+            .Some(std.os.Timespec {
+                sec: (ms / 1_000u64).to_i64(),
+                nsec: ((ms % 1_000u64) * 1_000_000u64).to_i64(),
+            })
+        } else {
+            .None
+        }
+        let res = try std.sys.Net.connect(addrs[i], timeout_opt)
+        match move res {
+            .Ok(fd) => {
+                let nb_res = try std.sys.Net.set_nonblocking(fd, true)
+                if nb_res is .Err(err) {
+                    std.sys.Net.close_quiet(move fd)
+                    let code = network_code(err)
+                    fail pi_env_daemon.frame.Failure.new(code, "connect ${code} ${host_port(host, port)}")
+                }
+                return move fd
+            }
+            .Err(err) => {
+                let code = network_code(err)
+                last_err = pi_env_daemon.frame.Failure.new(code, "connect ${code} ${host_port(host, port)}")
+            }
+        }
+    }
+    fail last_err
+}
+
+/// Wrap a connected non-blocking TCP descriptor as a plain `ConnStream`.
+pub fn ConnStream.plain(move fd: std.os.Fd) -> ConnStream {
+    ConnStream.Plain { fd: move fd }
+}
+
+/// Upgrade a plain `ConnStream` to TLS 1.3 (`alpn: ["http/1.1"]`), closing its fd on failure.
+pub fn ConnStream.upgrade_tls(
+    move conn: ConnStream,
+    host: str,
+    roots: tls.TrustStore,
+    deadline_ns: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> ConnStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } fails { pi_env_daemon.frame.Failure } {
+    match move conn {
+        .Plain { fd } => tls_handshake(move fd, host, roots, deadline_ns, controls, req_id)?,
+        .Tls { stream, extra } => ConnStream.Tls { stream: move stream, extra: move extra },
+    }
+}
+
+/// Complete a TLS 1.3 handshake (`alpn: ["http/1.1"]`) over non-blocking `fd` before `deadline_ns`.
+/// Uses `Handshake.advance()` so `tls.Error` variants map directly to Node error codes.
+pub fn tls_handshake(
+    move fd: std.os.Fd,
+    host: str,
+    roots: tls.TrustStore,
+    deadline_ns: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> ConnStream needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks } fails { pi_env_daemon.frame.Failure } {
+    let server_name = make_server_name(host)
+    let cfg = tls.ClientConfig {
+        server_name: move server_name,
+        roots: roots.clone(),
+        alpn: ["http/1.1"],
+    }
+    let seed = random_seed_32()
+    let now_wall = std.sys.Clock.wall()
+    let hs_res = try tls.io.Handshake.client_manual(move cfg, move fd, seed, now_wall)
+    let cur = match move hs_res {
+        .Ok(hs) => move hs,
+        .Err(err) => fail tls_error_failure(err),
+    }
+    loop {
+        if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+            tls.io.Handshake.close(move cur)
+            fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+        }
+        if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+            tls.io.Handshake.close(move cur)
+            fail pi_env_daemon.frame.Failure.new("ETIMEDOUT", "the response head did not arrive in time")
+        }
+        let step = try cur.advance()
+        match move step {
+            .Ok(drv) => match move drv {
+                .Open { stream } => return ConnStream.Tls { stream: move stream, extra: std.bytes.Bytes.new() },
+                .Waiting { hs: next } => {
+                    cur = move next
+                    if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                        tls.io.Handshake.close(move cur)
+                        fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+                    }
+                }
+            },
+            .Err(err) => {
+                if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+                    fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+                }
+                fail tls_error_failure(err)
+            }
+        }
+    }
+}
+
+/// Write all bytes of `data` to `conn` before `deadline_ns`, honoring cancellation.
+pub fn ConnStream.write_all(
+    move conn: ConnStream,
+    data: [u8],
+    deadline_ns: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> (ConnStream, Result<(), pi_env_daemon.frame.Failure>) needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } {
+    if data.is_empty() {
+        return (move conn, .Ok(()))
+    }
+    match move conn {
+        .Plain { fd } => {
+            let pos: u64 = 0u64
+            let tx = std.bytes.Bytes.from_vec(data.to_vec())
+            while pos < data.len() {
+                if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+                    return (ConnStream.Plain { fd: move fd }, .Err(pi_env_daemon.frame.Failure.new("aborted", "aborted")))
+                }
+                if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                    return (ConnStream.Plain { fd: move fd }, .Err(pi_env_daemon.frame.Failure.new("ETIMEDOUT", "the response head did not arrive in time")))
+                }
+                let res = try std.sys.Net.send_from(fd, tx, pos)
+                match res {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            return (ConnStream.Plain { fd: move fd }, .Err(pi_env_daemon.frame.Failure.new("EPIPE", "socket closed during write")))
+                        }
+                        pos += n
+                    }
+                    .Err(err) => {
+                        if err.kind == .WouldBlock {
+                            if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                                return (ConnStream.Plain { fd: move fd }, .Err(pi_env_daemon.frame.Failure.new("aborted", "aborted")))
+                            }
+                        } else {
+                            let code = network_code(err)
+                            return (ConnStream.Plain { fd: move fd }, .Err(pi_env_daemon.frame.Failure.new(code, "${code}: write failed")))
+                        }
+                    }
+                }
+            }
+            (ConnStream.Plain { fd: move fd }, .Ok(()))
+        }
+        .Tls { stream, extra } => {
+            let cur = move stream
+            let pos: u64 = 0u64
+            while pos < data.len() {
+                if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+                    return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(pi_env_daemon.frame.Failure.new("aborted", "aborted")))
+                }
+                if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                    return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(pi_env_daemon.frame.Failure.new("ETIMEDOUT", "the response head did not arrive in time")))
+                }
+                let (next, fl) = cur.write(data[pos..data.len()])
+                cur = move next
+                match move fl {
+                    .Moved { n } => pos += n,
+                    .Blocked => {
+                        if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                            return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(pi_env_daemon.frame.Failure.new("aborted", "aborted")))
+                        }
+                    }
+                    .Ended => return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(pi_env_daemon.frame.Failure.new("ECONNRESET", "TLS peer closed during write"))),
+                    .Failed { error } => return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(tls_error_failure(error))),
+                }
+            }
+            while cur.wants_write() {
+                if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+                    return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(pi_env_daemon.frame.Failure.new("aborted", "aborted")))
+                }
+                if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                    return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(pi_env_daemon.frame.Failure.new("ETIMEDOUT", "the response head did not arrive in time")))
+                }
+                match cur.flush() {
+                    .Done => break,
+                    .Pending => {
+                        if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                            return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(pi_env_daemon.frame.Failure.new("aborted", "aborted")))
+                        }
+                    }
+                    .Failed { error } => return (ConnStream.Tls { stream: move cur, extra: move extra }, .Err(tls_error_failure(error))),
+                }
+            }
+            (ConnStream.Tls { stream: move cur, extra: move extra }, .Ok(()))
+        }
+    }
+}
+
+/// Read at most `max_bytes` from `conn` into `into` before `deadline_ns` (0 = unbounded body wait), honoring cancellation.
+pub fn ConnStream.read_upto(
+    move conn: ConnStream,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    controls: pi_env_daemon.exec.Controls,
+    req_id: u32,
+) -> (ConnStream, ReadOutcome) needs { std.sys.Net, std.sys.Clock, tls.Tls, std.tasks.Tasks } {
+    if max_bytes == 0u64 {
+        return (move conn, ReadOutcome.Bytes { n: 0u64 })
+    }
+    match move conn {
+        .Plain { fd } => {
+            loop {
+                if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+                    return (ConnStream.Plain { fd: move fd }, ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new("aborted", "aborted") })
+                }
+                if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                    return (ConnStream.Plain { fd: move fd }, ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new("ETIMEDOUT", "the response head did not arrive in time") })
+                }
+                let res = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+                match res {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            return (ConnStream.Plain { fd: move fd }, ReadOutcome.Eof)
+                        }
+                        return (ConnStream.Plain { fd: move fd }, ReadOutcome.Bytes { n: n })
+                    }
+                    .Err(err) => {
+                        if err.kind == .WouldBlock {
+                            if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                                return (ConnStream.Plain { fd: move fd }, ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new("aborted", "aborted") })
+                            }
+                        } else {
+                            let code = network_code(err)
+                            return (ConnStream.Plain { fd: move fd }, ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new(code, "${code}: read failed") })
+                        }
+                    }
+                }
+            }
+        }
+        .Tls { stream, extra } => {
+            if !extra.is_empty() {
+                let take = if max_bytes < extra.len() { max_bytes } else { extra.len() }
+                into.push_bytes(extra.view_of()[0u64..take])
+                extra.consume(take)
+                return (ConnStream.Tls { stream: move stream, extra: move extra }, ReadOutcome.Bytes { n: take })
+            }
+            let cur = move stream
+            loop {
+                if pi_env_daemon.exec.Controls.is_aborted(controls, req_id) {
+                    return (ConnStream.Tls { stream: move cur, extra: move extra }, ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new("aborted", "aborted") })
+                }
+                if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                    return (ConnStream.Tls { stream: move cur, extra: move extra }, ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new("ETIMEDOUT", "the response head did not arrive in time") })
+                }
+                let tmp = std.bytes.Bytes.new()
+                let (next, fl) = cur.read(mut tmp)
+                cur = move next
+                match move fl {
+                    .Moved { n: _ } => {
+                        let got = tmp.len()
+                        if got <= max_bytes {
+                            into.push_bytes(tmp.view_of())
+                            return (ConnStream.Tls { stream: move cur, extra: move extra }, ReadOutcome.Bytes { n: got })
+                        }
+                        into.push_bytes(tmp.view_of()[0u64..max_bytes])
+                        extra.push_bytes(tmp.view_of()[max_bytes..got])
+                        return (ConnStream.Tls { stream: move cur, extra: move extra }, ReadOutcome.Bytes { n: max_bytes })
+                    }
+                    .Blocked => {
+                        if (try std.tasks.sleep(std.time.millis(POLL_BACKOFF_MS))) is .Err(_) {
+                            return (ConnStream.Tls { stream: move cur, extra: move extra }, ReadOutcome.Failed { err: pi_env_daemon.frame.Failure.new("aborted", "aborted") })
+                        }
+                    }
+                    .Ended => return (ConnStream.Tls { stream: move cur, extra: move extra }, ReadOutcome.Eof),
+                    .Failed { error } => return (ConnStream.Tls { stream: move cur, extra: move extra }, ReadOutcome.Failed { err: tls_error_failure(error) }),
+                }
+            }
+        }
+    }
+}
+
+/// Abortively close `conn` and release its socket descriptor.
+pub fn ConnStream.close(move conn: ConnStream) needs { std.sys.Net, tls.Tls } {
+    match move conn {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd),
+        .Tls { stream, extra: _ } => tls.io.Stream.close(move stream),
+    }
+}
+
+fn bracketed(host: str) -> str {
+    if host.contains(":") { "[${host}]" } else { host.clone() }
+}
+
+fn make_server_name(host: str) -> tls.ServerName {
+    let ip_opt: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    match ip_opt {
+        .Some(ip) => match ip {
+            .V4(v4) => {
+                let o = v4.octets()
+                let addr = (o[0u64].to_u32() << 24u32) | (o[1u64].to_u32() << 16u32) | (o[2u64].to_u32() << 8u32) | o[3u64].to_u32()
+                .Ip4 { addr: addr }
+            }
+            .V6(v6) => {
+                let b = v6.octets()
+                let hi: u64 = 0u64
+                let lo: u64 = 0u64
+                for i in 0u64..8u64 {
+                    hi = (hi << 8u64) | b[i].to_u64()
+                    lo = (lo << 8u64) | b[i + 8u64].to_u64()
+                }
+                .Ip6 { hi: hi, lo: lo }
+            }
+        },
+        .None => .Dns { name: std.text.ascii_lower_str(host) },
+    }
+}
+
+fn random_seed_32() -> [u8; 32] needs { std.sys.Random } {
+    let out: [u8; 32] = [0u8; 32]
+    let bytes = try std.sys.Random.bytes(32u64)
+    if bytes is .Ok(v) {
+        let n = if v.len() < 32u64 { v.len() } else { 32u64 }
+        for i in 0u64..n {
+            out[i] = v[i]
+        }
+    }
+    out
+}
+
+fn errno_name(code: i32) -> str {
+    if code == std.os.ECONNREFUSED { return "ECONNREFUSED" }
+    if code == std.os.ECONNRESET { return "ECONNRESET" }
+    if code == std.os.ECONNABORTED { return "ECONNABORTED" }
+    if code == std.os.EHOSTUNREACH { return "EHOSTUNREACH" }
+    if code == std.os.ENETUNREACH { return "ENETUNREACH" }
+    let enetdown: i32 = if std.os.macos() { 50i32 } else { 100i32 }
+    if code == enetdown { return "ENETDOWN" }
+    if code == std.os.EADDRNOTAVAIL { return "EADDRNOTAVAIL" }
+    if code == std.os.EPIPE { return "EPIPE" }
+    if code == std.os.ETIMEDOUT { return "ETIMEDOUT" }
+    if code == std.os.EAGAIN { return "EAGAIN" }
+    if code == std.os.EBADF { return "EBADF" }
+    "EIO"
+}

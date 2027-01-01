@@ -1,0 +1,283 @@
+// Length-prefixed binary wire protocol framing and structured error helpers (`packages/env/docs/protocol.md`).
+namespace pi_env_daemon.frame
+
+/// Frame discriminator byte: client -> daemon request.
+pub const REQUEST: u8 = 1u8
+/// Frame discriminator byte: daemon -> client success reply.
+pub const RESULT: u8 = 2u8
+/// Frame discriminator byte: daemon -> client error reply.
+pub const ERROR: u8 = 3u8
+/// Frame discriminator byte: daemon -> client streaming event.
+pub const EVENT: u8 = 4u8
+/// Frame discriminator byte: client -> daemon cancellation.
+pub const CANCEL: u8 = 5u8
+/// Frame discriminator byte: bidirectional keepalive ping.
+pub const PING: u8 = 6u8
+
+/// Maximum wire frame body length after the 4-byte length prefix (16 MiB).
+pub const MAX_FRAME: u64 = 16_777_216u64
+/// Maximum payload bytes leaving headroom for JSON header fields.
+pub const MAX_PAYLOAD: u64 = 16_777_216u64 - 65_536u64
+/// Outer frame header length: `u32 length | u8 type | u32 id | u32 jsonLength`.
+pub const HEADER_BYTES: u64 = 13u64
+/// Inner frame header length counted inside `length`: `u8 type | u32 id | u32 jsonLength`.
+pub const INNER_HEADER_BYTES: u64 = 9u64
+/// Prefix of the daemon stdout synchronization line.
+pub const SYNC_PREFIX: str = "PI-ENV "
+
+/// Framing or serialization failure.
+@derive(std.Eq, std.Show)
+pub struct FrameError {
+    pub message: str,
+}
+
+/// Wire error payload matching `upstream-pi/packages/env/daemon/src/errors.rs`.
+@derive(std.Eq, std.Show)
+pub struct Failure {
+    pub code: str,
+    pub message: str,
+    pub syscall: Option<str> = .None,
+    pub path: Option<str> = .None,
+    pub extra: Vec<(str, std.json.Value)> = [],
+}
+
+/// Decoded wire frame carrying JSON metadata (`Value.Null` if malformed JSON) and raw payload bytes.
+pub struct Frame {
+    pub kind: u8,
+    pub id: u32,
+    pub json: std.json.Value,
+    pub payload: Vec<u8>,
+}
+
+/// Incremental compacting stream decoder reading frames from pushed byte chunks.
+pub struct StreamReader {
+    priv buf: std.bytes.Bytes,
+    priv offset: u64 = 0u64,
+}
+
+/// Construct a `Failure` with Node-style `code` and diagnostic `message`.
+pub fn Failure.new(code: str, message: str) -> Failure {
+    Failure { code: code.clone(), message: message.clone() }
+}
+
+/// Attach a `path` field to `f`.
+pub fn Failure.with_path(move f: Failure, path: str) -> Failure {
+    Failure {
+        code: move f.code,
+        message: move f.message,
+        syscall: move f.syscall,
+        path: .Some(path.clone()),
+        extra: move f.extra,
+    }
+}
+
+/// Attach a `syscall` field to `f`.
+pub fn Failure.with_syscall(move f: Failure, syscall: str) -> Failure {
+    Failure {
+        code: move f.code,
+        message: move f.message,
+        syscall: .Some(syscall.clone()),
+        path: move f.path,
+        extra: move f.extra,
+    }
+}
+
+/// Attach an extra wire JSON field (e.g. `spillPath`, `exitCode`, `exitedAfterMs`) to `f`.
+pub fn Failure.with_extra(move f: Failure, key: str, move value: std.json.Value) -> Failure {
+    let extra = f.extra
+    extra.push((key.clone(), move value))
+    Failure {
+        code: move f.code,
+        message: move f.message,
+        syscall: move f.syscall,
+        path: move f.path,
+        extra: move extra,
+    }
+}
+
+/// Serialize `f` as the daemon wire error JSON object.
+pub fn Failure.to_json(f: Failure) -> std.json.Value {
+    let obj = new_obj()
+    obj_str(mut obj, "code", f.code)
+    obj_str(mut obj, "message", f.message)
+    if f.syscall is .Some(sc) {
+        obj_str(mut obj, "syscall", sc)
+    }
+    if f.path is .Some(p) {
+        obj_str(mut obj, "path", p)
+    }
+    for i in 0u64..f.extra.len() {
+        let (k, v) = f.extra[i]
+        obj.push(k, v)
+    }
+    obj.finish()
+}
+
+/// Encode the daemon startup synchronization line `"PI-ENV <token>\n"`.
+pub fn sync_line(token: str) -> Vec<u8> {
+    std.bytes.of_str("${SYNC_PREFIX}${token}\n")
+}
+
+/// Encode one big-endian frame (`u32 len | u8 type | u32 id | u32 jsonLen | json | payload`).
+pub fn encode_frame(
+    kind: u8,
+    id: u32,
+    json: std.json.Value,
+    payload: [u8],
+) -> Vec<u8> fails { FrameError } {
+    let json_text = json.encode()
+    let json_bytes = std.bytes.of_str(json_text)
+    let body_len = INNER_HEADER_BYTES + json_bytes.len() + payload.len()
+    if body_len > MAX_FRAME {
+        fail FrameError { message: "frame too large: ${body_len} bytes" }
+    }
+    let out = std.bytes.Bytes.with_capacity(4u64 + body_len)
+    out.push_u32_be(body_len.to_u32())
+    out.push_byte(kind)
+    out.push_u32_be(id)
+    out.push_u32_be(json_bytes.len().to_u32())
+    out.push_bytes(json_bytes.view_of())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode one complete frame from the start of `bytes`, returning `.None` if incomplete.
+/// Unparseable JSON leaves framing intact and yields `Value.Null` so callers answer with `EINVAL`.
+pub fn decode_frame(bytes: [u8]) -> Option<(Frame, u64)> fails { FrameError } {
+    if bytes.len() < 4u64 {
+        return .None
+    }
+    let body_len = std.bytes.load_u32_be(bytes, 0u64).to_u64()
+    if body_len < INNER_HEADER_BYTES || body_len > MAX_FRAME {
+        fail FrameError { message: "frame length out of range: ${body_len}" }
+    }
+    let total_len = 4u64 + body_len
+    if bytes.len() < total_len {
+        return .None
+    }
+    let kind = bytes[4u64]
+    let id = std.bytes.load_u32_be(bytes, 5u64)
+    let json_len = std.bytes.load_u32_be(bytes, 9u64).to_u64()
+    if INNER_HEADER_BYTES + json_len > body_len {
+        fail FrameError { message: "JSON length out of range: ${json_len}" }
+    }
+    let json_end = HEADER_BYTES + json_len
+    let json_val = if json_len == 0u64 {
+        empty_obj()
+    } else {
+        let parsed_str = try {
+            Option<str>.Some(std.text.from_utf8_slice(bytes[HEADER_BYTES..json_end])?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        match parsed_str {
+            .Some(text) => try {
+                std.json.Value.parse(text)?
+            } catch {
+                std.json.Bad { .. } => std.json.Value.Null
+            },
+            .None => std.json.Value.Null,
+        }
+    }
+    let payload = bytes[json_end..total_len].to_vec()
+    .Some((
+        Frame {
+            kind: kind,
+            id: id,
+            json: move json_val,
+            payload: move payload,
+        },
+        total_len,
+    ))
+}
+
+/// Create an empty `StreamReader`.
+pub fn StreamReader.new() -> StreamReader {
+    StreamReader { buf: std.bytes.Bytes.new() }
+}
+
+/// Append received stream bytes into `r`.
+pub fn StreamReader.push(mut r: StreamReader, chunk: [u8]) {
+    if chunk.len() > 0u64 {
+        r.buf.push_bytes(chunk)
+    }
+}
+
+/// Decode and consume the next complete frame from `r`, compacting when drained or half-spent.
+pub fn StreamReader.next_frame(mut r: StreamReader) -> Option<Frame> fails { FrameError } {
+    let avail = r.buf.len() - r.offset
+    if avail < 4u64 {
+        return .None
+    }
+    let slice = r.buf.view_range(r.offset, r.buf.len())
+    let decoded = decode_frame(slice)?
+    let .Some((frame, consumed)) = move decoded else {
+        return .None
+    }
+    r.offset += consumed
+    if r.offset >= r.buf.len() {
+        r.buf.clear()
+        r.offset = 0u64
+    } else if r.offset >= 65_536u64 && r.offset * 2u64 >= r.buf.len() {
+        r.buf.consume(r.offset)
+        r.offset = 0u64
+    }
+    .Some(move frame)
+}
+
+/// Return an empty JSON object `{}`.
+pub fn empty_obj() -> std.json.Value {
+    new_obj().finish()
+}
+
+/// Create a fresh `std.json.ObjectBuilder`.
+pub fn new_obj() -> std.json.ObjectBuilder {
+    std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+}
+
+/// Append a string field to `obj`.
+pub fn obj_str(mut obj: std.json.ObjectBuilder, key: str, value: str) {
+    obj.push(key, std.json.Value.Str { value: value.clone() })
+}
+
+/// Append an unsigned integer field to `obj`.
+pub fn obj_u64(mut obj: std.json.ObjectBuilder, key: str, value: u64) {
+    obj.push(key, std.json.Value.from_u64(value))
+}
+
+/// Append a signed integer field to `obj`.
+pub fn obj_i64(mut obj: std.json.ObjectBuilder, key: str, value: i64) {
+    obj.push(key, std.json.Value.from_i64(value))
+}
+
+/// Append a boolean field to `obj`.
+pub fn obj_bool(mut obj: std.json.ObjectBuilder, key: str, value: bool) {
+    obj.push(key, std.json.Value.Bool { value: value })
+}
+
+/// Extract an optional string field from JSON object `val`.
+pub fn json_str(val: std.json.Value, key: str) -> Option<str> {
+    match val.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+/// Extract an optional `u64` field from JSON object `val`.
+pub fn json_u64(val: std.json.Value, key: str) -> Option<u64> {
+    match val.get_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+/// Extract an optional boolean field from JSON object `val`.
+pub fn json_bool(val: std.json.Value, key: str) -> Option<bool> {
+    match val.get_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}

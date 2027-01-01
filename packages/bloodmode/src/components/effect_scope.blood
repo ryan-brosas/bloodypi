@@ -1,0 +1,706 @@
+// Owns ComponentGuarantee, ResourceEffect conflict detection, InverseAction, and LIFO FabricEffectScope unwinding.
+namespace pi_bloodmode.components.effect_scope
+
+pub const MAX_EFFECT_LABEL_CHARS: u64 = 256u64
+pub const MAX_COMPONENT_EFFECTS: u64 = 256u64
+pub const MAX_EFFECT_CONFLICTS: u64 = 64u64
+pub const MAX_RESOURCE_NAMES: u64 = pi_bloodmode.verified.resources.RESOURCE_LIMIT
+pub const MAX_RESOURCE_CODE_UNITS: u64 = pi_bloodmode.verified.resources.RESOURCE_LENGTH_LIMIT
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ComponentGuarantee {
+    Managed,
+    Revertible,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EffectConflictReason {
+    SharedResource,
+    UnknownResource,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EffectScopeState {
+    Open,
+    Disposing,
+    Disposed,
+}
+
+@derive(Eq, Show)
+pub struct ResourceEffect {
+    pub label: str,
+    pub kind: pi_bloodmode.protocol.EffectKind = .Transactional,
+    pub resources: Vec<str> = [],
+    pub ordering: pi_bloodmode.protocol.EffectOrdering = .Unknown,
+}
+
+@derive(Eq, Show)
+pub struct EffectConflict {
+    pub with_component: str = "",
+    pub resources: Vec<str> = [],
+    pub reason: EffectConflictReason,
+}
+
+pub struct EffectSummary {
+    pub declarations: Vec<pi_bloodmode.verified.resources.ResourceEffect> = [],
+    pub has_effects: bool = false,
+    pub has_noncommutative: bool = false,
+    pub has_unknown: bool = false,
+    pub has_unknown_noncommutative: bool = false,
+    pub resource_noncommutative: Map<str, bool> = Map.new(),
+}
+
+@derive(Eq, Show)
+pub enum InverseActionKind {
+    Noop,
+    Callback { tag: str },
+    ReleaseProvider { binding_id: str, provider: str },
+    UnregisterGuidance { component_id: str, label: str },
+    DisposeChild { parent_id: str, child_id: str },
+    ReleaseCapabilityView { view_id: str },
+    Custom { target: str, payload: str = "" },
+    Fail { message: str },
+}
+
+pub struct InverseAction {
+    pub id: u64 = 0u64,
+    pub label: str,
+    pub kind: InverseActionKind = .Noop,
+    pub runner: Option<fn(str) -> Result<(), str>> = .None,
+    pub effect: Option<ResourceEffect> = .None,
+    pub disposed: bool = false,
+    pub armed: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct EffectFailure {
+    pub label: str,
+    pub error: str,
+}
+
+@derive(Eq, Show)
+pub struct EffectCleanupReport {
+    pub disposition: pi_bloodmode.verified.policy.CleanupDisposition,
+    pub executed_labels: Vec<str> = [],
+    pub failures: Vec<EffectFailure> = [],
+}
+
+pub struct FabricEffectScope {
+    pub state: EffectScopeState = .Open,
+    pub next_action_id: u64 = 1u64,
+    pub records: Vec<InverseAction> = [],
+    pub setup_cleanup_failures: Vec<EffectFailure> = [],
+    pub final_report: Option<EffectCleanupReport> = .None,
+}
+
+pub fn ComponentGuarantee.as_str(g: ComponentGuarantee) -> str {
+    match g {
+        .Managed => "managed",
+        .Revertible => "revertible",
+    }
+}
+
+pub fn ComponentGuarantee.parse(raw: str) -> Result<ComponentGuarantee, str> {
+    match raw {
+        "managed" => .Ok(.Managed),
+        "revertible" => .Ok(.Revertible),
+        _ => .Err("invalid component guarantee '${raw}' (expected managed or revertible)"),
+    }
+}
+
+pub fn EffectConflictReason.as_str(r: EffectConflictReason) -> str {
+    match r {
+        .SharedResource => "shared_resource",
+        .UnknownResource => "unknown_resource",
+    }
+}
+
+pub fn format_effect_conflict(c: EffectConflict) -> str {
+    let reason_text = match c.reason {
+        .UnknownResource => "unknown resource footprint; declare resources and ordering",
+        .SharedResource => "shared noncommutative resource",
+    }
+    let joined = std.text.join(c.resources, ", ")
+    "${c.with_component} [${joined}] (${reason_text})"
+}
+
+/// Normalizes a raw resource list to at most 64 distinct names of <= 256 UTF-16 code units,
+/// widening empty, wildcard, oversized, or over-limit lists to `["*"]`.
+pub fn normalize_effect_resources(resources: [str]) -> Vec<str> {
+    pi_bloodmode.verified.resources.bounded_effect_resources(resources)
+}
+
+/// Converts a resource list to a verified `ResourceScope` via `verified.resources.resource_scope`.
+pub fn to_verified_scope(resources: [str]) -> pi_bloodmode.verified.resources.ResourceScope {
+    let bounded = pi_bloodmode.verified.resources.bounded_effect_resources(resources)
+    pi_bloodmode.verified.resources.resource_scope(bounded.view_of())
+}
+
+/// Builds a normalized `ResourceEffect` with trimmed <=256-char label and verified bounded resources.
+pub fn normalize_resource_effect(
+    label: str,
+    kind: pi_bloodmode.protocol.EffectKind,
+    resources: [str],
+    ordering: pi_bloodmode.protocol.EffectOrdering,
+) -> ResourceEffect {
+    let clean_label = normalize_label(label, "anonymous")
+    ResourceEffect {
+        label: move clean_label,
+        kind,
+        resources: normalize_effect_resources(resources),
+        ordering,
+    }
+}
+
+/// Projects an `ActionDescriptor` into a conservative `ResourceEffect` (or `.None` for effect-free reads).
+pub fn action_effect(desc: pi_bloodmode.protocol.ActionDescriptor) -> Option<ResourceEffect> {
+    let ref_str = pi_bloodmode.protocol.ActionRef.format(desc.action_ref)
+    match desc.effect {
+        .Some(eff) => {
+            if eff.kind == .None {
+                return .None
+            }
+            .Some(normalize_resource_effect(
+                ref_str,
+                eff.kind,
+                eff.resources.view_of(),
+                eff.ordering,
+            ))
+        },
+        .None => {
+            if desc.risk == .Read {
+                .None
+            } else {
+                .Some(ResourceEffect {
+                    label: move ref_str,
+                    kind: .Emission,
+                    resources: ["*"],
+                    ordering: .Unknown,
+                })
+            }
+        },
+    }
+}
+
+/// Decides pairwise conflict between two effects directly via `verified.resources.resource_scope`
+/// and `verified.resources.resource_conflict`.
+pub fn effects_conflict(left: ResourceEffect, right: ResourceEffect) -> bool {
+    if left.kind == .None || right.kind == .None {
+        return false
+    }
+    let left_scope = to_verified_scope(left.resources.view_of())
+    let right_scope = to_verified_scope(right.resources.view_of())
+    let left_ord = to_verified_ordering(left.ordering)
+    let right_ord = to_verified_ordering(right.ordering)
+    pi_bloodmode.verified.resources.resource_conflict(left_scope, left_ord, right_scope, right_ord)
+}
+
+/// Summarizes a component's declared effect footprint for verified multi-effect conflict analysis.
+pub fn summarize_effects(effects: [ResourceEffect]) -> EffectSummary {
+    let declarations: Vec<pi_bloodmode.verified.resources.ResourceEffect> = []
+    let resource_noncommutative = Map.new<str, bool>()
+    let has_noncommutative = false
+    let has_unknown = false
+    let has_unknown_noncommutative = false
+    let effectful = 0u64
+
+    for i in 0u64..effects.len() {
+        let eff = effects[i]
+        let is_effect = eff.kind != .None
+        let noncommutative = eff.ordering != .Commutative
+        let bounded = normalize_effect_resources(eff.resources.view_of())
+        let scope = pi_bloodmode.verified.resources.resource_scope(bounded.view_of())
+        declarations.push(pi_bloodmode.verified.resources.ResourceEffect {
+            effect: is_effect,
+            ordered: noncommutative,
+            scope: move scope,
+        })
+        if !is_effect {
+            continue
+        }
+        effectful += 1u64
+        if noncommutative {
+            has_noncommutative = true
+        }
+        for j in 0u64..bounded.len() {
+            let res = bounded[j]
+            if res == "*" {
+                has_unknown = true
+                if noncommutative {
+                    has_unknown_noncommutative = true
+                }
+            } else {
+                let prev = resource_noncommutative.lookup(res) ?? false
+                resource_noncommutative.insert(res.clone(), prev || noncommutative)
+            }
+        }
+    }
+
+    EffectSummary {
+        declarations: move declarations,
+        has_effects: effectful > 0u64,
+        has_noncommutative,
+        has_unknown,
+        has_unknown_noncommutative,
+        resource_noncommutative: move resource_noncommutative,
+    }
+}
+
+/// Computes exact conflicts between two effect summaries using `verified.resources.resource_groups`,
+/// `verified.policy.unknown_conflict`, and `verified.policy.known_conflict`.
+pub fn effect_conflicts_between(left: EffectSummary, right: EffectSummary) -> Vec<EffectConflict> {
+    // Only the verified multi-effect kernel can grant independence; classification cannot erase a conflict.
+    if !pi_bloodmode.verified.resources.resource_groups(
+        left.declarations.view_of(),
+        right.declarations.view_of(),
+    ) {
+        return []
+    }
+    let conflicts: Vec<EffectConflict> = []
+    if pi_bloodmode.verified.policy.unknown_conflict(
+        pi_bloodmode.verified.policy.UnknownConflictInput {
+            lu: left.has_unknown,
+            luo: left.has_unknown_noncommutative,
+            lo: left.has_noncommutative,
+            ru: right.has_unknown,
+            ruo: right.has_unknown_noncommutative,
+            ro: right.has_noncommutative,
+        },
+    ) {
+        conflicts.push(EffectConflict {
+            with_component: "",
+            resources: ["*"],
+            reason: .UnknownResource,
+        })
+    }
+
+    let overlap: Vec<str> = []
+    let left_keys = left.resource_noncommutative.keys_view()
+    for i in 0u64..left_keys.len() {
+        let resource = left_keys[i]
+        let shared = right.resource_noncommutative.contains(resource)
+        let left_ord = left.resource_noncommutative.lookup(resource) ?? false
+        let right_ord = right.resource_noncommutative.lookup(resource) ?? false
+        if pi_bloodmode.verified.policy.known_conflict(
+            pi_bloodmode.verified.policy.KnownConflictInput {
+                shared,
+                left_ordered: left_ord,
+                right_ordered: right_ord,
+            },
+        ) {
+            overlap.push(resource.clone())
+        }
+    }
+    overlap.sort()
+    if !overlap.is_empty() {
+        conflicts.push(EffectConflict {
+            with_component: "",
+            resources: move overlap,
+            reason: .SharedResource,
+        })
+    }
+
+    if conflicts.is_empty() {
+        conflicts.push(EffectConflict {
+            with_component: "",
+            resources: ["*"],
+            reason: .UnknownResource,
+        })
+    }
+    conflicts
+}
+
+pub fn compare_resource_effect(left: ResourceEffect, right: ResourceEffect) -> Ordering {
+    let by_label = std.Ord.cmp(left.label, right.label)
+    if by_label != .Equal {
+        return by_label
+    }
+    let by_kind = std.Ord.cmp(
+        pi_bloodmode.protocol.EffectKind.as_str(left.kind),
+        pi_bloodmode.protocol.EffectKind.as_str(right.kind),
+    )
+    if by_kind != .Equal {
+        return by_kind
+    }
+    let by_ord = std.Ord.cmp(
+        pi_bloodmode.protocol.EffectOrdering.as_str(left.ordering),
+        pi_bloodmode.protocol.EffectOrdering.as_str(right.ordering),
+    )
+    if by_ord != .Equal {
+        return by_ord
+    }
+    std.Ord.cmp(
+        std.text.join(left.resources, "\u{0000}"),
+        std.text.join(right.resources, "\u{0000}"),
+    )
+}
+
+pub fn sort_resource_effects(effects: [ResourceEffect]) -> Vec<ResourceEffect> {
+    let out: Vec<ResourceEffect> = []
+    for i in 0u64..effects.len() {
+        out.push(clone_resource_effect(effects[i]))
+    }
+    out.sort_by { left, right => compare_resource_effect(left, right) }
+    out
+}
+
+pub fn FabricEffectScope.new() -> FabricEffectScope {
+    FabricEffectScope {}
+}
+
+pub fn FabricEffectScope.defer(
+    mut scope: FabricEffectScope,
+    label: str,
+    kind: InverseActionKind,
+    effect: Option<ResourceEffect>,
+    runner: Option<fn(str) -> Result<(), str>>,
+) -> Result<u64, str> {
+    if scope.state != .Open {
+        return .Err("Cannot defer cleanup on a disposing Fabric scope")
+    }
+    let clean_label = normalize_label(label, "deferred")
+    let normalized_effect: Option<ResourceEffect> = match effect {
+        .Some(e) => .Some(normalize_resource_effect(
+            if e.label.trim().is_empty() { clean_label.clone() } else { e.label.clone() },
+            e.kind,
+            e.resources.view_of(),
+            e.ordering,
+        )),
+        .None => .None,
+    }
+    let action_id = scope.next_action_id
+    scope.next_action_id += 1u64
+    scope.records.push(InverseAction {
+        id: action_id,
+        label: move clean_label,
+        kind: kind.clone(),
+        runner,
+        effect: move normalized_effect,
+        disposed: false,
+        armed: true,
+    })
+    .Ok(action_id)
+}
+
+pub fn FabricEffectScope.defer_action(
+    mut scope: FabricEffectScope,
+    action: InverseAction,
+) -> Result<u64, str> {
+    scope.defer(action.label, action.kind, action.effect, action.runner)
+}
+
+pub fn FabricEffectScope.register_effect(
+    mut scope: FabricEffectScope,
+    label: str,
+    effect: ResourceEffect,
+    kind: InverseActionKind,
+    runner: Option<fn(str) -> Result<(), str>>,
+) -> Result<u64, str> {
+    if scope.state != .Open {
+        return .Err("Cannot create an effect on a disposing Fabric scope")
+    }
+    scope.defer(label, kind, .Some(effect.clone()), runner)
+}
+
+/// Runs a setup closure that may register nested `defer` actions on `scope`.
+/// On success, places the outer inverse action after nested registrations so LIFO unwinds outer-before-inner.
+/// On failure, immediately rolls back only the nested actions installed during setup and retains any rollback errors
+/// so final disposal transitions cleanly to `Quarantined`.
+pub fn FabricEffectScope.run_effect(
+    mut scope: FabricEffectScope,
+    label: str,
+    effect: Option<ResourceEffect>,
+    setup: (mut FabricEffectScope) -> Result<InverseAction, str>,
+) -> Result<u64, str> {
+    if scope.state != .Open {
+        return .Err("Cannot create an effect on a disposing Fabric scope")
+    }
+    let clean_label = normalize_label(label, "anonymous")
+    let baseline = scope.records.len()
+    match setup(mut scope) {
+        .Ok(outer) => {
+            let final_label = if outer.label.trim().is_empty() {
+                clean_label.clone()
+            } else {
+                normalize_label(outer.label, clean_label)
+            }
+            let final_effect: Option<ResourceEffect> = match outer.effect {
+                .Some(e) => .Some(e),
+                .None => effect.clone(),
+            }
+            scope.defer(final_label, outer.kind, final_effect, outer.runner)
+        },
+        .Err(setup_err) => {
+            let rollback_failures = rollback_tail_records(mut scope, baseline)
+            if !rollback_failures.is_empty() {
+                for i in 0u64..rollback_failures.len() {
+                    scope.setup_cleanup_failures.push(rollback_failures[i].clone())
+                }
+                return .Err("Fabric effect setup and rollback failed: ${clean_label}: ${setup_err}")
+            }
+            .Err(setup_err)
+        },
+    }
+}
+
+pub fn FabricEffectScope.record_setup_cleanup_failure(
+    mut scope: FabricEffectScope,
+    label: str,
+    error: str,
+) {
+    scope.setup_cleanup_failures.push(EffectFailure {
+        label: normalize_label(label, "setup"),
+        error: error.clone(),
+    })
+}
+
+/// Idempotently disposes a single registered inverse action using `verified.policy.consume`.
+pub fn FabricEffectScope.dispose_one(mut scope: FabricEffectScope, action_id: u64) -> Result<bool, str> {
+    scope.dispose_one_with(action_id) { _ => .Ok(()) }
+}
+
+pub fn FabricEffectScope.dispose_one_with(
+    mut scope: FabricEffectScope,
+    action_id: u64,
+    handler: (InverseAction) -> Result<(), str>,
+) -> Result<bool, str> {
+    let idx: Option<u64> = .None
+    for i in 0u64..scope.records.len() {
+        if scope.records[i].id == action_id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = idx else {
+        return .Ok(false)
+    }
+    let outcome = pi_bloodmode.verified.policy.consume(!scope.records[pos].disposed)
+    if !outcome.released {
+        return .Ok(false)
+    }
+    let snapshot = clone_inverse_action(scope.records[pos])
+    mark_record_disposed(mut scope, pos)
+    if run_single_action(snapshot, handler) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(true)
+}
+
+/// Returns active (undisposed) declared `ResourceEffect` entries up to `limit`.
+pub fn FabricEffectScope.footprint(scope: FabricEffectScope, limit: u64) -> Vec<ResourceEffect> {
+    let out: Vec<ResourceEffect> = []
+    for i in 0u64..scope.records.len() {
+        if out.len() >= limit {
+            break
+        }
+        let rec = scope.records[i]
+        if !rec.disposed {
+            if rec.effect is .Some(eff) {
+                out.push(clone_resource_effect(eff))
+            }
+        }
+    }
+    out
+}
+
+pub fn FabricEffectScope.active_count(scope: FabricEffectScope) -> u64 {
+    let count = 0u64
+    for i in 0u64..scope.records.len() {
+        if !scope.records[i].disposed {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Unwinds all armed inverse actions in LIFO order and classifies disposal via `verified.policy.cleanup_state`.
+pub fn FabricEffectScope.dispose(mut scope: FabricEffectScope) -> EffectCleanupReport {
+    scope.dispose_with(false) { _ => .Ok(()) }
+}
+
+/// Unwinds all armed inverse actions in LIFO order for a diverted transition.
+pub fn FabricEffectScope.dispose_diverted(mut scope: FabricEffectScope) -> EffectCleanupReport {
+    scope.dispose_with(true) { _ => .Ok(()) }
+}
+
+/// Unwinds all armed inverse actions in LIFO order, invoking both built-in `runner`/`Fail`
+/// and caller-provided `handler`, continuing across failures, and deciding `Disposed`/`Diverted`/`Quarantined`
+/// directly via `pi_bloodmode.verified.policy.cleanup_state`.
+pub fn FabricEffectScope.dispose_with(
+    mut scope: FabricEffectScope,
+    diverted: bool,
+    handler: (InverseAction) -> Result<(), str>,
+) -> EffectCleanupReport {
+    if scope.final_report is .Some(cached) {
+        return clone_cleanup_report(cached)
+    }
+    scope.state = .Disposing
+    let failures: Vec<EffectFailure> = []
+    for i in 0u64..scope.setup_cleanup_failures.len() {
+        failures.push(scope.setup_cleanup_failures[i].clone())
+    }
+    scope.setup_cleanup_failures.clear()
+
+    let executed_labels: Vec<str> = []
+    let idx = scope.records.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let rec = clone_inverse_action(scope.records[idx])
+        let consumed = pi_bloodmode.verified.policy.consume(!rec.disposed)
+        if !consumed.released {
+            continue
+        }
+        mark_record_disposed(mut scope, idx)
+        executed_labels.push(rec.label.clone())
+        if run_single_action(rec, handler) is .Err(msg) {
+            failures.push(EffectFailure {
+                label: rec.label.clone(),
+                error: move msg,
+            })
+        }
+    }
+    scope.records.clear()
+    scope.state = .Disposed
+
+    let disposition = pi_bloodmode.verified.policy.cleanup_state(
+        pi_bloodmode.verified.policy.CleanupInput {
+            failed: !failures.is_empty(),
+            diverted,
+        },
+    )
+    let report = EffectCleanupReport {
+        disposition,
+        executed_labels: move executed_labels,
+        failures: move failures,
+    }
+    scope.final_report = .Some(clone_cleanup_report(report))
+    report
+}
+
+priv fn rollback_tail_records(mut scope: FabricEffectScope, baseline: u64) -> Vec<EffectFailure> {
+    let failures: Vec<EffectFailure> = []
+    let kept: Vec<InverseAction> = []
+    for i in 0u64..baseline {
+        kept.push(clone_inverse_action(scope.records[i]))
+    }
+    let idx = scope.records.len()
+    while idx > baseline {
+        idx -= 1u64
+        let rec = clone_inverse_action(scope.records[idx])
+        let consumed = pi_bloodmode.verified.policy.consume(!rec.disposed)
+        if !consumed.released {
+            continue
+        }
+        let step = run_single_action(rec) { _ => .Ok(()) }
+        if step is .Err(msg) {
+            failures.push(EffectFailure {
+                label: rec.label.clone(),
+                error: move msg,
+            })
+        }
+    }
+    scope.records = move kept
+    failures
+}
+
+priv fn run_single_action(
+    action: InverseAction,
+    handler: (InverseAction) -> Result<(), str>,
+) -> Result<(), str> {
+    let errs: Vec<str> = []
+    if action.kind is .Fail { message } {
+        errs.push(message.clone())
+    }
+    if action.runner is .Some(cb) {
+        if cb(action.label) is .Err(msg) {
+            errs.push(msg.clone())
+        }
+    }
+    if handler(action) is .Err(msg) {
+        errs.push(msg.clone())
+    }
+    if errs.is_empty() {
+        .Ok(())
+    } else {
+        .Err(std.text.join(errs, "; "))
+    }
+}
+
+priv fn mark_record_disposed(mut scope: FabricEffectScope, pos: u64) {
+    let updated: Vec<InverseAction> = []
+    for i in 0u64..scope.records.len() {
+        let rec = clone_inverse_action(scope.records[i])
+        if i == pos {
+            rec.disposed = true
+            rec.armed = false
+        }
+        updated.push(move rec)
+    }
+    scope.records = move updated
+}
+
+priv fn to_verified_ordering(
+    ordering: pi_bloodmode.protocol.EffectOrdering,
+) -> pi_bloodmode.verified.resources.EffectOrdering {
+    match ordering {
+        .Commutative => .Commutative,
+        .Ordered | .Unknown => .Ordered,
+    }
+}
+
+priv fn normalize_label(raw: str, fallback: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return fallback.clone()
+    }
+    if trimmed.len() <= MAX_EFFECT_LABEL_CHARS {
+        trimmed.clone()
+    } else {
+        let cut = trimmed.floor_char_boundary(MAX_EFFECT_LABEL_CHARS)
+        trimmed[0u64..cut].clone()
+    }
+}
+
+priv fn clone_resource_effect(e: ResourceEffect) -> ResourceEffect {
+    let resources: Vec<str> = []
+    for i in 0u64..e.resources.len() {
+        resources.push(e.resources[i].clone())
+    }
+    ResourceEffect {
+        label: e.label.clone(),
+        kind: e.kind,
+        resources: move resources,
+        ordering: e.ordering,
+    }
+}
+
+priv fn clone_inverse_action(a: InverseAction) -> InverseAction {
+    InverseAction {
+        id: a.id,
+        label: a.label.clone(),
+        kind: a.kind.clone(),
+        runner: a.runner,
+        effect: match a.effect {
+            .Some(e) => .Some(clone_resource_effect(e)),
+            .None => .None,
+        },
+        disposed: a.disposed,
+        armed: a.armed,
+    }
+}
+
+priv fn clone_cleanup_report(r: EffectCleanupReport) -> EffectCleanupReport {
+    let labels: Vec<str> = []
+    for i in 0u64..r.executed_labels.len() {
+        labels.push(r.executed_labels[i].clone())
+    }
+    let failures: Vec<EffectFailure> = []
+    for i in 0u64..r.failures.len() {
+        failures.push(r.failures[i].clone())
+    }
+    EffectCleanupReport {
+        disposition: r.disposition,
+        executed_labels: move labels,
+        failures: move failures,
+    }
+}

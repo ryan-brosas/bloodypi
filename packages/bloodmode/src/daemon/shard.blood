@@ -1,0 +1,599 @@
+// Sharded durable daemon pool with verified shard routing, per-shard pi_durable WAL checkpoints, and idle eviction sweeps.
+namespace pi_bloodmode.daemon.shard
+
+pub const MIN_SHARDS: u64 = 1u64
+pub const MAX_SHARDS_LIMIT: u64 = 8u64
+pub const DEFAULT_MAX_SHARDS: u64 = 8u64
+pub const DEFAULT_SHARD_SOFT_LIMIT: u64 = 64u64
+pub const DEFAULT_CONTEXT_RETENTION_MS: u64 = 60_000u64
+pub const DEFAULT_DOCUMENT_RETENTION_MS: u64 = 60_000u64
+
+@derive(Eq, Show)
+pub struct ShardPoolConfig {
+    pub state_dir: str,
+    pub max_shards: u64 = DEFAULT_MAX_SHARDS,
+    pub soft_limit: u64 = DEFAULT_SHARD_SOFT_LIMIT,
+    pub context_retention_ms: u64 = DEFAULT_CONTEXT_RETENTION_MS,
+    pub document_retention_ms: u64 = DEFAULT_DOCUMENT_RETENTION_MS,
+}
+
+@derive(Eq, Show)
+pub struct ShardContextEntry {
+    pub conversation_id: str,
+    pub durable_id: u64,
+    pub shard_id: u64,
+    pub active: bool = false,
+    pub pinned_watchers: u64 = 0u64,
+    pub last_accessed_ms: i64,
+    pub context_json: str = "{}",
+}
+
+@derive(Eq, Show)
+pub struct ShardDocumentEntry {
+    pub doc_id: u64,
+    pub address: str,
+    pub conversation_id: str,
+    pub shard_id: u64,
+    pub state_json: str,
+    pub last_accessed_ms: i64,
+    pub dirty: bool = false,
+}
+
+pub struct ShardRuntime {
+    pub shard_id: u64,
+    pub wal_dir: str,
+    pub wal: pi_durable.storage.WalStorage,
+    pub conversations: Map<str, ShardContextEntry>,
+    pub assigned_conversation_ids: Set<str>,
+    pub documents: Map<u64, ShardDocumentEntry>,
+    pub total_conversations: u64 = 0u64,
+    pub evicted_contexts: u64 = 0u64,
+    pub evicted_documents: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct ShardStatusSnapshot {
+    pub shard_id: u64,
+    pub open: bool,
+    pub active_conversations: u64,
+    pub total_conversations: u64,
+    pub cached_contexts: u64,
+    pub cached_documents: u64,
+    pub wal_seq: u64,
+    pub evicted_contexts: u64,
+    pub evicted_documents: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvictionReport {
+    pub contexts_evicted: u64,
+    pub documents_evicted: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShardAssignment {
+    pub shard_id: u64,
+    pub durable_conversation_id: u64,
+    pub opened_new_shard: bool,
+}
+
+pub struct ShardPool {
+    pub config: ShardPoolConfig,
+    pub shards: Vec<ShardRuntime>,
+    pub conversation_shard: Map<str, u64>,
+    pub conversation_durable_id: Map<str, u64>,
+}
+
+pub fn ShardPoolConfig.from_shared_daemon_config(
+    state_dir: str,
+    cfg: pi_bloodmode.config.SharedDaemonConfig,
+    soft_limit: u64 = DEFAULT_SHARD_SOFT_LIMIT,
+) -> ShardPoolConfig {
+    ShardPoolConfig {
+        state_dir: state_dir.clone(),
+        max_shards: clamp_max_shards(cfg.max_shards),
+        soft_limit: if soft_limit == 0u64 { 1u64 } else { soft_limit },
+        context_retention_ms: cfg.context_retention_ms,
+        document_retention_ms: cfg.document_retention_ms,
+    }
+}
+
+pub fn clamp_max_shards(raw: u64) -> u64 {
+    if raw < MIN_SHARDS {
+        MIN_SHARDS
+    } else if raw > MAX_SHARDS_LIMIT {
+        MAX_SHARDS_LIMIT
+    } else {
+        raw
+    }
+}
+
+pub fn shard_wal_dir(state_dir: str, shard_id: u64) -> str {
+    std.path.join(state_dir, "shard-${shard_id}")
+}
+
+pub fn ShardPool.open(
+    config: ShardPoolConfig,
+) -> ShardPool needs { std.sys.Fs } fails { pi_durable.errors.DurableError, std.sys.IoError } {
+    let normalized = ShardPoolConfig {
+        state_dir: config.state_dir.clone(),
+        max_shards: clamp_max_shards(config.max_shards),
+        soft_limit: if config.soft_limit == 0u64 { 1u64 } else { config.soft_limit },
+        context_retention_ms: config.context_retention_ms,
+        document_retention_ms: config.document_retention_ms,
+    }
+    std.sys.Fs.make_dir_all(normalized.state_dir)?
+    let shard0 = open_shard_runtime(normalized.state_dir, 0u64)?
+    let shards: Vec<ShardRuntime> = []
+    shards.push(move shard0)
+    ShardPool {
+        config: move normalized,
+        shards: move shards,
+        conversation_shard: Map.new<str, u64>(),
+        conversation_durable_id: Map.new<str, u64>(),
+    }
+}
+
+/// Deterministic shard selection delegated directly to `pi_bloodmode.verified.daemon.daemon_shard_routing`.
+pub fn ShardPool.route_new(
+    pool: ShardPool,
+    requested_shard: Option<u64> = .None,
+) -> Result<pi_bloodmode.verified.daemon.DaemonShardRouteDecision, str> {
+    let open_shards = pool.shards.len()
+    if open_shards == 0u64 {
+        return .Err("shard pool has no open shards")
+    }
+    let least_loaded_shard: u64 = 0u64
+    let least_loaded_count: u64 = pool.shards[0].total_conversations
+    for i in 1u64..open_shards {
+        let count = pool.shards[i].total_conversations
+        if count < least_loaded_count {
+            least_loaded_count = count
+            least_loaded_shard = i
+        }
+    }
+    let decision = pi_bloodmode.verified.daemon.daemon_shard_routing(
+        pi_bloodmode.verified.daemon.DaemonShardRouteInput {
+            max_shards: pool.config.max_shards,
+            open_shards: open_shards,
+            soft_limit: pool.config.soft_limit,
+            requested_shard: requested_shard,
+            least_loaded_shard: least_loaded_shard,
+            least_loaded_count: least_loaded_count,
+        },
+    )
+    if !decision.valid {
+        return .Err("invalid shard route request (max_shards=${pool.config.max_shards}, open_shards=${open_shards})")
+    }
+    .Ok(decision)
+}
+
+pub fn ShardPool.ensure_shard(
+    mut pool: ShardPool,
+    shard_id: u64,
+) -> Result<bool, str> needs { std.sys.Fs } fails { pi_durable.errors.DurableError, std.sys.IoError } {
+    if shard_id >= pool.config.max_shards {
+        return .Err("shard ${shard_id} exceeds max_shards ${pool.config.max_shards}")
+    }
+    let opened_any = false
+    while pool.shards.len() <= shard_id {
+        let next_id = pool.shards.len()
+        let rt = open_shard_runtime(pool.config.state_dir, next_id)?
+        pool.shards.push(move rt)
+        opened_any = true
+    }
+    .Ok(opened_any)
+}
+
+pub fn ShardPool.assign_conversation(
+    mut pool: ShardPool,
+    conversation_id: str,
+    title: str,
+    now_ms: i64,
+    requested_shard: Option<u64> = .None,
+) -> Result<ShardAssignment, str> needs { std.sys.Fs } fails { pi_durable.errors.DurableError, std.sys.IoError } {
+    if conversation_id.trim().is_empty() {
+        return .Err("conversation_id must not be empty")
+    }
+    if pool.conversation_shard.lookup(conversation_id) is .Some(existing_shard) {
+        let durable_id = pool.conversation_durable_id.lookup(conversation_id)
+            ?? pi_bloodmode.daemon.tasks.durable_id_for(conversation_id)
+        let _ = pool.touch_context(conversation_id, .None, now_ms)
+        return .Ok(ShardAssignment {
+            shard_id: existing_shard,
+            durable_conversation_id: durable_id,
+            opened_new_shard: false,
+        })
+    }
+    let route = pool.route_new(requested_shard)?
+    let target_shard = route.selected_shard
+    let opened = match pool.ensure_shard(target_shard)? {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let durable_id = pi_bloodmode.daemon.tasks.durable_id_for(conversation_id)
+    let _seq = pool.shards[target_shard].wal.create_conversation(durable_id, title, now_ms)?
+    pool.shards[target_shard].conversations.insert(
+        conversation_id.clone(),
+        ShardContextEntry {
+            conversation_id: conversation_id.clone(),
+            durable_id: durable_id,
+            shard_id: target_shard,
+            active: false,
+            pinned_watchers: 0u64,
+            last_accessed_ms: now_ms,
+            context_json: "{}",
+        },
+    )
+    let inserted = pool.shards[target_shard].assigned_conversation_ids.insert(conversation_id.clone())
+    if inserted {
+        pool.shards[target_shard].total_conversations += 1u64
+    }
+    pool.conversation_shard.insert(conversation_id.clone(), target_shard)
+    pool.conversation_durable_id.insert(conversation_id.clone(), durable_id)
+    .Ok(ShardAssignment {
+        shard_id: target_shard,
+        durable_conversation_id: durable_id,
+        opened_new_shard: opened || route.open_new_shard,
+    })
+}
+
+pub fn ShardPool.shard_for(pool: ShardPool, conversation_id: str) -> Option<u64> {
+    pool.conversation_shard.lookup(conversation_id)
+}
+
+pub fn ShardPool.checkpoint_task(
+    mut pool: ShardPool,
+    conversation_id: str,
+    move task: pi_durable.tasks.TaskRecord,
+    now_ms: i64,
+) -> Result<u64, str> needs { std.sys.Fs } fails { pi_durable.errors.DurableError, std.sys.IoError } {
+    let .Some(shard_id) = pool.conversation_shard.lookup(conversation_id) else {
+        return .Err("unknown conversation '${conversation_id}' for task checkpoint")
+    }
+    let seq = pool.shards[shard_id].wal.upsert_task(move task)?
+    let _ = pool.touch_context(conversation_id, .None, now_ms)
+    .Ok(seq)
+}
+
+pub fn ShardPool.load_task(
+    pool: ShardPool,
+    conversation_id: str,
+    task_id: u64,
+) -> Option<pi_durable.tasks.TaskRecord> {
+    let .Some(shard_id) = pool.conversation_shard.lookup(conversation_id) else {
+        return .None
+    }
+    pool.shards[shard_id].wal.mem.get_task(task_id)
+}
+
+pub fn ShardPool.save_document(
+    mut pool: ShardPool,
+    conversation_id: str,
+    doc_id: u64,
+    address: str,
+    state_json: str,
+    now_ms: i64,
+) -> Result<u64, str> needs { std.sys.Fs } fails { pi_durable.errors.DurableError, std.sys.IoError } {
+    let .Some(shard_id) = pool.conversation_shard.lookup(conversation_id) else {
+        return .Err("unknown conversation '${conversation_id}' for document save")
+    }
+    let durable_conv = pool.conversation_durable_id.lookup(conversation_id)
+        ?? pi_bloodmode.daemon.tasks.durable_id_for(conversation_id)
+    let snap = pi_durable.documents.DocSnapshot {
+        doc_id: doc_id,
+        address: pi_durable.documents.DocAddress {
+            kind: address.clone(),
+            scope: .Conversation,
+            owner_id: durable_conv,
+            key: .Some(conversation_id.clone()),
+        },
+        version: 1u64,
+        seq: 0u64,
+        state_json: state_json.clone(),
+    }
+    let seq = pool.shards[shard_id].wal.save_doc_snapshot(move snap)?
+    pool.shards[shard_id].documents.insert(
+        doc_id,
+        ShardDocumentEntry {
+            doc_id: doc_id,
+            address: address.clone(),
+            conversation_id: conversation_id.clone(),
+            shard_id: shard_id,
+            state_json: state_json.clone(),
+            last_accessed_ms: now_ms,
+            dirty: false,
+        },
+    )
+    let _ = pool.touch_context(conversation_id, .None, now_ms)
+    .Ok(seq)
+}
+
+/// Reads document state from the hot shard cache, transparently rehydrating from
+/// the shard's `pi_durable` WAL after idle eviction.
+pub fn ShardPool.read_document(
+    mut pool: ShardPool,
+    conversation_id: str,
+    doc_id: u64,
+    now_ms: i64,
+) -> Result<Option<str>, str> fails { pi_durable.errors.DurableError } {
+    let .Some(shard_id) = pool.conversation_shard.lookup(conversation_id) else {
+        return .Err("unknown conversation '${conversation_id}' for document read")
+    }
+    if pool.shards[shard_id].documents.lookup(doc_id) is .Some(entry) {
+        let updated = ShardDocumentEntry {
+            doc_id: entry.doc_id,
+            address: entry.address.clone(),
+            conversation_id: entry.conversation_id.clone(),
+            shard_id: entry.shard_id,
+            state_json: entry.state_json.clone(),
+            last_accessed_ms: now_ms,
+            dirty: entry.dirty,
+        }
+        let state = updated.state_json.clone()
+        pool.shards[shard_id].documents.insert(doc_id, move updated)
+        return .Ok(.Some(move state))
+    }
+    let rehydrated = pool.shards[shard_id].wal.mem.get_doc_state(doc_id)?
+    if rehydrated is .Some(state) {
+        pool.shards[shard_id].documents.insert(
+            doc_id,
+            ShardDocumentEntry {
+                doc_id: doc_id,
+                address: "rehydrated",
+                conversation_id: conversation_id.clone(),
+                shard_id: shard_id,
+                state_json: state.clone(),
+                last_accessed_ms: now_ms,
+                dirty: false,
+            },
+        )
+        return .Ok(.Some(move state))
+    }
+    .Ok(.None)
+}
+
+pub fn ShardPool.set_conversation_active(
+    mut pool: ShardPool,
+    conversation_id: str,
+    active: bool,
+    now_ms: i64,
+) -> bool {
+    let .Some(shard_id) = pool.conversation_shard.lookup(conversation_id) else {
+        return false
+    }
+    let durable_id = pool.conversation_durable_id.lookup(conversation_id)
+        ?? pi_bloodmode.daemon.tasks.durable_id_for(conversation_id)
+    let entry = match pool.shards[shard_id].conversations.lookup(conversation_id) {
+        .Some(existing) => ShardContextEntry {
+            conversation_id: existing.conversation_id,
+            durable_id: existing.durable_id,
+            shard_id: shard_id,
+            active: active,
+            pinned_watchers: existing.pinned_watchers,
+            last_accessed_ms: now_ms,
+            context_json: existing.context_json,
+        },
+        .None => ShardContextEntry {
+            conversation_id: conversation_id.clone(),
+            durable_id: durable_id,
+            shard_id: shard_id,
+            active: active,
+            pinned_watchers: 0u64,
+            last_accessed_ms: now_ms,
+            context_json: "{}",
+        },
+    }
+    pool.shards[shard_id].conversations.insert(conversation_id.clone(), move entry)
+    true
+}
+
+pub fn ShardPool.set_watchers(
+    mut pool: ShardPool,
+    conversation_id: str,
+    watcher_count: u64,
+    now_ms: i64,
+) -> bool {
+    let .Some(shard_id) = pool.conversation_shard.lookup(conversation_id) else {
+        return false
+    }
+    let durable_id = pool.conversation_durable_id.lookup(conversation_id)
+        ?? pi_bloodmode.daemon.tasks.durable_id_for(conversation_id)
+    let entry = match pool.shards[shard_id].conversations.lookup(conversation_id) {
+        .Some(existing) => ShardContextEntry {
+            conversation_id: existing.conversation_id,
+            durable_id: existing.durable_id,
+            shard_id: shard_id,
+            active: existing.active,
+            pinned_watchers: watcher_count,
+            last_accessed_ms: now_ms,
+            context_json: existing.context_json,
+        },
+        .None => ShardContextEntry {
+            conversation_id: conversation_id.clone(),
+            durable_id: durable_id,
+            shard_id: shard_id,
+            active: false,
+            pinned_watchers: watcher_count,
+            last_accessed_ms: now_ms,
+            context_json: "{}",
+        },
+    }
+    pool.shards[shard_id].conversations.insert(conversation_id.clone(), move entry)
+    true
+}
+
+pub fn ShardPool.touch_context(
+    mut pool: ShardPool,
+    conversation_id: str,
+    context_json: Option<str>,
+    now_ms: i64,
+) -> bool {
+    let .Some(shard_id) = pool.conversation_shard.lookup(conversation_id) else {
+        return false
+    }
+    let durable_id = pool.conversation_durable_id.lookup(conversation_id)
+        ?? pi_bloodmode.daemon.tasks.durable_id_for(conversation_id)
+    let entry = match pool.shards[shard_id].conversations.lookup(conversation_id) {
+        .Some(existing) => ShardContextEntry {
+            conversation_id: existing.conversation_id,
+            durable_id: existing.durable_id,
+            shard_id: shard_id,
+            active: existing.active,
+            pinned_watchers: existing.pinned_watchers,
+            last_accessed_ms: now_ms,
+            context_json: match context_json {
+                .Some(s) => s.clone(),
+                .None => existing.context_json,
+            },
+        },
+        .None => ShardContextEntry {
+            conversation_id: conversation_id.clone(),
+            durable_id: durable_id,
+            shard_id: shard_id,
+            active: false,
+            pinned_watchers: 0u64,
+            last_accessed_ms: now_ms,
+            context_json: match context_json {
+                .Some(s) => s.clone(),
+                .None => "{}",
+            },
+        },
+    }
+    pool.shards[shard_id].conversations.insert(conversation_id.clone(), move entry)
+    true
+}
+
+pub fn ShardPool.has_cached_context(pool: ShardPool, conversation_id: str) -> bool {
+    let .Some(shard_id) = pool.conversation_shard.lookup(conversation_id) else {
+        return false
+    }
+    pool.shards[shard_id].conversations.contains(conversation_id)
+}
+
+pub fn ShardPool.has_cached_document(pool: ShardPool, conversation_id: str, doc_id: u64) -> bool {
+    let .Some(shard_id) = pool.conversation_shard.lookup(conversation_id) else {
+        return false
+    }
+    pool.shards[shard_id].documents.contains(doc_id)
+}
+
+/// Evict idle conversation contexts and documents whose retention windows have elapsed.
+/// Active or watched conversations stay pinned in memory; durable WAL state is never deleted.
+pub fn ShardPool.sweep_idle(mut pool: ShardPool, now_ms: i64) -> EvictionReport {
+    let ctx_ttl = pool.config.context_retention_ms.to_i64()
+    let doc_ttl = pool.config.document_retention_ms.to_i64()
+    let total_ctx: u64 = 0u64
+    let total_doc: u64 = 0u64
+    for i in 0u64..pool.shards.len() {
+        if ctx_ttl > 0i64 {
+            let evict_conv: Vec<str> = []
+            let conv_keys = pool.shards[i].conversations.keys_view()
+            for j in 0u64..conv_keys.len() {
+                let k = conv_keys[j]
+                if pool.shards[i].conversations.lookup(k) is .Some(entry) {
+                    if !entry.active && entry.pinned_watchers == 0u64 && now_ms - entry.last_accessed_ms >= ctx_ttl {
+                        evict_conv.push(k.clone())
+                    }
+                }
+            }
+            for k in evict_conv {
+                let _ = pool.shards[i].conversations.remove(k)
+                pool.shards[i].evicted_contexts += 1u64
+                total_ctx += 1u64
+            }
+        }
+        if doc_ttl > 0i64 {
+            let evict_docs: Vec<u64> = []
+            let doc_keys = pool.shards[i].documents.keys_view()
+            for j in 0u64..doc_keys.len() {
+                let doc_id = doc_keys[j]
+                if pool.shards[i].documents.lookup(doc_id) is .Some(doc) {
+                    let conv_active = match pool.shards[i].conversations.lookup(doc.conversation_id) {
+                        .Some(c) => c.active,
+                        .None => false,
+                    }
+                    if !doc.dirty && !conv_active && now_ms - doc.last_accessed_ms >= doc_ttl {
+                        evict_docs.push(doc_id)
+                    }
+                }
+            }
+            for doc_id in evict_docs {
+                let _ = pool.shards[i].documents.remove(doc_id)
+                pool.shards[i].evicted_documents += 1u64
+                total_doc += 1u64
+            }
+        }
+    }
+    EvictionReport {
+        contexts_evicted: total_ctx,
+        documents_evicted: total_doc,
+    }
+}
+
+pub fn ShardPool.status_snapshots(pool: ShardPool) -> Vec<ShardStatusSnapshot> {
+    let out: Vec<ShardStatusSnapshot> = []
+    for i in 0u64..pool.shards.len() {
+        let active_count: u64 = 0u64
+        let conv_keys = pool.shards[i].conversations.keys_view()
+        for j in 0u64..conv_keys.len() {
+            if pool.shards[i].conversations.lookup(conv_keys[j]) is .Some(entry) {
+                if entry.active {
+                    active_count += 1u64
+                }
+            }
+        }
+        out.push(ShardStatusSnapshot {
+            shard_id: pool.shards[i].shard_id,
+            open: true,
+            active_conversations: active_count,
+            total_conversations: pool.shards[i].total_conversations,
+            cached_contexts: pool.shards[i].conversations.len(),
+            cached_documents: pool.shards[i].documents.len(),
+            wal_seq: pool.shards[i].wal.mem.next_seq,
+            evicted_contexts: pool.shards[i].evicted_contexts,
+            evicted_documents: pool.shards[i].evicted_documents,
+        })
+    }
+    out
+}
+
+pub fn ShardPool.open_shard_count(pool: ShardPool) -> u64 {
+    pool.shards.len()
+}
+
+pub fn ShardPool.total_active_conversations(pool: ShardPool) -> u64 {
+    let snaps = pool.status_snapshots()
+    let total: u64 = 0u64
+    for s in snaps {
+        total += s.active_conversations
+    }
+    total
+}
+
+pub fn ShardPool.total_conversations(pool: ShardPool) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..pool.shards.len() {
+        total += pool.shards[i].total_conversations
+    }
+    total
+}
+
+priv fn open_shard_runtime(
+    state_dir: str,
+    shard_id: u64,
+) -> ShardRuntime needs { std.sys.Fs } fails { pi_durable.errors.DurableError, std.sys.IoError } {
+    let wal_dir = shard_wal_dir(state_dir, shard_id)
+    let wal = pi_durable.storage.WalStorage.open(wal_dir, false)?
+    ShardRuntime {
+        shard_id: shard_id,
+        wal_dir: move wal_dir,
+        wal: move wal,
+        conversations: Map.new<str, ShardContextEntry>(),
+        assigned_conversation_ids: Set.new<str>(),
+        documents: Map.new<u64, ShardDocumentEntry>(),
+        total_conversations: 0u64,
+        evicted_contexts: 0u64,
+        evicted_documents: 0u64,
+    }
+}

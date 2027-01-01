@@ -1,0 +1,959 @@
+// Pure-Blood ZeroVmBypass detector for single direct Lua tool-call snippets, routing safely through the authoritative ActionRegistry, approval, audit, and output budget pipeline.
+namespace pi_bloodmode.exec.bypass
+
+pub const MAX_BYPASS_CODE_CHARS: u64 = 16_384u64
+priv const MAX_EXPR_DEPTH: u64 = 32u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BypassTargetKind {
+    FabricAction,
+    CodemodeTool,
+}
+
+@derive(Eq, Show)
+pub struct ZeroVmCall {
+    pub kind: BypassTargetKind,
+    pub action_ref: str,
+    pub args_json: str,
+    pub has_return: bool,
+}
+
+pub struct ZeroVmDetectOptions {
+    pub enabled: bool = true,
+    pub payloads: Map<str, str> = Map.new(),
+    pub unavailable_providers: Vec<str> = [],
+    pub full_code_mode: bool = true,
+    pub codemode_profile: pi_bloodmode.config.CodemodeProfile = .Additive,
+    pub journal_active: bool = false,
+}
+
+/// Outcome of routing a detected `ZeroVmCall` directly through `ActionRegistry`, `AuditLog`, and output budgeting.
+pub struct ZeroVmExecutionResult {
+    pub ok: bool,
+    pub action_ref: str,
+    pub canonical_args_json: str,
+    pub result_json: str,
+    pub bounded_output: pi_bloodmode.exec.budget.BoundedModelOutput,
+    pub trace_sequence: u64,
+    pub error_message: Option<str> = .None,
+    pub failure_stage: Option<pi_bloodmode.audit.FailureStage> = .None,
+    pub outcome: pi_bloodmode.audit.ExecutionOutcome = .Succeeded,
+}
+
+/// Pure-Blood detector for single direct tool-call Lua snippets such as:
+/// - `return tools.read({ path = "a.txt" })`
+/// - `return pi.read({ path = "a.txt" })` or `return pi.read("a.txt")`
+/// - `return state.get({ key = "k" })` or `return mcp.github.get_me({})`
+/// Returns `.None` whenever control flow, side effects, dynamic expressions, unsupported providers,
+/// `settle = true`, journal replay, or `Native` profile require full Lua VM execution.
+pub fn detect_zero_vm_call(code: str, opts: ZeroVmDetectOptions) -> Option<ZeroVmCall> {
+    if !opts.enabled || opts.journal_active || opts.codemode_profile != .Additive {
+        return .None
+    }
+    if code.is_empty() || code.len() > MAX_BYPASS_CODE_CHARS {
+        return .None
+    }
+
+    let p = Parser { src: code.clone(), pos: 0u64, payloads: clone_map(opts.payloads) }
+    p.skip_ws_and_comments()
+    if p.at_end() {
+        return .None
+    }
+
+    let has_return = false
+    let saved = p.pos
+    if p.try_keyword("return") {
+        has_return = true
+        p.skip_ws_and_comments()
+    } else {
+        p.pos = saved
+    }
+
+    // Parse dotted callee chain: e.g. `tools.read`, `pi.read`, `mcp.github.get_me`, `tools.MCP.Blender.Render`.
+    let .Some(first_ident) = p.read_ident() else { return .None }
+    if is_disqualified_root(first_ident) {
+        return .None
+    }
+    let segments: Vec<str> = [move first_ident]
+    loop {
+        p.skip_ws_and_comments()
+        if !p.consume_byte('.') {
+            break
+        }
+        p.skip_ws_and_comments()
+        let .Some(seg) = p.read_ident() else { return .None }
+        segments.push(move seg)
+    }
+    if segments.len() < 2u64 {
+        return .None
+    }
+
+    // Parse argument list: either `(...)` or single-table call syntax `{ ... }` or `"..."` / `'...'`.
+    p.skip_ws_and_comments()
+    let arg_vals: Vec<std.json.Value> = []
+    if p.consume_byte('(') {
+        p.skip_ws_and_comments()
+        if !p.consume_byte(')') {
+            loop {
+                p.skip_ws_and_comments()
+                let .Some(arg_v) = p.parse_static_expr(0u64) else { return .None }
+                arg_vals.push(move arg_v)
+                p.skip_ws_and_comments()
+                if p.consume_byte(',') {
+                    continue
+                }
+                if p.consume_byte(')') {
+                    break
+                }
+                return .None
+            }
+        }
+    } else if !p.at_end() && (p.peek() == '{' || p.peek() == '"' || p.peek() == '\'') {
+        let .Some(arg_v) = p.parse_static_expr(0u64) else { return .None }
+        arg_vals.push(move arg_v)
+    } else {
+        return .None
+    }
+
+    // Allow optional trailing semicolons, whitespace, and comments ONLY (no second statement!).
+    p.skip_ws_and_comments()
+    while p.consume_byte(';') {
+        p.skip_ws_and_comments()
+    }
+    if !p.at_end() {
+        return .None
+    }
+
+    // Resolve callee target and normalize arguments.
+    let root = segments[0u64]
+    if root == "tools" {
+        // Reserve Fabric helper methods (`tools.call`, `tools.list`, etc.) for the VM prelude.
+        if segments.len() == 2u64 && is_fabric_tools_helper(segments[1u64]) {
+            return .None
+        }
+        // `tools.<name>` resolves to `pi.<name>` (core Pi/extension tools) on the zero-VM path,
+        // so it must not bypass when `full_code_mode` is disabled.
+        if !opts.full_code_mode {
+            return .None
+        }
+        let tool_name = join_segments_dunder(segments.view_of(), 1u64)
+        if pi_bloodmode.exec.workers.is_recursive_codemode_tool(tool_name) {
+            return .None
+        }
+        let .Some(args_obj) = normalize_single_object_args(arg_vals) else { return .None }
+        return .Some(ZeroVmCall {
+            kind: .CodemodeTool,
+            action_ref: move tool_name,
+            args_json: pi_bloodmode.storage.stable_json_encode(args_obj),
+            has_return: has_return,
+        })
+    }
+
+    if !is_direct_provider_root(root) {
+        return .None
+    }
+    if opts.unavailable_providers.contains(root) {
+        return .None
+    }
+    if !opts.full_code_mode && (root == "pi" || root == "extensions") {
+        return .None
+    }
+
+    let action_ref = if root == "mcp" {
+        if segments.len() != 3u64 { return .None }
+        "mcp.${segments[1u64]}.${segments[2u64]}"
+    } else {
+        if segments.len() != 2u64 { return .None }
+        "${root}.${segments[1u64]}"
+    }
+
+    // `memory.walk` is a guest-side pagination helper implemented in the prelude.
+    if action_ref == "memory.walk" {
+        return .None
+    }
+
+    if root == "pi" {
+        let tool_name = segments[1u64]
+        let .Some(pi_obj) = normalize_pi_args(tool_name, arg_vals) else { return .None }
+        // `settle = true` requires guest envelope conversion on non-zero shell exit.
+        if (tool_name == "bash" || tool_name == "powershell") {
+            if pi_obj.get_view("settle") is .Some(sv) && sv.as_bool() == .Some(true) {
+                return .None
+            }
+        }
+        return .Some(ZeroVmCall {
+            kind: .FabricAction,
+            action_ref: move action_ref,
+            args_json: pi_bloodmode.storage.stable_json_encode(pi_obj),
+            has_return: has_return,
+        })
+    }
+
+    let .Some(args_obj) = normalize_single_object_args(arg_vals) else { return .None }
+    .Some(ZeroVmCall {
+        kind: .FabricAction,
+        action_ref: move action_ref,
+        args_json: pi_bloodmode.storage.stable_json_encode(args_obj),
+        has_return: has_return,
+    })
+}
+
+/// Executes a `ZeroVmCall` directly through `ActionRegistry`, `AuditLog`, `HumanWaitDeadlinePause`,
+/// and verified output budgeting without starting a Lua VM.
+pub fn execute_zero_vm_call(
+    call: ZeroVmCall,
+    mut registry: pi_bloodmode.registry.ActionRegistry,
+    mut audit: pi_bloodmode.audit.AuditLog,
+    mut pause: pi_bloodmode.exec.deadline.HumanWaitDeadlinePause,
+    deadline_spec: pi_bloodmode.exec.deadline.DeadlineSpec,
+    invoke_ctx: pi_bloodmode.registry.InvokeContext,
+    output_ceiling_override: Option<u64>,
+    default_output_chars: u64,
+    sidecar_dir: Option<str>,
+    cancel: std.tasks.CancelToken,
+) -> ZeroVmExecutionResult needs {
+    pi_bloodmode.registry.ActionDispatcher,
+    pi_bloodmode.registry.approval.ApprovalBridge,
+    pi_bloodmode.registry.approval.ActionPolicyHookService,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let target_ref = if call.kind == .CodemodeTool && !call.action_ref.contains(".") {
+        "pi.${call.action_ref}"
+    } else {
+        call.action_ref.clone()
+    }
+    let waits_human = pi_bloodmode.exec.deadline.is_human_wait_ref(deadline_spec, target_ref)
+    let entered_pause = if waits_human {
+        pause.enter(invoke_ctx.now_ms, true)
+    } else {
+        false
+    }
+    defer {
+        if entered_pause {
+            let _ = pause.leave(invoke_ctx.now_ms)
+        }
+    }
+
+    let invoke_res = invoke_registry_with_scope_cancel(mut registry, target_ref, call.args_json, invoke_ctx, cancel)
+    match invoke_res {
+        .Ok(suc) => {
+            audit.record(
+                suc.action_ref,
+                suc.canonical_args_json,
+                .Succeeded,
+                .None,
+                .None,
+                .Some(suc.result_json.clone()),
+                sidecar_dir,
+            )
+            let ceiling = match pi_bloodmode.exec.deadline.resolve_output_ceiling(
+                output_ceiling_override,
+                default_output_chars,
+                true,
+            ) {
+                .Ok(c) => c,
+                .Err(_) => default_output_chars,
+            }
+            let visible = if call.has_return { suc.result_json.clone() } else { "" }
+            let bounded = pi_bloodmode.exec.budget.bound_model_output_with_spill(
+                visible,
+                suc.result_json,
+                ceiling,
+                sidecar_dir,
+                invoke_ctx.now_ms,
+            )
+            ZeroVmExecutionResult {
+                ok: true,
+                action_ref: suc.action_ref,
+                canonical_args_json: suc.canonical_args_json,
+                result_json: suc.result_json,
+                bounded_output: move bounded,
+                trace_sequence: suc.trace_sequence,
+                error_message: .None,
+                failure_stage: .None,
+                outcome: .Succeeded,
+            }
+        },
+        .Err(fail_info) => {
+            audit.record(
+                fail_info.action_ref,
+                call.args_json,
+                fail_info.outcome,
+                .Some(fail_info.stage),
+                .Some(fail_info.message.clone()),
+                .None,
+                sidecar_dir,
+            )
+            let ceiling = match pi_bloodmode.exec.deadline.resolve_output_ceiling(
+                output_ceiling_override,
+                default_output_chars,
+                false,
+            ) {
+                .Ok(c) => c,
+                .Err(_) => pi_bloodmode.exec.budget.MAX_FAILURE_MODEL_OUTPUT_CHARS,
+            }
+            let bounded = pi_bloodmode.exec.budget.bound_model_output_with_spill(
+                fail_info.message,
+                fail_info.message,
+                ceiling,
+                sidecar_dir,
+                invoke_ctx.now_ms,
+            )
+            ZeroVmExecutionResult {
+                ok: false,
+                action_ref: fail_info.action_ref,
+                canonical_args_json: call.args_json.clone(),
+                result_json: "",
+                bounded_output: move bounded,
+                trace_sequence: fail_info.trace_sequence,
+                error_message: .Some(fail_info.message),
+                failure_stage: .Some(fail_info.stage),
+                outcome: fail_info.outcome,
+            }
+        },
+    }
+}
+
+priv fn invoke_registry_with_scope_cancel(
+    mut registry: pi_bloodmode.registry.ActionRegistry,
+    target_ref: str,
+    args_json: str,
+    invoke_ctx: pi_bloodmode.registry.InvokeContext,
+    cancel: std.tasks.CancelToken,
+) -> Result<pi_bloodmode.registry.InvokeSuccess, pi_bloodmode.registry.InvokeFailure> needs {
+    pi_bloodmode.registry.ActionDispatcher,
+    pi_bloodmode.registry.approval.ApprovalBridge,
+    pi_bloodmode.registry.approval.ActionPolicyHookService,
+    std.tasks.Tasks,
+} {
+    let out: Option<Result<pi_bloodmode.registry.InvokeSuccess, pi_bloodmode.registry.InvokeFailure>> = .None
+    scope {
+        let inner_tok = std.tasks.scope_token()
+        let done = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move done)
+        let done_w = done.share()
+        defer std.sync.Shared.release_atomic(move done_w)
+        let forwarder = fork {
+            loop {
+                if cancel.is_cancelled() {
+                    inner_tok.cancel()
+                    break
+                }
+                let finished = done_w.with { a => a.load(.SeqCst) }
+                if finished > 0u64 {
+                    break
+                }
+                if cancel.wait_timeout(2_000_000u64) {
+                    inner_tok.cancel()
+                    break
+                }
+            }
+        }
+        out = .Some(registry.invoke_with_cancel(target_ref, args_json, invoke_ctx, cancel))
+        done.with { a => a.store(1u64, .SeqCst) }
+        forwarder.join_ok()
+    }
+    match move out {
+        .Some(r) => r,
+        .None => .Err(pi_bloodmode.registry.InvokeFailure {
+            action_ref: target_ref.clone(),
+            stage: .Invoke,
+            outcome: .Aborted,
+            message: "Invocation aborted",
+            trace_sequence: 0u64,
+        }),
+    }
+}
+
+priv fn is_direct_provider_root(name: str) -> bool {
+    match name {
+        "pi"
+        | "memory"
+        | "state"
+        | "mesh"
+        | "schema"
+        | "compact"
+        | "thinking"
+        | "decisions"
+        | "components"
+        | "tasks"
+        | "cache"
+        | "sessions"
+        | "prewalk"
+        | "jev"
+        | "extensions"
+        | "mcp" => true,
+        _ => false,
+    }
+}
+
+priv fn is_fabric_tools_helper(name: str) -> bool {
+    match name {
+        "call" | "providers" | "catalog" | "list" | "search" | "describe" | "progress" | "models" => true,
+        _ => false,
+    }
+}
+
+priv fn is_disqualified_root(name: str) -> bool {
+    match name {
+        "local"
+        | "function"
+        | "if"
+        | "for"
+        | "while"
+        | "repeat"
+        | "do"
+        | "end"
+        | "pcall"
+        | "xpcall"
+        | "print"
+        | "console"
+        | "text"
+        | "image"
+        | "store"
+        | "load"
+        | "exit"
+        | "api"
+        | "parallel"
+        | "all_settled"
+        | "workflow"
+        | "council"
+        | "rlm"
+        | "models"
+        | "programs"
+        | "agents" => true,
+        _ => false,
+    }
+}
+
+priv fn join_segments_dunder(segs: [str], start: u64) -> str {
+    let parts: Vec<str> = []
+    for i in start..segs.len() {
+        parts.push(segs[i].clone())
+    }
+    std.text.join(parts, "__")
+}
+
+priv fn normalize_single_object_args(args: Vec<std.json.Value>) -> Option<std.json.Value> {
+    if args.is_empty() {
+        return .Some(.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() })
+    }
+    if args.len() == 1u64 {
+        if args[0u64].is_object() {
+            return .Some(args[0u64].clone())
+        }
+        if args[0u64].is_null() {
+            return .Some(.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() })
+        }
+    }
+    .None
+}
+
+priv fn pi_primary_string_field(tool: str) -> Option<str> {
+    match tool {
+        "bash" | "powershell" => .Some("command"),
+        "read" | "ls" => .Some("path"),
+        "grep" | "find" => .Some("pattern"),
+        _ => .None,
+    }
+}
+
+priv fn normalize_pi_args(tool: str, args: Vec<std.json.Value>) -> Option<std.json.Value> {
+    if args.is_empty() {
+        return .Some(.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() })
+    }
+    if args.len() == 1u64 {
+        let first = args[0u64]
+        if first.is_object() {
+            return .Some(first.clone())
+        }
+        if first.is_null() {
+            return .Some(.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() })
+        }
+        if first is .Str { value } {
+            let .Some(field) = pi_primary_string_field(tool) else { return .None }
+            let ks = std.buf.new<str>()
+            let vs = std.buf.new<std.json.Value>()
+            ks.push(move field)
+            vs.push(.Str { value: value.clone() })
+            return .Some(.Object { keys: ks, values: vs })
+        }
+        return .None
+    }
+    if args.len() == 2u64 {
+        if args[0u64] is .Str { value: primary_str } && args[1u64] is .Object { keys, values } {
+            if pi_primary_string_field(tool) is .Some(field) {
+                let out_ks = std.buf.new<str>()
+                let out_vs = std.buf.new<std.json.Value>()
+                for i in 0u64..keys.len() {
+                    let k = keys.get(i)
+                    if k != field {
+                        out_ks.push(k.clone())
+                        out_vs.push(values.get(i).clone())
+                    }
+                }
+                out_ks.push(move field)
+                out_vs.push(.Str { value: primary_str.clone() })
+                return .Some(.Object { keys: out_ks, values: out_vs })
+            }
+        }
+    }
+    let positional: Vec<str> = match tool {
+        "grep" | "find" => ["pattern", "path", "limit"],
+        "write" => ["path", "content"],
+        "edit" => ["path", "oldText", "newText"],
+        _ => return .None,
+    }
+    if args.len() > positional.len() {
+        return .None
+    }
+    let ks = std.buf.new<str>()
+    let vs = std.buf.new<std.json.Value>()
+    for i in 0u64..args.len() {
+        if !args[i].is_null() {
+            ks.push(positional[i].clone())
+            vs.push(args[i].clone())
+        }
+    }
+    .Some(.Object { keys: ks, values: vs })
+}
+
+priv struct Parser {
+    src: str,
+    pos: u64,
+    payloads: Map<str, str>,
+}
+
+priv fn Parser.at_end(p: Parser) -> bool {
+    p.pos >= p.src.len()
+}
+
+priv fn Parser.peek(p: Parser) -> u8 {
+    p.src.byte(p.pos)
+}
+
+priv fn Parser.consume_byte(mut p: Parser, expected: u8) -> bool {
+    if p.pos < p.src.len() && p.src.byte(p.pos) == expected {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Parser.skip_ws_and_comments(mut p: Parser) {
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p.pos += 1u64
+            continue
+        }
+        if b == '-' && p.pos + 1u64 < n && p.src.byte(p.pos + 1u64) == '-' {
+            p.pos += 2u64
+            if p.try_skip_long_bracket() {
+                continue
+            }
+            while p.pos < n && p.src.byte(p.pos) != '\n' {
+                p.pos += 1u64
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn Parser.try_skip_long_bracket(mut p: Parser) -> bool {
+    let n = p.src.len()
+    if p.pos >= n || p.src.byte(p.pos) != '[' {
+        return false
+    }
+    let j = p.pos + 1u64
+    while j < n && p.src.byte(j) == '=' {
+        j += 1u64
+    }
+    if j >= n || p.src.byte(j) != '[' {
+        return false
+    }
+    let eq_count = j - (p.pos + 1u64)
+    let k = j + 1u64
+    while k < n {
+        if p.src.byte(k) == ']' && k + 1u64 + eq_count < n {
+            let ok = for m in 0u64..eq_count {
+                if p.src.byte(k + 1u64 + m) != '=' { break false }
+            } else { true }
+            if ok && p.src.byte(k + 1u64 + eq_count) == ']' {
+                p.pos = k + 2u64 + eq_count
+                return true
+            }
+        }
+        k += 1u64
+    }
+    p.pos = n
+    true
+}
+
+priv fn Parser.try_keyword(mut p: Parser, kw: str) -> bool {
+    let n = p.src.len()
+    let kn = kw.len()
+    if p.pos + kn > n {
+        return false
+    }
+    for i in 0u64..kn {
+        if p.src.byte(p.pos + i) != kw.byte(i) {
+            return false
+        }
+    }
+    if p.pos + kn < n && is_ident_continue(p.src.byte(p.pos + kn)) {
+        return false
+    }
+    p.pos += kn
+    true
+}
+
+priv fn Parser.read_ident(mut p: Parser) -> Option<str> {
+    let n = p.src.len()
+    if p.pos >= n || !is_ident_start(p.src.byte(p.pos)) {
+        return .None
+    }
+    let start = p.pos
+    p.pos += 1u64
+    while p.pos < n && is_ident_continue(p.src.byte(p.pos)) {
+        p.pos += 1u64
+    }
+    .Some(p.src[start..p.pos].clone())
+}
+
+priv fn Parser.parse_static_expr(mut p: Parser, depth: u64) -> Option<std.json.Value> {
+    if depth > MAX_EXPR_DEPTH {
+        return .None
+    }
+    p.skip_ws_and_comments()
+    let left = p.parse_primary_expr(depth)?
+    // Support simple static string concatenation `a .. b`.
+    p.skip_ws_and_comments()
+    if p.pos + 1u64 < p.src.len() && p.src.byte(p.pos) == '.' && p.src.byte(p.pos + 1u64) == '.' {
+        let .Str { value: acc } = left else { return .None }
+        let combined = acc.clone()
+        while p.pos + 1u64 < p.src.len() && p.src.byte(p.pos) == '.' && p.src.byte(p.pos + 1u64) == '.' {
+            p.pos += 2u64
+            let .Some(.Str { value: rhs }) = p.parse_primary_expr(depth + 1u64) else { return .None }
+            combined.push(rhs)
+            p.skip_ws_and_comments()
+        }
+        return .Some(.Str { value: move combined })
+    }
+    .Some(move left)
+}
+
+priv fn Parser.parse_primary_expr(mut p: Parser, depth: u64) -> Option<std.json.Value> {
+    if depth > MAX_EXPR_DEPTH {
+        return .None
+    }
+    p.skip_ws_and_comments()
+    if p.at_end() {
+        return .None
+    }
+    let b = p.peek()
+    if b == '(' {
+        p.pos += 1u64
+        let inner = p.parse_static_expr(depth + 1u64)?
+        p.skip_ws_and_comments()
+        if !p.consume_byte(')') { return .None }
+        return .Some(move inner)
+    }
+    if b == '"' || b == '\'' {
+        let s = p.parse_quoted_string(b)?
+        return .Some(.Str { value: move s })
+    }
+    if b == '[' {
+        let s = p.parse_long_string()?
+        return .Some(.Str { value: move s })
+    }
+    if b == '{' {
+        return p.parse_table_literal(depth + 1u64)
+    }
+    if b == '-' || b == '+' || (b >= '0' && b <= '9') {
+        return p.parse_number()
+    }
+    // UTF-8 `π.key` or `π["key"]`
+    if b == 0xCFu8 && p.pos + 1u64 < p.src.len() && p.src.byte(p.pos + 1u64) == 0x80u8 {
+        p.pos += 2u64
+        return p.parse_payload_lookup()
+    }
+    let saved = p.pos
+    if p.try_keyword("true") { return .Some(.Bool { value: true }) }
+    p.pos = saved
+    if p.try_keyword("false") { return .Some(.Bool { value: false }) }
+    p.pos = saved
+    if p.try_keyword("nil") { return .Some(.Null) }
+    p.pos = saved
+    if p.try_keyword("payloads") {
+        return p.parse_payload_lookup()
+    }
+    p.pos = saved
+    if p.try_keyword("_G") {
+        p.skip_ws_and_comments()
+        if !p.consume_byte('[') { return .None }
+        p.skip_ws_and_comments()
+        if p.at_end() || (p.peek() != '"' && p.peek() != '\'') { return .None }
+        let q = p.peek()
+        let gkey = p.parse_quoted_string(q)?
+        if gkey != "π" { return .None }
+        p.skip_ws_and_comments()
+        if !p.consume_byte(']') { return .None }
+        return p.parse_payload_lookup()
+    }
+    .None
+}
+
+priv fn Parser.parse_payload_lookup(mut p: Parser) -> Option<std.json.Value> {
+    p.skip_ws_and_comments()
+    let key: str = if p.consume_byte('.') {
+        p.skip_ws_and_comments()
+        p.read_ident()?
+    } else if p.consume_byte('[') {
+        p.skip_ws_and_comments()
+        if p.at_end() || (p.peek() != '"' && p.peek() != '\'') { return .None }
+        let q = p.peek()
+        let k = p.parse_quoted_string(q)?
+        p.skip_ws_and_comments()
+        if !p.consume_byte(']') { return .None }
+        move k
+    } else {
+        return .None
+    }
+    match p.payloads.lookup(key) {
+        .Some(v) => .Some(.Str { value: move v }),
+        .None => .None,
+    }
+}
+
+priv fn Parser.parse_quoted_string(mut p: Parser, quote: u8) -> Option<str> {
+    if !p.consume_byte(quote) { return .None }
+    let out = std.bytes.Bytes.new()
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == quote {
+            p.pos += 1u64
+            return match try out.to_str() {
+                .Ok(s) => .Some(move s),
+                .Err(_) => .None,
+            }
+        }
+        if b == '\n' || b == '\r' {
+            return .None
+        }
+        if b == '\\' {
+            p.pos += 1u64
+            if p.pos >= n { return .None }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1u64
+            match esc {
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                't' => out.push_byte('\t'),
+                '\\' => out.push_byte('\\'),
+                '"' => out.push_byte('"'),
+                '\'' => out.push_byte('\''),
+                _ => return .None,
+            }
+            continue
+        }
+        out.push_byte(b)
+        p.pos += 1u64
+    }
+    .None
+}
+
+priv fn Parser.parse_long_string(mut p: Parser) -> Option<str> {
+    let n = p.src.len()
+    if p.pos >= n || p.src.byte(p.pos) != '[' { return .None }
+    let j = p.pos + 1u64
+    while j < n && p.src.byte(j) == '=' {
+        j += 1u64
+    }
+    if j >= n || p.src.byte(j) != '[' { return .None }
+    let eq_count = j - (p.pos + 1u64)
+    let content_start = j + 1u64
+    if content_start < n && p.src.byte(content_start) == '\n' {
+        content_start += 1u64
+    }
+    let k = content_start
+    while k < n {
+        if p.src.byte(k) == ']' && k + 1u64 + eq_count < n {
+            let ok = for m in 0u64..eq_count {
+                if p.src.byte(k + 1u64 + m) != '=' { break false }
+            } else { true }
+            if ok && p.src.byte(k + 1u64 + eq_count) == ']' {
+                let s = p.src[content_start..k].clone()
+                p.pos = k + 2u64 + eq_count
+                return .Some(move s)
+            }
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn Parser.parse_number(mut p: Parser) -> Option<std.json.Value> {
+    let start = p.pos
+    let n = p.src.len()
+    if p.pos < n && (p.src.byte(p.pos) == '-' || p.src.byte(p.pos) == '+') {
+        p.pos += 1u64
+    }
+    let saw_digit = false
+    while p.pos < n && p.src.byte(p.pos) >= '0' && p.src.byte(p.pos) <= '9' {
+        saw_digit = true
+        p.pos += 1u64
+    }
+    let is_float = false
+    if p.pos < n && p.src.byte(p.pos) == '.' {
+        is_float = true
+        p.pos += 1u64
+        while p.pos < n && p.src.byte(p.pos) >= '0' && p.src.byte(p.pos) <= '9' {
+            saw_digit = true
+            p.pos += 1u64
+        }
+    }
+    if !saw_digit {
+        p.pos = start
+        return .None
+    }
+    if p.pos < n && is_ident_continue(p.src.byte(p.pos)) {
+        return .None
+    }
+    let raw = p.src[start..p.pos]
+    let clean = if raw.starts_with("+") { raw[1u64..raw.len()] } else { raw }
+    if !is_float {
+        let iv_opt: Option<i64> = try { std.num.parse_i64(clean)? }
+        if iv_opt is .Some(iv) {
+            return .Some(std.json.Value.from_i64(iv))
+        }
+    }
+    match try { std.num.parse_f64(clean)? } {
+        .Ok(fv) if std.f64.is_finite(fv) => .Some(std.json.Value.from_f64(fv)),
+        _ => .None,
+    }
+}
+
+priv fn Parser.parse_table_literal(mut p: Parser, depth: u64) -> Option<std.json.Value> {
+    if !p.consume_byte('{') { return .None }
+    p.skip_ws_and_comments()
+    if p.consume_byte('}') {
+        return .Some(.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() })
+    }
+
+    let ks = std.buf.new<str>()
+    let vs = std.buf.new<std.json.Value>()
+    let arr = std.buf.new<std.json.Value>()
+    let seen_keys = Set.new<str>()
+    let saw_named = false
+    let saw_positional = false
+
+    loop {
+        p.skip_ws_and_comments()
+        if p.consume_byte('}') {
+            break
+        }
+        let saved = p.pos
+        let entry_key: Option<str> = .None
+        if !p.at_end() && p.peek() == '[' {
+            // Bracketed string key: `["foo"] = val`
+            p.pos += 1u64
+            p.skip_ws_and_comments()
+            if !p.at_end() && (p.peek() == '"' || p.peek() == '\'') {
+                let q = p.peek()
+                if p.parse_quoted_string(q) is .Some(k) {
+                    p.skip_ws_and_comments()
+                    if p.consume_byte(']') {
+                        p.skip_ws_and_comments()
+                        if p.consume_byte('=') {
+                            entry_key = .Some(move k)
+                        } else {
+                            return .None
+                        }
+                    } else {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+            } else {
+                // Might be a long-bracket string positional element `[[...]]`
+                p.pos = saved
+            }
+        } else if p.read_ident() is .Some(ident) {
+            p.skip_ws_and_comments()
+            if p.consume_byte('=') {
+                entry_key = .Some(move ident)
+            } else {
+                p.pos = saved
+            }
+        }
+
+        match move entry_key {
+            .Some(k) => {
+                if saw_positional || !seen_keys.insert(k.clone()) {
+                    return .None
+                }
+                saw_named = true
+                let val = p.parse_static_expr(depth + 1u64)?
+                // Match lua_to_json_depth: nil-valued table entries are omitted in Lua tables.
+                if !val.is_null() {
+                    ks.push(move k)
+                    vs.push(move val)
+                }
+            },
+            .None => {
+                if saw_named {
+                    return .None
+                }
+                saw_positional = true
+                let val = p.parse_static_expr(depth + 1u64)?
+                // Sparse/nil positional tables differ from JSON arrays under lua_to_json_depth; fall back to the VM.
+                if val.is_null() {
+                    return .None
+                }
+                arr.push(move val)
+            },
+        }
+
+        p.skip_ws_and_comments()
+        if p.consume_byte(',') || p.consume_byte(';') {
+            continue
+        }
+        if p.consume_byte('}') {
+            break
+        }
+        return .None
+    }
+
+    if saw_positional {
+        .Some(.List { items: move arr })
+    } else {
+        .Some(.Object { keys: move ks, values: move vs })
+    }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn clone_map(m: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if m.get_view(k) is .Some(v) {
+            out.insert(k.clone(), v.to_owned())
+        }
+    }
+    out
+}

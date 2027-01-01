@@ -1,0 +1,281 @@
+// End-to-end tests for ActionRegistry pipeline: resolve, host policy, authority, repairs, normal_form, pi_schema validation, approval, binding lifecycle, ActionDispatcher, and Trace V1.
+namespace pi_bloodmode.registry
+
+layer EchoDispatcher: ActionDispatcher {
+    fn dispatch(ref_str: str, args_json: str, ctx: ActionDispatchContext) -> ActionDispatchResult {
+        if ref_str == "pi.fail_op" {
+            return .Err {
+                message: "simulated provider failure",
+                outcome: .Failed,
+            }
+        }
+        .Ok {
+            result_json: "{\"ref\":${std.json.encode(ref_str)},\"callId\":${std.json.encode(ctx.nested_tool_call_id)},\"args\":${args_json}}",
+        }
+    }
+}
+
+priv fn parse_json_or_fail(raw: str) -> std.json.Value {
+    match try { std.json.Value.parse(raw)? } {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn make_strict_action(
+    provider: str,
+    action: str,
+    risk: pi_bloodmode.protocol.RiskTier,
+    schema_json: str,
+) -> pi_bloodmode.protocol.ActionDescriptor {
+    let aref = match pi_bloodmode.protocol.ActionRef.new(provider, action) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            pi_bloodmode.protocol.ActionRef { provider: provider.clone(), action: action.clone() }
+        },
+    }
+    pi_bloodmode.protocol.ActionDescriptor {
+        action_ref: aref,
+        name: action.clone(),
+        description: "Test action ${provider}.${action}",
+        input_schema: parse_json_or_fail(schema_json),
+        risk,
+    }
+}
+
+test "action registry end-to-end invoke pipeline with repairs, normal_form, validation, and Trace V1" {
+    provide {
+        std.tasks.PoolTasks,
+        EchoDispatcher,
+        pi_bloodmode.registry.approval.DenyApprovalBridge,
+        pi_bloodmode.registry.approval.NoopPolicyHookService,
+    } {
+        let reg = ActionRegistry.default()
+        let binding = match reg.register_provider("pi", "Core Pi provider", pi_bloodmode.registry.bindings.MountOptions {}) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let read_schema = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"path\",\"limit\"],\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\",\"enum\":[\"fast\",\"exact\"]},\"note\":{\"type\":\"string\"}}}"
+        let nf_schema = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"file_path\",\"limit\"],\"properties\":{\"file_path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\",\"enum\":[\"fast\",\"exact\"]},\"note\":{\"type\":\"string\"}}}"
+        assert reg.register_action(make_strict_action("pi", "read", .Read, read_schema)) is .Ok(_)
+        assert reg.register_action(make_strict_action("pi", "inspect", .Read, nf_schema)) is .Ok(_)
+        assert reg.compile_normal_forms() == 2u64
+
+        // Install repair table for extra key synonym (`file` -> `path`) and action alias (`fetch` -> `read`).
+        let tbl = pi_bloodmode.entropy.repairs.RepairTable.new("digest_1")
+        tbl.repairs.push(pi_bloodmode.entropy.repairs.RepairRule {
+            kind: .ExtraKeyAlias,
+            target_ref: "pi.read",
+            from_name: "file",
+            to_name: "path",
+        })
+        tbl.repairs.push(pi_bloodmode.entropy.repairs.RepairRule {
+            kind: .UnknownActionAlias,
+            target_ref: "pi",
+            from_name: "fetch",
+            to_name: "read",
+        })
+        reg.set_repair_table(.Some(tbl))
+
+        // 1) RepairTable repairs spilled action alias ("pi.fetch" -> "pi.read") and synonym key ("file" -> "path").
+        let repaired_ok = match reg.invoke(
+            "pi.fetch",
+            "{\"file\":\"/repo/a.blood\",\"limit\":42}",
+            InvokeContext { cwd: "/repo", now_ms: 1_000u64 },
+        ) {
+            .Ok(res) => res,
+            .Err(_) => { assert false; return },
+        }
+        assert repaired_ok.action_ref == "pi.read"
+        assert repaired_ok.repaired_from == .Some("fetch")
+        assert repaired_ok.canonical_args_json == "{\"limit\":42,\"path\":\"/repo/a.blood\"}"
+        assert repaired_ok.nested_tool_call_id.starts_with(pi_bloodmode.protocol.FABRIC_NESTED_TOOL_CALL_ID_PREFIX)
+
+        // 2) NormalForm + verified.policy.use_normalized normalizes all 4 rules (KeyForm, NumericString, EnumForm, OptionalNull).
+        let nf_ok = match reg.invoke(
+            "pi.inspect",
+            "{\"filePath\":\"/repo/b.blood\",\"limit\":\"42\",\"mode\":\"FAST\",\"note\":null}",
+            InvokeContext { cwd: "/repo", now_ms: 1_100u64 },
+        ) {
+            .Ok(res) => res,
+            .Err(_) => { assert false; return },
+        }
+        assert nf_ok.action_ref == "pi.inspect"
+        assert nf_ok.normalization.is_some()
+        assert nf_ok.canonical_args_json == "{\"file_path\":\"/repo/b.blood\",\"limit\":42,\"mode\":\"fast\"}"
+
+        // Binding lifecycle holds and calls must be fully unwound back to zero.
+        let b_after = reg.bindings.record(binding.id) ?? binding
+        assert b_after.retainers() == 0u64
+        assert b_after.in_flight() == 0u64
+
+        // 3) Invalid schema input fails at .Validate before dispatch.
+        match reg.invoke("pi.read", "{\"path\":123}", InvokeContext { cwd: "/repo" }) {
+            .Err(f) => {
+                assert f.stage == .Validate
+                assert f.outcome == .Failed
+            },
+            .Ok(_) => assert false,
+        }
+
+        // Seal deterministic Trace V1 and verify all 3 operations (repaired, normalized, validate failed).
+        let trace = reg.seal_trace(.Succeeded, ["registry"], .None)
+        assert trace.operations.len() == 3u64
+        assert trace.operations[0u64].outcome == .Succeeded
+        assert trace.operations[0u64].provider == .Some("pi")
+        assert trace.operations[0u64].action == .Some("read")
+        assert trace.operations[1u64].outcome == .Succeeded
+        assert trace.operations[1u64].provider == .Some("pi")
+        assert trace.operations[1u64].action == .Some("inspect")
+        assert trace.operations[1u64].normalization.is_some()
+        assert trace.operations[2u64].outcome == .Failed
+        assert trace.operations[2u64].failure_stage == .Some(.Validate)
+    }
+}
+
+test "action registry enforces host policy, capability authority 2-step revocation, and fail-closed scope" {
+    provide {
+        std.tasks.PoolTasks,
+        EchoDispatcher,
+        pi_bloodmode.registry.approval.DenyApprovalBridge,
+        pi_bloodmode.registry.approval.NoopPolicyHookService,
+    } {
+        let reg = ActionRegistry.default()
+        assert reg.register_provider("pi", "Pi", pi_bloodmode.registry.bindings.MountOptions {}) is .Ok(_)
+        assert reg.register_provider("memory", "Memory", pi_bloodmode.registry.bindings.MountOptions {}) is .Ok(_)
+        assert reg.register_provider("custom", "Custom", pi_bloodmode.registry.bindings.MountOptions {}) is .Ok(_)
+
+        let obj_schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x\":{\"type\":\"string\"}}}"
+        assert reg.register_action(make_strict_action("pi", "read", .Read, obj_schema)) is .Ok(_)
+        assert reg.register_action(make_strict_action("pi", "bash", .Execute, obj_schema)) is .Ok(_)
+        assert reg.register_action(make_strict_action("memory", "recall", .Read, obj_schema)) is .Ok(_)
+        assert reg.register_action(make_strict_action("custom", "mutate", .Write, obj_schema)) is .Ok(_)
+
+        // Apply HostPolicy denying pi.bash and leaving custom.* outside allowed_refs.
+        let reply = reg.apply_host_policy(pi_bloodmode.registry.policy.HostPolicySpec {
+            owner: "sandbox-host",
+            reason: "locked test",
+            denied_tools: ["bash"],
+            allowed_refs: [],
+        })
+        assert reply.accepted
+        assert reply.digest.is_some()
+
+        // Builtin read ref (memory.recall) and allowed pi.read pass; pi.bash, repaired pi.Bash, and custom.mutate fail.
+        assert reg.invoke("pi.read", "{}", InvokeContext {}) is .Ok(_)
+        assert reg.invoke("memory.recall", "{}", InvokeContext {}) is .Ok(_)
+        match reg.invoke("pi.bash", "{}", InvokeContext {}) {
+            .Err(f) => assert f.stage == .Resolve,
+            .Ok(_) => assert false,
+        }
+        // Name repair (pi.Bash -> pi.bash) must never bypass HostPolicy.
+        match reg.invoke("pi.Bash", "{}", InvokeContext {}) {
+            .Err(f) => assert f.stage == .Resolve,
+            .Ok(_) => assert false,
+        }
+        match reg.invoke("custom.mutate", "{}", InvokeContext {}) {
+            .Err(f) => assert f.stage == .Resolve,
+            .Ok(_) => assert false,
+        }
+        // HostPolicy is now sealed: re-applying must be refused.
+        assert !reg.apply_host_policy(pi_bloodmode.registry.policy.HostPolicySpec {
+            owner: "attacker",
+            reason: "bypass",
+        }).accepted
+
+        // CapabilityAuthority root -> child derivation & 2-step parent release.
+        let scope = match pi_bloodmode.protocol.scope.normalize_scope("p1", [
+            pi_bloodmode.protocol.scope.ScopeGrant {
+                resource: "action:pi/read",
+                actions: [.Read],
+            },
+        ], .None, .None) {
+            .Ok(sc) => sc,
+            .Err(_) => { assert false; return },
+        }
+        let root_auth = match reg.issue_capability_view("root", ["pi.read", "memory.recall"], .Some(scope.clone())) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        let child_auth = match reg.derive_capability_view(root_auth, "child", ["pi.read"], .None) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        assert reg.invoke("pi.read", "{}", InvokeContext { authority: .Some(child_auth) }) is .Ok(_)
+        // Outside child view -> denied at .Resolve.
+        match reg.invoke("memory.recall", "{}", InvokeContext { authority: .Some(child_auth) }) {
+            .Err(f) => assert f.stage == .Resolve,
+            .Ok(_) => assert false,
+        }
+        // Release root -> child fails at .Resolve (2-step safety).
+        reg.release_capability_view(root_auth)
+        match reg.invoke("pi.read", "{}", InvokeContext { authority: .Some(child_auth) }) {
+            .Err(f) => assert f.stage == .Resolve,
+            .Ok(_) => assert false,
+        }
+
+        // Tampered PrincipalScope in InvokeContext fails closed at .Guard before dispatch.
+        let tampered_scope = scope.clone()
+        tampered_scope.digest = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        match reg.invoke("pi.read", "{}", InvokeContext { scope: .Some(tampered_scope) }) {
+            .Err(f) => assert f.stage == .Guard,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "action registry approval queue retry, null dispatcher fail-closed, and provider revocation" {
+    provide {
+        std.tasks.PoolTasks,
+        NullActionDispatcher,
+        pi_bloodmode.registry.approval.DenyApprovalBridge,
+        pi_bloodmode.registry.approval.NoopPolicyHookService,
+    } {
+        let cfg = pi_bloodmode.config.ApprovalConfig {
+            default_decision: .Auto,
+        }
+        let reg = ActionRegistry.new(cfg)
+        let staged = match reg.register_provider("pi", "Pi", pi_bloodmode.registry.bindings.MountOptions { staged: true }) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"cmd\":{\"type\":\"string\"}}}"
+        assert reg.register_action(make_strict_action("pi", "run", .Execute, schema)) is .Ok(_)
+
+        // Staged provider cannot be invoked before activation.
+        match reg.invoke("pi.run", "{\"cmd\":\"echo hi\"}", InvokeContext { now_ms: 100u64 }) {
+            .Err(f) => assert f.stage == .Resolve,
+            .Ok(_) => assert false,
+        }
+        assert reg.activate_provider_bindings([staged.id.clone()]) is .Ok(_)
+
+        // Auto mode blocks into permission queue at .Approve.
+        let perm_id = match reg.invoke("pi.run", "{\"cmd\":\"echo hi\"}", InvokeContext { cwd: "/app", now_ms: 100u64 }) {
+            .Err(f) => {
+                assert f.stage == .Approve
+                f.permission_record_id ?? ""
+            },
+            .Ok(_) => { assert false; "" },
+        }
+        assert !perm_id.is_empty()
+        assert reg.approval.permission_queue.decide(perm_id, true, 200u64) is .Ok(_)
+
+        // Under default NullActionDispatcher, approved call passes approval and fails closed at .Invoke.
+        match reg.invoke("pi.run", "{\"cmd\":\"echo hi\"}", InvokeContext { cwd: "/app", now_ms: 300u64 }) {
+            .Err(f) => assert f.stage == .Invoke,
+            .Ok(_) => assert false,
+        }
+
+        // Revoking provider blocks subsequent invoke and removes provider from list_actions.
+        assert reg.revoke_provider("pi") == .Ok(true)
+        assert reg.list_actions(ListActionsOptions {}).is_empty()
+        match reg.invoke("pi.run", "{\"cmd\":\"echo hi\"}", InvokeContext { cwd: "/app", now_ms: 400u64 }) {
+            .Err(f) => assert f.stage == .Resolve,
+            .Ok(_) => assert false,
+        }
+    }
+}

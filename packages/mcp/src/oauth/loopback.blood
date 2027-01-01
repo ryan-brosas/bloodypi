@@ -1,0 +1,390 @@
+// Owns the 127.0.0.1 loopback TCP OAuth callback listener using std.sys.Net and std.sys.Poll.
+namespace pi_mcp.oauth.loopback
+
+pub linear struct LoopbackCallbackListener {
+    priv fd: std.os.Fd,
+    pub port: u16,
+    pub path: str,
+    pub redirect_uri: str,
+    pub extra_paths: Vec<str>,
+}
+
+priv linear struct PendingConn {
+    token: u64,
+    fd: std.os.Fd,
+    buf: std.bytes.Bytes,
+}
+
+const POLL_SLICE_NS: u64 = 25_000_000u64
+const MAX_REQUEST_BYTES: u64 = 16_384u64
+const MAX_PENDING_CONNS: u64 = 16u64
+const LISTENER_TOKEN: u64 = 1u64
+
+pub fn LoopbackCallbackListener.bind(
+    port: u16 = 0u16,
+    path: str = "/callback",
+    extra_paths: Vec<str> = [],
+) -> LoopbackCallbackListener needs { std.sys.Net } fails { pi_mcp.oauth.errors.McpOAuthError } {
+    let fd = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port),
+            std.sys.ListenOptions { backlog: 8, reuse_addr: true },
+        )?
+    } catch {
+        e => fail pi_mcp.oauth.errors.McpOAuthError.from_io(e),
+    }
+    let bound_port = try { std.sys.Net.local_port(fd)? } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail pi_mcp.oauth.errors.McpOAuthError.from_io(e)
+        },
+    }
+    let norm_path = normalize_callback_path(path)
+    let extras: Vec<str> = []
+    for ep in extra_paths {
+        extras.push(normalize_callback_path(ep))
+    }
+    let redirect_uri = "http://127.0.0.1:${bound_port}${norm_path}"
+    LoopbackCallbackListener {
+        fd: move fd,
+        port: bound_port,
+        path: move norm_path,
+        redirect_uri: move redirect_uri,
+        extra_paths: move extras,
+    }
+}
+
+pub fn LoopbackCallbackListener.port(l: LoopbackCallbackListener) -> u16 {
+    l.port
+}
+
+pub fn LoopbackCallbackListener.path(l: LoopbackCallbackListener) -> str {
+    l.path.clone()
+}
+
+pub fn LoopbackCallbackListener.redirect_uri(l: LoopbackCallbackListener) -> str {
+    l.redirect_uri.clone()
+}
+
+pub fn LoopbackCallbackListener.close(move l: LoopbackCallbackListener) needs { std.sys.Net } {
+    let LoopbackCallbackListener { fd, port: _, path: _, redirect_uri: _, extra_paths: _ } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn LoopbackCallbackListener.await_callback(
+    l: LoopbackCallbackListener,
+    expected_state: str,
+    timeout_ms: u64,
+    expected_path: Option<str> = .None,
+) -> Result<pi_mcp.oauth.callback.CallbackResult, pi_mcp.oauth.errors.McpOAuthError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dummy_cancel = std.tasks.CancelSource.new()
+    defer dummy_cancel.close()
+    await_callback_inner(l, expected_state, timeout_ms, dummy_cancel, false, expected_path)
+}
+
+pub fn LoopbackCallbackListener.await_callback_cancellable(
+    l: LoopbackCallbackListener,
+    expected_state: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelSource,
+    expected_path: Option<str> = .None,
+) -> Result<pi_mcp.oauth.callback.CallbackResult, pi_mcp.oauth.errors.McpOAuthError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    await_callback_inner(l, expected_state, timeout_ms, cancel, true, expected_path)
+}
+
+priv fn await_callback_inner(
+    l: LoopbackCallbackListener,
+    expected_state: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelSource,
+    watch_cancel: bool,
+    expected_path: Option<str>,
+) -> Result<pi_mcp.oauth.callback.CallbackResult, pi_mcp.oauth.errors.McpOAuthError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if watch_cancel && cancel.is_cancelled() {
+        return .Err(.Cancelled)
+    }
+    let poller = try { std.sys.Poll.open()? } catch {
+        e => return .Err(pi_mcp.oauth.errors.McpOAuthError.from_io(e)),
+    }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            l.fd.borrow(),
+            std.sys.Token { raw: LISTENER_TOKEN },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        e => {
+            close_poller_quiet(mut poller)
+            return .Err(pi_mcp.oauth.errors.McpOAuthError.from_io(e))
+        },
+    }
+    let _ = reg_ok
+
+    let conns: Vec<PendingConn> = Vec.new_linear<PendingConn>()
+    let result = poll_loop(l, mut poller, mut conns, expected_state, timeout_ms, cancel, watch_cancel, expected_path)
+    close_all_conns(mut poller, move conns)
+    deregister_quiet(mut poller, l.fd.borrow())
+    close_poller_quiet(mut poller)
+    move result
+}
+
+priv fn poll_loop(
+    l: LoopbackCallbackListener,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<PendingConn>,
+    expected_state: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelSource,
+    watch_cancel: bool,
+    expected_path: Option<str>,
+) -> Result<pi_mcp.oauth.callback.CallbackResult, pi_mcp.oauth.errors.McpOAuthError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + (timeout_ms * 1_000_000u64)
+    let next_token = 2u64
+    let events: Vec<std.sys.PollEvent> = []
+
+    while true {
+        if watch_cancel && cancel.is_cancelled() {
+            return .Err(.Cancelled)
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return .Err(.CallbackTimeout)
+        }
+        let rem_ns = deadline_ns - now_ns
+        let wait_ns = if watch_cancel && rem_ns > POLL_SLICE_NS { POLL_SLICE_NS } else { rem_ns }
+
+        let n = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))? } catch {
+            e => return .Err(pi_mcp.oauth.errors.McpOAuthError.from_io(e)),
+        }
+        if n == 0u64 {
+            continue
+        }
+        for i in 0u64..events.len() {
+            let ev = events[i]
+            if ev.token.raw == LISTENER_TOKEN {
+                accept_into_pool(l, mut poller, mut conns, mut next_token)
+            } else {
+                if handle_conn_event(l, mut poller, mut conns, ev.token.raw, expected_state, expected_path) is .Some(outcome) {
+                    return move outcome
+                }
+            }
+        }
+    }
+    .Err(.CallbackTimeout)
+}
+
+priv fn accept_into_pool(
+    l: LoopbackCallbackListener,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<PendingConn>,
+    mut next_token: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let conn = try { std.sys.Net.accept(l.fd)? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    if conns.len_linear() >= MAX_PENDING_CONNS {
+        send_http_html(conn, 503u16, "Service Unavailable", pi_mcp.oauth.callback.render_callback_html(false, "Too many pending callback connections."))
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    let tok = next_token
+    next_token = next_token + 1u64
+    let registered = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            conn.borrow(),
+            std.sys.Token { raw: tok },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    conns.push_linear(PendingConn {
+        token: tok,
+        fd: move conn,
+        buf: std.bytes.Bytes.new(),
+    })
+}
+
+priv fn handle_conn_event(
+    l: LoopbackCallbackListener,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<PendingConn>,
+    target_token: u64,
+    expected_state: str,
+    expected_path: Option<str>,
+) -> Option<Result<pi_mcp.oauth.callback.CallbackResult, pi_mcp.oauth.errors.McpOAuthError>> needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut conns, Vec.new_linear<PendingConn>())
+    let outcome: Option<Result<pi_mcp.oauth.callback.CallbackResult, pi_mcp.oauth.errors.McpOAuthError>> = .None
+    old.drain_with { move pc =>
+        if pc.token != target_token {
+            conns.push_linear(move pc)
+        } else {
+            let read_n = try { std.sys.Net.recv(pc.fd, mut pc.buf)? } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            let done = read_n == 0u64 || has_header_end(pc.buf.view_of()) || pc.buf.len() >= MAX_REQUEST_BYTES
+            if !done {
+                conns.push_linear(move pc)
+            } else {
+                let PendingConn { token: _, fd, buf } = move pc
+                deregister_quiet(mut poller, fd.borrow())
+                if !buf.is_empty() {
+                    let req_text = pi_ai.utils.json.bytes_to_str_lossy(move buf)
+                    outcome = process_callback_http_request(l, fd, req_text, expected_state, expected_path)
+                }
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+    }
+    move outcome
+}
+
+priv fn process_callback_http_request(
+    l: LoopbackCallbackListener,
+    conn: std.os.Fd,
+    req_text: str,
+    expected_state: str,
+    expected_path: Option<str>,
+) -> Option<Result<pi_mcp.oauth.callback.CallbackResult, pi_mcp.oauth.errors.McpOAuthError>> needs { std.sys.Net } {
+    let target = match pi_mcp.oauth.callback.parse_http_request_line_target(req_text) {
+        .Ok(t) => move t,
+        .Err(_) => {
+            send_http_html(conn, 400u16, "Bad Request", pi_mcp.oauth.callback.render_callback_html(false, "Bad request."))
+            return .None
+        },
+    }
+    let parsed = match pi_mcp.oauth.callback.parse_callback_query(target) {
+        .Ok(q) => move q,
+        .Err(_) => {
+            send_http_html(conn, 400u16, "Bad Request", pi_mcp.oauth.callback.render_callback_html(false, "Bad request."))
+            return .None
+        },
+    }
+    if !is_allowed_path(l, parsed.path) {
+        send_http_html(conn, 404u16, "Not Found", pi_mcp.oauth.callback.render_callback_html(false, "Not found."))
+        return .None
+    }
+    if expected_path is .Some(ep) {
+        let norm_ep = normalize_callback_path(ep)
+        if parsed.path != norm_ep {
+            send_http_html(conn, 400u16, "Bad Request", pi_mcp.oauth.callback.render_callback_html(false, "Unexpected redirect URI."))
+            return .Some(.Err(.InvalidChallenge("The authorization response arrived on another redirect URI")))
+        }
+    }
+    let got_state = parsed.state ?? ""
+    if !expected_state.is_empty() && !pi_mcp.oauth.types.constant_time_eq_str(expected_state, got_state) {
+        send_http_html(conn, 400u16, "Bad Request", pi_mcp.oauth.callback.render_callback_html(false, "Invalid or mismatched OAuth state."))
+        return .Some(.Err(.StateMismatch))
+    }
+    if parsed.error is .Some(err_code) {
+        let detail = match parsed.error_description {
+            .Some(desc) if !desc.is_empty() => "${err_code}: ${desc}",
+            _ => move err_code,
+        }
+        send_http_html(conn, 200u16, "OK", pi_mcp.oauth.callback.render_callback_html(false, detail))
+        return .Some(.Err(.TokenExchangeFailed(move detail)))
+    }
+    match parsed.code {
+        .Some(code) if !code.is_empty() => {
+            send_http_html(conn, 200u16, "OK", pi_mcp.oauth.callback.render_callback_html(true, "Authorization complete. You may close this window."))
+            .Some(.Ok(pi_mcp.oauth.callback.CallbackResult {
+                code: move code,
+                state: move got_state,
+                iss: move parsed.iss,
+                path: move parsed.path,
+            }))
+        },
+        _ => {
+            send_http_html(conn, 400u16, "Bad Request", pi_mcp.oauth.callback.render_callback_html(false, "Missing authorization code."))
+            .Some(.Err(.TokenExchangeFailed("OAuth callback did not include an authorization code")))
+        },
+    }
+}
+
+priv fn send_http_html(conn: std.os.Fd, status: u16, reason: str, html: str) needs { std.sys.Net } {
+    let resp = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${html}"
+    let _ = try {
+        std.sys.Net.send(conn, resp)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn has_header_end(buf: [u8]) -> bool {
+    let n = buf.len
+    if n >= 4u64 {
+        for i in 0u64..(n - 3u64) {
+            if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+                return true
+            }
+        }
+    }
+    if n >= 2u64 {
+        for i in 0u64..(n - 1u64) {
+            if buf[i] == 10u8 && buf[i + 1u64] == 10u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_allowed_path(l: LoopbackCallbackListener, path: str) -> bool {
+    if path == l.path {
+        return true
+    }
+    for ep in l.extra_paths {
+        if path == ep {
+            return true
+        }
+    }
+    false
+}
+
+priv fn normalize_callback_path(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return "/callback"
+    }
+    if trimmed.starts_with("/") {
+        trimmed
+    } else {
+        "/${trimmed}"
+    }
+}
+
+priv fn close_all_conns(mut poller: std.sys.Poller, move conns: Vec<PendingConn>) needs { std.sys.Net, std.sys.Poll } {
+    conns.drain_with { move pc =>
+        let PendingConn { token: _, fd, buf: _ } = move pc
+        deregister_quiet(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn deregister_quiet(mut poller: std.sys.Poller, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    let _ = try {
+        std.sys.Poll.deregister_fd(mut poller, fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

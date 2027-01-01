@@ -1,0 +1,388 @@
+// Tests for pi_bloodmode.exec.bypass (ZeroVmBypass) pure detector and end-to-end ExecutionService routing through ActionRegistry, ApprovalBridge, AuditLog, and output budgeting.
+namespace pi_bloodmode.exec.bypass_tests
+
+priv layer RecordingDispatcher(
+    calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): pi_bloodmode.registry.ActionDispatcher {
+    fn dispatch(
+        ref_str: str,
+        args_json: str,
+        _ctx: pi_bloodmode.registry.ActionDispatchContext,
+    ) -> pi_bloodmode.registry.ActionDispatchResult {
+        let _ = std.sync.Shared.with_mutex(calls) { mut v =>
+            v.push("${ref_str}|${args_json}")
+            true
+        }
+        .Ok { result_json: "{\"dispatched\":${std.json.encode(ref_str)},\"args\":${args_json}}" }
+    }
+}
+
+priv layer ConfigurableApproval(
+    outcome: pi_bloodmode.registry.approval.ApprovalOutcome,
+): pi_bloodmode.registry.approval.ApprovalBridge {
+    fn request_approval(
+        _req: pi_bloodmode.registry.approval.ApprovalRequest,
+        _cancel: std.tasks.CancelToken,
+    ) -> pi_bloodmode.registry.approval.ApprovalOutcome {
+        outcome
+    }
+}
+
+priv layer PassWorkerGate: pi_bloodmode.exec.workers.WorkerGate {
+    fn reserve(_max_workers: u64, _timeout_ms: Option<u64>, _cancel: std.tasks.CancelToken) -> pi_bloodmode.exec.workers.AdmitResult {
+        .Reserved { ticket: 1u64 }
+    }
+    fn release(_ticket: u64) {}
+}
+
+priv fn make_bypass_service() -> pi_bloodmode.exec.ExecutionService {
+    let cfg = pi_bloodmode.config.default_config()
+    cfg.executor.zero_vm_bypass = true
+    cfg.approvals.actions.insert("pi.write", .Ask)
+    let reg = pi_bloodmode.registry.ActionRegistry.new(cfg.approvals)
+    let _ = reg.register_provider("pi", "Pi tools", pi_bloodmode.registry.bindings.MountOptions {})
+    let _ = reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+        action_ref: pi_bloodmode.protocol.ActionRef { provider: "pi", action: "read" },
+        name: "read",
+        description: "Read file",
+        input_schema: std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+        risk: .Read,
+        footprint: .ReadOnly,
+    })
+    let _ = reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+        action_ref: pi_bloodmode.protocol.ActionRef { provider: "pi", action: "write" },
+        name: "write",
+        description: "Write file",
+        input_schema: std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+        risk: .Write,
+        footprint: .WorkspaceWrite,
+    })
+    pi_bloodmode.exec.ExecutionService.new(cfg, move reg)
+}
+
+test "bypass: detects direct tools.*, pi.* shorthands, provider calls, mcp, and π payloads" {
+    let payloads = Map.new<str, str>()
+    payloads.insert("target", "README.md")
+    payloads.insert("body", "hello world")
+    let opts = pi_bloodmode.exec.bypass.ZeroVmDetectOptions {
+        payloads: move payloads,
+    }
+
+    // tools.read({ path = "a.txt" })
+    let c1 = pi_bloodmode.exec.bypass.detect_zero_vm_call("return tools.read({ path = \"a.txt\" })", opts)
+    assert c1 is .Some(v) && v.kind == .CodemodeTool && v.action_ref == "read" && v.has_return && v.args_json == "{\"path\":\"a.txt\"}"
+
+    // pi.read positional shorthand + options table
+    let c2 = pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.read(\"a.txt\", { limit = 20 }); -- trailing comment", opts)
+    assert c2 is .Some(v) && v.kind == .FabricAction && v.action_ref == "pi.read" && v.args_json.contains("\"path\":\"a.txt\"") && v.args_json.contains("\"limit\":20")
+
+    // pi.write positional shorthand with π payload reference
+    let c3 = pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.write(π.target, payloads.body)", opts)
+    assert c3 is .Some(v) && v.action_ref == "pi.write" && v.args_json == "{\"content\":\"hello world\",\"path\":\"README.md\"}"
+
+    // _G["π"] reference
+    let c4 = pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.read({ path = _G[\"π\"].target })", opts)
+    assert c4 is .Some(v) && v.args_json == "{\"path\":\"README.md\"}"
+
+    // state.* and mcp.<server>.<tool>
+    let c5 = pi_bloodmode.exec.bypass.detect_zero_vm_call("return state.get({ key = 'k' })", opts)
+    assert c5 is .Some(v) && v.action_ref == "state.get" && v.args_json == "{\"key\":\"k\"}"
+
+    let c6 = pi_bloodmode.exec.bypass.detect_zero_vm_call("return mcp.github.get_me({})", opts)
+    assert c6 is .Some(v) && v.action_ref == "mcp.github.get_me" && v.args_json == "{}"
+
+    // Bare single call without return
+    let c7 = pi_bloodmode.exec.bypass.detect_zero_vm_call("pi.read('only.txt')", opts)
+    assert c7 is .Some(v) && !v.has_return && v.args_json == "{\"path\":\"only.txt\"}"
+}
+
+test "bypass: rejects multi-statement, control flow, settle=true, memory.walk, programs, Native, and active journal" {
+    let opts = pi_bloodmode.exec.bypass.ZeroVmDetectOptions {}
+
+    // Multi-statement & control flow
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("local x = 1; return pi.read({ path = 'a' })", opts).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("if true then return pi.read('a') end", opts).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("pi.read('a'); pi.read('b')", opts).is_none()
+
+    // settle = true requires guest envelope handling
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.bash({ command = 'ls', settle = true })", opts).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.bash('ls')", opts).is_some()
+
+    // Guest-only / disallowed providers & recursive codemode tools
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return memory.walk({ query = 'x' })", opts).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return programs.run({ code = 'return 1' })", opts).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return agents.run({ task = 'x' })", opts).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return tools.bloodmode({})", opts).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return tools.call({ ref = 'pi.read', args = {} })", opts).is_none()
+
+    // Missing payload key
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.read({ path = π.missing })", opts).is_none()
+
+    // Disabled, Native profile, active journal, full_code_mode=false
+    let opts_native = pi_bloodmode.exec.bypass.ZeroVmDetectOptions { codemode_profile: .Native }
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.read('a')", opts_native).is_none()
+
+    let opts_journal = pi_bloodmode.exec.bypass.ZeroVmDetectOptions { journal_active: true }
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.read('a')", opts_journal).is_none()
+
+    let opts_no_full = pi_bloodmode.exec.bypass.ZeroVmDetectOptions { full_code_mode: false }
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.read('a')", opts_no_full).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return extensions.ping({})", opts_no_full).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return tools.read({ path = 'a' })", opts_no_full).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return tools.write({ path = 'a', content = 'x' })", opts_no_full).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return tools.extensions.ping({})", opts_no_full).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return state.get({ key = 'k' })", opts_no_full).is_some()
+}
+
+test "bypass: ExecutionService routes ZeroVmBypass through ActionRegistry, ApprovalBridge (allow & deny), AuditLog, and Trace V1" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+
+        // 1. Read action succeeds via zero-VM bypass.
+        let svc_ok = make_bypass_service()
+        let res_ok = provide {
+            RecordingDispatcher(calls),
+            ConfigurableApproval(.AllowOnce),
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassWorkerGate,
+        } {
+            svc_ok.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "return pi.read({ path = 'hello.txt' })",
+                cancel: cancel_src.token(),
+            })
+        }
+        assert res_ok.ok
+        assert res_ok.bypassed_vm
+        assert res_ok.persisted_details.kernel == .Some("zero-vm")
+        assert res_ok.trace.operations.len() == 1u64
+        assert res_ok.audit_json.contains("pi.read")
+        let count1 = std.sync.Shared.with_mutex(calls) { v => v.len() }
+        assert count1 == 1u64
+
+        // 2. Write action denied by ApprovalBridge STILL bypasses VM, enforces approval, and never calls dispatcher!
+        let svc_deny = make_bypass_service()
+        let res_deny = provide {
+            RecordingDispatcher(calls),
+            ConfigurableApproval(.Deny),
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassWorkerGate,
+        } {
+            svc_deny.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "return pi.write('secret.txt', 'overwrite')",
+                cancel: cancel_src.token(),
+            })
+        }
+        assert !res_deny.ok
+        assert res_deny.bypassed_vm
+        let count2 = std.sync.Shared.with_mutex(calls) { v => v.len() }
+        assert count2 == 1u64
+
+        // 3. Multi-statement script falls back cleanly to Lua VM (`bypassed_vm == false`).
+        let svc_vm = make_bypass_service()
+        let res_vm = provide {
+            RecordingDispatcher(calls),
+            ConfigurableApproval(.AllowOnce),
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassWorkerGate,
+        } {
+            svc_vm.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "local x = pi.read('a.txt'); return { got = x }",
+                cancel: cancel_src.token(),
+            })
+        }
+        assert res_vm.ok
+        assert !res_vm.bypassed_vm
+        let count3 = std.sync.Shared.with_mutex(calls) { v => v.len() }
+        assert count3 == 2u64
+    }
+}
+
+test "bypass regression: full_code_mode=false blocks tools.read, pi.read, and extensions.ping without bypassing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+
+        let cfg = pi_bloodmode.config.default_config()
+        cfg.executor.zero_vm_bypass = true
+        cfg.full_code_mode = false
+        let reg = pi_bloodmode.registry.ActionRegistry.new(cfg.approvals)
+        let _ = reg.register_provider("pi", "Pi tools", pi_bloodmode.registry.bindings.MountOptions {})
+        let _ = reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+            action_ref: pi_bloodmode.protocol.ActionRef { provider: "pi", action: "read" },
+            name: "read",
+            description: "Read file",
+            input_schema: std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+            risk: .Read,
+            footprint: .ReadOnly,
+        })
+        let _ = reg.register_provider("extensions", "Extensions", pi_bloodmode.registry.bindings.MountOptions {})
+        let _ = reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+            action_ref: pi_bloodmode.protocol.ActionRef { provider: "extensions", action: "ping" },
+            name: "ping",
+            description: "Ping extension",
+            input_schema: std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+            risk: .Read,
+            footprint: .ReadOnly,
+        })
+        let _ = reg.register_provider("state", "State", pi_bloodmode.registry.bindings.MountOptions {})
+        let _ = reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+            action_ref: pi_bloodmode.protocol.ActionRef { provider: "state", action: "get" },
+            name: "get",
+            description: "Get state",
+            input_schema: std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+            risk: .Read,
+            footprint: .ReadOnly,
+        })
+        let svc = pi_bloodmode.exec.ExecutionService.new(cfg, move reg)
+
+        // tools.read(...) must NOT bypass ZeroVmBypass and must be rejected by full_code_mode=false.
+        let r_tools = provide {
+            RecordingDispatcher(calls),
+            ConfigurableApproval(.AllowOnce),
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassWorkerGate,
+        } {
+            svc.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "return tools.read({ path = 'secret.txt' })",
+                cancel: cancel_src.token(),
+            })
+        }
+        assert !r_tools.ok
+        assert !r_tools.bypassed_vm
+        assert (r_tools.error_message ?? "").contains("full code mode")
+
+        // Direct pi.read(...) and extensions.ping(...) are likewise rejected without dispatch.
+        let r_pi = provide {
+            RecordingDispatcher(calls),
+            ConfigurableApproval(.AllowOnce),
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassWorkerGate,
+        } {
+            svc.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "return pi.read({ path = 'secret.txt' })",
+                cancel: cancel_src.token(),
+            })
+        }
+        assert !r_pi.ok
+        assert !r_pi.bypassed_vm
+
+        let r_ext = provide {
+            RecordingDispatcher(calls),
+            ConfigurableApproval(.AllowOnce),
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassWorkerGate,
+        } {
+            svc.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "return extensions.ping({})",
+                cancel: cancel_src.token(),
+            })
+        }
+        assert !r_ext.ok
+        assert !r_ext.bypassed_vm
+        assert std.sync.Shared.with_mutex(calls) { v => v.len() } == 0u64
+
+        // Non-core Fabric providers (state.get) still work and can use zero-VM bypass.
+        let r_state = provide {
+            RecordingDispatcher(calls),
+            ConfigurableApproval(.AllowOnce),
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassWorkerGate,
+        } {
+            svc.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "return state.get({ key = 'k' })",
+                cancel: cancel_src.token(),
+            })
+        }
+        assert r_state.ok
+        assert r_state.bypassed_vm
+        assert std.sync.Shared.with_mutex(calls) { v => v.len() } == 1u64
+    }
+}
+
+test "bypass regression: nil-valued table fields are omitted and match lua_to_json_depth schema validation" {
+    let opts = pi_bloodmode.exec.bypass.ZeroVmDetectOptions {}
+
+    // Named nil entries are omitted (including bracketed keys, parenthesized nil, and nested tables).
+    let c1 = pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.read({ path = 'a.txt', limit = nil })", opts)
+    assert c1 is .Some(v) && v.args_json == "{\"path\":\"a.txt\"}"
+
+    let c2 = pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.read({ path = 'a.txt', [\"limit\"] = (nil), nested = { opt = nil, keep = true } })", opts)
+    assert c2 is .Some(v) && v.args_json == "{\"nested\":{\"keep\":true},\"path\":\"a.txt\"}"
+
+    let c3 = pi_bloodmode.exec.bypass.detect_zero_vm_call("return state.get({ opt = nil })", opts)
+    assert c3 is .Some(v) && v.args_json == "{}"
+
+    let c4 = pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.read('a.txt', { limit = nil })", opts)
+    assert c4 is .Some(v) && v.args_json == "{\"path\":\"a.txt\"}"
+
+    // Positional nil entries fall back to Lua VM so sparse tables never become [null] or ["a",null].
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return state.get({ items = { nil } })", opts).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return state.get({ items = { 'a', nil } })", opts).is_none()
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return state.get({ items = { 'a', nil, 'b' } })", opts).is_none()
+
+    // Duplicate keys remain rejected even when one value is nil.
+    assert pi_bloodmode.exec.bypass.detect_zero_vm_call("return pi.read({ path = 'a.txt', limit = nil, limit = 5 })", opts).is_none()
+
+    // End-to-end ExecutionService check with optional non-nullable integer schema (`limit`).
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+
+        let cfg = pi_bloodmode.config.default_config()
+        cfg.executor.zero_vm_bypass = true
+        let reg = pi_bloodmode.registry.ActionRegistry.new(cfg.approvals)
+        let .Ok(_) = reg.register_provider("pi", "Pi tools", pi_bloodmode.registry.bindings.MountOptions {}) else {
+            assert false
+            return
+        }
+        let .Ok(schema) = try {
+            std.json.Value.parse(
+                "{\"type\":\"object\",\"required\":[\"path\"],\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
+            )?
+        } else {
+            assert false
+            return
+        }
+        let .Ok(_) = reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+            action_ref: pi_bloodmode.protocol.ActionRef { provider: "pi", action: "read" },
+            name: "read",
+            description: "Read file",
+            input_schema: move schema,
+            risk: .Read,
+            footprint: .ReadOnly,
+        }) else {
+            assert false
+            return
+        }
+        let svc = pi_bloodmode.exec.ExecutionService.new(cfg, move reg)
+        let res = provide {
+            RecordingDispatcher(calls),
+            ConfigurableApproval(.AllowOnce),
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassWorkerGate,
+        } {
+            svc.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "return pi.read({ path = 'a.txt', limit = nil })",
+                cancel: cancel_src.token(),
+            })
+        }
+        assert res.ok
+        assert res.bypassed_vm
+        assert std.sync.Shared.with_mutex(calls) { v => v.len() == 1u64 && v[0u64] == "pi.read|{\"path\":\"a.txt\"}" }
+    }
+}

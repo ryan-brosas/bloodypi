@@ -1,0 +1,446 @@
+// Comprehensive unit tests for AI telemetry schema and the 8 new packages/ai/src/utils modules.
+namespace pi_ai.utils_parity_tests
+
+layer MockScopedEnv(vars: Map<str, str>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        vars.lookup(name)
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        match vars.lookup(name) {
+            .Some(v) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str(v)
+                .Some(b)
+            },
+            .None => .None,
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+fn sample_tool(name: str, desc: str, schema: str) -> pi_ai.types.ToolSpec {
+    pi_ai.types.ToolSpec {
+        name: name.clone(),
+        description: desc.clone(),
+        parameters_schema_json: schema.clone(),
+    }
+}
+
+fn sample_chat_model() -> pi_ai.model_types.ChatModel {
+    pi_ai.model_types.ChatModel {
+        id: "claude-sonnet-4-6",
+        name: "Claude Sonnet 4.6",
+        api: .AnthropicMessages,
+        api_raw: "anthropic-messages",
+        provider: "anthropic",
+        base_url: "https://api.anthropic.com",
+    }
+}
+
+fn sample_image_model() -> pi_ai.model_types.ImageModel {
+    pi_ai.model_types.ImageModel {
+        id: "gpt-image-1",
+        name: "GPT Image 1",
+        api: .PiImage,
+        provider: "radius",
+        base_url: "https://api.radius.pi.dev",
+    }
+}
+
+fn sample_classifier_model(supports_images: bool) -> pi_ai.model_types.ClassifierModel {
+    pi_ai.model_types.ClassifierModel {
+        id: "decision-v1",
+        name: "Decision v1",
+        api: .PiDecision,
+        provider: "radius",
+        base_url: "https://api.radius.pi.dev",
+        supports_images: supports_images,
+    }
+}
+
+// --- 1. AI Telemetry Schema & RequestObserver ---
+
+test "AI_TELEMETRY_SCHEMA validates cleanly and declares spans, events, and low-cardinality metrics" {
+    let schema = pi_ai.telemetry.ai_telemetry_schema()
+    assert pi_ai.telemetry.validate_ai_telemetry_schema() is .Ok(())
+
+    assert schema.spans.get_view("pi.ai.request") is .Some(req_span) && req_span.events.len() == 2u64
+    assert schema.spans.contains("pi.ai.poll")
+    assert schema.metrics.get_view("pi.ai.request.duration") is .Some(m) && m.kind == .Histogram
+    assert schema.metrics.get_view("pi.ai.first_chunk.duration") is .Some(m) && m.kind == .Histogram
+    assert schema.metrics.get_view("pi.ai.tokens") is .Some(m) && m.kind == .Counter
+    assert schema.metrics.get_view("pi.ai.cost") is .Some(m) && m.kind == .Counter
+}
+
+test "RequestObserver records schema-valid spans, block events, TTFT, tokens, cost, and 500-char error truncation" {
+    provide { std.sys.Host } {
+        provide { pi_telemetry.memory.MemoryTelemetry } {
+            let obs = pi_ai.telemetry.RequestObserver.start(pi_ai.telemetry.ObserveRequestOptions {
+                provider: "anthropic",
+                api: "anthropic-messages",
+                model: "claude-sonnet-4-6",
+                reasoning: .Some("high"),
+            })
+            obs.on_event(.TextDelta { content_index: 0u64, delta: "hello" })
+            obs.on_event(.TextEnd { content_index: 0u64, content: "hello world" })
+            obs.on_event(.ThinkingEnd { content_index: 1u64, content: "plan" })
+            obs.on_event(.ToolCallDelta { content_index: 2u64, delta: "{\"path\":\"a.txt\"}" })
+            obs.on_event(.ToolCallEnd {
+                content_index: 2u64,
+                tool_call: .ToolCall { id: "tc-1", name: "read", arguments_json: "{\"path\":\"a.txt\"}" },
+            })
+            obs.on_result(.Some(pi_ai.types.Message {
+                role: .Assistant,
+                stop_reason: .Some(.ToolUse),
+                response_id: .Some("resp_123"),
+                usage: .Some(pi_ai.types.Usage {
+                    input: 100u64,
+                    output: 25u64,
+                    cache_read: 50u64,
+                    cache_write: 10u64,
+                    cost: pi_ai.types.UsageCost { total: 0.0125 },
+                }),
+            }))
+
+            let spans = pi_telemetry.memory.MemoryControl.settled_spans()
+            assert spans.len() == 1u64
+            assert spans[0u64].name == "pi.ai.request"
+            // 1 first_chunk + 3 completed blocks (text, thinking, tool_call)
+            assert spans[0u64].events.len() == 4u64
+            assert spans[0u64].events[0u64].name == "pi.ai.first_chunk"
+            assert spans[0u64].events[3u64].name == "pi.ai.block"
+            assert spans[0u64].attributes.get_view("response.id") is .Some(.Str("resp_123"))
+
+            let metrics = pi_telemetry.memory.MemoryControl.metrics()
+            // first_chunk.duration + request.duration + 4 token kinds + cost = 7 samples
+            assert metrics.len() == 7u64
+            assert metrics[0u64].name == "pi.ai.first_chunk.duration" && metrics[0u64].kind == .Histogram
+            assert metrics[1u64].name == "pi.ai.request.duration" && metrics[1u64].kind == .Histogram
+            assert metrics[6u64].name == "pi.ai.cost" && metrics[6u64].kind == .Counter
+
+            // Deferred poll excludes tokens/cost metrics; error message is bounded to 500 chars.
+            pi_telemetry.memory.MemoryControl.reset()
+            let poll_obs = pi_ai.telemetry.RequestObserver.start(pi_ai.telemetry.ObserveRequestOptions {
+                provider: "openai",
+                api: "openai-responses",
+                model: "o3",
+                poll: true,
+            })
+            poll_obs.on_result(.Some(pi_ai.types.Message {
+                role: .Assistant,
+                stop_reason: .Some(.Deferred),
+                usage: .Some(pi_ai.types.Usage { input: 500u64 }),
+            }))
+            let poll_metrics = pi_telemetry.memory.MemoryControl.metrics()
+            assert poll_metrics.len() == 1u64
+            assert poll_metrics[0u64].name == "pi.ai.request.duration"
+
+            pi_telemetry.memory.MemoryControl.reset()
+            let long_err = std.bytes.Bytes.new()
+            for _i in 0u64..600u64 {
+                long_err.push_byte(120u8)
+            }
+            let err_obs = pi_ai.telemetry.RequestObserver.start(pi_ai.telemetry.ObserveRequestOptions {
+                provider: "anthropic",
+                api: "anthropic-messages",
+                model: "claude-sonnet-4-6",
+            })
+            err_obs.on_result(.Some(pi_ai.types.Message {
+                role: .Assistant,
+                stop_reason: .Some(.Error),
+                error_message: .Some(pi_ai.utils.json.bytes_to_str_lossy(move long_err)),
+            }))
+            let err_spans = pi_telemetry.memory.MemoryControl.settled_spans()
+            assert err_spans.len() == 1u64
+            assert err_spans[0u64].status is .Error { error: .Some(e) }
+                && e.name == "provider_error"
+                && e.message.len() == 500u64
+        }
+    }
+}
+
+// --- 2. utils/text.blood ---
+
+test "text utilities extract text, render system message prompts and updates, and slice UTF-8 safely" {
+    let blocks: Vec<pi_ai.types.ContentBlock> = [
+        .Text { text: "alpha" },
+        .Thinking { thinking: "hidden" },
+        .Text { text: "beta" },
+    ]
+    assert pi_ai.utils.text.content_text(blocks.view_of(), "\n") == "alpha\nbeta"
+    assert pi_ai.utils.text.content_text(blocks.view_of(), " | ") == "alpha | beta"
+
+    let sys = pi_ai.utils.text.SystemMessage {
+        content: [.Text { text: "Base prompt" }],
+        sections: [
+            pi_ai.utils.text.SystemSectionPatch { name: "tools", content: .Some("Use bash carefully.") },
+            pi_ai.utils.text.SystemSectionPatch { name: "obsolete", content: .None },
+        ],
+    }
+    assert pi_ai.utils.text.get_system_message_text(sys) == "Base prompt\n\nUse bash carefully."
+    let update = pi_ai.utils.text.render_system_message_update(sys)
+    assert update.contains("Updated system prompt section \"tools\":\n\nUse bash carefully.")
+    assert update.contains("Removed system prompt section \"obsolete\".")
+
+    assert pi_ai.utils.text.owned_slice("hello world", 0u64, 5u64) == "hello"
+    assert pi_ai.utils.text.owned_slice("café!", 0u64, 4u64) == "café"
+    assert pi_ai.utils.text.owned_slice("abc", 5u64, 10u64) == ""
+}
+
+// --- 3. utils/transcript.blood ---
+
+test "transcript normalization, system message replay, collapsing, and tool resolution" {
+    let empty_tx = pi_ai.utils.transcript.normalize_context(pi_ai.types.ModelContext {})
+    assert empty_tx.messages.is_empty()
+    assert pi_ai.utils.transcript.get_initial_system_message(empty_tx.messages.view_of()) is .None
+
+    let t_read = sample_tool("read", "Read file", "{\"type\":\"object\"}")
+    let t_write = sample_tool("write", "Write file", "{\"type\":\"object\"}")
+    let t_read_v2 = sample_tool("read", "Read file v2", "{\"type\":\"object\"}")
+    let t_bash = sample_tool("bash", "Run shell", "{\"type\":\"object\"}")
+
+    let ctx = pi_ai.types.ModelContext {
+        system_prompt: "Initial rules",
+        messages: [pi_ai.types.text_message(.User, "hello", 10i64)],
+        tools: [t_read.clone(), t_write.clone()],
+    }
+    let tx = pi_ai.utils.transcript.normalize_context(ctx)
+    assert tx.messages.len() == 2u64
+    assert pi_ai.utils.transcript.get_initial_system_message(tx.messages.view_of()) is .Some(_)
+    let without_init = pi_ai.utils.transcript.without_initial_system_message(tx.messages.view_of())
+    assert without_init.len() == 1u64
+
+    // Append mid-conversation system update removing write, adding bash, patching sections.
+    let mid_sys = pi_ai.utils.text.SystemMessage {
+        content: [.Text { text: "Extra rules" }],
+        sections: [
+            pi_ai.utils.text.SystemSectionPatch { name: "mode", content: .Some("strict") },
+        ],
+        tools_removed: ["write"],
+        tools_added: [t_bash.clone()],
+        timestamp: 20i64,
+    }
+    let late_sys = pi_ai.utils.text.SystemMessage {
+        sections: [
+            pi_ai.utils.text.SystemSectionPatch { name: "mode", content: .None },
+        ],
+        tools_added: [t_read_v2.clone()],
+        timestamp: 30i64,
+    }
+    tx.messages.push(.System(move mid_sys))
+    tx.messages.push(.Message(pi_ai.types.text_message(.Assistant, "ok", 25i64)))
+    tx.messages.push(.System(move late_sys))
+
+    let prompt = pi_ai.utils.transcript.get_current_system_prompt(tx.messages.view_of())
+    assert prompt == "Initial rules\n\nExtra rules"
+
+    let cur_tools = pi_ai.utils.transcript.get_current_tools(tx.messages.view_of())
+    assert cur_tools.len() == 2u64
+    assert cur_tools[0u64].name == "read" && cur_tools[0u64].description == "Read file v2"
+    assert cur_tools[1u64].name == "bash"
+
+    let declared = pi_ai.utils.transcript.get_declared_tools(tx.messages.view_of())
+    assert declared.len() == 3u64
+    assert pi_ai.utils.transcript.has_tool_redefinitions(tx.messages.view_of())
+    assert pi_ai.utils.transcript.has_non_additive_tool_changes(tx.messages.view_of())
+
+    let collapsed = pi_ai.utils.transcript.resolve_transcript(tx, false)
+    assert collapsed.messages.len() == 3u64
+    let preserved = pi_ai.utils.transcript.resolve_transcript(tx, true)
+    assert preserved.messages.len() == 5u64
+
+    let rt_none = pi_ai.utils.transcript.resolve_transcript_tools(tx.messages.view_of(), .None)
+    assert rt_none.request_tools.len() == 2u64
+    assert rt_none.folded_system_messages == 3u64
+
+    let rt_changes = pi_ai.utils.transcript.resolve_transcript_tools(tx.messages.view_of(), .Changes)
+    assert rt_changes.request_tools.is_empty()
+    assert rt_changes.folded_system_messages == 0u64
+
+    let rt_add = pi_ai.utils.transcript.resolve_transcript_tools(tx.messages.view_of(), .Additions)
+    assert rt_add.folded_system_messages == 3u64
+    assert rt_add.request_tools.len() == 2u64
+
+    // Tool state diff treats modified tool as removal + addition.
+    let changes = pi_ai.utils.transcript.get_tool_state_changes([t_read], [t_read_v2, t_bash])
+    assert changes.tools_removed.len() == 1u64 && changes.tools_removed[0u64] == "read"
+    assert changes.tools_added.len() == 2u64
+}
+
+// --- 4. utils/diagnostics.blood ---
+
+test "diagnostics creates, appends, and JSON-encodes assistant message diagnostics" {
+    let err = pi_ai.utils.diagnostics.extract_diagnostic_error(.Some("RateLimitError"), "", .Some("429"))
+    assert err.name == .Some("RateLimitError")
+    assert err.message == "RateLimitError"
+    assert err.code == .Some("429")
+
+    let list: Vec<pi_ai.utils.diagnostics.AssistantMessageDiagnostic> = []
+    let diag = pi_ai.utils.diagnostics.create_assistant_message_diagnostic_at(
+        "retry_exhausted",
+        1700000000000i64,
+        err,
+        .Some("{\"attempt\":3}"),
+    )
+    pi_ai.utils.diagnostics.append_assistant_message_diagnostic(mut list, move diag)
+    assert list.len() == 1u64
+    let encoded = pi_ai.utils.diagnostics.assistant_message_diagnostic_to_json(list[0u64])
+    assert encoded.contains("\"type\":\"retry_exhausted\"")
+    assert encoded.contains("\"timestamp\":1700000000000")
+    assert encoded.contains("\"code\":\"429\"")
+    assert encoded.contains("\"details\":{\"attempt\":3}")
+}
+
+// --- 5. utils/json.blood ---
+
+test "json_parse repairs unescaped control chars and invalid backslashes while preserving valid escapes" {
+    let broken_path = "{\"path\":\"C:\\Users\\new\\q\",\"note\":\"line1\nline2\tend\"}"
+    let repaired = pi_ai.utils.json.repair_json(broken_path)
+    assert repaired.contains("C:\\\\Users\\new\\\\q")
+    assert repaired.contains("line1\\nline2\\tend")
+
+    let parsed = pi_ai.utils.json.parse_json_with_repair(broken_path)?
+    assert pi_ai.utils.json.json_str(parsed, "path") == .Some("C:\\Users\new\\q")
+    assert pi_ai.utils.json.json_str(parsed, "note") == .Some("line1\nline2\tend")
+
+    // Valid \u0041 stays intact; invalid \u123g gets its backslash doubled.
+    let uni = "{\"ok\":\"\\u0041\",\"bad\":\"\\u123g\"}"
+    let parsed_uni = pi_ai.utils.json.parse_json_with_repair(uni)?
+    assert pi_ai.utils.json.json_str(parsed_uni, "ok") == .Some("A")
+    assert pi_ai.utils.json.json_str(parsed_uni, "bad") == .Some("\\u123g")
+
+    // Raw NUL/0x01 control char escapes to \u0001.
+    let ctrl_b = std.bytes.Bytes.new()
+    ctrl_b.push_str("{\"c\":\"")
+    ctrl_b.push_byte(1u8)
+    ctrl_b.push_str("\"}")
+    let ctrl_repaired = pi_ai.utils.json.repair_json(pi_ai.utils.json.bytes_to_str_lossy(move ctrl_b))
+    assert ctrl_repaired == "{\"c\":\"\\u0001\"}"
+
+    // parse_tool_call_arguments validates object shape.
+    let ok_args = pi_ai.utils.json.parse_tool_call_arguments(.Some("{\"a\":1}"))
+    assert ok_args.arguments_error is .None
+    let arr_args = pi_ai.utils.json.parse_tool_call_arguments(.Some("[1,2,3]"))
+    assert arr_args.arguments_error is .Some(msg) && msg.contains("JSON object")
+    let empty_args = pi_ai.utils.json.parse_tool_call_arguments(.None)
+    assert empty_args.arguments_error is .None
+}
+
+// --- 6. utils/model_operations.blood ---
+
+test "model_operations type checks, assertions, classifier image guard, and error results" {
+    let chat = pi_ai.model_types.AnyModel.Chat(sample_chat_model())
+    let img = pi_ai.model_types.AnyModel.Image(sample_image_model())
+    let cls = pi_ai.model_types.AnyModel.Classifier(sample_classifier_model(false))
+
+    assert pi_ai.utils.model_operations.get_model_type(chat) == .Chat
+    assert pi_ai.utils.model_operations.is_model_type(img, .Image)
+    assert pi_ai.utils.model_operations.is_model_type(cls, .Classifier)
+
+    let chat_spec = pi_ai.utils.model_operations.assert_chat_model(chat)?
+    assert chat_spec.id == "claude-sonnet-4-6"
+    assert (try pi_ai.utils.model_operations.assert_chat_model(img)).is_err()
+
+    let img_spec = pi_ai.utils.model_operations.assert_image_model(img)?
+    assert img_spec.id == "gpt-image-1"
+    assert (try pi_ai.utils.model_operations.assert_image_model(cls)).is_err()
+
+    let cls_spec = pi_ai.utils.model_operations.assert_classifier_model(cls)?
+    assert cls_spec.id == "decision-v1"
+    assert (try pi_ai.utils.model_operations.assert_classifier_model(chat)).is_err()
+
+    let img_ctx = pi_ai.model_types.ClassifierContext {
+        images: [("abc", "image/png")],
+    }
+    assert (try pi_ai.utils.model_operations.assert_classifier_input_supported(cls_spec, img_ctx)).is_err()
+    pi_ai.utils.model_operations.assert_classifier_input_supported(sample_classifier_model(true), img_ctx)?
+
+    let img_err = pi_ai.utils.model_operations.image_error_result_at(img_spec, "boom", false, 1234i64)
+    assert img_err.stop_reason == .Error && img_err.error_message == .Some("boom") && img_err.timestamp == 1234i64
+    let img_aborted = pi_ai.utils.model_operations.image_error_result_at(img_spec, "stop", true, 1234i64)
+    assert img_aborted.stop_reason == .Aborted
+
+    let cls_err = pi_ai.utils.model_operations.classifier_error_result_at(cls_spec, "denied", false, 5678i64)
+    assert cls_err.stop_reason == .Error && cls_err.error_message == .Some("denied")
+    let cls_aborted = pi_ai.utils.model_operations.classifier_error_result_at(cls_spec, "cancelled", true, 5678i64)
+    assert cls_aborted.stop_reason == .Aborted
+}
+
+// --- 7. utils/provider_env.blood ---
+
+test "provider_env prefers non-empty scoped ProviderEnv and falls back to std.sys.Env" {
+    let process_vars: Map<str, str> = Map.new()
+    process_vars.insert("PI_OAUTH_CALLBACK_HOST", "127.0.0.2")
+    process_vars.insert("ONLY_IN_PROCESS", "from-process")
+
+    let scoped = pi_ai.utils.provider_env.ProviderEnv.from_pairs([
+        ("PI_OAUTH_CALLBACK_HOST", "127.0.0.9"),
+        ("EMPTY_OVERRIDE", ""),
+    ])
+    process_vars.insert("EMPTY_OVERRIDE", "fallback-val")
+
+    let scoped_opt: Option<pi_ai.utils.provider_env.ProviderEnv> = .Some(move scoped)
+    provide { MockScopedEnv(process_vars) } {
+        assert pi_ai.utils.provider_env.get_provider_env_value("PI_OAUTH_CALLBACK_HOST", scoped_opt) == .Some("127.0.0.9")
+        assert pi_ai.utils.provider_env.get_provider_env_value("ONLY_IN_PROCESS", scoped_opt) == .Some("from-process")
+        assert pi_ai.utils.provider_env.get_provider_env_value("EMPTY_OVERRIDE", scoped_opt) == .Some("fallback-val")
+        assert pi_ai.utils.provider_env.get_provider_env_value("MISSING_VAR", scoped_opt) is .None
+        assert pi_ai.utils.provider_env.get_provider_env_value("PI_OAUTH_CALLBACK_HOST", .None) == .Some("127.0.0.2")
+    }
+}
+
+// --- 8. utils/uuid.blood ---
+
+test "uuidv7 produces valid RFC 9562 format, strict monotonicity, and timestamp validation" {
+    provide { std.sys.Host } {
+        let id = pi_ai.utils.uuid.uuidv7()?
+        assert id.len() == 36u64
+        assert id.byte(8u64) == 45u8
+        assert id.byte(13u64) == 45u8
+        assert id.byte(14u64) == 55u8 // version '7'
+        assert id.byte(18u64) == 45u8
+        let variant = id.byte(19u64)
+        assert variant == 56u8 || variant == 57u8 || variant == 97u8 || variant == 98u8 // 8, 9, a, b
+        assert id.byte(23u64) == 45u8
+    }
+
+    let gen = pi_ai.utils.uuid.UuidV7Generator.new()
+    let rand: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let id1 = gen.next_from_bytes(.None, 1_700_000_000_000i64, rand)?
+    // Same millisecond still strictly increases via monotonic 41-bit sequence.
+    let id2 = gen.next_from_bytes(.None, 1_700_000_000_000i64, rand)?
+    // Backward clock jump clamps to last ordinary timestamp and still increases.
+    let id3 = gen.next_from_bytes(.None, 1_699_999_999_000i64, rand)?
+    assert id1 < id2
+    assert id2 < id3
+
+    // Explicit follower timestamp is preserved without advancing ordinary floor.
+    let follower = gen.next_from_bytes(.Some(0x010203040506i64), 0i64, rand)?
+    assert follower.starts_with("01020304-0506-7")
+
+    assert (try gen.next_from_bytes(.Some(-1i64), 0i64, rand)).is_err()
+    assert (try gen.next_from_bytes(.Some(pi_ai.utils.uuid.MAX_UUID_V7_TIMESTAMP + 1i64), 0i64, rand)).is_err()
+}
+
+// --- 9. utils/oauth_page.blood ---
+
+test "oauth_page renders escaped HTML success and error pages using locked html package" {
+    let ok_html = pi_ai.utils.oauth_page.oauth_success_html("Signed in to <Anthropic> & \"Claude\"")
+    assert ok_html.contains("<!doctype html>")
+    assert ok_html.contains("Authentication successful")
+    assert ok_html.contains("Signed in to &lt;Anthropic&gt; &amp; &quot;Claude&quot;")
+    assert !ok_html.contains("<Anthropic>")
+    assert ok_html.contains("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+
+    let err_html = pi_ai.utils.oauth_page.oauth_error_html(
+        "Failed <script>alert('x')</script>",
+        .Some("err=\"bad\" & <tag>"),
+    )
+    assert err_html.contains("Authentication failed")
+    assert !err_html.contains("<script>")
+    assert err_html.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;")
+    assert err_html.contains("<div class=\"details\">err=&quot;bad&quot; &amp; &lt;tag&gt;</div>")
+}

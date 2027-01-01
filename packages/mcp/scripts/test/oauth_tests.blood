@@ -1,0 +1,1031 @@
+// Exercises MCP OAuth discovery, RFC 7591 registration, PKCE sign-in, loopback callback, and concurrent refresh.
+namespace pi_mcp.oauth_tests
+
+priv fn send_raw_http(
+    conn: std.os.Fd,
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: str,
+) needs { std.sys.Net } {
+    let head = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let _ = try {
+        std.sys.Net.send(conn, head)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = try {
+        std.sys.Net.send(conn, body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn recv_http_request(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let expected_total: Option<u64> = .None
+    loop {
+        let n = try { std.sys.Net.recv(conn, mut buf)? } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        let cur = buf.view_of()
+        if expected_total.is_none() {
+            if find_crlf_crlf(cur) is .Some(head_end) {
+                let head_bytes = std.bytes.Bytes.new()
+                head_bytes.push_bytes(cur[0u64..head_end])
+                let head_text = pi_ai.utils.json.bytes_to_str_lossy(move head_bytes)
+                let content_len = parse_content_length(head_text)
+                expected_total = .Some(head_end + 4u64 + content_len)
+            }
+        }
+        if expected_total is .Some(want) {
+            if buf.len() >= want {
+                break
+            }
+        }
+    }
+    pi_ai.utils.json.bytes_to_str_lossy(move buf)
+}
+
+priv fn find_crlf_crlf(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    for i in 0u64..(buf.len - 3u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_content_length(headers_text: str) -> u64 {
+    for line in headers_text.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            let raw = line[15u64..line.len()].trim()
+            return try { std.num.parse_u64(raw)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64,
+            }
+        }
+    }
+    0u64
+}
+
+priv fn split_http_request(raw: str) -> (str, str, str) {
+    let lines = raw.lines()
+    let method = ""
+    let target = "/"
+    if !lines.is_empty() {
+        let parts = lines[0u64].trim().split(" ")
+        if parts.len() >= 2u64 {
+            method = parts[0u64].clone()
+            target = parts[1u64].clone()
+        }
+    }
+    let body = match try { Option<u64>.Some(raw.find("\r\n\r\n")?) } catch {
+        std.NotFound { .. } => Option<u64>.None,
+    } {
+        .Some(pos) => raw[(pos + 4u64)..raw.len()].clone(),
+        .None => "",
+    }
+    (move method, move target, move body)
+}
+
+priv fn parse_form_map(body: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let at = 0u64
+    loop {
+        let param = try { std.url.next_param(body, mut at)? } catch {
+            NotFound { .. } | std.Malformed { .. } => break,
+        }
+        out.insert(move param.key, move param.value)
+    }
+    out
+}
+
+test "parse_www_authenticate_challenge parses RFC 9728 Bearer and DPoP challenges" {
+    let hdr = "Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource/mcp\", scope=\"org:read org:write\""
+    let parsed = pi_mcp.oauth.discovery.parse_www_authenticate_challenge(hdr)
+    assert parsed is .Some((.Some(url), .Some(sc)))
+        && url == "https://mcp.example/.well-known/oauth-protected-resource/mcp"
+        && sc == "org:read org:write"
+
+    let empty_scope = pi_mcp.oauth.discovery.parse_www_authenticate_challenge(
+        "DPoP resource_metadata=\"https://mcp.example/prm\", scope=\"\"",
+    )
+    assert empty_scope is .Some((.Some(u), .None)) && u == "https://mcp.example/prm"
+
+    let full = pi_mcp.oauth.discovery.parse_www_authenticate(
+        "Bearer error=\"insufficient_scope\", error_description=\"Need admin, please re-auth\", scope=\"repo admin\"",
+    )
+    assert full is .Some(ch)
+        && ch.scheme == "bearer"
+        && ch.error == .Some("insufficient_scope")
+        && ch.error_description == .Some("Need admin, please re-auth")
+        && ch.scope == .Some("repo admin")
+
+    assert pi_mcp.oauth.discovery.parse_www_authenticate_challenge("Bearer") is .Some((.None, .None))
+    assert pi_mcp.oauth.discovery.parse_www_authenticate_challenge("Basic realm=\"mcp\"") is .None
+    assert pi_mcp.oauth.discovery.parse_www_authenticate_challenge("") is .None
+
+    // Unsafe non-HTTP schemes in resource_metadata are ignored.
+    let unsafe_url = pi_mcp.oauth.discovery.parse_www_authenticate_challenge(
+        "Bearer resource_metadata=\"file:///etc/passwd\", scope=\"read\"",
+    )
+    assert unsafe_url is .Some((.None, .Some(sc))) && sc == "read"
+}
+
+test "well-known URL builders and metadata parsers follow RFC 9728 and RFC 8414" {
+    let prm_path = pi_mcp.oauth.discovery.build_protected_resource_well_known_urls("https://mcp.example/api/mcp/")
+    assert prm_path.len() == 2u64
+    assert prm_path[0u64] == "https://mcp.example/.well-known/oauth-protected-resource/api/mcp"
+    assert prm_path[1u64] == "https://mcp.example/.well-known/oauth-protected-resource"
+
+    let prm_root = pi_mcp.oauth.discovery.build_protected_resource_well_known_urls("https://mcp.example/")
+    assert prm_root.len() == 1u64
+    assert prm_root[0u64] == "https://mcp.example/.well-known/oauth-protected-resource"
+
+    let as_tenant = pi_mcp.oauth.discovery.build_auth_server_well_known_urls("https://auth.example/tenant")
+    assert as_tenant.len() == 3u64
+    assert as_tenant[0u64] == "https://auth.example/.well-known/oauth-authorization-server/tenant"
+    assert as_tenant[1u64] == "https://auth.example/.well-known/openid-configuration/tenant"
+    assert as_tenant[2u64] == "https://auth.example/tenant/.well-known/openid-configuration"
+
+    let as_root = pi_mcp.oauth.discovery.build_auth_server_well_known_urls("https://auth.example")
+    assert as_root.len() == 2u64
+    assert as_root[0u64] == "https://auth.example/.well-known/oauth-authorization-server"
+    assert as_root[1u64] == "https://auth.example/.well-known/openid-configuration"
+
+    // Rejects non-HTTP authorization endpoints so platform URL handlers cannot launch local programs.
+    let bad_as = pi_mcp.oauth.discovery.parse_auth_server_metadata(
+        r#"{"issuer":"https://auth.example","authorization_endpoint":"file://evil/run.sh","token_endpoint":"https://auth.example/token","response_types_supported":["code"]}"#,
+    )
+    assert bad_as is .Err(.DiscoveryFailed(_))
+}
+
+test "discover_oauth_metadata resolves RFC 9728 and RFC 8414 over loopback HTTP and rejects issuer mismatch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8, reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let origin = "http://127.0.0.1:${port}"
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let server_task = fork {
+                // 4 requests:
+                // 1) path-scoped PRM -> 404 (triggers fallback)
+                // 2) root PRM -> 200
+                // 3) AS well-known -> 200 (matching issuer)
+                // 4) AS well-known for /bad-issuer -> 200 with mismatched issuer
+                for _i in 0u64..4u64 {
+                    let conn = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let raw = recv_http_request(conn)
+                    let (_, target, _) = split_http_request(raw)
+                    if target == "/.well-known/oauth-protected-resource/mcp" {
+                        send_raw_http(conn, 404u16, "Not Found", "text/plain", "not found")
+                    } else if target == "/.well-known/oauth-protected-resource" {
+                        let body = "{\"resource\":\"${origin}/mcp\",\"authorization_servers\":[\"${origin}\"],\"scopes_supported\":[\"tools:read\"]}"
+                        send_raw_http(conn, 200u16, "OK", "application/json", body)
+                    } else if target == "/.well-known/oauth-authorization-server" {
+                        let body = "{\"issuer\":\"${origin}\",\"authorization_endpoint\":\"${origin}/authorize\",\"token_endpoint\":\"${origin}/token\",\"registration_endpoint\":\"${origin}/register\",\"response_types_supported\":[\"code\"],\"code_challenge_methods_supported\":[\"S256\"]}"
+                        send_raw_http(conn, 200u16, "OK", "application/json", body)
+                    } else if target == "/.well-known/oauth-authorization-server/bad" {
+                        let body = "{\"issuer\":\"https://attacker.example\",\"authorization_endpoint\":\"${origin}/authorize\",\"token_endpoint\":\"${origin}/token\",\"response_types_supported\":[\"code\"]}"
+                        send_raw_http(conn, 200u16, "OK", "application/json", body)
+                    } else {
+                        send_raw_http(conn, 404u16, "Not Found", "text/plain", "nope")
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let res = pi_mcp.oauth.discovery.discover_oauth_metadata("${origin}/mcp", .None)
+                let .Ok(discovered) = res else { assert false; return }
+                assert discovered.resource == "${origin}/mcp"
+                assert discovered.authorization_server_url == origin
+                assert discovered.resource_metadata is .Some(prm) && prm.scopes_supported == ["tools:read"]
+                assert discovered.auth_server_metadata is .Some(asm)
+                    && asm.authorization_endpoint == "${origin}/authorize"
+                    && asm.token_endpoint == "${origin}/token"
+                    && asm.registration_endpoint == .Some("${origin}/register")
+
+                let bad = pi_mcp.oauth.discovery.discover_auth_server_metadata("${origin}/bad", false)
+                assert bad is .Err(.DiscoveryFailed(msg)) && msg.contains("issuer mismatch")
+            }
+            server_task.join()?
+        }
+    }
+}
+
+test "CIMD helpers and RFC 7591 dynamic client registration over loopback HTTP" {
+    assert pi_mcp.oauth.client_settings.is_cimd_client_id("https://app.example/oauth/client.json")
+    assert !pi_mcp.oauth.client_settings.is_cimd_client_id("plain-client-id")
+    assert !pi_mcp.oauth.client_settings.is_cimd_client_id("http://app.example/oauth/client.json")
+    assert !pi_mcp.oauth.client_settings.is_cimd_client_id("https://app.example/")
+    assert !pi_mcp.oauth.client_settings.is_cimd_client_id("https://app.example/client.json#frag")
+
+    assert pi_mcp.oauth.client_settings.derive_application_type(["http://127.0.0.1:8080/callback"]) == "native"
+    assert pi_mcp.oauth.client_settings.derive_application_type(["http://[::1]/callback"]) == "native"
+    assert pi_mcp.oauth.client_settings.derive_application_type(["myapp:/callback"]) == "native"
+    assert pi_mcp.oauth.client_settings.derive_application_type(["https://app.example/callback"]) == "web"
+
+    // CIMD selection switches between shared doc (with RFC 9207 iss) and server-specific doc (without iss).
+    let meta_with_iss = pi_mcp.oauth.types.AuthServerMetadata {
+        issuer: "https://auth.example",
+        authorization_endpoint: "https://auth.example/authorize",
+        token_endpoint: "https://auth.example/token",
+        response_types_supported: ["code"],
+        token_endpoint_auth_methods_supported: ["none"],
+        client_id_metadata_document_supported: true,
+        authorization_response_iss_parameter_supported: true,
+    }
+    let sel1 = pi_mcp.oauth.client_settings.select_cimd_document(
+        "https://mcp.example/mcp",
+        "http://127.0.0.1:9999/callback",
+        meta_with_iss,
+        "https://app.example/oauth",
+    )
+    assert sel1 is .Some(s)
+        && s.client_id_url == "https://app.example/oauth/client.json"
+        && s.redirect_uri == "http://127.0.0.1:9999/callback"
+
+    let meta_no_iss = pi_mcp.oauth.types.AuthServerMetadata {
+        issuer: "https://auth.example",
+        authorization_endpoint: "https://auth.example/authorize",
+        token_endpoint: "https://auth.example/token",
+        response_types_supported: ["code"],
+        token_endpoint_auth_methods_supported: ["none"],
+        client_id_metadata_document_supported: true,
+        authorization_response_iss_parameter_supported: false,
+    }
+    let cid_hash = pi_mcp.oauth.client_settings.callback_id("https://mcp.example/mcp")
+    assert cid_hash.len() == 12u64
+    let sel2 = pi_mcp.oauth.client_settings.select_cimd_document(
+        "https://mcp.example/mcp",
+        "http://127.0.0.1:9999/callback",
+        meta_no_iss,
+        "https://app.example/oauth",
+    )
+    assert sel2 is .Some(s)
+        && s.client_id_url == "https://app.example/oauth/${cid_hash}/client.json"
+        && s.redirect_uri == "http://127.0.0.1:9999/callback/${cid_hash}"
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4, reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let reg_url = "http://127.0.0.1:${port}/register"
+
+        let captured_body = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move captured_body)
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let server_task = fork {
+                let server_cap = captured_body.share()
+                defer std.sync.Shared.release_mutex(move server_cap)
+                let accepted = try {
+                    let conn = std.sys.Net.accept(listener)?
+                    let raw = recv_http_request(conn)
+                    let (_, _, body) = split_http_request(raw)
+                    std.sync.Shared.with_mutex(server_cap) { mut dst => dst = body.clone() }
+                    send_raw_http(
+                        conn,
+                        201u16,
+                        "Created",
+                        "application/json",
+                        r#"{"client_id":"dcr-client-42","client_secret":"dcr-secret-xyz","redirect_uris":["http://127.0.0.1:5555/callback"],"token_endpoint_auth_method":"client_secret_basic","client_id_issued_at":1700000000}"#,
+                    )
+                    std.sys.Net.close_quiet(move conn)
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                assert accepted
+            }
+
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let dcr = pi_mcp.oauth.client_settings.register_dynamic_client(
+                    reg_url,
+                    pi_mcp.oauth.client_settings.DynamicClientRegistrationRequest {
+                        client_name: "bloodypi-test",
+                        redirect_uris: ["http://127.0.0.1:5555/callback"],
+                        scope: .Some("mcp:read"),
+                    },
+                )
+                let .Ok(info) = dcr else { assert false; return }
+                assert info.client_id == "dcr-client-42"
+                assert info.client_secret is .Some(sec) && sec.eq_str("dcr-secret-xyz")
+                assert info.redirect_uris == ["http://127.0.0.1:5555/callback"]
+                assert info.token_endpoint_auth_method == .Some("client_secret_basic")
+                assert info.client_id_issued_at == .Some(1700000000i64)
+
+                // Non-HTTPS non-loopback registration endpoints are refused.
+                let insecure = pi_mcp.oauth.client_settings.register_dynamic_client(
+                    "http://remote.example/register",
+                    pi_mcp.oauth.client_settings.DynamicClientRegistrationRequest {
+                        client_name: "bloodypi-test",
+                        redirect_uris: ["http://127.0.0.1:5555/callback"],
+                    },
+                )
+                assert insecure is .Err(.RegistrationFailed(_))
+            }
+            server_task.join()?
+        }
+
+        let sent_json = std.sync.Shared.with_mutex(captured_body) { s => s.clone() }
+        let doc = std.json.Value.parse(sent_json)?
+        assert pi_ai.utils.json.json_str(doc, "client_name") == .Some("bloodypi-test")
+        assert pi_ai.utils.json.json_str(doc, "application_type") == .Some("native")
+        assert pi_ai.utils.json.json_str(doc, "scope") == .Some("mcp:read")
+    }
+}
+
+test "build_authorization_url encodes PKCE S256, RFC 8707 resource, offline_access consent, and rejects unsafe schemes" {
+    let url_res = pi_mcp.oauth.flow.build_authorization_url(pi_mcp.oauth.flow.AuthorizationUrlParams {
+        authorization_endpoint: "https://auth.example/authorize",
+        client_id: "cid-1",
+        redirect_uri: "http://127.0.0.1:4321/callback",
+        code_challenge: "chal-s256-xyz",
+        state: "state-abc",
+        scope: .Some("mcp:read offline_access"),
+        resource: .Some("https://mcp.example/v1/mcp"),
+    })
+    let .Ok(url_str) = url_res else { assert false; return }
+    let parsed = std.url.parse(url_str)?
+    let q = parsed.query ?? ""
+    let params = parse_form_map(q)
+    assert params.lookup("response_type") == .Some("code")
+    assert params.lookup("client_id") == .Some("cid-1")
+    assert params.lookup("code_challenge") == .Some("chal-s256-xyz")
+    assert params.lookup("code_challenge_method") == .Some("S256")
+    assert params.lookup("redirect_uri") == .Some("http://127.0.0.1:4321/callback")
+    assert params.lookup("state") == .Some("state-abc")
+    assert params.lookup("scope") == .Some("mcp:read offline_access")
+    assert params.lookup("prompt") == .Some("consent")
+    assert params.lookup("resource") == .Some("https://mcp.example/v1/mcp")
+
+    let bad = pi_mcp.oauth.flow.build_authorization_url(pi_mcp.oauth.flow.AuthorizationUrlParams {
+        authorization_endpoint: "javascript:alert(1)",
+        client_id: "cid-1",
+        redirect_uri: "http://127.0.0.1:4321/callback",
+        code_challenge: "chal",
+        state: "st",
+    })
+    assert bad is .Err(.DiscoveryFailed(_))
+
+    assert pi_mcp.oauth.flow.step_up_scope(.Some("repo read:org"), .Some("repo admin")) == .Some("repo read:org admin")
+    assert pi_mcp.oauth.flow.step_up_scope(.Some("repo"), .None) is .None
+}
+
+test "discover_protected_resource_metadata and build_authorization_url reject insecure non-loopback HTTP URLs" {
+    let bad_auth = pi_mcp.oauth.flow.build_authorization_url(pi_mcp.oauth.flow.AuthorizationUrlParams {
+        authorization_endpoint: "http://evil.example/authorize",
+        client_id: "cid-1",
+        redirect_uri: "http://127.0.0.1:4321/callback",
+        code_challenge: "chal",
+        state: "st",
+    })
+    assert bad_auth is .Err(.DiscoveryFailed(_))
+
+    // Loopback HTTP remains permitted for local development and tests.
+    let loopback_auth = pi_mcp.oauth.flow.build_authorization_url(pi_mcp.oauth.flow.AuthorizationUrlParams {
+        authorization_endpoint: "http://127.0.0.1:8080/authorize",
+        client_id: "cid-1",
+        redirect_uri: "http://127.0.0.1:4321/callback",
+        code_challenge: "chal",
+        state: "st",
+    })
+    assert loopback_auth is .Ok(_)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+            let bad_challenge = pi_mcp.oauth.discovery.discover_protected_resource_metadata(
+                "https://mcp.example/mcp",
+                .Some("http://evil.example/.well-known/oauth-protected-resource"),
+            )
+            assert bad_challenge is .Err(.DiscoveryFailed(msg)) && msg.contains("non-HTTPS")
+        }
+    }
+}
+
+test "parse_token_response rejects extreme expires_in values without i64 overflow" {
+    let now_ms = 1_700_000_000_000i64
+
+    // Numeric i64.MAX overflows secs * 1000.
+    let int_max = pi_mcp.oauth.flow.parse_token_response(
+        r#"{"access_token":"tok","expires_in":9223372036854775807}"#,
+        .None,
+        .None,
+        now_ms,
+        false,
+    )
+    assert int_max is .Err(.TokenExchangeFailed(_))
+
+    // Stringified i64.MAX overflows secs * 1000.
+    let str_max = pi_mcp.oauth.flow.parse_token_response(
+        r#"{"access_token":"tok","expires_in":"9223372036854775807"}"#,
+        .None,
+        .None,
+        now_ms,
+        true,
+    )
+    assert str_max is .Err(.RefreshFailed(_))
+
+    // Value where secs * 1000 fits in i64 but now_ms + secs * 1000 overflows i64.
+    let add_overflow = pi_mcp.oauth.flow.parse_token_response(
+        r#"{"access_token":"tok","expires_in":9223372036854775}"#,
+        .None,
+        .None,
+        now_ms,
+        false,
+    )
+    assert add_overflow is .Err(.TokenExchangeFailed(_))
+
+    // Valid expires_in still computes exact expiration timestamp.
+    let ok = pi_mcp.oauth.flow.parse_token_response(
+        r#"{"access_token":"tok","expires_in":3600}"#,
+        .None,
+        .None,
+        now_ms,
+        false,
+    )
+    assert ok is .Ok(tok) && tok.expires_at_ms == .Some(now_ms + 3_600_000i64)
+}
+
+test "callback target parsing, HTML escaping, pasted URL validation, and real loopback TCP listener" {
+    let ok_target = pi_mcp.oauth.callback.parse_callback_request_target("/callback?code=c%2F1&state=st-42")
+    assert ok_target is .Ok((code, state)) && code == "c/1" && state == "st-42"
+
+    let err_target = pi_mcp.oauth.callback.parse_callback_request_target(
+        "/callback?error=access_denied&error_description=User+denied+access",
+    )
+    assert err_target is .Err(.TokenExchangeFailed(msg)) && msg == "access_denied: User denied access"
+
+    let malformed_target = pi_mcp.oauth.callback.parse_callback_request_target("http://[")
+    assert malformed_target is .Err(.InvalidChallenge(_))
+
+    let html = pi_mcp.oauth.callback.render_callback_html(false, "<script>alert(\"x&y\")</script>")
+    assert !html.contains("<script>")
+    assert html.contains("&lt;script&gt;alert(&quot;x&amp;y&quot;)&lt;/script&gt;")
+
+    // Pasted redirect URL validation
+    let pasted = pi_mcp.oauth.callback.response_from_redirect_url(
+        " http://127.0.0.1:1234/callback/srv?code=p1&state=st1&iss=https%3A%2F%2Fauth.example ",
+        "http://127.0.0.1:1234/callback/srv",
+        "st1",
+    )
+    assert pasted is .Ok(cb) && cb.code == "p1" && cb.state == "st1" && cb.iss == .Some("https://auth.example")
+
+    let pasted_bad_state = pi_mcp.oauth.callback.response_from_redirect_url(
+        "http://127.0.0.1:1234/callback/srv?code=p1&state=wrong",
+        "http://127.0.0.1:1234/callback/srv",
+        "st1",
+    )
+    assert pasted_bad_state is .Err(.StateMismatch)
+
+    let pasted_bad_path = pi_mcp.oauth.callback.response_from_redirect_url(
+        "http://127.0.0.1:1234/callback?code=p1&state=st1",
+        "http://127.0.0.1:1234/callback/srv",
+        "st1",
+    )
+    assert pasted_bad_path is .Err(.InvalidChallenge(_))
+
+    // Live loopback callback server: handles idle spare socket, ignores /favicon.ico, captures real callback, rejects state mismatch, times out, and cancels!
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = pi_mcp.oauth.loopback.LoopbackCallbackListener.bind(0u16, "/callback", ["/callback/srv"])?
+        defer listener.close()
+        let port = listener.port()
+        assert port > 0u16
+        assert listener.redirect_uri() == "http://127.0.0.1:${port}/callback"
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        // 1) Spare open socket + /favicon.ico (404) + valid callback (200 HTML)
+        let spare = std.sys.Net.connect(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port),
+            .None,
+        )?
+        defer std.sys.Net.close_quiet(move spare)
+
+        scope {
+            let client_task = fork {
+                provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                    let fav = try http.Client.execute(http.ClientRequest.get("http://127.0.0.1:${port}/favicon.ico"))
+                    assert fav is .Ok(r) && r.status == 404u16
+
+                    let cb_resp = try http.Client.execute(
+                        http.ClientRequest.get("http://127.0.0.1:${port}/callback?code=live-code-7&state=live-state-7&iss=https%3A%2F%2Fidp.example"),
+                    )
+                    assert cb_resp is .Ok(r) && r.status == 200u16
+                }
+            }
+            let got = listener.await_callback("live-state-7", 5_000u64)
+            client_task.join_ok()
+            assert got is .Ok(res)
+                && res.code == "live-code-7"
+                && res.state == "live-state-7"
+                && res.iss == .Some("https://idp.example")
+        }
+
+        // 2) State mismatch rejection over loopback
+        scope {
+            let bad_client = fork {
+                provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                    let resp = try http.Client.execute(
+                        http.ClientRequest.get("http://127.0.0.1:${port}/callback?code=c&state=attacker-state"),
+                    )
+                    assert resp is .Ok(r) && r.status == 400u16
+                }
+            }
+            let mismatch = listener.await_callback("expected-state", 5_000u64)
+            bad_client.join_ok()
+            assert mismatch is .Err(.StateMismatch)
+        }
+
+        // 3) Expected server-specific path mismatch rejection over loopback
+        scope {
+            let wrong_path_client = fork {
+                provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                    let resp = try http.Client.execute(
+                        http.ClientRequest.get("http://127.0.0.1:${port}/callback?code=c&state=st-path"),
+                    )
+                    assert resp is .Ok(r) && r.status == 400u16
+                }
+            }
+            let wrong_path = listener.await_callback("st-path", 5_000u64, .Some("/callback/srv"))
+            wrong_path_client.join_ok()
+            assert wrong_path is .Err(.InvalidChallenge(_))
+        }
+
+        // 4) Timeout
+        let timed_out = listener.await_callback("st-timeout", 40u64)
+        assert timed_out is .Err(.CallbackTimeout)
+
+        // 5) Cancellation while listener is actively polling (synchronized via ignored /favicon.ico probe)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        scope {
+            let canceller = fork {
+                let cancel_trigger = cancel_src.share()
+                defer cancel_trigger.close()
+                provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                    let probe = try http.Client.execute(http.ClientRequest.get("http://127.0.0.1:${port}/favicon.ico"))
+                    assert probe is .Ok(r) && r.status == 404u16
+                }
+                cancel_trigger.cancel()
+            }
+            let cancelled = listener.await_callback_cancellable("st-cancel", 5_000u64, cancel_src)
+            canceller.join_ok()
+            assert cancelled is .Err(.Cancelled)
+        }
+    }
+}
+
+test "end-to-end start_mcp_sign_in, complete_mcp_sign_in with PKCE verification, state rejection, and refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let auth_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 16, reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move auth_listener)
+        let auth_port = std.sys.Net.local_port(auth_listener)?
+        let origin = "http://127.0.0.1:${auth_port}"
+
+        let cb_listener = pi_mcp.oauth.loopback.LoopbackCallbackListener.bind(0u16, "/callback")?
+        defer cb_listener.close()
+        let redirect_uri = cb_listener.redirect_uri()
+
+        let expected_challenge_box = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move expected_challenge_box)
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let auth_server = fork {
+                let srv_challenge = expected_challenge_box.share()
+                defer std.sync.Shared.release_mutex(move srv_challenge)
+                // 5 requests: PRM, AS metadata, DCR /register, /token (authorization_code), /token (refresh_token)
+                for _step in 0u64..5u64 {
+                    let conn = std.sys.Net.accept(auth_listener) catch { std.sys.IoError { .. } => break }
+                    let raw = recv_http_request(conn)
+                    let (_, target, body) = split_http_request(raw)
+                    if target == "/.well-known/oauth-protected-resource/mcp" {
+                        send_raw_http(
+                            conn,
+                            200u16,
+                            "OK",
+                            "application/json",
+                            "{\"resource\":\"${origin}/mcp\",\"authorization_servers\":[\"${origin}\"],\"scopes_supported\":[\"mcp:tools\"]}",
+                        )
+                    } else if target == "/.well-known/oauth-authorization-server" {
+                        send_raw_http(
+                            conn,
+                            200u16,
+                            "OK",
+                            "application/json",
+                            "{\"issuer\":\"${origin}\",\"authorization_endpoint\":\"${origin}/authorize\",\"token_endpoint\":\"${origin}/token\",\"registration_endpoint\":\"${origin}/register\",\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"token_endpoint_auth_methods_supported\":[\"none\"],\"code_challenge_methods_supported\":[\"S256\"],\"authorization_response_iss_parameter_supported\":true}",
+                        )
+                    } else if target == "/register" {
+                        send_raw_http(
+                            conn,
+                            201u16,
+                            "Created",
+                            "application/json",
+                            "{\"client_id\":\"mcp-dcr-1\",\"client_secret\":\"\",\"redirect_uris\":[\"${redirect_uri}\"]}",
+                        )
+                    } else if target == "/token" {
+                        let form = parse_form_map(body)
+                        let grant = form.lookup("grant_type") ?? ""
+                        if grant == "authorization_code" {
+                            let verifier = form.lookup("code_verifier") ?? ""
+                            let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+                            let computed_challenge = std.enc.base64_str(digest[0u64..32u64], .UrlNoPad)
+                            let want_challenge = std.sync.Shared.with_mutex(srv_challenge) { c => c.clone() }
+                            let got_resource = form.lookup("resource") ?? ""
+                            if form.lookup("code") == .Some("auth-code-99")
+                                && computed_challenge == want_challenge
+                                && got_resource == "${origin}/mcp"
+                                && form.lookup("redirect_uri") == .Some(redirect_uri.clone()) {
+                                send_raw_http(
+                                    conn,
+                                    200u16,
+                                    "OK",
+                                    "application/json",
+                                    r#"{"access_token":"mcp-access-1","refresh_token":"mcp-refresh-1","token_type":"Bearer","expires_in":3600,"scope":""}"#,
+                                )
+                            } else {
+                                send_raw_http(conn, 400u16, "Bad Request", "application/json", r#"{"error":"invalid_grant"}"#)
+                            }
+                        } else if grant == "refresh_token" && form.lookup("refresh_token") == .Some("mcp-refresh-1") {
+                            // Server omits refresh_token and scope; client must preserve both.
+                            send_raw_http(
+                                conn,
+                                200u16,
+                                "OK",
+                                "application/json",
+                                r#"{"access_token":"mcp-access-2","token_type":"Bearer","expires_in":7200}"#,
+                            )
+                        } else {
+                            send_raw_http(conn, 400u16, "Bad Request", "application/json", r#"{"error":"invalid_grant"}"#)
+                        }
+                    } else {
+                        send_raw_http(conn, 404u16, "Not Found", "text/plain", "not found")
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let pending_res = pi_mcp.oauth.sign_in.start_mcp_sign_in(pi_mcp.oauth.sign_in.McpSignInRequest {
+                    server_url: "${origin}/mcp",
+                    redirect_uri: redirect_uri.clone(),
+                    client_name: "bloodypi-e2e",
+                })
+                assert pending_res is .Ok(_)
+                if pending_res is .Ok(pending) {
+                    assert pending.client_id == "mcp-dcr-1"
+                    assert pending.client_secret.is_none()
+                    assert pending.resource == "${origin}/mcp"
+                    assert pending.scope == .Some("mcp:tools")
+                    assert !pending.code_verifier.expose().is_empty()
+
+                    let parsed_auth = try std.url.parse(pending.auth_url)
+                    assert parsed_auth is .Ok(_)
+                    if parsed_auth is .Ok(u) {
+                        let auth_params = parse_form_map(u.query ?? "")
+                        assert auth_params.lookup("code_challenge_method") == .Some("S256")
+                        assert auth_params.lookup("resource") == .Some("${origin}/mcp")
+                        assert auth_params.lookup("scope") == .Some("mcp:tools")
+                        let challenge = auth_params.lookup("code_challenge") ?? ""
+                        assert !challenge.is_empty()
+                        std.sync.Shared.with_mutex(expected_challenge_box) { mut dst => dst = challenge.clone() }
+                    }
+
+                    // State mismatch MUST fail locally without hitting /token!
+                    let bad_state = pi_mcp.oauth.sign_in.complete_mcp_sign_in(
+                        pending,
+                        "auth-code-99",
+                        "wrong-state",
+                        .Some(origin.clone()),
+                    )
+                    assert bad_state is .Err(.StateMismatch)
+
+                    // RFC 9207 issuer mismatch MUST fail locally without hitting /token!
+                    let bad_iss = pi_mcp.oauth.sign_in.complete_mcp_sign_in(
+                        pending,
+                        "auth-code-99",
+                        pending.state,
+                        .Some("https://attacker.example"),
+                    )
+                    assert bad_iss is .Err(.TokenExchangeFailed(_))
+
+                    // Simulate browser redirect hitting the real loopback callback listener
+                    let cb_url = "${redirect_uri}?code=auth-code-99&state=${pi_ai.auth.oauth.http.url_encode(pending.state)}&iss=${pi_ai.auth.oauth.http.url_encode(origin)}"
+                    let browser_task = fork {
+                        provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                            let r = try http.Client.execute(http.ClientRequest.get(cb_url))
+                            assert r is .Ok(resp) && resp.status == 200u16
+                        }
+                    }
+                    let cb_res = cb_listener.await_callback(pending.state, 5_000u64)
+                    browser_task.join_ok()
+                    assert cb_res is .Ok(_)
+                    if cb_res is .Ok(cb) {
+                        // Exchange code for token
+                        let tok_res = pi_mcp.oauth.sign_in.complete_mcp_sign_in(pending, cb.code, cb.state, cb.iss)
+                        assert tok_res is .Ok(_)
+                        if tok_res is .Ok(tok1) {
+                            assert tok1.access_token.eq_str("mcp-access-1")
+                            assert tok1.refresh_token is .Some(rt) && rt.eq_str("mcp-refresh-1")
+                            assert tok1.scope == .Some("mcp:tools")
+                            assert tok1.expires_at_ms.is_some()
+
+                            // Refresh access token; server omits refresh_token and scope so both are preserved.
+                            if tok1.refresh_token is .Some(r) {
+                                let tok2_res = pi_mcp.oauth.flow.refresh_access_token(pi_mcp.oauth.flow.RefreshTokenRequest {
+                                    token_endpoint: pending.token_endpoint,
+                                    client_id: pending.client_id,
+                                    refresh_token: pi_mcp.oauth.types.clone_redacted(r),
+                                    resource: .Some(pending.resource),
+                                    existing_scope: tok1.scope,
+                                })
+                                assert tok2_res is .Ok(tok2)
+                                    && tok2.access_token.eq_str("mcp-access-2")
+                                    && tok2.refresh_token is .Some(rt2) && rt2.eq_str("mcp-refresh-1")
+                                    && tok2.scope == .Some("mcp:tools")
+                            } else {
+                                assert false
+                            }
+                        }
+                    }
+                }
+            }
+            auth_server.join_ok()
+        }
+    }
+}
+
+test "McpOAuthTokenStore serializes concurrent HTTP 401 refreshes with rotating refresh tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 16, reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let token_url = "http://127.0.0.1:${port}/token"
+
+        let token_hits = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move token_hits)
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        let store = pi_mcp.oauth.provider.McpOAuthTokenStore.with_config(
+            "http://127.0.0.1:${port}/mcp",
+            token_url,
+            "client-concurrent",
+            .None,
+            .Some("http://127.0.0.1:${port}/mcp"),
+        )
+        defer store.close()
+        store.set_token(pi_mcp.oauth.types.McpOAuthToken {
+            access_token: std.Redacted.new("access-1"),
+            refresh_token: .Some(std.Redacted.new("refresh-1")),
+            expires_at_ms: .Some(1000i64),
+            scope: .Some("mcp:read"),
+        })
+
+        // insufficient_scope must NOT refresh and must return RefreshFailed.
+        provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+            let step_up_err = store.refresh_on_unauthorized(
+                .Some(std.Redacted.new("access-1")),
+                .Some("Bearer error=\"insufficient_scope\", scope=\"mcp:admin\""),
+            )
+            assert step_up_err is .Err(.RefreshFailed(_))
+        }
+
+        let entered_ch = std.sync.Channel.new<bool>(4u64)
+        defer std.sync.Channel.release(move entered_ch)
+        let release_ch = std.sync.Channel.new<bool>(4u64)
+        defer std.sync.Channel.release(move release_ch)
+        let peers_ready_ch = std.sync.Channel.new<bool>(4u64)
+        defer std.sync.Channel.release(move peers_ready_ch)
+
+        scope {
+            // Serve exactly 2 refresh calls (1 for the 4-way concurrent 401 storm, 1 for proactive expiry test).
+            let server_task = fork {
+                let srv_hits = token_hits.share()
+                defer std.sync.Shared.release_mutex(move srv_hits)
+                for _i in 0u64..2u64 {
+                    let conn = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let raw = recv_http_request(conn)
+                    let (_, _, body) = split_http_request(raw)
+                    let form = parse_form_map(body)
+                    let hit_no = std.sync.Shared.with_mutex(srv_hits) { mut n =>
+                        n = n + 1u64
+                        n
+                    }
+                    if hit_no == 1u64 {
+                        // Signal that refresh #1 is mid-flight inside refresh_gate, then wait for concurrent peers to start.
+                        let _ = entered_ch.send(true)
+                        let _ = try release_ch.recv()
+                    }
+                    let rt = form.lookup("refresh_token") ?? ""
+                    if hit_no == 1u64 && rt == "refresh-1" {
+                        send_raw_http(
+                            conn,
+                            200u16,
+                            "OK",
+                            "application/json",
+                            r#"{"access_token":"access-2","refresh_token":"refresh-2","token_type":"Bearer","expires_in":3600}"#,
+                        )
+                    } else if hit_no == 2u64 && rt == "refresh-2" {
+                        send_raw_http(
+                            conn,
+                            200u16,
+                            "OK",
+                            "application/json",
+                            r#"{"access_token":"access-3","refresh_token":"refresh-3","token_type":"Bearer","expires_in":3600}"#,
+                        )
+                    } else {
+                        send_raw_http(conn, 400u16, "Bad Request", "application/json", r#"{"error":"invalid_grant"}"#)
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            let t1 = fork {
+                let s1 = store.share()
+                defer s1.close()
+                provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                    s1.refresh_on_unauthorized(.Some(std.Redacted.new("access-1")), .Some("Bearer"))
+                }
+            }
+            // Wait until t1 holds refresh_gate and its /token request is paused on the server.
+            let entered = try entered_ch.recv()
+            assert entered is .Ok(true)
+
+            let t2 = fork {
+                let s2 = store.share()
+                defer s2.close()
+                let _ = peers_ready_ch.send(true)
+                provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                    s2.refresh_on_unauthorized(.Some(std.Redacted.new("access-1")), .Some("Bearer"))
+                }
+            }
+            let t3 = fork {
+                let s3 = store.share()
+                defer s3.close()
+                let _ = peers_ready_ch.send(true)
+                provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                    s3.refresh_on_unauthorized(.Some(std.Redacted.new("access-1")), .Some("Bearer"))
+                }
+            }
+            let t4 = fork {
+                let s4 = store.share()
+                defer s4.close()
+                let _ = peers_ready_ch.send(true)
+                provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                    s4.refresh_on_unauthorized(.Some(std.Redacted.new("access-1")), .Some("Bearer"))
+                }
+            }
+            for _p in 0u64..3u64 {
+                let _ = try peers_ready_ch.recv()
+            }
+            // Release refresh #1 so t1 completes and t2/t3/t4 reuse the rotated token.
+            let _ = release_ch.send(true)
+
+            let r1 = t1.join_ok()
+            let r2 = t2.join_ok()
+            let r3 = t3.join_ok()
+            let r4 = t4.join_ok()
+
+            assert r1 is .Ok(a) && a.eq_str("access-2")
+            assert r2 is .Ok(a) && a.eq_str("access-2")
+            assert r3 is .Ok(a) && a.eq_str("access-2")
+            assert r4 is .Ok(a) && a.eq_str("access-2")
+
+            // Late 401 still carrying access-1 must hit the fast path with zero additional HTTP calls.
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let late = store.refresh_on_unauthorized(.Some(std.Redacted.new("access-1")), .Some("Bearer"))
+                assert late is .Ok(a) && a.eq_str("access-2")
+            }
+
+            let hits_after_401 = std.sync.Shared.with_mutex(token_hits) { n => n }
+            assert hits_after_401 == 1u64
+            assert store.refresh_count() == 1u64
+            assert store.current_token() is .Some(cur)
+                && cur.access_token.eq_str("access-2")
+                && cur.refresh_token is .Some(rt) && rt.eq_str("refresh-2")
+
+            // Force expiry and verify get_valid_access_token proactively refreshes using rotated refresh-2.
+            store.set_token(pi_mcp.oauth.types.McpOAuthToken {
+                access_token: std.Redacted.new("access-2"),
+                refresh_token: .Some(std.Redacted.new("refresh-2")),
+                expires_at_ms: .Some(1000i64),
+                scope: .Some("mcp:read"),
+            })
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let proactive = store.get_valid_access_token(30_000i64)
+                assert proactive is .Ok(a) && a.eq_str("access-3")
+                // Subsequent call returns cached access-3 without hitting /token.
+                let cached = store.get_valid_access_token(30_000i64)
+                assert cached is .Ok(a) && a.eq_str("access-3")
+            }
+
+            let hits_final = std.sync.Shared.with_mutex(token_hits) { n => n }
+            assert hits_final == 2u64
+            assert store.refresh_count() == 2u64
+            server_task.join_ok()
+        }
+    }
+}
+
+test "client_secret_basic form-encodes client_id and client_secret per RFC 6749 section 2.3.1" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8, reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let token_url = "http://127.0.0.1:${port}/token"
+        let seen_auth = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move seen_auth)
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                let auth_box = seen_auth.share()
+                defer std.sync.Shared.release_mutex(move auth_box)
+                if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+                    let raw = recv_http_request(conn)
+                    for line in raw.lines() {
+                        if line.lower().starts_with("authorization:") {
+                            let val = line[14u64..line.len()].trim().clone()
+                            std.sync.Shared.with_mutex(auth_box) { mut dst => dst = val.clone() }
+                        }
+                    }
+                    send_raw_http(
+                        conn,
+                        200u16,
+                        "OK",
+                        "application/json",
+                        r#"{"access_token":"tok-basic","token_type":"Bearer","expires_in":3600}"#,
+                    )
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let res = pi_mcp.oauth.flow.refresh_access_token(pi_mcp.oauth.flow.RefreshTokenRequest {
+                    token_endpoint: token_url,
+                    client_id: "id+1:a%2",
+                    client_secret: .Some(std.Redacted.new("a+b%c:d e")),
+                    preferred_auth_method: .Some("client_secret_basic"),
+                    refresh_token: std.Redacted.new("rt-1"),
+                })
+                assert res is .Ok(t) && t.access_token.eq_str("tok-basic")
+            }
+            srv.join_ok()
+        }
+
+        let got_hdr = std.sync.Shared.with_mutex(seen_auth) { s => s.clone() }
+        assert got_hdr.starts_with("Basic ")
+        let b64 = got_hdr[6u64..got_hdr.len()].clone()
+        let decoded_bytes = std.enc.base64_decode_vec(b64, .Standard)?
+        let decoded = std.text.from_utf8(decoded_bytes)?
+        assert decoded == "id%2B1%3Aa%252:a%2Bb%25c%3Ad+e"
+    }
+}

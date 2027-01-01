@@ -1,6 +1,6 @@
 # Background jobs (`pi_jobs`, `jobs` tool, `bloodypi jobs`)
 
-`packages/jobs` (`pi_jobs`) provides a native Blood 0.0.26 job runner, 1 MiB stream spooler, state machine, watchdog, detached supervision, and NDJSON `serve` protocol. It compiles directly into `./bloodypi` with no external runtime.
+`packages/jobs` (`pi_jobs`) provides a native Blood 0.0.30 job runner, 1 MiB stream spooler, state machine, watchdog, detached supervision, and NDJSON `serve` protocol. It compiles directly into `./bloodypi` with no external runtime.
 
 ## Architecture (`packages/jobs`)
 

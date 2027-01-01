@@ -2,7 +2,7 @@
 
 ## Project direction
 
-BloodyPi is a rewrite of Pi’s coding agent and its supporting packages in native Blood 0.0.26.
+BloodyPi is a rewrite of Pi’s coding agent and its supporting packages in native Blood 0.0.30.
 
 1. **Match Pi first.** Use the corresponding upstream Pi package as the reference for behavior and layout. Implement the behavior in Blood and port its regression tests to the package’s `scripts/test/` directory.
 2. **Build on that behavior.** Once tests cover the relevant Pi behavior, extend BloodyPi where it adds value. Future priorities include Codex plugin support and improved OpenAI integration. Document and test any intentional differences from Pi.
@@ -36,9 +36,9 @@ For TUI work, follow the [TUI source map](packages/tui/README.md#source-map). Ke
 - When responding to feedback, state explicitly whether you agree or disagree before reporting changes.
 - Wait for all parallel reviewers to finish and synthesize one combined report instead of relaying findings piecemeal.
 
-## Blood 0.0.26 Code Invariants
+## Blood 0.0.30 Code Invariants
 
-- **No `let mut`:** Blood 0.0.26 does not have `let mut`. Use immutable `let` bindings, `mut param: T` function parameters, or struct/collection methods.
+- **No `let mut`:** Blood 0.0.30 does not have `let mut`. Use immutable `let` bindings, `mut param: T` function parameters, or struct/collection methods.
 - **Pattern matching:** Use `if x is .Some(v)` and `match` with leading-dot enum variants (`.Some(v)`, `.None`, `.Ok(v)`, `.Err(e)`).
 - **Dot paths only:** Use `.` for all module, type, and associated-function paths (`pi_ai.types.Message`, `std.sys.Fs`, `Decoder.new`), never `::`.
 - **CLI arguments:** Read program arguments via `std.os.args()` (`std.os.args()[0]` is the first user argument when present).

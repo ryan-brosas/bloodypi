@@ -1,0 +1,279 @@
+// Tests for pi_bloodmode.state.verify: typed evidence, symlink containment, SHA-256 digests, and single-use bound certificates.
+namespace pi_bloodmode.state.verify
+
+test "evaluate_evidence handles all typed specs and deterministic digests" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let root = "/ws-ev"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        let content = "hello world\n"
+        std.sys.Fs.write("${root}/src/a.txt", std.bytes.of_str(content))?
+        let expected_sha = sha256_text(content)
+
+        let cmds = Map.new<str, pi_bloodmode.config.SchemaTrustedCommand>()
+        cmds.insert("ok_cmd", pi_bloodmode.config.SchemaTrustedCommand {
+            command: "echo",
+            args: ["ok"],
+            shell: false,
+            timeout_ms: 5_000u64,
+        })
+
+        let specs: Vec<EvidenceSpec> = [
+            .FileExists { path: "src/a.txt" },
+            .FileAbsent { path: "src/missing.txt" },
+            .FileContains { path: "src/a.txt", literal: "hello" },
+            .FileSha256 { path: "src/a.txt", sha256: expected_sha.clone() },
+            .TrustedCommand { name: "ok_cmd" },
+        ]
+        let results = evaluate_evidence(root, specs, cmds, false)
+        assert results.len() == 5u64
+        for i in 0u64..results.len() {
+            assert results[i].status == .Confirmed
+        }
+        assert results[0].observed_sha256 == .Some(expected_sha.clone())
+        assert results[3].observed_sha256 == .Some(expected_sha)
+
+        // Digests are deterministic sha256:<64-hex>.
+        let ev_d1 = compute_evidence_digest(specs)
+        let ev_d2 = compute_evidence_digest(specs)
+        assert ev_d1 == ev_d2
+        assert ev_d1.starts_with("sha256:") && ev_d1.len() == 71u64
+        let res_d1 = compute_result_digest(results)
+        let res_d2 = compute_result_digest(results)
+        assert res_d1 == res_d2
+        assert res_d1.starts_with("sha256:") && res_d1.len() == 71u64
+
+        // Non-confirmed / violated cases.
+        let bad_specs: Vec<EvidenceSpec> = [
+            .FileAbsent { path: "src/a.txt" },
+            .FileContains { path: "src/a.txt", literal: "nope" },
+            .FileSha256 { path: "src/a.txt", sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000" },
+            .TrustedCommand { name: "unconfigured" },
+        ]
+        let bad_res = evaluate_evidence(root, bad_specs, cmds, false)
+        for i in 0u64..bad_res.len() {
+            assert bad_res[i].status == .Violated
+        }
+
+        // Cancelled evaluation fails closed with Error.
+        let cancelled = evaluate_evidence(root, [.FileExists { path: "src/a.txt" }], cmds, true)
+        assert cancelled.len() == 1u64
+        assert cancelled[0].status == .Error
+        assert cancelled[0].detail == "cancelled"
+    }
+}
+
+test "evaluate_evidence and resolve_contained_path refuse symlink escapes and path traversal" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let root = "/ws-sym"
+        std.sys.Fs.make_dir_all("${root}/sub")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/secret.txt", std.bytes.of_str("top-secret"))?
+        std.sys.Fs.symlink("/outside/secret.txt", "${root}/escape-link.txt")?
+        std.sys.Fs.symlink("/outside", "${root}/escape-dir")?
+        std.sys.Fs.symlink("/outside/dangling.txt", "${root}/dangling.txt")?
+
+        let cmds = Map.new<str, pi_bloodmode.config.SchemaTrustedCommand>()
+        let attacks: Vec<EvidenceSpec> = [
+            .FileExists { path: "../outside/secret.txt" },
+            .FileExists { path: "/outside/secret.txt" },
+            .FileExists { path: "escape-link.txt" },
+            .FileContains { path: "escape-link.txt", literal: "top-secret" },
+            .FileExists { path: "escape-dir/secret.txt" },
+            .FileAbsent { path: "dangling.txt" },
+            .FileExists { path: "sub" },
+        ]
+        let results = evaluate_evidence(root, attacks, cmds, false)
+        assert results.len() == 7u64
+        for i in 0u64..results.len() {
+            assert results[i].status == .Error
+        }
+    }
+}
+
+test "bound certificate redacts token stores only hash enforces expiry bindings and single-use CAS consumption" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("cert-host")
+        let state_path = "/mesh-cert/state.json"
+
+        let cert = issue_certificate(
+            state_path,
+            STATE_CERTIFICATE_PREFIX,
+            IssueCertificateInput {
+                subject_id: "hyp-1",
+                invocation_id: "inv-1",
+                workspace_digest: "sha256:aaaa",
+                head_version: 2u64,
+                head_transition_id: .Some("tr-1"),
+                head_to: .Some("ready"),
+                generation: 3u64,
+                evidence_digest: "sha256:eeee",
+                result_digest: "sha256:rrrr",
+                issued_at_ms: 10_000u64,
+                ttl_ms: 5_000u64,
+            },
+            "session:1",
+            "main",
+        )?
+        assert cert.expires_at_ms == 15_000u64
+        assert std.text.show(cert.token) == "<REDACTED>"
+
+        // Plaintext token MUST NEVER appear in CAS state.json; only SHA-256 hash is persisted.
+        let raw_token = std.Redacted.expose(cert.token).to_owned()
+        let cas_text = std.sys.Fs.read_text(state_path)?
+        assert !cas_text.contains(raw_token)
+        assert cas_text.contains(cert.token_hash)
+
+        // Wrong subject rejected before consumption.
+        let bad_subj = try {
+            let _ = consume_certificate(
+                state_path,
+                STATE_CERTIFICATE_PREFIX,
+                ConsumeCertificateInput {
+                    token: std.Redacted.new(raw_token.clone()),
+                    expected_subject_id: "hyp-other",
+                    expected_invocation_id: "inv-1",
+                    expected_workspace_digest: "sha256:aaaa",
+                    expected_head_version: 2u64,
+                    expected_head_transition_id: .Some("tr-1"),
+                    expected_head_to: .Some("ready"),
+                    expected_generation: 3u64,
+                    now_ms: 12_000u64,
+                },
+                "session:1",
+                "main",
+            )?
+            false
+        } catch { CertificateError.SubjectMismatch => true, _ => ? }
+        assert bad_subj
+
+        // Wrong invocation rejected.
+        let bad_inv = try {
+            let _ = consume_certificate(
+                state_path,
+                STATE_CERTIFICATE_PREFIX,
+                ConsumeCertificateInput {
+                    token: std.Redacted.new(raw_token.clone()),
+                    expected_subject_id: "hyp-1",
+                    expected_invocation_id: "inv-other",
+                    expected_workspace_digest: "sha256:aaaa",
+                    expected_head_version: 2u64,
+                    expected_head_transition_id: .Some("tr-1"),
+                    expected_head_to: .Some("ready"),
+                    expected_generation: 3u64,
+                    now_ms: 12_000u64,
+                },
+                "session:1",
+                "main",
+            )?
+            false
+        } catch { CertificateError.InvocationMismatch => true, _ => ? }
+        assert bad_inv
+
+        // Expiry rejected at expires_at_ms + 1.
+        let expired = try {
+            let _ = consume_certificate(
+                state_path,
+                STATE_CERTIFICATE_PREFIX,
+                ConsumeCertificateInput {
+                    token: std.Redacted.new(raw_token.clone()),
+                    expected_subject_id: "hyp-1",
+                    expected_invocation_id: "inv-1",
+                    expected_workspace_digest: "sha256:aaaa",
+                    expected_head_version: 2u64,
+                    expected_head_transition_id: .Some("tr-1"),
+                    expected_head_to: .Some("ready"),
+                    expected_generation: 3u64,
+                    now_ms: 15_001u64,
+                },
+                "session:1",
+                "main",
+            )?
+            false
+        } catch { CertificateError.Expired { .. } => true, _ => ? }
+        assert expired
+
+        // Drift in workspace_digest rejected.
+        let drifted = try {
+            let _ = consume_certificate(
+                state_path,
+                STATE_CERTIFICATE_PREFIX,
+                ConsumeCertificateInput {
+                    token: std.Redacted.new(raw_token.clone()),
+                    expected_subject_id: "hyp-1",
+                    expected_invocation_id: "inv-1",
+                    expected_workspace_digest: "sha256:bbbb",
+                    expected_head_version: 2u64,
+                    expected_head_transition_id: .Some("tr-1"),
+                    expected_head_to: .Some("ready"),
+                    expected_generation: 3u64,
+                    now_ms: 12_000u64,
+                },
+                "session:1",
+                "main",
+            )?
+            false
+        } catch { CertificateError.WorkspaceDrift => true, _ => ? }
+        assert drifted
+
+        // Valid single-use consume at exact boundary now_ms == expires_at_ms succeeds!
+        let consumed = consume_certificate(
+            state_path,
+            STATE_CERTIFICATE_PREFIX,
+            ConsumeCertificateInput {
+                token: std.Redacted.new(raw_token.clone()),
+                expected_subject_id: "hyp-1",
+                expected_invocation_id: "inv-1",
+                expected_workspace_digest: "sha256:aaaa",
+                expected_head_version: 2u64,
+                expected_head_transition_id: .Some("tr-1"),
+                expected_head_to: .Some("ready"),
+                expected_generation: 3u64,
+                now_ms: 15_000u64,
+            },
+            "session:1",
+            "main",
+        )?
+        assert consumed.status == .Consumed
+        assert consumed.consumed_at_ms == .Some(15_000u64)
+
+        // Single-use replay MUST be refused!
+        let replayed = try {
+            let _ = consume_certificate(
+                state_path,
+                STATE_CERTIFICATE_PREFIX,
+                ConsumeCertificateInput {
+                    token: std.Redacted.new(raw_token),
+                    expected_subject_id: "hyp-1",
+                    expected_invocation_id: "inv-1",
+                    expected_workspace_digest: "sha256:aaaa",
+                    expected_head_version: 2u64,
+                    expected_head_transition_id: .Some("tr-1"),
+                    expected_head_to: .Some("ready"),
+                    expected_generation: 3u64,
+                    now_ms: 15_000u64,
+                },
+                "session:1",
+                "main",
+            )?
+            false
+        } catch { CertificateError.NotActive { status: .Consumed } => true, _ => ? }
+        assert replayed
+    }
+}
+
+test "validate_binding accepts bounded lowercase keys and rejects malformed bindings" {
+    let ok = Map.new<str, str>()
+    ok.insert("commit", "deadbeef")
+    ok.insert("node.address-1_x", "a")
+    assert validate_binding(ok).is_ok()
+
+    let bad_key = Map.new<str, str>()
+    bad_key.insert("BadUpper", "x")
+    assert validate_binding(bad_key).is_err()
+
+    let too_many = Map.new<str, str>()
+    for i in 0u64..17u64 {
+        too_many.insert("k${i}", "v")
+    }
+    assert validate_binding(too_many).is_err()
+}

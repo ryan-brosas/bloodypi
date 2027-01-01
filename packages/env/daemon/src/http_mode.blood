@@ -1,0 +1,856 @@
+// Standalone `pi-env http --token <hex>` wire mode (`packages/env/docs/http.md`).
+// Supports `hello`, `http`, `httpCredit`, `CANCEL`, `PING`, 30s silence exit, 64 concurrent slots, and 1 MiB credit window.
+namespace pi_env_daemon.http_mode
+
+const PROTOCOL: u64 = 1u64
+const MAX_REQUESTS: u64 = 64u64
+const CREDIT_WINDOW: u64 = 1_048_576u64
+const BODY_CHUNK: u64 = 262_144u64
+const DEFAULT_TIMEOUT_MS: u64 = 30_000u64
+const MAX_TIMEOUT_MS: u64 = 2_147_483_647u64
+const PING_INTERVAL_MS: i64 = 5_000i64
+const SILENCE_LIMIT_MS: i64 = 30_000i64
+const CREDIT_POLL_MS: i64 = 10i64
+
+/// Validated `http` wire request (`{ method, url, headers, timeoutMs? }`).
+pub struct HttpRequest {
+    pub method: str,
+    pub origin: pi_env_daemon.net.Origin,
+    pub target: str,
+    pub headers: Vec<(str, str)>,
+    pub timeout_ms: u64,
+}
+
+enum Route {
+    Direct,
+    Tunnel { proxy: pi_env_daemon.http_proxy.Proxy },
+    Forward { proxy: pi_env_daemon.http_proxy.Proxy },
+}
+
+struct CreditsState {
+    credits: Map<u32, u64>,
+    running: u64,
+}
+
+/// Parse and validate an `http` operation JSON payload per `packages/env/docs/http.md`.
+pub fn HttpRequest.from_json(json: std.json.Value) -> HttpRequest fails { pi_env_daemon.frame.Failure } {
+    let method_opt = pi_env_daemon.frame.json_str(json, "method")
+    let .Some(method) = method_opt else {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "http needs a valid method")
+    }
+    if method.is_empty() || !all_token_bytes(method) {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "http needs a valid method")
+    }
+    let url_opt = pi_env_daemon.frame.json_str(json, "url")
+    let .Some(url) = url_opt else {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "http needs url")
+    }
+    let (origin, target) = pi_env_daemon.http_url.parse(url)?
+    let headers: Vec<(str, str)> = []
+    if json.get_view("headers") is .Some(hv) {
+        match hv {
+            .Null => {}
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let item = items[i]
+                    let .List { items: pair } = item else {
+                        fail pi_env_daemon.frame.Failure.new("EINVAL", "headers are [name, value] pairs of strings")
+                    }
+                    if pair.len() != 2u64 {
+                        fail pi_env_daemon.frame.Failure.new("EINVAL", "headers are [name, value] pairs of strings")
+                    }
+                    let .Some(name) = pair[0u64].as_str() else {
+                        fail pi_env_daemon.frame.Failure.new("EINVAL", "headers are [name, value] pairs of strings")
+                    }
+                    let .Some(value) = pair[1u64].as_str() else {
+                        fail pi_env_daemon.frame.Failure.new("EINVAL", "headers are [name, value] pairs of strings")
+                    }
+                    if name.is_empty() || !all_token_bytes(name) {
+                        fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid header name")
+                    }
+                    if has_bad_header_value_byte(value) {
+                        fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid value of header ${name}")
+                    }
+                    if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
+                        fail pi_env_daemon.frame.Failure.new("EINVAL", "the body comes whole: no Transfer-Encoding")
+                    }
+                    headers.push((move name, move value))
+                }
+            }
+            _ => fail pi_env_daemon.frame.Failure.new("EINVAL", "headers are [name, value] pairs of strings"),
+        }
+    }
+    let timeout_ms: u64 = match json.get_view("timeoutMs") {
+        .None => DEFAULT_TIMEOUT_MS,
+        .Some(tv) => match tv {
+            .Null => DEFAULT_TIMEOUT_MS,
+            _ => match tv.as_u64() {
+                .Some(ms) => {
+                    if ms == 0u64 || ms > MAX_TIMEOUT_MS {
+                        fail pi_env_daemon.frame.Failure.new("EINVAL", "timeoutMs must be a positive number in range")
+                    }
+                    ms
+                }
+                .None => fail pi_env_daemon.frame.Failure.new("EINVAL", "timeoutMs must be a positive number in range"),
+            },
+        },
+    }
+    HttpRequest {
+        method: move method,
+        origin: move origin,
+        target: move target,
+        headers: move headers,
+        timeout_ms: timeout_ms,
+    }
+}
+
+/// Run `pi-env http --token <hex>` over stdin/stdout until stdin closes or the client goes silent.
+pub fn run_http(
+    token: str,
+    version: str,
+) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } {
+    let sync = pi_env_daemon.frame.sync_line(token)
+    let sync_res = try std.sys.Stdio.write_out_no_sigpipe(sync.view_of())
+    if sync_res is .Err(e) {
+        let msg = pi_env_daemon.fs.io_failure(e, "write", "<stdout>").message
+        std.sys.Stdio.eprintln("pi-env http: ${msg}")
+        return 1u8
+    }
+    let proxies = pi_env_daemon.http_proxy.Proxies.from_env()
+    let (output, wake_ch) = pi_env_daemon.exec.Output.new_with_wake()
+    let controls = pi_env_daemon.exec.Controls.new()
+    let (out_state, out_wake) = pi_env_daemon.exec.Output.into_raw(move output)
+    let ctrl_map = pi_env_daemon.exec.Controls.into_raw(move controls)
+    let credits_state = std.sync.Shared.new_mutex<CreditsState>(CreditsState {
+        credits: Map.new<u32, u64>(),
+        running: 0u64,
+    })
+    let roots_cache = std.sync.Shared.new_mutex<Option<tls.TrustStore>>(.None)
+    let req_ch = std.sync.Channel.new<(u32, HttpRequest, Vec<u8>)>(64u64)
+    let req_tx = req_ch.sink()
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    let last_seen = std.sync.Shared.new<std.sync.Atomic<i64>>(std.sync.Atomic.new<i64>(now_ms))
+    let ended = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+    let ping_cancel = std.tasks.CancelSource.new()
+    let tmpdir = pi_env_daemon.sys.tmpdir()
+    std.sync.Channel.with_receiver(wake_ch) { wake_rx =>
+        std.sync.Channel.with_receiver(req_ch) { req_rx =>
+            scope {
+                let t_ping = fork {
+                    run_liveness(
+                        pi_env_daemon.exec.Output.from_raw(out_state.share(), out_wake.share()),
+                        last_seen.share(),
+                        ended.share(),
+                        ping_cancel.share(),
+                    )
+                }
+                let t_reader = fork {
+                    run_reader(
+                        out_state.share(),
+                        out_wake.share(),
+                        ctrl_map.share(),
+                        credits_state.share(),
+                        roots_cache.share(),
+                        req_tx.share(),
+                        req_rx.share(),
+                        proxies.clone(),
+                        version.clone(),
+                        tmpdir.clone(),
+                        last_seen.share(),
+                    )
+                }
+                let writer_out = pi_env_daemon.exec.Output.from_raw(out_state.share(), out_wake.share())
+                pi_env_daemon.exec.Output.run_writer(writer_out, wake_rx)
+                pi_env_daemon.exec.Output.release(move writer_out)
+                let _ = std.tasks.Task.join_ok(move t_reader)
+                std.sync.Shared.with(ended) { a => a.store(true, .SeqCst) }
+                ping_cancel.cancel()
+                let _ = std.tasks.Task.join_ok(move t_ping)
+            }
+        }
+    }
+    let controls_end = pi_env_daemon.exec.Controls.from_raw(move ctrl_map)
+    let output_end = pi_env_daemon.exec.Output.from_raw(move out_state, move out_wake)
+    pi_env_daemon.exec.Controls.cancel_all(controls_end)
+    pi_env_daemon.exec.Output.close(output_end)
+    std.sync.Shared.release_mutex(move roots_cache)
+    std.sync.Shared.release_mutex(move credits_state)
+    std.tasks.CancelSource.close(move ping_cancel)
+    std.sync.Shared.release(move ended)
+    std.sync.Shared.release(move last_seen)
+    std.sync.Sink.release(move req_tx)
+    std.sync.Channel.release(move req_ch)
+    std.sync.Channel.release(move wake_ch)
+    pi_env_daemon.exec.Controls.release(move controls_end)
+    pi_env_daemon.exec.Output.release(move output_end)
+    0u8
+}
+
+fn run_liveness(
+    move output: pi_env_daemon.exec.Output,
+    move last_seen: std.sync.Shared<std.sync.Atomic<i64>>,
+    move ended: std.sync.Shared<std.sync.Atomic<bool>>,
+    move cancel: std.tasks.CancelSource,
+) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let tok = cancel.token()
+    loop {
+        let hit = tok.wait_timeout(PING_INTERVAL_MS.to_u64() * 1_000_000u64)
+        let is_done = std.sync.Shared.with(ended) { a => a.load(.SeqCst) }
+        if hit || is_done {
+            break
+        }
+        let ping = pi_env_daemon.frame.Frame {
+            kind: pi_env_daemon.frame.PING,
+            id: 0u32,
+            json: pi_env_daemon.frame.empty_obj(),
+            payload: [],
+        }
+        pi_env_daemon.exec.Output.control(output, move ping)
+        let now_ms = std.time.wall_ns() / 1_000_000i64
+        let seen_ms = std.sync.Shared.with(last_seen) { a => a.load(.Relaxed) }
+        if now_ms - seen_ms > SILENCE_LIMIT_MS {
+            std.sys.Process.exit(0u8)
+        }
+    }
+    std.tasks.CancelSource.close(move cancel)
+    std.sync.Shared.release(move ended)
+    std.sync.Shared.release(move last_seen)
+    pi_env_daemon.exec.Output.release(move output)
+}
+
+fn run_reader(
+    move out_state: std.sync.Shared<std.sync.Mutex<pi_env_daemon.exec.OutputState>>,
+    move out_wake: std.sync.Sink<u8>,
+    move ctrl_map: std.sync.Shared<std.sync.Mutex<Map<u32, pi_env_daemon.exec.ControlState>>>,
+    move credits_state: std.sync.Shared<std.sync.Mutex<CreditsState>>,
+    move roots_cache: std.sync.Shared<std.sync.Mutex<Option<tls.TrustStore>>>,
+    move req_tx: std.sync.Sink<(u32, HttpRequest, Vec<u8>)>,
+    move req_rx: std.sync.Receiver<(u32, HttpRequest, Vec<u8>)>,
+    proxies: pi_env_daemon.http_proxy.Proxies,
+    version: str,
+    tmpdir: str,
+    move last_seen: std.sync.Shared<std.sync.Atomic<i64>>,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } {
+    let output = pi_env_daemon.exec.Output.from_raw(out_state.share(), out_wake.share())
+    let controls = pi_env_daemon.exec.Controls.from_raw(ctrl_map.share())
+    let reader = pi_env_daemon.frame.StreamReader.new()
+    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    scope {
+        loop {
+            tasks = reap_finished(move tasks)
+            chunk.clear()
+            let got = std.sys.Stdio.read_in(mut chunk) catch {
+                std.sys.IoError { .. } => break,
+            }
+            if got == 0u64 {
+                break
+            }
+            let now_ms = std.time.wall_ns() / 1_000_000i64
+            std.sync.Shared.with(last_seen) { a => a.store(now_ms, .Relaxed) }
+            reader.push(chunk.view_of())
+            let frame_bad = false
+            loop {
+                let next_res = try reader.next_frame()
+                match move next_res {
+                    .Ok(opt) => match move opt {
+                        .Some(frame) => {
+                            if frame.kind == pi_env_daemon.frame.CANCEL {
+                                pi_env_daemon.exec.Controls.cancel(controls, frame.id, false)
+                            } else if frame.kind == pi_env_daemon.frame.REQUEST {
+                                if handle_request(
+                                    move frame,
+                                    output,
+                                    controls,
+                                    credits_state,
+                                    version,
+                                    tmpdir,
+                                ) is .Some(job) {
+                                    let _ = req_tx.send(move job)
+                                    let task = fork {
+                                        run_http_from_chan(
+                                            req_rx.share(),
+                                            pi_env_daemon.exec.Output.from_raw(out_state.share(), out_wake.share()),
+                                            pi_env_daemon.exec.Controls.from_raw(ctrl_map.share()),
+                                            credits_state.share(),
+                                            roots_cache.share(),
+                                            proxies.clone(),
+                                        )
+                                    }
+                                    tasks.push_linear(move task)
+                                }
+                            }
+                        }
+                        .None => break,
+                    },
+                    .Err(fe) => {
+                        std.sys.Stdio.eprintln("pi-env http: frame error: ${fe.message}")
+                        frame_bad = true
+                        break
+                    }
+                }
+            }
+            if frame_bad {
+                break
+            }
+        }
+        pi_env_daemon.exec.Controls.cancel_all(controls)
+        std.sync.Sink.close(req_tx)
+        tasks.drain_with { move t =>
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+    std.sync.Receiver.release(move req_rx)
+    std.sync.Sink.release(move req_tx)
+    pi_env_daemon.exec.Output.close(output)
+    std.sync.Shared.release(move last_seen)
+    std.sync.Shared.release_mutex(move roots_cache)
+    std.sync.Shared.release_mutex(move credits_state)
+    pi_env_daemon.exec.Controls.release(move controls)
+    pi_env_daemon.exec.Output.release(move output)
+    std.sync.Shared.release_mutex(move ctrl_map)
+    std.sync.Sink.release(move out_wake)
+    std.sync.Shared.release_mutex(move out_state)
+}
+
+fn handle_request(
+    move frame: pi_env_daemon.frame.Frame,
+    output: pi_env_daemon.exec.Output,
+    controls: pi_env_daemon.exec.Controls,
+    credits_state: std.sync.Shared<std.sync.Mutex<CreditsState>>,
+    version: str,
+    tmpdir: str,
+) -> Option<(u32, HttpRequest, Vec<u8>)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let id = frame.id
+    if frame.json is .Null {
+        send_control_error(output, id, pi_env_daemon.frame.Failure.new("EINVAL", "invalid JSON"))
+        return .None
+    }
+    let op = pi_env_daemon.frame.json_str(frame.json, "op") ?? ""
+    match op {
+        "hello" => {
+            let hello = build_hello(version, tmpdir)
+            pi_env_daemon.exec.Output.control(output, pi_env_daemon.frame.Frame {
+                kind: pi_env_daemon.frame.RESULT,
+                id: id,
+                json: move hello,
+                payload: [],
+            })
+            .None
+        }
+        "httpCredit" => {
+            let res = try grant_credit(credits_state, frame.json)
+            match res {
+                .Ok(()) => pi_env_daemon.exec.Output.control(output, pi_env_daemon.frame.Frame {
+                    kind: pi_env_daemon.frame.RESULT,
+                    id: id,
+                    json: pi_env_daemon.frame.empty_obj(),
+                    payload: [],
+                }),
+                .Err(f) => send_control_error(output, id, move f),
+            }
+            .None
+        }
+        "http" => {
+            let parsed_res = try HttpRequest.from_json(frame.json)
+            let req = match move parsed_res {
+                .Ok(r) => move r,
+                .Err(f) => {
+                    send_control_error(output, id, move f)
+                    return .None
+                }
+            }
+            pi_env_daemon.exec.Controls.register(controls, id)
+            std.sync.Shared.with_mutex(credits_state) { mut st =>
+                st.credits.insert(id, CREDIT_WINDOW)
+            }
+            .Some((id, move req, move frame.payload))
+        }
+        _ => {
+            send_control_error(output, id, pi_env_daemon.frame.Failure.new("EINVAL", "unknown operation ${op}"))
+            .None
+        }
+    }
+}
+
+fn run_http_from_chan(
+    move rx: std.sync.Receiver<(u32, HttpRequest, Vec<u8>)>,
+    move output: pi_env_daemon.exec.Output,
+    move controls: pi_env_daemon.exec.Controls,
+    move credits_state: std.sync.Shared<std.sync.Mutex<CreditsState>>,
+    move roots_cache: std.sync.Shared<std.sync.Mutex<Option<tls.TrustStore>>>,
+    proxies: pi_env_daemon.http_proxy.Proxies,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } {
+    let job_res = try rx.recv()
+    std.sync.Receiver.release(move rx)
+    match move job_res {
+        .Ok((id, req, body)) => run_http_task(id, move req, move body, move output, move controls, move credits_state, move roots_cache, proxies),
+        .Err(_) => {
+            std.sync.Shared.release_mutex(move roots_cache)
+            std.sync.Shared.release_mutex(move credits_state)
+            pi_env_daemon.exec.Controls.release(move controls)
+            pi_env_daemon.exec.Output.release(move output)
+        }
+    }
+}
+
+fn finish_request(
+    id: u32,
+    move res: Result<(), pi_env_daemon.frame.Failure>,
+    credits_state: std.sync.Shared<std.sync.Mutex<CreditsState>>,
+    controls: pi_env_daemon.exec.Controls,
+    output: pi_env_daemon.exec.Output,
+) {
+    std.sync.Shared.with_mutex(credits_state) { mut st =>
+        let _ = st.credits.remove(id)
+    }
+    pi_env_daemon.exec.Controls.remove(controls, id)
+    match move res {
+        .Ok(()) => pi_env_daemon.exec.Output.bulk(output, pi_env_daemon.frame.Frame {
+            kind: pi_env_daemon.frame.RESULT,
+            id: id,
+            json: pi_env_daemon.frame.empty_obj(),
+            payload: [],
+        }, 0u32),
+        .Err(f) => pi_env_daemon.exec.Output.bulk(output, pi_env_daemon.frame.Frame {
+            kind: pi_env_daemon.frame.ERROR,
+            id: id,
+            json: f.to_json(),
+            payload: [],
+        }, 0u32),
+    }
+}
+
+fn run_http_task(
+    id: u32,
+    move req: HttpRequest,
+    move body: Vec<u8>,
+    move output: pi_env_daemon.exec.Output,
+    move controls: pi_env_daemon.exec.Controls,
+    move credits_state: std.sync.Shared<std.sync.Mutex<CreditsState>>,
+    move roots_cache: std.sync.Shared<std.sync.Mutex<Option<tls.TrustStore>>>,
+    proxies: pi_env_daemon.http_proxy.Proxies,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } {
+    let slot_res = try enter_slot(credits_state, controls, id)
+    let settled = false
+    let res: Result<(), pi_env_daemon.frame.Failure> = match slot_res {
+        .Ok(()) => {
+            let r = try execute_request(
+                id,
+                req,
+                body.view_of(),
+                output,
+                controls,
+                credits_state,
+                roots_cache,
+                proxies,
+                |early_err| {
+                    if !settled {
+                        settled = true
+                        leave_slot(credits_state)
+                        finish_request(id, .Err(early_err.clone()), credits_state, controls, output)
+                    }
+                },
+            )
+            if !settled {
+                leave_slot(credits_state)
+            }
+            move r
+        }
+        .Err(f) => .Err(move f),
+    }
+    if !settled {
+        finish_request(id, move res, credits_state, controls, output)
+    }
+    std.sync.Shared.release_mutex(move roots_cache)
+    std.sync.Shared.release_mutex(move credits_state)
+    pi_env_daemon.exec.Controls.release(move controls)
+    pi_env_daemon.exec.Output.release(move output)
+}
+
+fn execute_request(
+    id: u32,
+    req: HttpRequest,
+    body: [u8],
+    output: pi_env_daemon.exec.Output,
+    controls: pi_env_daemon.exec.Controls,
+    credits_state: std.sync.Shared<std.sync.Mutex<CreditsState>>,
+    roots_cache: std.sync.Shared<std.sync.Mutex<Option<tls.TrustStore>>>,
+    proxies: pi_env_daemon.http_proxy.Proxies,
+    on_early_err: |pi_env_daemon.frame.Failure| -> (),
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { pi_env_daemon.frame.Failure } {
+    let route: Route = match pi_env_daemon.http_proxy.Proxies.for_origin(proxies, req.origin)? {
+        .None => .Direct,
+        .Some(proxy) => if req.origin.secure { .Tunnel { proxy: move proxy } } else { .Forward { proxy: move proxy } },
+    }
+    let head_bytes = format_request_head(req, route, body.len())?
+    let deadline_ns = std.sys.Clock.now() + req.timeout_ms * 1_000_000u64
+
+    let (dial_host, dial_port) = match route {
+        .Direct => (req.origin.host.clone(), req.origin.port),
+        .Tunnel { proxy } | .Forward { proxy } => (proxy.host.clone(), proxy.port),
+    }
+    let addrs = pi_env_daemon.net.resolve_with_deadline(dial_host, dial_port, deadline_ns, controls, id, on_early_err)?
+    let fd = pi_env_daemon.net.connect_any(addrs.view_of(), dial_host, dial_port, deadline_ns, controls, id)?
+    let conn = pi_env_daemon.net.ConnStream.plain(move fd)
+
+    if route is .Tunnel { proxy } {
+        let tunnel_req = format_connect_head(req.origin, proxy)
+        let (c1, wr) = pi_env_daemon.net.ConnStream.write_all(move conn, std.bytes.of_str(tunnel_req).view_of(), deadline_ns, controls, id)
+        conn = move c1
+        if wr is .Err(e) {
+            pi_env_daemon.net.ConnStream.close(move conn)
+            fail e
+        }
+        let proxy_rx = std.bytes.Bytes.new()
+        let (c2, hr) = pi_env_daemon.http1.read_head(move conn, mut proxy_rx, 1u64, deadline_ns, controls, id)
+        conn = move c2
+        match move hr {
+            .Ok(ans) => {
+                if ans.status < 200u16 || ans.status >= 300u16 {
+                    pi_env_daemon.net.ConnStream.close(move conn)
+                    fail pi_env_daemon.frame.Failure.new("EPROTO", "the proxy ${proxy.authority()} refused the tunnel: ${ans.status}")
+                }
+            }
+            .Err(e) => {
+                pi_env_daemon.net.ConnStream.close(move conn)
+                fail e
+            }
+        }
+    }
+
+    if req.origin.secure {
+        let roots_res = try load_system_roots(roots_cache)
+        let roots = match move roots_res {
+            .Ok(s) => move s,
+            .Err(e) => {
+                pi_env_daemon.net.ConnStream.close(move conn)
+                fail e
+            }
+        }
+        conn = pi_env_daemon.net.ConnStream.upgrade_tls(move conn, req.origin.host, roots, deadline_ns, controls, id)?
+    }
+
+    let (c3, w_head) = pi_env_daemon.net.ConnStream.write_all(move conn, std.bytes.of_str(head_bytes).view_of(), deadline_ns, controls, id)
+    conn = move c3
+    if w_head is .Err(e) {
+        pi_env_daemon.net.ConnStream.close(move conn)
+        fail e
+    }
+    if !body.is_empty() {
+        let (c4, w_body) = pi_env_daemon.net.ConnStream.write_all(move conn, body, deadline_ns, controls, id)
+        conn = move c4
+        if w_body is .Err(e) {
+            pi_env_daemon.net.ConnStream.close(move conn)
+            fail e
+        }
+    }
+
+    let rx = std.bytes.Bytes.new()
+    let (c5, h_res) = pi_env_daemon.http1.read_head(move conn, mut rx, 65_536u64, deadline_ns, controls, id)
+    conn = move c5
+    let resp_head = match move h_res {
+        .Ok(h) => move h,
+        .Err(e) => {
+            pi_env_daemon.net.ConnStream.close(move conn)
+            fail e
+        }
+    }
+    if pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+        pi_env_daemon.net.ConnStream.close(move conn)
+        fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+    }
+
+    // Emit `{ kind: "head", status, headers }` preserving raw header casing, order, and duplicates.
+    let head_ev = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut head_ev, "kind", "head")
+    pi_env_daemon.frame.obj_u64(mut head_ev, "status", resp_head.status.to_u64())
+    let hdr_items: Vec<std.json.Value> = []
+    for i in 0u64..resp_head.headers.len() {
+        let pair: Vec<std.json.Value> = [
+            std.json.Value.Str { value: resp_head.headers[i].0.clone() },
+            std.json.Value.Str { value: resp_head.headers[i].1.clone() },
+        ]
+        hdr_items.push(std.json.Value.List { items: pair.items })
+    }
+    head_ev.push("headers", std.json.Value.List { items: hdr_items.items })
+    pi_env_daemon.exec.Output.bulk(output, pi_env_daemon.frame.Frame {
+        kind: pi_env_daemon.frame.EVENT,
+        id: id,
+        json: head_ev.finish(),
+        payload: [],
+    }, 0u32)
+
+    let fr = pi_env_daemon.http1.framing(req.method, resp_head)
+    let dec = pi_env_daemon.http1.BodyDecoder.new(fr)
+    let chunk_buf = std.bytes.Bytes.with_capacity(BODY_CHUNK)
+    while !dec.done {
+        let avail = wait_credit(credits_state, controls, id)
+        if avail == 0u64 {
+            pi_env_daemon.net.ConnStream.close(move conn)
+            fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+        }
+        let want = if avail < BODY_CHUNK { avail } else { BODY_CHUNK }
+        chunk_buf.clear()
+        let (c6, br) = pi_env_daemon.http1.BodyDecoder.read_some(mut dec, move conn, mut rx, mut chunk_buf, want, controls, id)
+        conn = move c6
+        match move br {
+            .Ok(n) => {
+                if pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+                    pi_env_daemon.net.ConnStream.close(move conn)
+                    fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+                }
+                if n == 0u64 {
+                    break
+                }
+                spend_credit(credits_state, id, n)
+                let body_ev = pi_env_daemon.frame.new_obj()
+                pi_env_daemon.frame.obj_str(mut body_ev, "kind", "body")
+                pi_env_daemon.exec.Output.wait_for_room(output, controls, id)
+                pi_env_daemon.exec.Output.bulk(output, pi_env_daemon.frame.Frame {
+                    kind: pi_env_daemon.frame.EVENT,
+                    id: id,
+                    json: body_ev.finish(),
+                    payload: chunk_buf.view_of().to_vec(),
+                }, 0u32)
+            }
+            .Err(e) => {
+                pi_env_daemon.net.ConnStream.close(move conn)
+                if pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+                    fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+                }
+                fail e
+            }
+        }
+    }
+    pi_env_daemon.net.ConnStream.close(move conn)
+}
+
+fn format_request_head(req: HttpRequest, route: Route, body_len: u64) -> str fails { pi_env_daemon.frame.Failure } {
+    let target = match route {
+        .Forward { .. } => "${req.origin.text()}${req.target}",
+        _ => req.target.clone(),
+    }
+    let out = "${req.method} ${target} HTTP/1.1\r\n"
+    if pi_env_daemon.http1.header_ci(req.headers.view_of(), "host").is_none() {
+        out.push("Host: ${req.origin.authority()}\r\n")
+    }
+    for i in 0u64..req.headers.len() {
+        out.push("${req.headers[i].0}: ${req.headers[i].1}\r\n")
+    }
+    match pi_env_daemon.http1.header_ci(req.headers.view_of(), "content-length") {
+        .Some(given) => {
+            let parsed: Option<u64> = try std.num.parse_u64(given.trim())
+            if parsed is .Some(n) {
+                if n != body_len {
+                    fail pi_env_daemon.frame.Failure.new("EINVAL", "Content-Length ${given} for a body of ${body_len} bytes")
+                }
+            } else {
+                fail pi_env_daemon.frame.Failure.new("EINVAL", "Content-Length ${given} for a body of ${body_len} bytes")
+            }
+        }
+        .None => {
+            let needs_len = body_len > 0u64 || req.method == "POST" || req.method == "PUT" || req.method == "PATCH"
+            if needs_len {
+                out.push("Content-Length: ${body_len}\r\n")
+            }
+        }
+    }
+    if route is .Forward { proxy } {
+        if proxy.authorization is .Some(auth) {
+            if pi_env_daemon.http1.header_ci(req.headers.view_of(), "proxy-authorization").is_none() {
+                out.push("Proxy-Authorization: ${auth}\r\n")
+            }
+        }
+    }
+    out.push("\r\n")
+    out
+}
+
+fn format_connect_head(origin: pi_env_daemon.net.Origin, proxy: pi_env_daemon.http_proxy.Proxy) -> str {
+    let target = pi_env_daemon.net.host_port(origin.host, origin.port)
+    let out = "CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n"
+    if proxy.authorization is .Some(auth) {
+        out.push("Proxy-Authorization: ${auth}\r\n")
+    }
+    out.push("\r\n")
+    out
+}
+
+fn load_system_roots(cache: std.sync.Shared<std.sync.Mutex<Option<tls.TrustStore>>>) -> tls.TrustStore needs { std.sys.TlsRoots } fails { pi_env_daemon.frame.Failure } {
+    let cached = std.sync.Shared.with_mutex(cache) { mut slot =>
+        match slot {
+            .Some(s) => Option<tls.TrustStore>.Some(s.clone()),
+            .None => Option<tls.TrustStore>.None,
+        }
+    }
+    if cached is .Some(s) {
+        return s
+    }
+    let loaded = tls.TrustStore.system() catch {
+        err => fail pi_env_daemon.net.tls_error_failure(err),
+    }
+    std.sync.Shared.with_mutex(cache) { mut slot =>
+        slot = .Some(loaded.clone())
+    }
+    loaded
+}
+
+fn build_hello(version: str, tmpdir: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_u64(mut obj, "protocol", PROTOCOL)
+    pi_env_daemon.frame.obj_str(mut obj, "version", version)
+    pi_env_daemon.frame.obj_str(mut obj, "os", pi_env_daemon.sys.os_name())
+    pi_env_daemon.frame.obj_str(mut obj, "arch", pi_env_daemon.sys.arch_name())
+    pi_env_daemon.frame.obj_str(mut obj, "home", pi_env_daemon.sys.home())
+    pi_env_daemon.frame.obj_str(mut obj, "separator", "/")
+    pi_env_daemon.frame.obj_str(mut obj, "tmpdir", tmpdir)
+    pi_env_daemon.frame.obj_str(mut obj, "cwd", pi_env_daemon.sys.cwd())
+    obj.push("driveCwds", pi_env_daemon.frame.empty_obj())
+    pi_env_daemon.frame.obj_u64(mut obj, "pid", std.sys.Process.pid().to_u64())
+    if pi_env_daemon.sys.self_exe() is .Some(exe) {
+        pi_env_daemon.frame.obj_str(mut obj, "exe", exe)
+    }
+    let feats: Vec<std.json.Value> = [std.json.Value.Str { value: "http" }]
+    obj.push("features", std.json.Value.List { items: feats.items })
+    obj.finish()
+}
+
+fn grant_credit(credits_state: std.sync.Shared<std.sync.Mutex<CreditsState>>, json: std.json.Value) fails { pi_env_daemon.frame.Failure } {
+    let target_opt = pi_env_daemon.frame.json_u64(json, "target")
+    let bytes_opt = pi_env_daemon.frame.json_u64(json, "bytes")
+    let .Some(target) = target_opt else {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "httpCredit needs target and bytes")
+    }
+    let .Some(bytes) = bytes_opt else {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "httpCredit needs target and bytes")
+    }
+    if target > 4_294_967_295u64 {
+        fail pi_env_daemon.frame.Failure.new("EBADF", "no such request")
+    }
+    let tid = target.to_u32()
+    let found = std.sync.Shared.with_mutex(credits_state) { mut st =>
+        match st.credits.lookup(tid) {
+            .Some(prev) => {
+                let next = if bytes > std.u64.MAX - prev { std.u64.MAX } else { prev + bytes }
+                st.credits.insert(tid, next)
+                true
+            }
+            .None => false,
+        }
+    }
+    if !found {
+        fail pi_env_daemon.frame.Failure.new("EBADF", "no such request")
+    }
+}
+
+fn wait_credit(
+    credits_state: std.sync.Shared<std.sync.Mutex<CreditsState>>,
+    controls: pi_env_daemon.exec.Controls,
+    id: u32,
+) -> u64 needs { std.tasks.Tasks } {
+    loop {
+        if pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+            return 0u64
+        }
+        let avail = std.sync.Shared.with_mutex(credits_state) { mut st =>
+            st.credits.lookup(id) ?? 0u64
+        }
+        if avail > 0u64 {
+            return avail
+        }
+        if (try std.tasks.sleep(std.time.millis(CREDIT_POLL_MS))) is .Err(_) {
+            return 0u64
+        }
+    }
+}
+
+fn spend_credit(credits_state: std.sync.Shared<std.sync.Mutex<CreditsState>>, id: u32, n: u64) {
+    std.sync.Shared.with_mutex(credits_state) { mut st =>
+        if st.credits.lookup(id) is .Some(prev) {
+            let next = if prev > n { prev - n } else { 0u64 }
+            st.credits.insert(id, next)
+        }
+    }
+}
+
+fn enter_slot(
+    credits_state: std.sync.Shared<std.sync.Mutex<CreditsState>>,
+    controls: pi_env_daemon.exec.Controls,
+    id: u32,
+) needs { std.tasks.Tasks } fails { pi_env_daemon.frame.Failure } {
+    loop {
+        if pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+            fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+        }
+        let entered = std.sync.Shared.with_mutex(credits_state) { mut st =>
+            if st.running < MAX_REQUESTS {
+                st.running += 1u64
+                true
+            } else {
+                false
+            }
+        }
+        if entered {
+            return
+        }
+        if (try std.tasks.sleep(std.time.millis(CREDIT_POLL_MS))) is .Err(_) {
+            fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+        }
+    }
+}
+
+fn leave_slot(credits_state: std.sync.Shared<std.sync.Mutex<CreditsState>>) {
+    std.sync.Shared.with_mutex(credits_state) { mut st =>
+        if st.running > 0u64 {
+            st.running -= 1u64
+        }
+    }
+}
+
+fn reap_finished(
+    move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
+) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let keep = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    while !tasks.is_empty_linear() {
+        if (try tasks.pop_linear()) is .Ok(t) {
+            if t.is_finished() {
+                let _ = std.tasks.Task.join_ok(move t)
+            } else {
+                keep.push_linear(move t)
+            }
+        }
+    }
+    tasks.drain_with { move t =>
+        let _ = std.tasks.Task.join_ok(move t)
+    }
+    keep
+}
+
+fn send_control_error(output: pi_env_daemon.exec.Output, id: u32, move f: pi_env_daemon.frame.Failure) {
+    pi_env_daemon.exec.Output.control(output, pi_env_daemon.frame.Frame {
+        kind: pi_env_daemon.frame.ERROR,
+        id: id,
+        json: f.to_json(),
+        payload: [],
+    })
+}
+
+fn all_token_bytes(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if !pi_env_daemon.http1.is_token(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn has_bad_header_value_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            return true
+        }
+    }
+    false
+}

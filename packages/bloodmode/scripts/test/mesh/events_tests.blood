@@ -1,0 +1,421 @@
+// Tests for pi_bloodmode.mesh.events: JSONL topic log, monotonic seq cursors, compaction, and scheduled events.
+namespace pi_bloodmode.mesh.events
+
+priv fn test_sender() -> MessageSender {
+    MessageSender {
+        id: "session:test",
+        name: "main",
+        kind: .Main,
+        session_id: .Some("sess-1"),
+    }
+}
+
+priv fn repeated(unit: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0u64..count { out.push(unit) }
+    out
+}
+
+test "publish and read monotonic seq cursors with filters pagination and scope sender roundtrip" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("ev-host")
+        let root = "/mesh-events"
+        let cfg = EventLogConfig {}
+        let .Ok(scope) = pi_bloodmode.protocol.scope.normalize_scope(
+            "worker-1",
+            [pi_bloodmode.protocol.scope.ScopeGrant { resource: "mesh:team/*", actions: [.Read, .Write] }],
+            .None,
+            .None,
+        ) else { assert false; return }
+        let stamped = pi_bloodmode.protocol.scope.sender_stamp(.Some(scope))
+
+        let e1 = publish(root, cfg, PublishInput {
+            topic: "team.auth",
+            kind: "note",
+            from: test_sender(),
+            text: .Some("first"),
+            now_ms: .Some(1_000u64),
+        })?
+        let e2 = publish(root, cfg, PublishInput {
+            topic: "team.auth",
+            kind: "task",
+            from: test_sender(),
+            to: .Some("reviewer"),
+            text: .Some("second"),
+            data_json: .Some("{\"n\": 2}"),
+            scope_sender: .Some(stamped.clone()),
+            trigger_turn: .Some(true),
+            now_ms: .Some(1_001u64),
+        })?
+        let e3 = publish(root, cfg, PublishInput {
+            topic: "team.ci",
+            from: test_sender(),
+            text: .Some("third"),
+            now_ms: .Some(1_002u64),
+        })?
+        let e4 = publish(root, cfg, PublishInput {
+            topic: "team.auth",
+            from: test_sender(),
+            text: .Some("fourth"),
+            now_ms: .Some(1_003u64),
+        })?
+        assert e1.seq == 1u64
+        assert e2.seq == 2u64
+        assert e3.seq == 3u64
+        assert e4.seq == 4u64
+        assert latest_sequence(root) == 4u64
+
+        // Cursor pagination across topic "team.auth".
+        let p1 = read(root, cfg, ReadEventsInput {
+            after_seq: .Some(0u64),
+            topic: .Some("team.auth"),
+            limit: 2u64,
+            now_ms: .Some(1_003u64),
+        })?
+        assert p1.events.len() == 2u64
+        assert p1.events[0].seq == 1u64
+        assert p1.events[1].seq == 2u64
+        assert p1.events[1].data_json == .Some("{\"n\":2}")
+        assert p1.events[1].scope_sender == .Some(stamped)
+        assert p1.events[1].trigger_turn == .Some(true)
+        assert p1.has_more
+        assert p1.next_seq == 2u64
+
+        let p2 = read(root, cfg, ReadEventsInput {
+            after_seq: .Some(p1.next_seq),
+            topic: .Some("team.auth"),
+            limit: 2u64,
+            now_ms: .Some(1_003u64),
+        })?
+        assert p2.events.len() == 1u64
+        assert p2.events[0].seq == 4u64
+        assert !p2.has_more
+        assert p2.next_seq == 4u64
+
+        let p3 = read(root, cfg, ReadEventsInput {
+            after_seq: .Some(p2.next_seq),
+            topic: .Some("team.auth"),
+            limit: 2u64,
+            now_ms: .Some(1_003u64),
+        })?
+        assert p3.events.is_empty()
+        assert !p3.has_more
+
+        // Recipient filter.
+        let directed = read(root, cfg, ReadEventsInput {
+            to: .Some("reviewer"),
+            now_ms: .Some(1_003u64),
+        })?
+        assert directed.events.len() == 1u64
+        assert directed.events[0].id == e2.id
+
+        // Recent read window without after_seq returns last N in ascending seq order.
+        let recent = read(root, cfg, ReadEventsInput { limit: 2u64, now_ms: .Some(1_003u64) })?
+        assert recent.events.len() == 2u64
+        assert recent.events[0].seq == 3u64
+        assert recent.events[1].seq == 4u64
+        assert recent.has_more
+    }
+}
+
+test "event log enforces max event bytes max read cap and repairs partial trailing line" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("ev-host")
+        assert MESH_MAX_EVENT_BYTES == 262_144u64
+        assert MESH_MAX_READ_EVENTS == 500u64
+
+        let root = "/mesh-bounds"
+        let cfg = EventLogConfig { max_event_bytes: 512u64, max_read_events: 3u64 }
+        let too_big = try {
+            let _ = publish(root, cfg, PublishInput {
+                topic: "t",
+                from: test_sender(),
+                text: .Some(repeated("a", 600u64)),
+                now_ms: .Some(100u64),
+            })?
+            false
+        } catch {
+            MeshEventError.EventTooLarge { .. } => true,
+            _ => ?,
+        }
+        assert too_big
+
+        let e1 = publish(root, cfg, PublishInput { topic: "t", from: test_sender(), text: .Some("one"), now_ms: .Some(100u64) })?
+        assert e1.seq == 1u64
+
+        // Simulate crash mid-append and stale sequence file: repair truncates partial line and keeps seq monotonic.
+        std.sys.Fs.write(std.path.join(root, "sequence"), std.bytes.of_str("0"))?
+        pi_bloodmode.mesh.lock.append_line_durable(std.path.join(root, "events.jsonl"), "{\"sequence\":999", .Default)?
+
+        let e2 = publish(root, cfg, PublishInput { topic: "t", from: test_sender(), text: .Some("two"), now_ms: .Some(101u64) })?
+        assert e2.seq == 2u64
+        let _ = publish(root, cfg, PublishInput { topic: "t", from: test_sender(), text: .Some("three"), now_ms: .Some(102u64) })?
+        let _ = publish(root, cfg, PublishInput { topic: "t", from: test_sender(), text: .Some("four"), now_ms: .Some(103u64) })?
+
+        // max_read_events caps limit even when caller asks for 500.
+        let page = read(root, cfg, ReadEventsInput { after_seq: .Some(0u64), limit: 500u64, now_ms: .Some(103u64) })?
+        assert page.events.len() == 3u64
+        assert page.has_more
+        assert page.events[0].seq == 1u64
+        assert page.events[2].seq == 3u64
+    }
+}
+
+test "bounded tail compaction trims old events bumps generation and keeps monotonic seq" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("ev-host")
+        let root = "/mesh-compact"
+        let cfg = EventLogConfig {
+            max_event_bytes: 1_024u64,
+            max_read_events: 100u64,
+            max_event_log_bytes: 1_400u64,
+            retained_event_log_bytes: 800u64,
+        }
+        let body = repeated("x", 220u64)
+        for i in 1u64..=10u64 {
+            let ev = publish(root, cfg, PublishInput {
+                topic: "logs",
+                from: test_sender(),
+                text: .Some(body.clone()),
+                now_ms: .Some(1_000u64 + i),
+            })?
+            assert ev.seq == i
+        }
+        let gen = read_generation(root)
+        assert gen >= 1u64
+        let size = std.sys.Fs.stat(std.path.join(root, "events.jsonl"))?.len
+        assert size <= 1_400u64
+
+        let page = read(root, cfg, ReadEventsInput { after_seq: .Some(0u64), limit: 100u64, now_ms: .Some(2_000u64) })?
+        assert page.generation == gen
+        assert page.events.len() >= 1u64
+        assert page.events.len() < 10u64
+        assert page.events[page.events.len() - 1u64].seq == 10u64
+
+        // Next publish continues strictly monotonically at 11.
+        let e11 = publish(root, cfg, PublishInput { topic: "logs", from: test_sender(), text: .Some("after"), now_ms: .Some(2_001u64) })?
+        assert e11.seq == 11u64
+        assert latest_sequence(root) == 11u64
+    }
+}
+
+test "scheduled events support after_ms at_ms key replacement cancellation and lazy due materialization" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("ev-host")
+        let root = "/mesh-sched"
+        let cfg = EventLogConfig {}
+
+        // Replace by key leaves one schedule with a new id.
+        let s1 = schedule(root, cfg, ScheduleInput {
+            topic: "jobs",
+            kind: "tick",
+            from: test_sender(),
+            text: .Some("v1"),
+            when: .AfterMs { ms: 60_000u64 },
+            key: .Some("nightly"),
+            now_ms: .Some(10_000u64),
+        })?
+        let s2 = schedule(root, cfg, ScheduleInput {
+            topic: "jobs",
+            kind: "tick",
+            from: test_sender(),
+            text: .Some("v2"),
+            when: .AtMs { epoch_ms: 80_000u64 },
+            key: .Some("nightly"),
+            now_ms: .Some(10_001u64),
+        })?
+        assert s1.id != s2.id
+        assert s2.due_at_ms == 80_000u64
+
+        let s_early = schedule(root, cfg, ScheduleInput {
+            topic: "jobs",
+            kind: "early",
+            from: test_sender(),
+            text: .Some("first-due"),
+            when: .AfterMs { ms: 5_000u64 },
+            now_ms: .Some(10_002u64),
+        })?
+        let s_mid = schedule(root, cfg, ScheduleInput {
+            topic: "jobs",
+            kind: "mid",
+            from: test_sender(),
+            text: .Some("second-due"),
+            when: .AtMs { epoch_ms: 20_000u64 },
+            now_ms: .Some(10_003u64),
+        })?
+
+        // Before due time: all 3 pending in due-time order, 0 in event log.
+        let pending = list_scheduled(root, cfg, .Some("jobs"), 100u64, .Some(12_000u64))?
+        assert pending.len() == 3u64
+        assert pending[0].id == s_early.id
+        assert pending[1].id == s_mid.id
+        assert pending[2].id == s2.id
+        let before_read = read(root, cfg, ReadEventsInput { topic: .Some("jobs"), now_ms: .Some(12_000u64) })?
+        assert before_read.events.is_empty()
+
+        // Cancel "nightly" by key; second cancel returns false.
+        assert unschedule(root, cfg, "nightly")?
+        assert !unschedule(root, cfg, "nightly")?
+        assert list_scheduled(root, cfg, .Some("jobs"), 100u64, .Some(12_000u64))?.len() == 2u64
+
+        // Lazy materialization on read at t=25_000 releases both due events in deterministic due order.
+        let after_read = read(root, cfg, ReadEventsInput { topic: .Some("jobs"), now_ms: .Some(25_000u64) })?
+        assert after_read.events.len() == 2u64
+        assert after_read.events[0].id == s_early.id
+        assert after_read.events[0].text == .Some("first-due")
+        assert after_read.events[0].scheduled == .Some(ScheduledMeta { due_at_ms: 15_002u64, key: .None })
+        assert after_read.events[1].id == s_mid.id
+        assert after_read.events[1].text == .Some("second-due")
+        assert after_read.events[1].scheduled == .Some(ScheduledMeta { due_at_ms: 20_000u64, key: .None })
+        assert list_scheduled(root, cfg, .None, 100u64, .Some(25_000u64))?.is_empty()
+
+        // Lazy materialization also fires on list_scheduled and before ordinary publish.
+        let s_later = schedule(root, cfg, ScheduleInput {
+            topic: "jobs",
+            from: test_sender(),
+            text: .Some("via-list"),
+            when: .AtMs { epoch_ms: 30_000u64 },
+            now_ms: .Some(25_000u64),
+        })?
+        assert list_scheduled(root, cfg, .Some("jobs"), 100u64, .Some(30_000u64))?.is_empty()
+        let _ = schedule(root, cfg, ScheduleInput {
+            topic: "jobs",
+            from: test_sender(),
+            text: .Some("due-before-plain"),
+            when: .AtMs { epoch_ms: 40_000u64 },
+            now_ms: .Some(31_000u64),
+        })?
+        let plain = publish(root, cfg, PublishInput {
+            topic: "jobs",
+            from: test_sender(),
+            text: .Some("plain"),
+            now_ms: .Some(45_000u64),
+        })?
+        let all = read(root, cfg, ReadEventsInput { topic: .Some("jobs"), now_ms: .Some(45_000u64) })?
+        assert all.events.len() == 5u64
+        assert all.events[2].id == s_later.id
+        assert all.events[3].text == .Some("due-before-plain")
+        assert all.events[4].id == plain.id
+    }
+}
+
+test "schedule enforces 366d bound 1000 pending cap and fails closed on damaged schedules" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("ev-host")
+        assert MESH_MAX_PENDING_SCHEDULES == 1_000u64
+        assert MESH_MAX_SCHEDULE_AHEAD_MS == 31_622_400_000u64
+
+        let root = "/mesh-sched-bounds"
+        let cfg = EventLogConfig { max_event_bytes: 1_024u64 }
+
+        // Exceeding 366 days ahead is rejected for both AfterMs and AtMs.
+        let too_far_after = try {
+            let _ = schedule(root, cfg, ScheduleInput {
+                topic: "t",
+                from: test_sender(),
+                when: .AfterMs { ms: MESH_MAX_SCHEDULE_AHEAD_MS + 1u64 },
+                now_ms: .Some(1_000u64),
+            })?
+            false
+        } catch {
+            MeshEventError.ScheduleTooFarAhead { .. } => true,
+            _ => ?,
+        }
+        assert too_far_after
+
+        let too_far_at = try {
+            let _ = schedule(root, cfg, ScheduleInput {
+                topic: "t",
+                from: test_sender(),
+                when: .AtMs { epoch_ms: 1_000u64 + MESH_MAX_SCHEDULE_AHEAD_MS + 1u64 },
+                now_ms: .Some(1_000u64),
+            })?
+            false
+        } catch {
+            MeshEventError.ScheduleTooFarAhead { .. } => true,
+            _ => ?,
+        }
+        assert too_far_at
+
+        // Oversized payload is rejected at schedule time before persisting.
+        let too_large = try {
+            let _ = schedule(root, cfg, ScheduleInput {
+                topic: "t",
+                from: test_sender(),
+                text: .Some(repeated("z", 1_500u64)),
+                when: .AfterMs { ms: 1_000u64 },
+                now_ms: .Some(1_000u64),
+            })?
+            false
+        } catch {
+            MeshEventError.EventTooLarge { .. } => true,
+            _ => ?,
+        }
+        assert too_large
+
+        // Seed exactly 1000 pending schedules (one keyed "slot-0") to verify cap + key replacement.
+        std.sys.Fs.make_dir_all(root)?
+        let raw_scheds: str = "{\"format\":1,\"schedules\":["
+        for i in 0u64..1_000u64 {
+            if i > 0u64 { raw_scheds.push(",") }
+            let key_field = if i == 0u64 { ",\"key\":\"slot-0\"" } else { "" }
+            raw_scheds.push("{\"id\":\"id-${i}\"${key_field},\"topic\":\"t\",\"kind\":\"message\",\"from\":{\"id\":\"a\",\"name\":\"a\",\"kind\":\"agent\"},\"dueAt\":999999,\"createdAt\":1000}")
+        }
+        raw_scheds.push("]}")
+        std.sys.Fs.write(std.path.join(root, "schedules.json"), std.bytes.of_str(raw_scheds))?
+
+        let cap_hit = try {
+            let _ = schedule(root, cfg, ScheduleInput {
+                topic: "t",
+                from: test_sender(),
+                when: .AtMs { epoch_ms: 500_000u64 },
+                now_ms: .Some(1_000u64),
+            })?
+            false
+        } catch {
+            MeshEventError.TooManyPendingSchedules { limit } => limit == 1_000u64,
+            _ => ?,
+        }
+        assert cap_hit
+
+        // Replacing an existing key at 1000 succeeds without exceeding the cap.
+        let replaced = schedule(root, cfg, ScheduleInput {
+            topic: "t",
+            from: test_sender(),
+            when: .AtMs { epoch_ms: 500_000u64 },
+            key: .Some("slot-0"),
+            now_ms: .Some(1_000u64),
+        })?
+        assert replaced.key == .Some("slot-0")
+
+        // Damaged schedules.json fails closed on mutations, but does NOT block ordinary publish or read.
+        std.sys.Fs.write(std.path.join(root, "schedules.json"), std.bytes.of_str("{damaged"))?
+        let sched_err = try {
+            let _ = schedule(root, cfg, ScheduleInput {
+                topic: "t",
+                from: test_sender(),
+                when: .AfterMs { ms: 1_000u64 },
+                now_ms: .Some(1_000u64),
+            })?
+            false
+        } catch {
+            MeshEventError.DamagedScheduleFile { .. } => true,
+            _ => ?,
+        }
+        assert sched_err
+        let unsched_err = try {
+            let _ = unschedule(root, cfg, "slot-0")?
+            false
+        } catch {
+            MeshEventError.DamagedScheduleFile { .. } => true,
+            _ => ?,
+        }
+        assert unsched_err
+
+        let ev = publish(root, cfg, PublishInput { topic: "t", from: test_sender(), text: .Some("ok"), now_ms: .Some(2_000u64) })?
+        assert ev.seq == 1u64
+        let page = read(root, cfg, ReadEventsInput { topic: .Some("t"), now_ms: .Some(2_000u64) })?
+        assert page.events.len() == 1u64
+        assert std.sys.Fs.read_text(std.path.join(root, "schedules.json"))? == "{damaged"
+    }
+}

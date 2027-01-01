@@ -1,0 +1,558 @@
+// Tests for pi_bloodmode.schema: hypothesize -> verify -> commit, drift rejection, rollback, quarantine, abort, and enforce policy.
+namespace pi_bloodmode.schema
+
+priv fn schema_identity() -> pi_bloodmode.mesh.events.MessageSender {
+    pi_bloodmode.mesh.events.MessageSender {
+        id: "session:schema-test",
+        name: "main",
+        kind: .Main,
+        session_id: .Some("s-schema"),
+    }
+}
+
+priv fn make_controller(
+    cwd: str,
+    mode: pi_bloodmode.config.SchemaMode,
+    ttl_ms: u64 = 30_000u64,
+) -> (SchemaController, pi_bloodmode.state.StateStore)
+    needs { std.sys.Fs } fails { SchemaError, std.sys.IoError } {
+    let mesh_root = std.path.join(cwd, ".pi/fabric/mesh")
+    let mesh = pi_bloodmode.mesh.MeshStore.open(mesh_root)?
+    let st = pi_bloodmode.state.StateStore.new(mesh)
+    let cfg = pi_bloodmode.config.SchemaConfig {
+        mode: mode,
+        certificate_ttl_ms: ttl_ms,
+        max_files: 100u64,
+        max_bytes: 10_485_760u64,
+        trusted_commands: Map.new(),
+    }
+    let ctrl = SchemaController.new(cwd, cfg, mesh, schema_identity(), .Some(st.clone()))?
+    (move ctrl, move st)
+}
+
+test "is_action_allowed_in_enforce_mode allows only read-only allowlist plus schema lifecycle and blocks mutations and external refs" {
+    let allowed: Vec<str> = [
+        "pi.read",
+        "pi.grep",
+        "pi.find",
+        "pi.ls",
+        "memory.recall",
+        "memory.expand",
+        "memory.outline",
+        "memory.sessions",
+        "state.get",
+        "state.history",
+        "state.complexity",
+        "mesh.self",
+        "mesh.read",
+        "mesh.members",
+        "mesh.get",
+        "mesh.list",
+        "decisions.list",
+        "programs.list",
+        "programs.get",
+        "mesh.scheduled",
+        "mesh.grants",
+        "compact.status",
+        "compact.pressure",
+        "cache.status",
+        "thinking.status",
+        "components.list",
+        "components.describe",
+        "components.status",
+        "components.graph",
+        "schema.status",
+        "schema.hypothesize",
+        "schema.verify",
+        "schema.commit",
+        "schema.abort",
+    ]
+    for i in 0u64..allowed.len() {
+        assert is_action_allowed_in_enforce_mode(allowed[i])
+    }
+
+    let blocked: Vec<str> = [
+        "pi.write",
+        "pi.edit",
+        "pi.bash",
+        "actors.spawn",
+        "actors.send",
+        "agents.run",
+        "agents.spawn",
+        "mcp.call",
+        "mcp.github.create_issue",
+        "mesh.put",
+        "mesh.publish",
+        "mesh.delete",
+        "state.transition",
+        "state.verify",
+        "decisions.raise",
+        "programs.run",
+        "components.reload",
+        "external.read",
+        "schema.top_level_tool.sdk_custom_tool",
+        "",
+    ]
+    for i in 0u64..blocked.len() {
+        assert !is_action_allowed_in_enforce_mode(blocked[i])
+    }
+}
+
+test "SchemaController authorize enforces Off Audit and Enforce modes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("auth-host")
+        std.sys.Fs.make_dir_all("/sc-off")?
+        std.sys.Fs.make_dir_all("/sc-audit")?
+        std.sys.Fs.make_dir_all("/sc-enforce")?
+
+        let (off_ctrl, _) = make_controller("/sc-off", .Off)?
+        assert off_ctrl.authorize("pi.write", "c1", .Some(1u64))? == .Allowed
+
+        let (audit_ctrl, _) = make_controller("/sc-audit", .Audit)?
+        assert audit_ctrl.authorize("pi.read", "c2", .Some(2u64))? == .Allowed
+        assert audit_ctrl.authorize("pi.write", "c2", .Some(3u64))? is .AuditWouldBlock { .. }
+
+        let (enf_ctrl, _) = make_controller("/sc-enforce", .Enforce)?
+        assert enf_ctrl.authorize("schema.commit", "c3", .Some(4u64))? == .Allowed
+        assert enf_ctrl.authorize("components.graph", "c3", .Some(5u64))? == .Allowed
+        let denied = try {
+            let _ = enf_ctrl.authorize("components.reload", "c3", .Some(6u64))?
+            false
+        } catch { SchemaError.BlockedInEnforceMode { ref_str: "components.reload", .. } => true, _ => ? }
+        assert denied
+    }
+}
+
+test "full hypothesize -> verify -> commit happy path advances generation and consumes certificate single-use" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("happy-host")
+        let cwd = "/sc-happy"
+        std.sys.Fs.make_dir_all(cwd)?
+        let orig = "alpha\n"
+        std.sys.Fs.write("${cwd}/a.txt", std.bytes.of_str(orig))?
+
+        let (ctrl, _) = make_controller(cwd, .Enforce)?
+
+        let hyp = ctrl.hypothesize(HypothesizeInput {
+            label: "update-a",
+            summary: "replace alpha with beta",
+            evidence: [.FileContains { path: "a.txt", literal: "alpha" }],
+            invocation_id: "inv-1",
+            now_ms: .Some(10_000u64),
+        })?
+        assert hyp.state == .Hypothesized
+        assert hyp.generation == 0u64
+
+        let ver = ctrl.verify(VerifyHypothesisInput {
+            hypothesis_id: hyp.hypothesis_id.clone(),
+            invocation_id: "inv-1",
+            now_ms: .Some(10_001u64),
+        })?
+        assert ver.verified
+        assert ver.state == .Verified
+        let .Some(cert) = ver.certificate else { assert false; return }
+        let raw_token = std.Redacted.expose(cert.token).to_owned()
+
+        // Certificate secret MUST NOT be persisted in CAS state.json.
+        let cas_raw = std.sys.Fs.read_text(ctrl.mesh.state_path())?
+        assert !cas_raw.contains(raw_token)
+        assert cas_raw.contains(cert.token_hash)
+
+        let committed = ctrl.commit(CommitInput {
+            hypothesis_id: hyp.hypothesis_id.clone(),
+            certificate: std.Redacted.new(raw_token.clone()),
+            operations: [.Edit {
+                path: "a.txt",
+                old_text: "alpha",
+                new_text: "beta",
+                expected_sha256: pi_bloodmode.state.verify.sha256_text(orig),
+            }],
+            postconditions: [.FileContains { path: "a.txt", literal: "beta" }],
+            invocation_id: "inv-1",
+            now_ms: .Some(10_002u64),
+        })?
+        assert committed.outcome == .Committed
+        assert committed.generation == 1u64
+        assert std.sys.Fs.read_text("${cwd}/a.txt")? == "beta\n"
+
+        let st = ctrl.status(.Some("inv-1"))?
+        assert st.generation == 1u64
+        assert st.last_outcome == .Some(.Committed)
+        assert st.hypotheses.len() == 1u64
+        assert st.hypotheses[0].state == .Committed
+
+        // Replaying the same certificate MUST fail closed!
+        let replay_rejected = try {
+            let _ = ctrl.commit(CommitInput {
+                hypothesis_id: hyp.hypothesis_id,
+                certificate: std.Redacted.new(raw_token),
+                operations: [.Delete {
+                    path: "a.txt",
+                    expected_sha256: pi_bloodmode.state.verify.sha256_text("beta\n"),
+                }],
+                postconditions: [.FileAbsent { path: "a.txt" }],
+                invocation_id: "inv-1",
+                now_ms: .Some(10_003u64),
+            })?
+            false
+        } catch {
+            SchemaError.CertificateRejected { error: .NotActive { status: .Consumed } } => true,
+            _ => ?,
+        }
+        assert replay_rejected
+    }
+}
+
+test "workspace drift between verify and commit and state head drift are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("drift-host")
+        let cwd = "/sc-drift"
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.write("${cwd}/a.txt", std.bytes.of_str("alpha\n"))?
+
+        let (ctrl, st_store) = make_controller(cwd, .Enforce)?
+        let hyp = ctrl.hypothesize(HypothesizeInput {
+            label: "drift-check",
+            summary: "detect workspace drift",
+            evidence: [.FileExists { path: "a.txt" }],
+            invocation_id: "inv-drift",
+            now_ms: .Some(20_000u64),
+        })?
+        let ver = ctrl.verify(VerifyHypothesisInput {
+            hypothesis_id: hyp.hypothesis_id.clone(),
+            invocation_id: "inv-drift",
+            now_ms: .Some(20_001u64),
+        })?
+        assert ver.verified
+        let .Some(cert) = ver.certificate else { assert false; return }
+        let raw_token = std.Redacted.expose(cert.token).to_owned()
+
+        // Mutate workspace AFTER verify, BEFORE commit.
+        std.sys.Fs.write("${cwd}/a.txt", std.bytes.of_str("drifted\n"))?
+        let ws_drifted = try {
+            let _ = ctrl.commit(CommitInput {
+                hypothesis_id: hyp.hypothesis_id,
+                certificate: std.Redacted.new(raw_token),
+                operations: [.Delete {
+                    path: "a.txt",
+                    expected_sha256: pi_bloodmode.state.verify.sha256_text("drifted\n"),
+                }],
+                postconditions: [.FileAbsent { path: "a.txt" }],
+                invocation_id: "inv-drift",
+                now_ms: .Some(20_002u64),
+            })?
+            false
+        } catch { SchemaError.WorkspaceDrift { .. } => true, _ => ? }
+        assert ws_drifted
+
+        // Now verify state head change between verify and commit is rejected.
+        let hyp2 = ctrl.hypothesize(HypothesizeInput {
+            label: "head-drift",
+            summary: "detect head drift",
+            evidence: [.FileExists { path: "a.txt" }],
+            invocation_id: "inv-head",
+            now_ms: .Some(20_010u64),
+        })?
+        let ver2 = ctrl.verify(VerifyHypothesisInput {
+            hypothesis_id: hyp2.hypothesis_id.clone(),
+            invocation_id: "inv-head",
+            now_ms: .Some(20_011u64),
+        })?
+        assert ver2.verified
+        let .Some(cert2) = ver2.certificate else { assert false; return }
+        let raw_token2 = std.Redacted.expose(cert2.token).to_owned()
+
+        let _ = st_store.transition(pi_bloodmode.state.TransitionInput {
+            label: "advance",
+            to: "moved",
+            summary: "state moved after verify",
+        }, schema_identity(), cwd, .Some(20_012u64))?
+
+        let head_drifted = try {
+            let _ = ctrl.commit(CommitInput {
+                hypothesis_id: hyp2.hypothesis_id,
+                certificate: std.Redacted.new(raw_token2),
+                operations: [.Delete {
+                    path: "a.txt",
+                    expected_sha256: pi_bloodmode.state.verify.sha256_text("drifted\n"),
+                }],
+                postconditions: [.FileAbsent { path: "a.txt" }],
+                invocation_id: "inv-head",
+                now_ms: .Some(20_013u64),
+            })?
+            false
+        } catch {
+            SchemaError.CertificateRejected { error: .HeadChanged } => true,
+            _ => ?,
+        }
+        assert head_drifted
+    }
+}
+
+test "commit rolls back exact before-images on postcondition failure and supports abort and expiry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("rb-host")
+        let cwd = "/sc-rb"
+        std.sys.Fs.make_dir_all(cwd)?
+        let orig = "alpha\n"
+        std.sys.Fs.write("${cwd}/a.txt", std.bytes.of_str(orig))?
+
+        let (ctrl, _) = make_controller(cwd, .Enforce, 1_000u64)?
+        let hyp = ctrl.hypothesize(HypothesizeInput {
+            label: "rollback-case",
+            summary: "failed postcondition restores exact workspace",
+            evidence: [.FileExists { path: "a.txt" }],
+            invocation_id: "inv-rb",
+            now_ms: .Some(30_000u64),
+        })?
+        let ver = ctrl.verify(VerifyHypothesisInput {
+            hypothesis_id: hyp.hypothesis_id.clone(),
+            invocation_id: "inv-rb",
+            now_ms: .Some(30_001u64),
+        })?
+        let .Some(cert) = ver.certificate else { assert false; return }
+        let raw_token = std.Redacted.expose(cert.token).to_owned()
+
+        // Expired attempt rejected before consumption.
+        let expired = try {
+            let _ = ctrl.commit(CommitInput {
+                hypothesis_id: hyp.hypothesis_id.clone(),
+                certificate: std.Redacted.new(raw_token.clone()),
+                operations: [.Edit {
+                    path: "a.txt",
+                    old_text: "alpha",
+                    new_text: "beta",
+                    expected_sha256: pi_bloodmode.state.verify.sha256_text(orig),
+                }],
+                postconditions: [.FileContains { path: "a.txt", literal: "beta" }],
+                invocation_id: "inv-rb",
+                now_ms: .Some(32_000u64),
+            })?
+            false
+        } catch { SchemaError.CertificateRejected { error: .Expired { .. } } => true, _ => ? }
+        assert expired
+
+        // Failing postcondition across edit + new file creation rolls back cleanly!
+        let rb = ctrl.commit(CommitInput {
+            hypothesis_id: hyp.hypothesis_id,
+            certificate: std.Redacted.new(raw_token),
+            operations: [
+                .Edit {
+                    path: "a.txt",
+                    old_text: "alpha",
+                    new_text: "beta",
+                    expected_sha256: pi_bloodmode.state.verify.sha256_text(orig),
+                },
+                .Write {
+                    path: "new.txt",
+                    content: "created-then-removed\n",
+                    expected: .Absent,
+                },
+            ],
+            postconditions: [.FileContains { path: "a.txt", literal: "never-present" }],
+            invocation_id: "inv-rb",
+            now_ms: .Some(30_500u64),
+        })?
+        assert rb.outcome == .RolledBack
+        assert rb.generation == 0u64
+        assert std.sys.Fs.read_text("${cwd}/a.txt")? == orig
+        assert !std.sys.Fs.exists("${cwd}/new.txt")?
+        assert ctrl.status(.None)?.last_outcome == .Some(.RolledBack)
+
+        // Abort invalidates hypothesis and certificate.
+        let hyp_ab = ctrl.hypothesize(HypothesizeInput {
+            label: "abort-me",
+            summary: "abort test",
+            evidence: [.FileExists { path: "a.txt" }],
+            invocation_id: "inv-ab",
+            now_ms: .Some(31_000u64),
+        })?
+        let ver_ab = ctrl.verify(VerifyHypothesisInput {
+            hypothesis_id: hyp_ab.hypothesis_id.clone(),
+            invocation_id: "inv-ab",
+            now_ms: .Some(31_001u64),
+        })?
+        let .Some(cert_ab) = ver_ab.certificate else { assert false; return }
+        let raw_ab = std.Redacted.expose(cert_ab.token).to_owned()
+        let ab = ctrl.abort(AbortInput {
+            hypothesis_id: hyp_ab.hypothesis_id.clone(),
+            certificate: .Some(std.Redacted.new(raw_ab.clone())),
+            invocation_id: "inv-ab",
+            now_ms: .Some(31_002u64),
+        })?
+        assert ab.state == .Aborted
+        let post_abort = try {
+            let _ = ctrl.commit(CommitInput {
+                hypothesis_id: hyp_ab.hypothesis_id,
+                certificate: std.Redacted.new(raw_ab),
+                operations: [.Delete {
+                    path: "a.txt",
+                    expected_sha256: pi_bloodmode.state.verify.sha256_text(orig),
+                }],
+                postconditions: [.FileAbsent { path: "a.txt" }],
+                invocation_id: "inv-ab",
+                now_ms: .Some(31_003u64),
+            })?
+            false
+        } catch {
+            SchemaError.CertificateRejected { error: .NotActive { status: .Aborted } } => true,
+            _ => ?,
+        }
+        assert post_abort
+    }
+}
+
+test "commit transitions to Quarantined when a trusted postcondition swaps target with a symlink" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-schema-quarantine-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cwd = std.path.join(tmp.path(), "ws")
+        let outside = std.path.join(tmp.path(), "outside.txt")
+        std.sys.Fs.make_dir_all(cwd)?
+        let target = std.path.join(cwd, "a.txt")
+        let orig = "alpha\n"
+        std.sys.Fs.write(target, std.bytes.of_str(orig))?
+        std.sys.Fs.write(outside, std.bytes.of_str("outside-safe\n"))?
+
+        let mesh = pi_bloodmode.mesh.MeshStore.open(std.path.join(cwd, ".pi/fabric/mesh"))?
+        let cmds = Map.new<str, pi_bloodmode.config.SchemaTrustedCommand>()
+        cmds.insert("swap_symlink", pi_bloodmode.config.SchemaTrustedCommand {
+            command: "rm -f a.txt && ln -s \"${outside}\" a.txt",
+            args: [],
+            shell: true,
+            timeout_ms: 5_000u64,
+        })
+        let cfg = pi_bloodmode.config.SchemaConfig {
+            mode: .Enforce,
+            certificate_ttl_ms: 30_000u64,
+            max_files: 100u64,
+            max_bytes: 10_485_760u64,
+            trusted_commands: move cmds,
+        }
+        let ctrl = SchemaController.new(cwd, cfg, mesh, schema_identity(), .None)?
+        let hyp = ctrl.hypothesize(HypothesizeInput {
+            label: "quarantine-test",
+            summary: "unsafe rollback triggers quarantine",
+            evidence: [.FileExists { path: "a.txt" }],
+            invocation_id: "inv-q",
+            now_ms: .Some(40_000u64),
+        })?
+        let ver = ctrl.verify(VerifyHypothesisInput {
+            hypothesis_id: hyp.hypothesis_id.clone(),
+            invocation_id: "inv-q",
+            now_ms: .Some(40_001u64),
+        })?
+        assert ver.verified
+        let .Some(cert) = ver.certificate else { assert false; return }
+        let raw_tok = std.Redacted.expose(cert.token).to_owned()
+
+        let res = ctrl.commit(CommitInput {
+            hypothesis_id: hyp.hypothesis_id,
+            certificate: std.Redacted.new(raw_tok),
+            operations: [.Edit {
+                path: "a.txt",
+                old_text: "alpha",
+                new_text: "beta",
+                expected_sha256: pi_bloodmode.state.verify.sha256_text(orig),
+            }],
+            postconditions: [.TrustedCommand { name: "swap_symlink" }],
+            invocation_id: "inv-q",
+            now_ms: .Some(40_002u64),
+        })?
+        assert res.outcome == .Quarantined
+        assert res.rollback_error.is_some()
+        assert ctrl.status(.None)?.last_outcome == .Some(.Quarantined)
+        // The outside symlink target MUST remain untouched!
+        assert std.sys.Fs.read_text(outside)? == "outside-safe\n"
+    }
+}
+
+test "SchemaController recovers applying crash journal on startup" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("rec-host")
+        let cwd = "/sc-recover"
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.write("${cwd}/a.txt", std.bytes.of_str("mutated\n"))?
+        let mesh_root = std.path.join(cwd, ".pi/fabric/mesh")
+        let mesh = pi_bloodmode.mesh.MeshStore.open(mesh_root)?
+        let jpath = std.path.join(mesh_root, "schema-transactions/crashed.json")
+        let orig_b64 = std.enc.base64_str(std.bytes.of_str("original\n").view_of(), std.enc.Base64.Standard)
+        pi_bloodmode.schema.transaction.write_journal(jpath, pi_bloodmode.schema.transaction.TransactionJournal {
+            format: 1u64,
+            id: "crashed",
+            status: .Applying,
+            before: [pi_bloodmode.schema.transaction.BeforeImage {
+                path: "a.txt",
+                absolute: "${cwd}/a.txt",
+                existed: true,
+                content_base64: .Some(move orig_b64),
+                mode: 420u32,
+            }],
+            created_at_ms: 50_000u64,
+            error: .None,
+        })?
+
+        let cfg = pi_bloodmode.config.SchemaConfig { mode: .Enforce }
+        let _ctrl = SchemaController.new(cwd, cfg, mesh, schema_identity(), .None)?
+        assert std.sys.Fs.read_text("${cwd}/a.txt")? == "original\n"
+        let recovered = pi_bloodmode.schema.transaction.read_journal(jpath)?
+        assert recovered.status == .RolledBack
+    }
+}
+
+test "path escape in commit operations is rejected before consuming certificate" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("esc-host")
+        let cwd = "/sc-escape"
+        std.sys.Fs.make_dir_all(cwd)?
+        let orig = "alpha\n"
+        std.sys.Fs.write("${cwd}/a.txt", std.bytes.of_str(orig))?
+        let (ctrl, _) = make_controller(cwd, .Enforce)?
+
+        let hyp = ctrl.hypothesize(HypothesizeInput {
+            label: "esc-test",
+            summary: "escape rejected before consume",
+            evidence: [.FileExists { path: "a.txt" }],
+            invocation_id: "inv-esc",
+            now_ms: .Some(60_000u64),
+        })?
+        let ver = ctrl.verify(VerifyHypothesisInput {
+            hypothesis_id: hyp.hypothesis_id.clone(),
+            invocation_id: "inv-esc",
+            now_ms: .Some(60_001u64),
+        })?
+        let .Some(cert) = ver.certificate else { assert false; return }
+        let raw_tok = std.Redacted.expose(cert.token).to_owned()
+
+        // Escaping operation fails BEFORE certificate consumption.
+        let esc_failed = try {
+            let _ = ctrl.commit(CommitInput {
+                hypothesis_id: hyp.hypothesis_id.clone(),
+                certificate: std.Redacted.new(raw_tok.clone()),
+                operations: [.Write { path: "../escape.txt", content: "x", expected: .Absent }],
+                postconditions: [.FileExists { path: "a.txt" }],
+                invocation_id: "inv-esc",
+                now_ms: .Some(60_002u64),
+            })?
+            false
+        } catch { SchemaError.Transaction { error: .PathInvalid { .. } } => true, _ => ? }
+        assert esc_failed
+
+        // Certificate is still Active and usable for a valid commit!
+        let committed = ctrl.commit(CommitInput {
+            hypothesis_id: hyp.hypothesis_id,
+            certificate: std.Redacted.new(raw_tok),
+            operations: [.Edit {
+                path: "a.txt",
+                old_text: "alpha",
+                new_text: "gamma",
+                expected_sha256: pi_bloodmode.state.verify.sha256_text(orig),
+            }],
+            postconditions: [.FileContains { path: "a.txt", literal: "gamma" }],
+            invocation_id: "inv-esc",
+            now_ms: .Some(60_003u64),
+        })?
+        assert committed.outcome == .Committed
+        assert std.sys.Fs.read_text("${cwd}/a.txt")? == "gamma\n"
+    }
+}

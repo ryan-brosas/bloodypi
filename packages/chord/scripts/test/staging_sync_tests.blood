@@ -1,0 +1,299 @@
+// Unit tests for pi_chord staging controller, binary framing + fencing, remote relay, sync outbox, and telemetry schema.
+namespace pi_chord.tests.staging_sync
+
+test "host.staging: admission control and drain-before-promote lifecycle" {
+    let ctrl = pi_chord.host.staging.StagingController.new()
+    assert ctrl.phase == .Idle
+    assert ctrl.active_generation == 1u64
+
+    let g_work1 = ctrl.admit_work()?
+    assert g_work1 == 1u64
+    assert ctrl.in_flight() == 1u64
+
+    let staged_gen = ctrl.stage("plugin-v2")?
+    assert staged_gen == 2u64
+    assert ctrl.phase == .Staged
+
+    // Work is still admitted on generation 1 while staged (before draining begins).
+    let g_work2 = ctrl.admit_work()?
+    assert g_work2 == 1u64
+    assert ctrl.in_flight() == 2u64
+
+    ctrl.begin_drain()?
+    assert ctrl.phase == .Draining
+    assert !ctrl.can_promote()
+
+    // New work is refused while draining.
+    let blocked = try {
+        let _ = ctrl.admit_work()?
+        false
+    } catch {
+        pi_chord.contracts.ChordError { code, .. } => code == .Unavailable,
+    }
+    assert blocked
+
+    // Promotion refuses to advance until all old in-flight work completes.
+    assert !ctrl.promote_when_drained()?
+    assert ctrl.phase == .Draining
+
+    ctrl.finish_old_work()?
+    assert ctrl.in_flight() == 1u64
+    assert !ctrl.promote_when_drained()?
+
+    ctrl.finish_old_work()?
+    assert ctrl.in_flight() == 0u64
+    assert ctrl.can_promote()
+    assert ctrl.promote_when_drained()?
+    assert ctrl.phase == .Active
+    assert ctrl.active_generation == 2u64
+    assert ctrl.active_label == "plugin-v2"
+
+    // Once active, work admits on generation 2.
+    let g_work3 = ctrl.admit_work()?
+    assert g_work3 == 2u64
+}
+
+test "link.framing: length-prefixed binary FrameDecoder chunking and stale-epoch fencing" {
+    let f1 = pi_chord.link.framing.encode_frame_str(2u64, "hello")?
+    let f2 = pi_chord.link.framing.encode_frame_str(2u64, "world-frame")?
+    let stale = pi_chord.link.framing.encode_frame_str(1u64, "old-epoch")?
+
+    let combined = std.bytes.Bytes.new()
+    combined.push_bytes(f1.view_of())
+    combined.push_bytes(f2.view_of())
+    let wire = std.bytes.Bytes.into_vec(move combined)
+
+    // Feed arbitrary split chunks (including partial header and partial body).
+    let dec = pi_chord.link.framing.FrameDecoder.default()
+    let out1 = dec.feed_bytes(wire.slice(0u64, 5u64).view_of())?
+    assert out1.is_empty()
+    assert dec.buffered_len() == 5u64
+
+    let out2 = dec.feed_bytes(wire.slice(5u64, 15u64).view_of())?
+    assert out2.is_empty()
+
+    let out3 = dec.feed_bytes(wire.slice(15u64, wire.len()).view_of())?
+    assert out3.len() == 2u64
+    assert dec.buffered_len() == 0u64
+    assert out3[0].epoch == 2u64
+    assert out3[0].payload_str()? == "hello"
+    assert out3[1].epoch == 2u64
+    assert out3[1].payload_str()? == "world-frame"
+
+    // Channel fencing accepts epoch 2 and rejects stale epoch 1.
+    let ch = pi_chord.link.framing.FencedChannelState.new(2u64, 1000u64)
+    let ok_frame = ch.accept_frame(out3[0], 1250u64)?
+    assert ok_frame.payload_str()? == "hello"
+    assert ch.last_heartbeat_ms == 1250u64
+    assert !ch.is_stale_heartbeat(1500u64, 500u64)
+    assert ch.is_stale_heartbeat(1750u64, 500u64)
+
+    let stale_frames = dec.feed_bytes(stale.view_of())?
+    assert stale_frames.len() == 1u64
+    let rejected = try {
+        let _ = ch.accept_frame(stale_frames[0], 1300u64)?
+        false
+    } catch {
+        pi_chord.contracts.ChordError { code, reason, .. } => {
+            code == .Invalid && reason is .Some(r) && r == "stale_epoch"
+        }
+    }
+    assert rejected
+
+    // Advancing epoch to 3 makes epoch 2 stale too.
+    ch.advance_epoch(3u64, 2000u64)?
+    let rejected_v2 = try {
+        let _ = ch.accept_frame(out3[1], 2100u64)?
+        false
+    } catch {
+        pi_chord.contracts.ChordError { code, .. } => code == .Invalid,
+    }
+    assert rejected_v2
+
+    // Oversized frame fails with TooLarge.
+    let small_dec = pi_chord.link.framing.FrameDecoder.new(4u64)
+    let big = pi_chord.link.framing.encode_frame_str(3u64, "too-large-payload")?
+    let too_large = try {
+        let _ = small_dec.feed_bytes(big.view_of())?
+        false
+    } catch {
+        pi_chord.contracts.ChordError { code, .. } => code == .TooLarge,
+    }
+    assert too_large
+}
+
+test "remote.relay: bind_provider, hold_object, route_request, active_holds, and release_object" {
+    let relay = pi_chord.remote.relay.RemoteRelay.new()
+
+    // Holding before a provider is bound fails with Unavailable.
+    let missing_provider = try {
+        let _ = relay.hold_object("client-a", "session", "s1")?
+        false
+    } catch {
+        pi_chord.contracts.ChordError { code, .. } => code == .Unavailable,
+    }
+    assert missing_provider
+
+    relay.bind_provider("session", "worker-1", "ipc://worker-1", 1u64)?
+    let h1 = relay.hold_object("client-a", "session", "s1")?
+    let h2 = relay.hold_object("client-b", "session", "s2")?
+    assert relay.active_hold_count() == 2u64
+
+    let active = relay.active_holds()
+    assert active.len() == 2u64
+    assert active[0].hold_id == h1.hold_id
+    assert active[1].hold_id == h2.hold_id
+
+    let routed = relay.route_request(h1.hold_id, "append", "{\"text\":\"hi\"}")?
+    assert routed.provider_id == "worker-1"
+    assert routed.address == "ipc://worker-1"
+    assert routed.consumer_id == "client-a"
+    assert routed.object_key == "s1"
+    assert routed.method == "append"
+    assert relay.routed_request_count() == 1u64
+
+    assert relay.release_object(h1.hold_id)
+    assert !relay.release_object(h1.hold_id)
+    assert relay.active_hold_count() == 1u64
+
+    // Routing on a released hold fails with Released.
+    let after_release = try {
+        let _ = relay.route_request(h1.hold_id, "append", "{}")?
+        false
+    } catch {
+        pi_chord.contracts.ChordError { code, .. } => code == .Released,
+    }
+    assert after_release
+}
+
+test "sync.outbox: enqueue, take_batch, ack, nack_with_backoff, and exponential retry" {
+    let sched = pi_chord.sync.outbox.FlushSchedule.new(100u64, 500u64, 2u64, 1024u64)
+    assert sched.backoff_for_attempt(1u64) == 100u64
+    assert sched.backoff_for_attempt(2u64) == 200u64
+    assert sched.backoff_for_attempt(3u64) == 400u64
+    assert sched.backoff_for_attempt(4u64) == 500u64
+
+    let outbox = pi_chord.sync.outbox.SyncOutbox.new(sched)
+    let e1 = outbox.enqueue("sess-1", "{\"op\":1}", 1000u64)
+    let e2 = outbox.enqueue("sess-1", "{\"op\":2}", 1000u64)
+    let e3 = outbox.enqueue("sess-1", "{\"op\":3}", 1000u64)
+    assert outbox.pending_count() == 3u64
+
+    let b1 = outbox.take_batch(1000u64, 2u64)
+    assert b1.len() == 2u64
+    assert b1[0].seq == e1.seq && b1[0].attempts == 1u64
+    assert b1[1].seq == e2.seq && b1[1].attempts == 1u64
+    assert outbox.pending_count() == 1u64
+    assert outbox.in_flight_count() == 2u64
+
+    // Ack entry 1, nack entry 2 with backoff.
+    let acked = outbox.ack([e1.seq])
+    assert acked == 1u64
+    assert outbox.acked_through() == e1.seq
+
+    let retry_at = outbox.nack_with_backoff(e2.seq, 1050u64, "transient 503")?
+    assert retry_at == 1150u64
+    assert outbox.pending_count() == 2u64
+    assert outbox.in_flight_count() == 0u64
+
+    // Before backoff expires (t=1100), only e3 is eligible.
+    let b2 = outbox.take_batch(1100u64, 10u64)
+    assert b2.len() == 1u64
+    assert b2[0].seq == e3.seq
+    assert outbox.ack([e3.seq]) == 1u64
+
+    // Once backoff expires (t=1150), e2 is taken on attempt 2; second nack doubles delay to 200ms.
+    let b3 = outbox.take_batch(1150u64, 10u64)
+    assert b3.len() == 1u64
+    assert b3[0].seq == e2.seq && b3[0].attempts == 2u64
+    let retry_at_2 = outbox.nack_with_backoff(e2.seq, 1160u64, "still busy")?
+    assert retry_at_2 == 1360u64
+
+    // Final retry succeeds and empties outbox.
+    let b4 = outbox.take_batch(1360u64, 10u64)
+    assert b4.len() == 1u64
+    assert b4[0].attempts == 3u64
+    assert outbox.ack([e2.seq]) == 1u64
+    assert outbox.pending_count() == 0u64
+    assert outbox.unacked_count() == 0u64
+    assert outbox.acked_through() == e3.seq
+}
+
+test "sync.outbox: acked_through holds at contiguous watermark across out-of-order acks" {
+    let sched = pi_chord.sync.outbox.FlushSchedule.new(100u64, 500u64, 4u64, 4096u64)
+    let outbox = pi_chord.sync.outbox.SyncOutbox.new(sched)
+    assert outbox.acked_through() == 0u64
+
+    let e1 = outbox.enqueue("sess-gap", "{\"op\":1}", 1000u64)
+    let e2 = outbox.enqueue("sess-gap", "{\"op\":2}", 1000u64)
+    let e3 = outbox.enqueue("sess-gap", "{\"op\":3}", 1000u64)
+    assert outbox.acked_through() == 0u64
+
+    let batch = outbox.take_batch(1000u64, 3u64)
+    assert batch.len() == 3u64
+
+    // Ack e1, nack e2, then ack e3 out of order: watermark must stay at e1.seq while e2 is pending.
+    assert outbox.ack([e1.seq]) == 1u64
+    assert outbox.acked_through() == e1.seq
+
+    let retry_at = outbox.nack_with_backoff(e2.seq, 1010u64, "transient")?
+    assert retry_at == 1110u64
+    assert outbox.ack([e3.seq]) == 1u64
+    assert outbox.acked_through() == e1.seq
+
+    // Acking e2 drains the gap and empties the outbox, advancing acked_through to e3.seq.
+    let retry_batch = outbox.take_batch(1110u64, 4u64)
+    assert retry_batch.len() == 1u64 && retry_batch[0].seq == e2.seq
+    assert outbox.ack([e2.seq]) == 1u64
+    assert outbox.unacked_count() == 0u64
+    assert outbox.acked_through() == e3.seq
+
+    // Also verify advancing across a closed gap while a newer entry remains pending.
+    let e4 = outbox.enqueue("sess-gap", "{\"op\":4}", 1200u64)
+    let e5 = outbox.enqueue("sess-gap", "{\"op\":5}", 1200u64)
+    let e6 = outbox.enqueue("sess-gap", "{\"op\":6}", 1200u64)
+    let b2 = outbox.take_batch(1200u64, 2u64)
+    assert b2.len() == 2u64
+    let _ = outbox.nack_with_backoff(e4.seq, 1210u64, "retry")?
+    assert outbox.ack([e5.seq]) == 1u64
+    assert outbox.acked_through() == e3.seq
+    let b3 = outbox.take_batch(1310u64, 1u64)
+    assert b3.len() == 1u64 && b3[0].seq == e4.seq
+    assert outbox.ack([e4.seq]) == 1u64
+    assert outbox.unacked_count() == 1u64
+    assert outbox.acked_through() == e5.seq
+    assert outbox.ack([e6.seq]) == 1u64
+    assert outbox.acked_through() == e6.seq
+}
+
+test "telemetry: chord_telemetry_schema validates cleanly and covers core spans and metrics" {
+    let schema = pi_chord.telemetry.chord_telemetry_schema()
+    assert schema.version == 1u64
+
+    let starter_res: Result<pi_telemetry.TypedSpanStarter, pi_telemetry.DuplicateSpanNameError> =
+        try pi_telemetry.create_typed_span_starter(pi_telemetry.TelemetryContextHandle.root(), [pi_chord.telemetry.chord_telemetry_schema()])
+    assert starter_res is .Ok(_)
+
+    let metrics_res: Result<pi_telemetry.metrics.TypedTelemetryMetrics, pi_telemetry.metrics.TypedMetricsError> =
+        try pi_telemetry.metrics.create_typed_metrics([pi_chord.telemetry.chord_telemetry_schema()])
+    assert metrics_res is .Ok(_)
+
+    assert schema.spans.contains("chord.call")
+    assert schema.spans.contains("chord.method")
+    assert schema.spans.contains("chord.relay")
+    assert schema.spans.contains("chord.reload")
+    assert schema.spans.get_view("chord.open") is .Some(open_def)
+        && open_def.parents is .Spans { spans }
+        && spans.len() == 1u64
+        && spans[0u64] == "chord.activate"
+
+    assert schema.metrics.get_view("chord.link.bytes") is .Some(lb)
+        && lb.kind == .Counter
+        && lb.unit is .Some(u) && u == "By"
+    assert schema.metrics.get_view("chord.holds.active") is .Some(ha)
+        && ha.kind == .UpDownCounter
+    assert schema.metrics.get_view("chord.commit.duration") is .Some(cd)
+        && cd.kind == .Histogram
+
+    assert pi_chord.telemetry.capped_attribute("short") == "short"
+}

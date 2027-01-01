@@ -1,0 +1,223 @@
+// Tests for ProviderBindings lifecycle statechart (verified.lifecycle.binding_step) and ProviderTicketTable (verified.provider.provider_ticket_step).
+namespace pi_bloodmode.registry.bindings
+
+test "provider binding full lifecycle staged active retiring closing closed" {
+    let pb = ProviderBindings.new()
+    let staged = match pb.mount("alpha", "Alpha provider", MountOptions { staged: true }) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert staged.phase() == .Staged
+    assert staged.generation == 1u64
+    assert !pb.has("alpha")
+    assert pb.staged("alpha").is_some()
+    assert pb.current("alpha").is_none()
+    assert pb.binding(staged.id).is_some()
+
+    // Duplicate mount without overwrite fails even when only staged.
+    assert pb.mount("alpha", "Dup", MountOptions {}) is .Err(_)
+
+    // Activate staged -> active.
+    let replaced = match pb.activate([staged.id.clone()]) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert replaced.is_empty()
+    assert pb.has("alpha")
+    assert pb.staged("alpha").is_none()
+    let active_rec = pb.current("alpha") ?? staged
+    assert active_rec.phase() == .Active
+    assert active_rec.is_active()
+
+    // Retain and begin invocation prevent premature close when owner releases.
+    let retain_guard = match pb.retain([staged.id.clone(), staged.id.clone()], false) {
+        .Ok(g) => g,
+        .Err(_) => { assert false; return },
+    }
+    // Duplicate id in retain must deduplicate to 1 hold.
+    let rec_held = pb.record(staged.id) ?? staged
+    assert rec_held.retainers() == 1u64
+
+    let inv_guard = match pb.begin_invocation(staged.id, false) {
+        .Ok(g) => g,
+        .Err(_) => { assert false; return },
+    }
+    let rec_busy = pb.record(staged.id) ?? staged
+    assert rec_busy.in_flight() == 1u64
+
+    // Dropping owner retires binding but does not close while held & in-flight.
+    assert pb.release_owner(staged.id) == .Ok(false)
+    assert !pb.has("alpha")
+    let rec_retiring = pb.record(staged.id) ?? staged
+    assert rec_retiring.phase() == .Retiring
+    assert !rec_retiring.owner_retained()
+
+    // Ending invocation still leaves 1 hold, so not closing yet; double-end is idempotent.
+    assert pb.end_invocation(mut inv_guard) == .Ok(false)
+    assert pb.end_invocation(mut inv_guard) == .Ok(false)
+    assert (pb.record(staged.id) ?? staged).in_flight() == 0u64
+
+    // Releasing last retainer transitions Retiring -> Closing; double-release is idempotent.
+    let closing = match pb.release(mut retain_guard) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert closing.len() == 1u64 && closing[0u64] == staged.id
+    match pb.release(mut retain_guard) {
+        .Ok(empty) => assert empty.is_empty(),
+        .Err(_) => assert false,
+    }
+
+    let rec_closing = pb.record(staged.id) ?? staged
+    assert rec_closing.phase() == .Closing
+    assert pb.binding(staged.id).is_none()
+    assert pb.retain([staged.id.clone()], false) is .Err(_)
+    assert pb.begin_invocation(staged.id, false) is .Err(_)
+
+    // Complete close transitions Closing -> Closed.
+    assert pb.complete_close(staged.id) is .Ok(_)
+    let rec_closed = pb.record(staged.id) ?? staged
+    assert rec_closed.phase() == .Closed
+    assert pb.entries().is_empty()
+    assert pb.complete_close(staged.id) is .Err(_)
+    assert pb.abort_close(staged.id, "too late") is .Err(_)
+}
+
+test "provider binding overwrite replacement, revoke, cleanup, and abort_close failure" {
+    let pb = ProviderBindings.new()
+    let g1 = match pb.mount("beta", "v1", MountOptions {}) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert g1.generation == 1u64 && g1.is_active()
+
+    // Hold g1 so overwrite replacement retires g1 without closing until released.
+    let hold1 = match pb.retain([g1.id.clone()], false) {
+        .Ok(g) => g,
+        .Err(_) => { assert false; return },
+    }
+    let g2 = match pb.mount("beta", "v2", MountOptions { overwrite: true }) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert g2.generation == 2u64 && g2.is_active()
+    assert (pb.current("beta") ?? g1).id == g2.id
+    assert (pb.record(g1.id) ?? g1).phase() == .Retiring
+
+    // Revoking g1 refuses inspect and non-cleanup work, while allowing cleanup invocation.
+    assert pb.revoke(g1.id) == .Ok(false)
+    assert pb.binding(g1.id).is_none()
+    assert pb.begin_invocation(g1.id, false) is .Err(_)
+    let cleanup_inv = match pb.begin_invocation(g1.id, true) {
+        .Ok(g) => g,
+        .Err(_) => { assert false; return },
+    }
+    assert pb.end_invocation(mut cleanup_inv) == .Ok(false)
+
+    // Atomic retain rollback: retaining [g2, g1] must fail and leave g2.holds == 0.
+    assert pb.retain([g2.id.clone(), g1.id.clone()], false) is .Err(_)
+    assert (pb.record(g2.id) ?? g2).retainers() == 0u64
+
+    // Releasing hold1 moves g1 into Closing; abort_close transitions to Failed.
+    let closing = match pb.release(mut hold1) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert closing.len() == 1u64 && closing[0u64] == g1.id
+    assert pb.abort_close(g1.id, "socket hung") is .Ok(_)
+    let failed = pb.record(g1.id) ?? g1
+    assert failed.phase() == .Failed
+    assert failed.is_revoked()
+    assert failed.close_error == .Some("socket hung")
+    assert pb.complete_close(g1.id) is .Err(_)
+
+    // Pinned unregister refuses mismatched generation/binding_id and withdraws exact match.
+    assert pb.unregister("beta", UnregisterOptions { generation: .Some(1u64) }) == .Ok(.None)
+    assert pb.has("beta")
+    let withdrawn = match pb.unregister("beta", UnregisterOptions { generation: .Some(2u64), keep_provider_open: true }) {
+        .Ok(opt) => opt,
+        .Err(_) => { assert false; return },
+    }
+    assert withdrawn.is_some()
+    assert !pb.has("beta")
+    let g2_after = pb.record(g2.id) ?? g2
+    assert g2_after.phase() == .Closing
+    assert g2_after.excluded_from_close
+}
+
+test "provider ticket table enforces single use, replay refusal, key/revision match, cancel, and revoke" {
+    let tbl = ProviderTicketTable.new()
+    let key = build_operation_key("bind_pi_g1_1", 1u64, "invoke", "pi.read")
+    let t1 = tbl.issue(ProviderTicketSpec {
+        binding_id: "bind_pi_g1_1",
+        grant_key: key.clone(),
+        expected_revision: "hash_v1",
+        payload_json: "{\"path\":\"a.txt\"}",
+    })
+    assert tbl.is_active(t1)
+
+    // Happy path single-use write.
+    match tbl.take(t1, key, "hash_v1", false) {
+        .Write { payload_json, key: out_key, expected, .. } => {
+            assert payload_json == "{\"path\":\"a.txt\"}"
+            assert out_key == key
+            assert expected == "hash_v1"
+        },
+        .Denied { .. } => assert false,
+    }
+    assert !tbl.is_active(t1)
+
+    // Replay refusal on spent ticket.
+    assert tbl.take(t1, key, "hash_v1", false) is .Denied { .. }
+
+    // Wrong key consumes ticket so subsequent exact take is also denied.
+    let t2 = tbl.issue(ProviderTicketSpec {
+        binding_id: "bind_pi_g1_1",
+        grant_key: key.clone(),
+        expected_revision: "hash_v1",
+        payload_json: "{\"path\":\"b.txt\"}",
+    })
+    let wrong_key = build_operation_key("bind_pi_g1_1", 1u64, "invoke", "pi.write")
+    assert tbl.take(t2, wrong_key, "hash_v1", false) is .Denied { .. }
+    assert !tbl.is_active(t2)
+    assert tbl.take(t2, key, "hash_v1", false) is .Denied { .. }
+
+    // Stale descriptor revision consumes ticket and refuses write.
+    let t3 = tbl.issue(ProviderTicketSpec {
+        binding_id: "bind_pi_g1_1",
+        grant_key: key.clone(),
+        expected_revision: "hash_v1",
+        payload_json: "{\"path\":\"c.txt\"}",
+    })
+    assert tbl.take(t3, key, "hash_v2_stale", false) is .Denied { .. }
+    assert tbl.take(t3, key, "hash_v1", false) is .Denied { .. }
+
+    // Cancelled / stopped call consumes ticket and refuses write.
+    let t4 = tbl.issue(ProviderTicketSpec {
+        binding_id: "bind_pi_g1_1",
+        grant_key: key.clone(),
+        expected_revision: "hash_v1",
+        payload_json: "{\"path\":\"d.txt\"}",
+    })
+    assert tbl.take(t4, key, "hash_v1", true) is .Denied { .. }
+    assert !tbl.is_active(t4)
+
+    // Revoking tickets by binding invalidates all active tickets for that binding only.
+    let t5 = tbl.issue(ProviderTicketSpec {
+        binding_id: "bind_pi_g1_1",
+        grant_key: key.clone(),
+        expected_revision: "hash_v1",
+        payload_json: "{}",
+    })
+    let t6 = tbl.issue(ProviderTicketSpec {
+        binding_id: "bind_other_g1_2",
+        grant_key: key.clone(),
+        expected_revision: "hash_v1",
+        payload_json: "{}",
+    })
+    assert tbl.revoke_for_binding("bind_pi_g1_1") == 1u64
+    assert !tbl.is_active(t5)
+    assert tbl.take(t5, key, "hash_v1", false) is .Denied { .. }
+    assert tbl.is_active(t6)
+    assert tbl.take(t6, key, "hash_v1", false) is .Write { .. }
+}

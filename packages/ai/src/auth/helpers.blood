@@ -1,0 +1,697 @@
+// Expiry checks, auth path/redaction helpers, JWT claim extraction, lossless auth.json codec, and atomic 0600 file writes.
+namespace pi_ai.auth.helpers
+
+pub const DEFAULT_REFRESH_SKEW_MS: i64 = 300_000i64
+
+pub fn default_auth_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOODYPI_AGENT_DIR") is .Some(dir) {
+        return pi_ai.utils.http.join_url(dir, "auth.json")
+    }
+    if std.sys.Env.var_non_empty("BLOODYPI_CODING_AGENT_DIR") is .Some(dir) {
+        return pi_ai.utils.http.join_url(dir, "auth.json")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return pi_ai.utils.http.join_url(home, ".bloodypi/agent/auth.json")
+    }
+    ".bloodypi/agent/auth.json"
+}
+
+pub fn redact_secret(secret: str) -> str {
+    if secret.is_empty() { return "" }
+    "<REDACTED>"
+}
+
+pub fn is_anthropic_oauth_token(tok: str) -> bool {
+    tok.starts_with("sk-ant-oat")
+}
+
+pub fn extract_chatgpt_account_id(access_token: str) -> Option<str> {
+    extract_jwt_nested_claim(
+        access_token,
+        ["https://api.openai.com/auth", "chatgpt_account_id"],
+    )
+}
+
+pub fn oauth_token_to_stored_credential(
+    tok: pi_ai.auth.types.OAuthToken,
+) -> pi_ai.auth.types.StoredCredential {
+    let raw_refresh = tok.refresh.expose().trim()
+    let refresh_opt: Option<std.Redacted<str>> = if raw_refresh.is_empty() {
+        .None
+    } else {
+        .Some(std.Redacted.new(move raw_refresh))
+    }
+    let email = extract_jwt_claim(tok.access.expose(), "email")
+    pi_ai.auth.types.StoredCredential.OAuth {
+        access: tok.access.clone(),
+        refresh: move refresh_opt,
+        expires_at_ms: tok.expires,
+        account_id: tok.account_id.clone(),
+        email: move email,
+        env: [],
+    }
+}
+
+pub fn is_token_expired(expires_at_ms: i64, now_ms: i64, skew_ms: i64) -> bool {
+    let effective_skew = if skew_ms < 0i64 { 0i64 } else { skew_ms }
+    if now_ms >= expires_at_ms {
+        return true
+    }
+    if effective_skew == 0i64 {
+        return false
+    }
+    if expires_at_ms >= 0i64 && now_ms < 0i64 {
+        return false
+    }
+    (expires_at_ms - now_ms) <= effective_skew
+}
+
+pub fn decode_jwt_payload(token: str) -> Option<std.json.Value> {
+    let parts = token.split(".")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let payload_str = parts[1u64].trim()
+    if payload_str.is_empty() {
+        return .None
+    }
+    let raw_bytes = std.bytes.of_str(payload_str)
+    let decoded = try {
+        std.enc.base64_decode_vec(raw_bytes.view_of(), .UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => try {
+            std.enc.base64_decode_vec(raw_bytes.view_of(), .Url)?
+        } catch {
+            std.Malformed { .. } => return .None,
+        },
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(decoded.view_of())
+    let json_text = pi_ai.utils.json.bytes_to_str_lossy(move buf)
+    let doc = pi_ai.utils.json.parse_json_obj(json_text) ?? return .None
+    if doc is .Object { .. } {
+        return .Some(move doc)
+    }
+    .None
+}
+
+pub fn extract_jwt_nested_claim(token: str, path: [str]) -> Option<str> {
+    if path.is_empty() {
+        return .None
+    }
+    let cur = decode_jwt_payload(token) ?? return .None
+    for seg in path {
+        let next = match cur.get_view(seg) {
+            .Some(v) => v.to_owned(),
+            .None => return .None,
+        }
+        cur = move next
+    }
+    match cur.as_str() {
+        .Some(s) if !s.is_empty() => .Some(move s),
+        _ => .None,
+    }
+}
+
+pub fn extract_jwt_claim(token: str, claim_path: str) -> Option<str> {
+    let trimmed = claim_path.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let doc = decode_jwt_payload(token) ?? return .None
+    if doc.get_view(trimmed) is .Some(direct) {
+        if direct.as_str() is .Some(s) && !s.is_empty() {
+            return .Some(move s)
+        }
+        return .None
+    }
+    if !trimmed.contains(".") {
+        return .None
+    }
+    let segments = trimmed.split(".")
+    let cur = move doc
+    for seg in segments {
+        if seg.is_empty() {
+            return .None
+        }
+        let next = match cur.get_view(seg) {
+            .Some(v) => v.to_owned(),
+            .None => return .None,
+        }
+        cur = move next
+    }
+    match cur.as_str() {
+        .Some(s) if !s.is_empty() => .Some(move s),
+        _ => .None,
+    }
+}
+
+pub fn extract_jwt_exp_ms(token: str) -> Option<i64> {
+    let doc = decode_jwt_payload(token) ?? return .None
+    let exp_secs = match doc.get_view("exp") {
+        .Some(v) => v.as_i64() ?? return .None,
+        .None => return .None,
+    }
+    .Some(exp_secs * 1000i64)
+}
+
+pub fn empty_json_object() -> std.json.Value {
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    std.json.Value.Object { keys: keys.items, values: vals.items }
+}
+
+pub fn parse_auth_doc(raw: str) -> std.json.Value fails { pi_ai.auth.types.CredentialError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return empty_json_object()
+    }
+    let parsed = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { .. } => fail pi_ai.auth.types.CredentialError.Parse("Invalid JSON in auth.json"),
+    }
+    if parsed is .Object { .. } {
+        return move parsed
+    }
+    fail pi_ai.auth.types.CredentialError.Parse("Expected top-level JSON object in auth.json")
+}
+
+pub fn encode_auth_doc(doc: std.json.Value) -> str {
+    let encoded = std.json.encode_pretty(doc)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(encoded)
+    buf.push_byte(10u8)
+    pi_ai.utils.json.bytes_to_str_lossy(move buf)
+}
+
+pub fn decode_credential(v: std.json.Value) -> Option<pi_ai.auth.types.StoredCredential> {
+    if v.as_str() is .Some(direct) {
+        let trimmed = direct.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        return .Some(.ApiKey {
+            key: std.Redacted.new(move trimmed),
+            env: [],
+        })
+    }
+    if !(v is .Object { .. }) {
+        return .None
+    }
+    let env = parse_env_object(v.get_view("env"))
+    let kind = pi_ai.utils.json.json_str(v, "type") ?? "api_key"
+    if kind == "oauth" {
+        let access = (pi_ai.utils.json.json_str(v, "access") ?? "").trim()
+        let refresh: Option<std.Redacted<str>> = match pi_ai.utils.json.json_str(v, "refresh") {
+            .Some(r) => {
+                let rt = r.trim()
+                if rt.is_empty() { .None } else { .Some(std.Redacted.new(move rt)) }
+            },
+            .None => .None,
+        }
+        let expires_at_ms = read_i64_field(v, "expires")
+            ?? (read_i64_field(v, "expiresAt")
+            ?? (read_i64_field(v, "expires_at_ms") ?? std.i64.MAX))
+        let account_id = first_non_empty(
+            pi_ai.utils.json.json_str(v, "accountId"),
+            pi_ai.utils.json.json_str(v, "account_id"),
+        )
+        let email = non_empty_opt(pi_ai.utils.json.json_str(v, "email"))
+        return .Some(.OAuth {
+            access: std.Redacted.new(move access),
+            refresh: move refresh,
+            expires_at_ms: expires_at_ms,
+            account_id: move account_id,
+            email: move email,
+            env: move env,
+        })
+    }
+    if kind == "api_key" {
+        let raw_key = pi_ai.utils.json.json_str(v, "key") ?? (pi_ai.utils.json.json_str(v, "api_key") ?? "")
+        let trimmed = raw_key.trim()
+        if trimmed.is_empty() && env.is_empty() {
+            return .None
+        }
+        return .Some(.ApiKey {
+            key: std.Redacted.new(move trimmed),
+            env: move env,
+        })
+    }
+    .None
+}
+
+pub fn encode_credential(cred: pi_ai.auth.types.StoredCredential) -> std.json.Value {
+    encode_credential_merging(cred, .None)
+}
+
+// Preserves unknown metadata fields (e.g. gateway, gatewayConfig, projectId) on the provider entry.
+pub fn encode_credential_merging(
+    cred: pi_ai.auth.types.StoredCredential,
+    existing: Option<std.json.Value>,
+) -> std.json.Value {
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    match cred {
+        .ApiKey { key, env } => {
+            keys.push("type")
+            vals.push(std.json.Value.Str { value: "api_key" })
+            let raw_key = key.expose().to_owned()
+            if !raw_key.is_empty() {
+                keys.push("key")
+                vals.push(std.json.Value.Str { value: move raw_key })
+            }
+            if !env.is_empty() {
+                keys.push("env")
+                vals.push(encode_env_object(env.view_of()))
+            }
+        },
+        .OAuth { access, refresh, expires_at_ms, account_id, email, env } => {
+            keys.push("type")
+            vals.push(std.json.Value.Str { value: "oauth" })
+            keys.push("access")
+            vals.push(std.json.Value.Str { value: access.expose().to_owned() })
+            if refresh is .Some(r) {
+                let raw_ref = r.expose().to_owned()
+                if !raw_ref.is_empty() {
+                    keys.push("refresh")
+                    vals.push(std.json.Value.Str { value: move raw_ref })
+                }
+            }
+            keys.push("expires")
+            let exp_val = std.json.Value.parse("${expires_at_ms}") catch {
+                std.json.Bad { .. } => std.json.Value.Null,
+            }
+            vals.push(move exp_val)
+            if account_id is .Some(aid) {
+                if !aid.is_empty() {
+                    keys.push("accountId")
+                    vals.push(std.json.Value.Str { value: aid.clone() })
+                }
+            }
+            if email is .Some(em) {
+                if !em.is_empty() {
+                    keys.push("email")
+                    vals.push(std.json.Value.Str { value: em.clone() })
+                }
+            }
+            if !env.is_empty() {
+                keys.push("env")
+                vals.push(encode_env_object(env.view_of()))
+            }
+        },
+    }
+    if existing is .Some(prev) {
+        if prev is .Object { keys: prev_keys, values: prev_vals } {
+            let i = 0u64
+            while i < prev_keys.len() && i < prev_vals.len() {
+                if !is_managed_credential_field(prev_keys[i]) {
+                    keys.push(prev_keys[i].clone())
+                    vals.push(prev_vals[i].clone())
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    std.json.Value.Object { keys: keys.items, values: vals.items }
+}
+
+pub fn doc_get_credential(
+    doc: std.json.Value,
+    provider: str,
+) -> Option<pi_ai.auth.types.StoredCredential> {
+    match doc.get_view(provider) {
+        .Some(entry) => decode_credential(entry),
+        .None => .None,
+    }
+}
+
+pub fn doc_set_credential(
+    doc: std.json.Value,
+    provider: str,
+    cred: pi_ai.auth.types.StoredCredential,
+) -> std.json.Value {
+    let existing = match doc.get_view(provider) {
+        .Some(v) => Option<std.json.Value>.Some(v.to_owned()),
+        .None => Option<std.json.Value>.None,
+    }
+    let entry = encode_credential_merging(cred, existing)
+    set_object_field(doc, provider, move entry)
+}
+
+// Writes a full OAuthToken including provider-specific metadata needed for refresh and catalog filtering.
+pub fn doc_set_oauth_token(
+    doc: std.json.Value,
+    provider: str,
+    tok: pi_ai.auth.types.OAuthToken,
+    available_model_ids_override: Option<Vec<str>> = .None,
+    available_classifier_model_ids_override: Option<Vec<str>> = .None,
+    copilot_base_url: Option<str> = .None,
+) -> std.json.Value {
+    let cred = oauth_token_to_stored_credential(tok)
+    let updated = doc_set_credential(doc, provider, cred)
+    let entry = match updated.get_view(provider) {
+        .Some(v) => v.to_owned(),
+        .None => empty_json_object(),
+    }
+    if tok.scope is .Some(s) {
+        if !s.is_empty() {
+            entry = set_object_field(entry, "scope", std.json.Value.Str { value: s.clone() })
+        }
+    }
+    match tok.enterprise_url {
+        .Some(u) if !u.trim().is_empty() => {
+            entry = set_object_field(entry, "enterpriseUrl", std.json.Value.Str { value: u.trim() })
+        },
+        _ => {
+            if provider == "github-copilot" {
+                entry = remove_object_field(entry, "enterpriseUrl")
+            }
+        },
+    }
+    match copilot_base_url {
+        .Some(bu) if !bu.trim().is_empty() => {
+            entry = set_object_field(entry, "copilotBaseUrl", std.json.Value.Str { value: bu.trim() })
+        },
+        _ => {
+            if provider == "github-copilot" {
+                entry = remove_object_field(entry, "copilotBaseUrl")
+            }
+        },
+    }
+    // Always write an explicit list for Copilot (including []) so a shrunk account catalog clears stale IDs.
+    match available_model_ids_override {
+        .Some(ids) => {
+            entry = set_object_field(entry, "availableModelIds", encode_str_list(ids.view_of()))
+        },
+        .None => {
+            if !tok.available_model_ids.is_empty() || provider == "github-copilot" {
+                entry = set_object_field(entry, "availableModelIds", encode_str_list(tok.available_model_ids.view_of()))
+            }
+        },
+    }
+    match available_classifier_model_ids_override {
+        .Some(ids) => {
+            entry = set_object_field(entry, "availableClassifierModelIds", encode_str_list(ids.view_of()))
+        },
+        .None => {
+            if !tok.available_classifier_model_ids.is_empty() || provider == "github-copilot" {
+                entry = set_object_field(
+                    entry,
+                    "availableClassifierModelIds",
+                    encode_str_list(tok.available_classifier_model_ids.view_of()),
+                )
+            }
+        },
+    }
+    if tok.client_id is .Some(cid) {
+        if !cid.is_empty() {
+            entry = set_object_field(entry, "clientId", std.json.Value.Str { value: cid.clone() })
+        }
+    }
+    if !tok.scopes.is_empty() {
+        entry = set_object_field(entry, "scopes", encode_str_list(tok.scopes.view_of()))
+    }
+    if tok.dpop_jwk is .Some(jwk) {
+        let raw_jwk = jwk.expose().to_owned()
+        if !raw_jwk.is_empty() {
+            entry = set_object_field(entry, "dpopJwk", std.json.Value.Str { value: move raw_jwk })
+        }
+    }
+    if tok.dpop_nonce is .Some(n) {
+        if !n.is_empty() {
+            entry = set_object_field(entry, "dpopNonce", std.json.Value.Str { value: n.clone() })
+        }
+    }
+    if tok.gateway is .Some(gw) {
+        if !gw.is_empty() {
+            entry = set_object_field(entry, "gateway", std.json.Value.Str { value: gw.clone() })
+        }
+    }
+    set_object_field(updated, provider, move entry)
+}
+
+pub fn doc_remove_provider(doc: std.json.Value, provider: str) -> std.json.Value {
+    let new_keys: Vec<str> = []
+    let new_vals: Vec<std.json.Value> = []
+    if doc is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() && i < values.len() {
+            if keys[i] != provider {
+                new_keys.push(keys[i].clone())
+                new_vals.push(values[i].clone())
+            }
+            i = i + 1u64
+        }
+    }
+    std.json.Value.Object { keys: new_keys.items, values: new_vals.items }
+}
+
+pub fn doc_list_providers(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc is .Object { keys, .. } {
+        let i = 0u64
+        while i < keys.len() {
+            out.push(keys[i].clone())
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn doc_list_credential_infos(doc: std.json.Value) -> Vec<pi_ai.auth.types.CredentialInfo> {
+    let out: Vec<pi_ai.auth.types.CredentialInfo> = []
+    if doc is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() && i < values.len() {
+            if decode_credential(values[i]) is .Some(cred) {
+                out.push(pi_ai.auth.types.CredentialInfo {
+                    provider_id: keys[i].clone(),
+                    kind: cred.kind(),
+                })
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn doc_get_extra_str(doc: std.json.Value, provider: str, field: str) -> Option<str> {
+    let entry = match doc.get_view(provider) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    non_empty_opt(pi_ai.utils.json.json_str(entry, field))
+}
+
+const AUTH_FILE_MODE: u32 = 0o600u32
+
+// Writes a sibling temp file with mode 0600, syncs data, and atomically renames over path.
+pub fn write_file_atomic_0600(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch {
+        std.NotFound { .. } => ".",
+    }
+    if parent != "." && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let leaf = basename_of(path)
+    let payload = std.bytes.of_str(content)
+    for attempt in 0u64..32u64 {
+        let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+        let tmp_name = ".${leaf}.tmp-${pid}-${nonce}-${attempt}"
+        let tmp_path = if parent == "." || parent.is_empty() {
+            move tmp_name
+        } else {
+            std.path.join(parent, tmp_name)
+        }
+        let tmp_os = std.path.OsPath.from_str(tmp_path)
+        let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+            let fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, AUTH_FILE_MODE)?
+            Result<std.os.Fd, std.sys.IoError>.Ok(move fd)
+        } catch {
+            io_err => Result<std.os.Fd, std.sys.IoError>.Err(io_err),
+        }
+        match move open_res {
+            .Ok(fd) => {
+                let write_err: Option<std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, payload.view_of())?
+                    let _ = try {
+                        std.sys.Fs.sync(fd, .Stable)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    Option<std.sys.IoError>.None
+                } catch {
+                    io_err => Option<std.sys.IoError>.Some(io_err),
+                }
+                std.sys.Fs.close_quiet(move fd)
+                if write_err is .Some(err) {
+                    remove_quiet(tmp_path)
+                    fail err
+                }
+                let rename_err: Option<std.sys.IoError> = try {
+                    std.sys.Fs.rename(tmp_path, path)?
+                    Option<std.sys.IoError>.None
+                } catch {
+                    io_err => Option<std.sys.IoError>.Some(io_err),
+                }
+                if rename_err is .Some(err) {
+                    remove_quiet(tmp_path)
+                    fail err
+                }
+                let dir_os = std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent })
+                let _ = try {
+                    std.sys.Fs.sync_dir_os(dir_os)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                return ()
+            },
+            .Err(io_err) => {
+                if io_err.kind == .Exists {
+                    continue
+                }
+                fail io_err
+            },
+        }
+    }
+    fail std.sys.io(.Exists, path)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn basename_of(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        if path.byte(i) == 47u8 {
+            return path[(i + 1u64)..n].clone()
+        }
+    }
+    if path.is_empty() { "auth.json" } else { path.clone() }
+}
+
+priv fn is_managed_credential_field(key: str) -> bool {
+    key == "type"
+        || key == "key"
+        || key == "api_key"
+        || key == "access"
+        || key == "refresh"
+        || key == "expires"
+        || key == "expiresAt"
+        || key == "expires_at_ms"
+        || key == "accountId"
+        || key == "account_id"
+        || key == "email"
+        || key == "env"
+}
+
+priv fn remove_object_field(obj: std.json.Value, key: str) -> std.json.Value {
+    let new_keys: Vec<str> = []
+    let new_vals: Vec<std.json.Value> = []
+    if obj is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() && i < values.len() {
+            if keys[i] != key {
+                new_keys.push(keys[i].clone())
+                new_vals.push(values[i].clone())
+            }
+            i = i + 1u64
+        }
+    }
+    std.json.Value.Object { keys: new_keys.items, values: new_vals.items }
+}
+
+priv fn set_object_field(
+    obj: std.json.Value,
+    key: str,
+    move val: std.json.Value,
+) -> std.json.Value {
+    let new_keys: Vec<str> = []
+    let new_vals: Vec<std.json.Value> = []
+    let replaced = false
+    if obj is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() && i < values.len() {
+            if keys[i] == key {
+                new_keys.push(keys[i].clone())
+                new_vals.push(val.clone())
+                replaced = true
+            } else {
+                new_keys.push(keys[i].clone())
+                new_vals.push(values[i].clone())
+            }
+            i = i + 1u64
+        }
+    }
+    if !replaced {
+        new_keys.push(key.clone())
+        new_vals.push(move val)
+    }
+    std.json.Value.Object { keys: new_keys.items, values: new_vals.items }
+}
+
+priv fn parse_env_object(v_opt: Option<view std.json.Value>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(v) = v_opt else { return out }
+    if v is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() && i < values.len() {
+            if values[i].as_str() is .Some(val) {
+                out.push((keys[i].clone(), move val))
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn encode_env_object(pairs: [(str, str)]) -> std.json.Value {
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    for pair in pairs {
+        keys.push(pair.0.clone())
+        vals.push(std.json.Value.Str { value: pair.1.clone() })
+    }
+    std.json.Value.Object { keys: keys.items, values: vals.items }
+}
+
+priv fn encode_str_list(items: [str]) -> std.json.Value {
+    let vals: Vec<std.json.Value> = []
+    for s in items {
+        vals.push(std.json.Value.Str { value: s.clone() })
+    }
+    std.json.Value.List { items: vals.items }
+}
+
+priv fn read_i64_field(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_i64(),
+        .None => .None,
+    }
+}
+
+priv fn non_empty_opt(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn first_non_empty(a: Option<str>, b: Option<str>) -> Option<str> {
+    if non_empty_opt(a) is .Some(v) {
+        return .Some(move v)
+    }
+    non_empty_opt(b)
+}

@@ -1,0 +1,719 @@
+// `watch` handler backed by `watch.Watch` (`inotify`/`FSEvents`) and snapshot diffing with polling fallback.
+namespace pi_env_daemon.watch
+
+const COALESCE_MS: u64 = 50u64
+const DEFAULT_POLL_MS: u64 = 2_000u64
+const DEFAULT_MAX_DIRECTORIES: u64 = 10_000u64
+const HASH_MAX_BYTES: u64 = 262_144u64
+const HASH_RECENT_NS: i64 = 5_000_000_000i64
+const CANCEL_POLL_MS: u64 = 100u64
+const AUX_SCAN_MS: u64 = 250u64
+
+@derive(Copy, Eq)
+enum Mode {
+    Native,
+    Polling,
+}
+
+struct Target {
+    path: str,
+    recursive: bool,
+    hidden: bool,
+    names: Set<str>,
+}
+
+@derive(Copy, Eq)
+struct Entry {
+    kind: std.sys.FileKind,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i64,
+    hash: Option<u64>,
+}
+
+struct Scan {
+    snapshot: Map<str, Entry>,
+    counted: Set<str>,
+    traversed: Set<str>,
+    listed: Map<str, std.sys.FileKind>,
+    has_unwatched_target: bool,
+}
+
+struct ScanFailure {
+    failure: pi_env_daemon.frame.Failure,
+    code: str,
+}
+
+/// Watch `targets` until cancelled, emitting `ready`, `change` (`paths` or `overflow`), or `error`.
+pub fn run(
+    id: u32,
+    json: std.json.Value,
+    output: pi_env_daemon.exec.Output,
+    controls: pi_env_daemon.exec.Controls,
+) -> std.json.Value needs {
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} fails { pi_env_daemon.frame.Failure } {
+    let targets = parse_targets(json)?
+    let mode: Mode = match pi_env_daemon.frame.json_str(json, "mode") {
+        .Some("native") => .Native,
+        .Some("polling") => .Polling,
+        _ => if std.os.windows() { .Polling } else { .Native },
+    }
+    let poll_ms = pi_env_daemon.frame.json_u64(json, "pollIntervalMs") ?? DEFAULT_POLL_MS
+    let max_dirs = pi_env_daemon.frame.json_u64(json, "maxDirectories") ?? DEFAULT_MAX_DIRECTORIES
+
+    let initial = scan_all(targets.view_of(), mode, max_dirs) catch {
+        sf => fail sf.failure,
+    }
+    let snapshot = initial.snapshot
+    let attached_roots: Set<str> = Set.new<str>()
+    let timer = std.time.Timer.start()
+    if mode == .Polling {
+        run_polling(id, output, controls, targets.view_of(), max_dirs, poll_ms, move snapshot, timer)
+        return pi_env_daemon.frame.empty_obj()
+    }
+    let (opened, active_mode) = open_and_attach(targets.view_of(), snapshot, mut attached_roots)
+    match move opened {
+        .Some(w) => {
+            if active_mode == .Native {
+                let ready = pi_env_daemon.frame.new_obj()
+                pi_env_daemon.frame.obj_str(mut ready, "kind", "ready")
+                pi_env_daemon.frame.obj_str(mut ready, "mode", mode_name(.Native))
+                emit_event(id, output, ready.finish())
+                run_native(
+                    id,
+                    output,
+                    controls,
+                    targets.view_of(),
+                    max_dirs,
+                    poll_ms,
+                    move snapshot,
+                    move w,
+                    mut attached_roots,
+                    initial.has_unwatched_target,
+                    timer,
+                )
+            } else {
+                w.close()
+                let ready = pi_env_daemon.frame.new_obj()
+                pi_env_daemon.frame.obj_str(mut ready, "kind", "ready")
+                pi_env_daemon.frame.obj_str(mut ready, "mode", mode_name(.Polling))
+                emit_event(id, output, ready.finish())
+                emit_polling_fallback(id, output)
+                run_polling(id, output, controls, targets.view_of(), max_dirs, poll_ms, move snapshot, timer)
+            }
+        }
+        .None => {
+            let ready = pi_env_daemon.frame.new_obj()
+            pi_env_daemon.frame.obj_str(mut ready, "kind", "ready")
+            pi_env_daemon.frame.obj_str(mut ready, "mode", mode_name(.Polling))
+            emit_event(id, output, ready.finish())
+            emit_polling_fallback(id, output)
+            run_polling(id, output, controls, targets.view_of(), max_dirs, poll_ms, move snapshot, timer)
+        }
+    }
+    pi_env_daemon.frame.empty_obj()
+}
+
+fn run_polling(
+    id: u32,
+    output: pi_env_daemon.exec.Output,
+    controls: pi_env_daemon.exec.Controls,
+    targets: [Target],
+    max_dirs: u64,
+    poll_ms: u64,
+    move snapshot: Map<str, Entry>,
+    timer: std.time.Timer,
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let cur_snap = snapshot
+    let next_poll_ms = timer.elapsed_ms() + poll_ms
+    loop {
+        if pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+            return
+        }
+        let now_ms = timer.elapsed_ms()
+        let wait_ms = if next_poll_ms > now_ms {
+            let rem = next_poll_ms - now_ms
+            if rem < CANCEL_POLL_MS { rem } else { CANCEL_POLL_MS }
+        } else {
+            0u64
+        }
+        if wait_ms > 0u64 {
+            std.tasks.sleep(std.time.millis(wait_ms.to_i64())) catch {
+                std.tasks.Cancelled { .. } => return,
+            }
+        }
+        if pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+            return
+        }
+        if timer.elapsed_ms() >= next_poll_ms {
+            let seed: Set<str> = Set.new<str>()
+            let (ok, next_snap, _) = flush_changes(id, output, controls, targets, .Polling, max_dirs, move cur_snap, mut seed)
+            cur_snap = next_snap
+            if !ok {
+                return
+            }
+            next_poll_ms = timer.elapsed_ms() + poll_ms
+        }
+    }
+}
+
+fn run_native(
+    id: u32,
+    output: pi_env_daemon.exec.Output,
+    controls: pi_env_daemon.exec.Controls,
+    targets: [Target],
+    max_dirs: u64,
+    poll_ms: u64,
+    move snapshot: Map<str, Entry>,
+    move w: watch.Watch,
+    mut attached_roots: Set<str>,
+    initial_needs_aux: bool,
+    timer: std.time.Timer,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let cur_snap = snapshot
+    let cur_w = w
+    let aux_ms = if poll_ms < AUX_SCAN_MS { poll_ms } else { AUX_SCAN_MS }
+    let next_aux_ms = timer.elapsed_ms() + aux_ms
+    let needs_aux = initial_needs_aux
+    let events_buf: Vec<watch.Event> = []
+    let overflow_buf: Vec<watch.Overflow> = []
+
+    loop {
+        if pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+            cur_w.close()
+            return
+        }
+        let now_ms = timer.elapsed_ms()
+        let wait_ms = if needs_aux && next_aux_ms > now_ms {
+            let rem = next_aux_ms - now_ms
+            if rem < CANCEL_POLL_MS { rem } else { CANCEL_POLL_MS }
+        } else {
+            CANCEL_POLL_MS
+        }
+        events_buf.clear()
+        overflow_buf.clear()
+        let should_flush = false
+        let seed_paths: Set<str> = Set.new<str>()
+        let nb_res = try cur_w.next_batch(mut events_buf, wait_ms)
+        let fell_back = match nb_res {
+            .Err(_) => true,
+            .Ok(_) => {
+                let _ = cur_w.take_overflow(mut overflow_buf)
+                if !overflow_buf.is_empty() {
+                    should_flush = true
+                }
+                for ev in events_buf {
+                    if in_scope(targets, ev.path) {
+                        let _ = seed_paths.insert(reported_path(targets, ev.path))
+                        should_flush = true
+                    }
+                }
+                cur_w.watch_errors() > 0u64
+            }
+        }
+        if fell_back {
+            cur_w.close()
+            emit_polling_fallback(id, output)
+            run_polling(id, output, controls, targets, max_dirs, poll_ms, move cur_snap, timer)
+            return
+        }
+        if needs_aux && timer.elapsed_ms() >= next_aux_ms {
+            should_flush = true
+            next_aux_ms = timer.elapsed_ms() + aux_ms
+        }
+        if should_flush {
+            let (ok, next_snap, has_unwatched) = flush_changes(id, output, controls, targets, .Native, max_dirs, move cur_snap, mut seed_paths)
+            cur_snap = next_snap
+            needs_aux = has_unwatched
+            if !ok {
+                cur_w.close()
+                return
+            }
+            if !attach_new_targets(mut cur_w, targets, cur_snap, mut attached_roots) {
+                cur_w.close()
+                emit_polling_fallback(id, output)
+                run_polling(id, output, controls, targets, max_dirs, poll_ms, move cur_snap, timer)
+                return
+            }
+        }
+    }
+}
+
+fn open_and_attach(
+    targets: [Target],
+    snapshot: Map<str, Entry>,
+    mut attached_roots: Set<str>,
+) -> (Option<watch.Watch>, Mode) needs { std.os.Libc, std.sys.Fs } {
+    let ignore_names: Vec<str> = []
+    if targets.len() == 1u64 {
+        for name in targets[0u64].names.items_view() {
+            ignore_names.push(name.clone())
+        }
+    }
+    let cfg = watch.Config {
+        ignore: ignore_names,
+        coalesce_ms: COALESCE_MS,
+        gitignore: false,
+    }
+    let opened = watch.Watch.open(move cfg) catch {
+        std.sys.IoError { .. } => return (.None, .Polling),
+    }
+    let cur_w = opened
+    if !attach_new_targets(mut cur_w, targets, snapshot, mut attached_roots) {
+        cur_w.close()
+        return (.None, .Polling)
+    }
+    (.Some(move cur_w), .Native)
+}
+
+fn attach_new_targets(
+    mut w: watch.Watch,
+    targets: [Target],
+    snapshot: Map<str, Entry>,
+    mut attached_roots: Set<str>,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    for t in targets {
+        if !t.recursive || attached_roots.contains(t.path) {
+            continue
+        }
+        if snapshot.lookup(t.path) is .Some(entry) {
+            if entry.kind == .Dir {
+                if w.attach(t.path) is .None {
+                    return false
+                }
+                let _ = attached_roots.insert(t.path.clone())
+            }
+        }
+    }
+    true
+}
+
+fn flush_changes(
+    id: u32,
+    output: pi_env_daemon.exec.Output,
+    controls: pi_env_daemon.exec.Controls,
+    targets: [Target],
+    mode: Mode,
+    max_dirs: u64,
+    move prev: Map<str, Entry>,
+    mut changed: Set<str>,
+) -> (bool, Map<str, Entry>, bool) needs { std.sys.Clock, std.sys.Fs } {
+    let scan_res = try scan_all(targets, mode, max_dirs)
+    match scan_res {
+        .Err(sf) => {
+            let err_obj = pi_env_daemon.frame.new_obj()
+            pi_env_daemon.frame.obj_str(mut err_obj, "kind", "error")
+            pi_env_daemon.frame.obj_str(mut err_obj, "code", sf.code)
+            pi_env_daemon.frame.obj_str(mut err_obj, "message", sf.failure.message)
+            emit_event(id, output, err_obj.finish())
+            (false, prev, false)
+        }
+        .Ok(scan) => {
+            diff_snapshots(targets, prev, scan.snapshot, mut changed)
+            if changed.len() > 0u64 && !pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+                let paths: Vec<str> = []
+                for p in changed.items_view() {
+                    paths.push(p.clone())
+                }
+                paths.sort_by(|a, b| compare_utf16(a, b))
+                emit_event(id, output, build_change_event(paths))
+            }
+            (true, scan.snapshot, scan.has_unwatched_target)
+        }
+    }
+}
+
+fn scan_all(
+    targets: [Target],
+    mode: Mode,
+    max_dirs: u64,
+) -> Scan needs { std.sys.Clock, std.sys.Fs } fails { ScanFailure } {
+    let scan = Scan {
+        snapshot: Map.new<str, Entry>(),
+        counted: Set.new<str>(),
+        traversed: Set.new<str>(),
+        listed: Map.new<str, std.sys.FileKind>(),
+        has_unwatched_target: false,
+    }
+    let now_ns = std.time.wall_ns()
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let t = targets[i]
+        for anc in ancestors(t.path) {
+            if scan.snapshot.contains(anc) {
+                continue
+            }
+            if (try std.sys.Fs.lstat(anc)) is .Ok(st) {
+                scan.snapshot.insert(anc.clone(), Entry {
+                    kind: st.kind,
+                    dev: st.dev,
+                    ino: st.inode,
+                    size: 0u64,
+                    mtime_ns: 0i64,
+                    hash: .None,
+                })
+            }
+        }
+        let stat_res = try std.sys.Fs.stat(t.path)
+        match stat_res {
+            .Err(err) => {
+                if err.kind == .Denied {
+                    fail ScanFailure {
+                        failure: pi_env_daemon.fs.io_failure(err, "stat", t.path),
+                        code: "permission_denied",
+                    }
+                }
+                scan.has_unwatched_target = true
+            }
+            .Ok(st) => {
+                record_entry(mut scan, t.path, st, mode, now_ns)
+                if st.kind == .Dir {
+                    if !t.recursive {
+                        scan.has_unwatched_target = true
+                    }
+                    count_dir(mut scan, t.path, max_dirs)?
+                    scan_dir(mut scan, targets, i, t.path, mode, max_dirs, now_ns)?
+                } else {
+                    scan.has_unwatched_target = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    scan
+}
+
+fn scan_dir(
+    mut scan: Scan,
+    targets: [Target],
+    target_idx: u64,
+    dir: str,
+    mode: Mode,
+    max_dirs: u64,
+    now_ns: i64,
+) needs { std.sys.Fs } fails { ScanFailure } {
+    let t = targets[target_idx]
+    let visit_key = "${target_idx}:${dir}"
+    if !scan.traversed.insert(visit_key) {
+        return
+    }
+    let list_res = try std.sys.Fs.list(dir)
+    let entries = match list_res {
+        .Ok(es) => es,
+        .Err(err) => {
+            if dir == t.path && err.kind == .Denied {
+                fail ScanFailure {
+                    failure: pi_env_daemon.fs.io_failure(err, "scandir", dir),
+                    code: "permission_denied",
+                }
+            }
+            match err.kind {
+                .NotFound | .Denied | .NotDir => return,
+                _ => fail ScanFailure {
+                    failure: pi_env_daemon.fs.io_failure(err, "scandir", dir),
+                    code: "invalid",
+                },
+            }
+        }
+    }
+    let prefix = with_slash(dir)
+    for e in entries {
+        if is_excluded(t, e.name) {
+            continue
+        }
+        let full = "${prefix}${e.name}"
+        let kind: std.sys.FileKind = match scan.listed.lookup(full) {
+            .Some(k) => k,
+            .None => {
+                let st_res = try std.sys.Fs.lstat(full)
+                let .Ok(st) = st_res else { continue }
+                scan.listed.insert(full.clone(), st.kind)
+                if !scan.snapshot.contains(full) {
+                    record_entry(mut scan, full, st, mode, now_ns)
+                }
+                st.kind
+            }
+        }
+        if t.recursive && kind == .Dir {
+            count_dir(mut scan, full, max_dirs)?
+            scan_dir(mut scan, targets, target_idx, full, mode, max_dirs, now_ns)?
+        }
+    }
+}
+
+fn count_dir(mut scan: Scan, path: str, max_dirs: u64) fails { ScanFailure } {
+    let _ = scan.counted.insert(path.clone())
+    if scan.counted.len() > max_dirs {
+        fail ScanFailure {
+            failure: pi_env_daemon.frame.Failure.new("EINVAL", "Watched paths exceed ${max_dirs} directories"),
+            code: "invalid",
+        }
+    }
+}
+
+fn record_entry(
+    mut scan: Scan,
+    path: str,
+    st: std.sys.Stat,
+    mode: Mode,
+    now_ns: i64,
+) needs { std.sys.Fs } {
+    let is_dir = st.kind == .Dir
+    let hash: Option<u64> = .None
+    if mode == .Polling && st.kind == .File && st.len <= HASH_MAX_BYTES && now_ns - st.modified.ns < HASH_RECENT_NS {
+        if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+            let h = std.hash.Xxh64.new(0u64)
+            h.update(bytes.view_of())
+            hash = .Some(h.finish())
+        }
+    }
+    scan.snapshot.insert(path.clone(), Entry {
+        kind: st.kind,
+        dev: st.dev,
+        ino: st.inode,
+        size: if is_dir { 0u64 } else { st.len },
+        mtime_ns: if is_dir { 0i64 } else { st.modified.ns },
+        hash,
+    })
+}
+
+fn diff_snapshots(
+    targets: [Target],
+    prev: Map<str, Entry>,
+    next: Map<str, Entry>,
+    mut out: Set<str>,
+) {
+    for p in next.keys_view() {
+        if prev.lookup(p) != next.lookup(p) {
+            let _ = out.insert(reported_path(targets, p))
+        }
+    }
+    for p in prev.keys_view() {
+        if !next.contains(p) {
+            let _ = out.insert(reported_path(targets, p))
+        }
+    }
+}
+
+fn in_scope(targets: [Target], path: str) -> bool {
+    for t in targets {
+        if is_within(t.path, path) {
+            return true
+        }
+        if !is_within(path, t.path) || path == t.path {
+            continue
+        }
+        let prefix_len = with_slash(t.path).len()
+        if prefix_len > path.len() {
+            continue
+        }
+        let rel = path[prefix_len..path.len()].clone()
+        let comps = rel.split("/")
+        if !t.recursive && comps.len() > 1u64 {
+            continue
+        }
+        let skip = for name in comps {
+            if is_excluded(t, name) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !skip {
+            return true
+        }
+    }
+    false
+}
+
+fn reported_path(targets: [Target], path: str) -> str {
+    for t in targets {
+        if is_within(path, t.path) {
+            return path.clone()
+        }
+    }
+    for t in targets {
+        if is_within(t.path, path) {
+            return t.path.clone()
+        }
+    }
+    path.clone()
+}
+
+fn ancestors(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = path.clone()
+    loop {
+        let p_opt: Option<str> = try {
+            Option<str>.Some(std.path.parent(cur)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        let .Some(parent) = p_opt else { break }
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        out.push(parent.clone())
+        cur = parent
+    }
+    out
+}
+
+fn with_slash(dir: str) -> str {
+    if dir.ends_with("/") { dir.clone() } else { "${dir}/" }
+}
+
+fn is_within(path: str, ancestor: str) -> bool {
+    path == ancestor || path.starts_with(with_slash(ancestor))
+}
+
+fn is_excluded(t: Target, name: str) -> bool {
+    (t.hidden && name.starts_with(".")) || t.names.contains(name)
+}
+
+fn build_change_event(paths: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for p in paths {
+        items.push(std.json.Value.Str { value: p.clone() })
+    }
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut obj, "kind", "change")
+    obj.push("paths", std.json.Value.List { items: move items })
+    let val = obj.finish()
+    let encoded = std.json.encode(val)
+    if encoded.len() > pi_env_daemon.frame.MAX_PAYLOAD {
+        let ov = pi_env_daemon.frame.new_obj()
+        pi_env_daemon.frame.obj_str(mut ov, "kind", "change")
+        pi_env_daemon.frame.obj_bool(mut ov, "overflow", true)
+        return ov.finish()
+    }
+    val
+}
+
+fn emit_polling_fallback(id: u32, output: pi_env_daemon.exec.Output) {
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut obj, "kind", "change")
+    pi_env_daemon.frame.obj_bool(mut obj, "overflow", true)
+    pi_env_daemon.frame.obj_str(mut obj, "mode", "polling")
+    emit_event(id, output, obj.finish())
+}
+
+fn emit_event(id: u32, output: pi_env_daemon.exec.Output, move json: std.json.Value) {
+    pi_env_daemon.exec.Output.control(output, pi_env_daemon.frame.Frame {
+        kind: pi_env_daemon.frame.EVENT,
+        id,
+        json,
+        payload: [],
+    })
+}
+
+fn mode_name(mode: Mode) -> str {
+    match mode {
+        .Native => "native",
+        .Polling => "polling",
+    }
+}
+
+fn parse_targets(json: std.json.Value) -> Vec<Target> fails { pi_env_daemon.frame.Failure } {
+    let .Some(arr) = json.get_view("targets") else {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "watch needs targets")
+    }
+    if !arr.is_array() {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "watch needs targets")
+    }
+    let out: Vec<Target> = Vec.with_capacity(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let item = arr.at_view(i) ?? {
+            fail pi_env_daemon.frame.Failure.new("EINVAL", "watch needs targets")
+        }
+        let path = match item.get_view("path") {
+            .Some(pv) => pv.as_str() ?? {
+                fail pi_env_daemon.frame.Failure.new("EINVAL", "watch needs targets")
+            },
+            .None => fail pi_env_daemon.frame.Failure.new("EINVAL", "watch needs targets"),
+        }
+        let recursive = match item.get_view("recursive") {
+            .Some(rv) => rv.as_bool() ?? false,
+            .None => false,
+        }
+        let hidden = false
+        let names: Set<str> = Set.new<str>()
+        if item.get_view("exclude") is .Some(ex) {
+            if ex.get_view("hidden") is .Some(hv) {
+                hidden = hv.as_bool() ?? false
+            }
+            if ex.get_view("names") is .Some(nv) {
+                if nv.is_array() {
+                    let j: u64 = 0u64
+                    while j < nv.len() {
+                        if nv.at_view(j) is .Some(sv) {
+                            if sv.as_str() is .Some(s) {
+                                let _ = names.insert(s)
+                            }
+                        }
+                        j += 1u64
+                    }
+                }
+            }
+        }
+        out.push(Target { path, recursive, hidden, names })
+        i += 1u64
+    }
+    out
+}
+
+fn compare_utf16(a: str, b: str) -> Ordering {
+    let ai: u64 = 0u64
+    let bi: u64 = 0u64
+    let a_pend: Option<u16> = .None
+    let b_pend: Option<u16> = .None
+    loop {
+        let au: Option<u16> = match a_pend {
+            .Some(lo) => {
+                a_pend = .None
+                .Some(lo)
+            }
+            .None => next_utf16(a, mut ai, mut a_pend),
+        }
+        let bu: Option<u16> = match b_pend {
+            .Some(lo) => {
+                b_pend = .None
+                .Some(lo)
+            }
+            .None => next_utf16(b, mut bi, mut b_pend),
+        }
+        match (au, bu) {
+            (.None, .None) => return .Equal,
+            (.None, .Some(_)) => return .Less,
+            (.Some(_), .None) => return .Greater,
+            (.Some(x), .Some(y)) => {
+                if x != y {
+                    return if x < y { .Less } else { .Greater }
+                }
+            }
+        }
+    }
+}
+
+fn next_utf16(s: str, mut idx: u64, mut pend: Option<u16>) -> Option<u16> {
+    if idx >= s.len() {
+        return .None
+    }
+    let dec = std.text.decode_char(s, idx)
+    idx += if dec.len > 0u64 { dec.len } else { 1u64 }
+    let cp: u32 = dec.c
+    if cp < 0x10000u32 {
+        return .Some(cp.to_u16())
+    }
+    let adj = cp - 0x10000u32
+    let hi = (0xD800u32 + (adj >> 10u32)).to_u16()
+    let lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+    pend = .Some(lo)
+    .Some(hi)
+}

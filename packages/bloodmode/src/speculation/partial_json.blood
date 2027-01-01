@@ -1,0 +1,595 @@
+// Incremental streaming JSON parser extracting partial "code" string chunks from streamed toolcall_delta fragments.
+namespace pi_bloodmode.speculation.partial_json
+
+pub const DEFAULT_MAX_BUFFER_BYTES: u64 = 2_097_152u64
+pub const MAX_SKIP_DEPTH: u64 = 256u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ExtractError {
+    BufferLimitExceeded,
+    InvalidJson,
+    InvalidEscape,
+    InvalidControlChar,
+    InvalidUtf8,
+    CodeFieldNotString,
+    NestingTooDeep,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ParserPhase {
+    SeekingRoot,
+    ExpectKeyOrEnd,
+    ReadingKey,
+    ExpectColon { is_code: bool },
+    ExpectCodeString,
+    ReadingCode,
+    SkipValue { depth: u64, in_str: bool, started: bool },
+    ExpectCommaOrEnd,
+    Complete,
+    Failed { reason: ExtractError },
+}
+
+/// Streaming JSON extractor that decodes only the top-level `"code"` string field
+/// escape-by-escape across arbitrary chunk boundaries without full-document JSON parsing.
+pub struct PartialCodeFieldExtractor {
+    priv raw: std.bytes.Bytes,
+    priv cursor: u64 = 0u64,
+    priv max_buffer_bytes: u64,
+    priv phase: ParserPhase = .SeekingRoot,
+    priv has_code: bool = false,
+    priv key_buf: std.bytes.Bytes,
+    priv key_pending_hi: Option<u32> = .None,
+    priv decoded: std.bytes.Bytes,
+    priv code_pending_hi: Option<u32> = .None,
+}
+
+pub fn PartialCodeFieldExtractor.new(max_buffer_bytes: u64 = DEFAULT_MAX_BUFFER_BYTES) -> PartialCodeFieldExtractor {
+    PartialCodeFieldExtractor {
+        raw: std.bytes.Bytes.new(),
+        max_buffer_bytes: max_buffer_bytes,
+        key_buf: std.bytes.Bytes.new(),
+        decoded: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn PartialCodeFieldExtractor.is_complete(ext: PartialCodeFieldExtractor) -> bool {
+    ext.phase == .Complete
+}
+
+pub fn PartialCodeFieldExtractor.is_failed(ext: PartialCodeFieldExtractor) -> bool {
+    ext.phase is .Failed { .. }
+}
+
+pub fn PartialCodeFieldExtractor.error(ext: PartialCodeFieldExtractor) -> Option<ExtractError> {
+    match ext.phase {
+        .Failed { reason } => .Some(reason),
+        _ => .None,
+    }
+}
+
+pub fn PartialCodeFieldExtractor.buffered_bytes(ext: PartialCodeFieldExtractor) -> u64 {
+    ext.raw.len()
+}
+
+pub fn PartialCodeFieldExtractor.max_buffer_bytes(ext: PartialCodeFieldExtractor) -> u64 {
+    ext.max_buffer_bytes
+}
+
+/// Returns the decoded `"code"` prefix extracted so far, or `.None` before `"code"` begins.
+pub fn PartialCodeFieldExtractor.code(ext: PartialCodeFieldExtractor) -> Option<str> {
+    if !ext.has_code {
+        return .None
+    }
+    match try { ext.decoded.to_str()? } {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+/// Feeds a UTF-8 JSON delta fragment and returns the newly decoded suffix of `"code"` (empty if none).
+pub fn PartialCodeFieldExtractor.push_delta(mut ext: PartialCodeFieldExtractor, delta: str) -> str {
+    ext.push_delta_bytes(std.bytes.of_str(delta).view_of())
+}
+
+/// Feeds raw JSON fragment bytes (safe across split multi-byte UTF-8 and incomplete escapes)
+/// and returns the newly decoded UTF-8 suffix of `"code"`.
+pub fn PartialCodeFieldExtractor.push_delta_bytes(mut ext: PartialCodeFieldExtractor, delta: [u8]) -> str {
+    if ext.phase == .Complete || (ext.phase is .Failed { .. }) {
+        return ""
+    }
+    if delta.len() > ext.max_buffer_bytes || ext.raw.len() > ext.max_buffer_bytes - delta.len() {
+        // Hard cap before appending so a truncated stream cannot emit speculative calls from a prefix.
+        ext.phase = .Failed { reason: .BufferLimitExceeded }
+        return ""
+    }
+    if delta.len() == 0u64 {
+        return ""
+    }
+    let before_decoded_len = ext.decoded.len()
+    ext.raw.push_bytes(delta)
+    advance(mut ext)
+    if ext.decoded.len() <= before_decoded_len {
+        return ""
+    }
+    let full = match try { ext.decoded.to_str()? } {
+        .Ok(s) => s,
+        .Err(_) => return "",
+    }
+    if !full.is_char_boundary(before_decoded_len) {
+        return ""
+    }
+    full[before_decoded_len..full.len()].clone()
+}
+
+priv fn advance(mut ext: PartialCodeFieldExtractor) {
+    loop {
+        let len = ext.raw.len()
+        let bytes = ext.raw.view_of()
+        match ext.phase {
+            .Complete | .Failed { .. } => return,
+            .SeekingRoot => {
+                skip_ws(bytes, mut ext.cursor)
+                if ext.cursor >= len { return }
+                if bytes[ext.cursor] == '{' {
+                    ext.cursor += 1u64
+                    ext.phase = .ExpectKeyOrEnd
+                } else {
+                    ext.phase = .Failed { reason: .InvalidJson }
+                    return
+                }
+            },
+            .ExpectKeyOrEnd => {
+                skip_ws(bytes, mut ext.cursor)
+                if ext.cursor >= len { return }
+                let b = bytes[ext.cursor]
+                if b == '}' {
+                    ext.cursor += 1u64
+                    ext.phase = .Complete
+                    return
+                }
+                if b == '"' {
+                    ext.cursor += 1u64
+                    ext.key_buf.clear()
+                    ext.key_pending_hi = .None
+                    ext.phase = .ReadingKey
+                } else {
+                    ext.phase = .Failed { reason: .InvalidJson }
+                    return
+                }
+            },
+            .ReadingKey => {
+                let step = decode_json_string_step(bytes, mut ext.cursor, mut ext.key_buf, mut ext.key_pending_hi)
+                match step {
+                    .NeedMore => return,
+                    .Closed => {
+                        let key_str = match try { ext.key_buf.to_str()? } {
+                            .Ok(s) => s,
+                            .Err(_) => {
+                                ext.phase = .Failed { reason: .InvalidUtf8 }
+                                return
+                            },
+                        }
+                        ext.phase = .ExpectColon { is_code: key_str == "code" }
+                    },
+                    .Err { reason } => {
+                        ext.phase = .Failed { reason: reason }
+                        return
+                    },
+                }
+            },
+            .ExpectColon { is_code } => {
+                skip_ws(bytes, mut ext.cursor)
+                if ext.cursor >= len { return }
+                if bytes[ext.cursor] == ':' {
+                    ext.cursor += 1u64
+                    if is_code {
+                        ext.phase = .ExpectCodeString
+                    } else {
+                        ext.phase = .SkipValue { depth: 0u64, in_str: false, started: false }
+                    }
+                } else {
+                    ext.phase = .Failed { reason: .InvalidJson }
+                    return
+                }
+            },
+            .ExpectCodeString => {
+                skip_ws(bytes, mut ext.cursor)
+                if ext.cursor >= len { return }
+                if bytes[ext.cursor] == '"' {
+                    ext.cursor += 1u64
+                    ext.has_code = true
+                    ext.code_pending_hi = .None
+                    ext.phase = .ReadingCode
+                } else {
+                    ext.phase = .Failed { reason: .CodeFieldNotString }
+                    return
+                }
+            },
+            .ReadingCode => {
+                let step = decode_json_string_step(bytes, mut ext.cursor, mut ext.decoded, mut ext.code_pending_hi)
+                match step {
+                    .NeedMore => return,
+                    .Closed => {
+                        ext.phase = .Complete
+                        return
+                    },
+                    .Err { reason } => {
+                        ext.phase = .Failed { reason: reason }
+                        return
+                    },
+                }
+            },
+            .SkipValue { depth, in_str, started } => {
+                if !skip_value_step(bytes, mut ext.cursor, mut ext.phase, depth, in_str, started) {
+                    return
+                }
+            },
+            .ExpectCommaOrEnd => {
+                skip_ws(bytes, mut ext.cursor)
+                if ext.cursor >= len { return }
+                let b = bytes[ext.cursor]
+                if b == ',' {
+                    ext.cursor += 1u64
+                    ext.phase = .ExpectKeyOrEnd
+                } else if b == '}' {
+                    ext.cursor += 1u64
+                    ext.phase = .Complete
+                    return
+                } else {
+                    ext.phase = .Failed { reason: .InvalidJson }
+                    return
+                }
+            },
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum StringStep {
+    NeedMore,
+    Closed,
+    Err { reason: ExtractError },
+}
+
+priv fn decode_json_string_step(
+    bytes: [u8],
+    mut cursor: u64,
+    mut out: std.bytes.Bytes,
+    mut pending_hi: Option<u32>,
+) -> StringStep {
+    let len = bytes.len()
+    while cursor < len {
+        let b = bytes[cursor]
+        if b == '"' {
+            if pending_hi.is_some() {
+                return .Err { reason: .InvalidEscape }
+            }
+            cursor += 1u64
+            return .Closed
+        }
+        if b == '\\' {
+            if cursor + 1u64 >= len {
+                return .NeedMore
+            }
+            let esc = bytes[cursor + 1u64]
+            if esc == 'u' {
+                if cursor + 5u64 >= len {
+                    return .NeedMore
+                }
+                let .Some(unit) = parse_hex4(bytes, cursor + 2u64) else {
+                    return .Err { reason: .InvalidEscape }
+                }
+                if pending_hi is .Some(hi) {
+                    if unit >= 0xDC00u32 && unit <= 0xDFFFu32 {
+                        let cp = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (unit - 0xDC00u32)
+                        push_utf8_scalar(mut out, cp)
+                        pending_hi = .None
+                        cursor += 6u64
+                        continue
+                    }
+                    return .Err { reason: .InvalidEscape }
+                }
+                if unit >= 0xD800u32 && unit <= 0xDBFFu32 {
+                    pending_hi = .Some(unit)
+                    cursor += 6u64
+                    continue
+                }
+                if unit >= 0xDC00u32 && unit <= 0xDFFFu32 {
+                    return .Err { reason: .InvalidEscape }
+                }
+                push_utf8_scalar(mut out, unit)
+                cursor += 6u64
+                continue
+            }
+            if pending_hi.is_some() {
+                return .Err { reason: .InvalidEscape }
+            }
+            let .Some(mapped) = simple_escape_byte(esc) else {
+                return .Err { reason: .InvalidEscape }
+            }
+            out.push_byte(mapped)
+            cursor += 2u64
+            continue
+        }
+        if pending_hi.is_some() {
+            return .Err { reason: .InvalidEscape }
+        }
+        if b < 0x20u8 {
+            return .Err { reason: .InvalidControlChar }
+        }
+        if b < 0x80u8 {
+            out.push_byte(b)
+            cursor += 1u64
+            continue
+        }
+        let seq_len = utf8_seq_len(b)
+        if seq_len == 0u64 {
+            return .Err { reason: .InvalidUtf8 }
+        }
+        if cursor + seq_len > len {
+            return .NeedMore
+        }
+        if !valid_utf8_seq(bytes, cursor, seq_len) {
+            return .Err { reason: .InvalidUtf8 }
+        }
+        for k in 0u64..seq_len {
+            out.push_byte(bytes[cursor + k])
+        }
+        cursor += seq_len
+    }
+    .NeedMore
+}
+
+priv fn skip_value_step(
+    bytes: [u8],
+    mut cursor: u64,
+    mut phase: ParserPhase,
+    init_depth: u64,
+    init_in_str: bool,
+    init_started: bool,
+) -> bool {
+    let len = bytes.len()
+    let depth = init_depth
+    let in_str = init_in_str
+    let started = init_started
+    while cursor < len {
+        if in_str {
+            let b = bytes[cursor]
+            if b == '"' {
+                cursor += 1u64
+                in_str = false
+                if depth == 0u64 {
+                    phase = .ExpectCommaOrEnd
+                    return true
+                }
+                continue
+            }
+            if b == '\\' {
+                if cursor + 1u64 >= len {
+                    phase = .SkipValue { depth: depth, in_str: true, started: started }
+                    return false
+                }
+                let esc = bytes[cursor + 1u64]
+                if esc == 'u' {
+                    if cursor + 5u64 >= len {
+                        phase = .SkipValue { depth: depth, in_str: true, started: started }
+                        return false
+                    }
+                    if parse_hex4(bytes, cursor + 2u64).is_none() {
+                        phase = .Failed { reason: .InvalidEscape }
+                        return false
+                    }
+                    cursor += 6u64
+                    continue
+                }
+                if simple_escape_byte(esc).is_none() {
+                    phase = .Failed { reason: .InvalidEscape }
+                    return false
+                }
+                cursor += 2u64
+                continue
+            }
+            if b < 0x20u8 {
+                phase = .Failed { reason: .InvalidControlChar }
+                return false
+            }
+            if b < 0x80u8 {
+                cursor += 1u64
+                continue
+            }
+            let seq_len = utf8_seq_len(b)
+            if seq_len == 0u64 {
+                phase = .Failed { reason: .InvalidUtf8 }
+                return false
+            }
+            if cursor + seq_len > len {
+                phase = .SkipValue { depth: depth, in_str: true, started: started }
+                return false
+            }
+            if !valid_utf8_seq(bytes, cursor, seq_len) {
+                phase = .Failed { reason: .InvalidUtf8 }
+                return false
+            }
+            cursor += seq_len
+            continue
+        }
+
+        if !started {
+            skip_ws(bytes, mut cursor)
+            if cursor >= len {
+                phase = .SkipValue { depth: depth, in_str: false, started: false }
+                return false
+            }
+            let b = bytes[cursor]
+            if b == '"' {
+                cursor += 1u64
+                started = true
+                in_str = true
+                continue
+            }
+            if b == '{' || b == '[' {
+                cursor += 1u64
+                started = true
+                depth = 1u64
+                continue
+            }
+            if is_primitive_start(b) {
+                cursor += 1u64
+                started = true
+                continue
+            }
+            phase = .Failed { reason: .InvalidJson }
+            return false
+        }
+
+        if depth > 0u64 {
+            let b = bytes[cursor]
+            if b == '"' {
+                cursor += 1u64
+                in_str = true
+                continue
+            }
+            if b == '{' || b == '[' {
+                if depth >= MAX_SKIP_DEPTH {
+                    phase = .Failed { reason: .NestingTooDeep }
+                    return false
+                }
+                depth += 1u64
+                cursor += 1u64
+                continue
+            }
+            if b == '}' || b == ']' {
+                depth -= 1u64
+                cursor += 1u64
+                if depth == 0u64 {
+                    phase = .ExpectCommaOrEnd
+                    return true
+                }
+                continue
+            }
+            cursor += 1u64
+            continue
+        }
+
+        // Top-level primitive value (number, true, false, null).
+        let b = bytes[cursor]
+        if is_ws(b) || b == ',' || b == '}' {
+            phase = .ExpectCommaOrEnd
+            return true
+        }
+        cursor += 1u64
+    }
+    phase = .SkipValue { depth: depth, in_str: in_str, started: started }
+    false
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn skip_ws(bytes: [u8], mut cursor: u64) {
+    let len = bytes.len()
+    while cursor < len && is_ws(bytes[cursor]) {
+        cursor += 1u64
+    }
+}
+
+priv fn is_primitive_start(b: u8) -> bool {
+    b == 't' || b == 'f' || b == 'n' || b == '-' || (b >= '0' && b <= '9')
+}
+
+priv fn simple_escape_byte(b: u8) -> Option<u8> {
+    match b {
+        '"' => .Some('"'),
+        '\\' => .Some('\\'),
+        '/' => .Some('/'),
+        'b' => .Some(0x08u8),
+        'f' => .Some(0x0Cu8),
+        'n' => .Some('\n'),
+        'r' => .Some('\r'),
+        't' => .Some('\t'),
+        _ => .None,
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex4(bytes: [u8], at: u64) -> Option<u32> {
+    let .Some(d0) = hex_val(bytes[at]) else { return .None }
+    let .Some(d1) = hex_val(bytes[at + 1u64]) else { return .None }
+    let .Some(d2) = hex_val(bytes[at + 2u64]) else { return .None }
+    let .Some(d3) = hex_val(bytes[at + 3u64]) else { return .None }
+    .Some((d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3)
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn utf8_seq_len(lead: u8) -> u64 {
+    if lead < 0x80u8 {
+        1u64
+    } else if lead >= 0xC2u8 && lead <= 0xDFu8 {
+        2u64
+    } else if lead >= 0xE0u8 && lead <= 0xEFu8 {
+        3u64
+    } else if lead >= 0xF0u8 && lead <= 0xF4u8 {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+priv fn is_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+priv fn valid_utf8_seq(bytes: [u8], at: u64, seq_len: u64) -> bool {
+    if seq_len == 2u64 {
+        return is_cont(bytes[at + 1u64])
+    }
+    if seq_len == 3u64 {
+        let b0 = bytes[at]
+        let b1 = bytes[at + 1u64]
+        let b2 = bytes[at + 2u64]
+        if !is_cont(b1) || !is_cont(b2) { return false }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 { return false }
+        if b0 == 0xEDu8 && b1 >= 0xA0u8 { return false }
+        return true
+    }
+    if seq_len == 4u64 {
+        let b0 = bytes[at]
+        let b1 = bytes[at + 1u64]
+        let b2 = bytes[at + 2u64]
+        let b3 = bytes[at + 3u64]
+        if !is_cont(b1) || !is_cont(b2) || !is_cont(b3) { return false }
+        if b0 == 0xF0u8 && b1 < 0x90u8 { return false }
+        if b0 == 0xF4u8 && b1 > 0x8Fu8 { return false }
+        return true
+    }
+    false
+}

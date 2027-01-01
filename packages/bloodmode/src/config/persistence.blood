@@ -1,0 +1,349 @@
+// Owns trust-gated fabric.json loading, atomic temp-and-rename saving, and damaged JSON quarantine.
+namespace pi_bloodmode.config.persistence
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConfigSaveScope {
+    Global,
+    Project { trusted: bool },
+}
+
+pub struct LoadConfigOutcome {
+    pub config: pi_bloodmode.config.FabricConfig,
+    pub global_migrated: bool = false,
+    pub project_migrated: bool = false,
+    pub global_quarantined: Option<str> = .None,
+    pub project_quarantined: Option<str> = .None,
+}
+
+priv struct ReadDocOutcome {
+    doc: Option<std.json.Value>,
+    quarantined_path: Option<str>,
+}
+
+/// Moves an unreadable or malformed JSON file aside so the original path can be recreated without
+/// destroying operator evidence.
+pub fn quarantine_damaged_file(file_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let exists = try { std.sys.Fs.exists(file_path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .None
+    }
+    let ts_ms = wall_time_ms()
+    let base_dest = "${file_path}.damaged.${ts_ms}"
+    let dest = base_dest.clone()
+    let attempt = 1u64
+    while path_exists_quiet(dest) && attempt < 64u64 {
+        dest = "${base_dest}.${attempt}"
+        attempt += 1u64
+    }
+    try {
+        std.sys.Fs.rename(file_path, dest)?
+        .Some(move dest)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Writes `json_text` atomically using an exclusive sibling temp file and atomic rename.
+pub fn write_json_atomic(file_path: str, json_text: str) -> Result<(), str> needs { std.sys.Fs } {
+    if parent_dir_of(file_path) is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to create directory '${dir}' for Fabric config"),
+            }
+        }
+    }
+    let bytes = std.bytes.of_str(json_text)
+    try {
+        std.sys.Fs.write_durable(file_path, bytes, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to atomically write Fabric config to '${file_path}'"),
+    }
+}
+
+/// Loads Fabric configuration from `global_path` and (only when `trusted == true`) `project_path`.
+/// Untrusted project files are never read, migrated, or quarantined.
+pub fn load_fabric_config(
+    global_path: str,
+    project_path: Option<str>,
+    trusted: bool,
+) -> Result<pi_bloodmode.config.FabricConfig, str> needs { std.sys.Fs, std.sys.Clock } {
+    let outcome = load_fabric_config_detailed(global_path, project_path, trusted)?
+    .Ok(move outcome.config)
+}
+
+pub fn load_fabric_config_detailed(
+    global_path: str,
+    project_path: Option<str>,
+    trusted: bool,
+) -> Result<LoadConfigOutcome, str> needs { std.sys.Fs, std.sys.Clock } {
+    let global_read = read_json_object_or_quarantine(global_path)
+    let global_doc = std.json.object().finish()
+    let global_migrated = false
+    if global_read.doc is .Some(raw_global) {
+        let mig = pi_bloodmode.config.migrations.migrate_config_document(raw_global)?
+        if mig.changed {
+            let formatted = format_document(mig.document)
+            write_json_atomic(global_path, formatted)?
+            global_migrated = true
+        }
+        global_doc = move mig.document
+    }
+
+    let merged_doc = global_doc.clone()
+    let project_migrated = false
+    let project_quarantined: Option<str> = .None
+
+    if trusted {
+        if project_path is .Some(pp) {
+            let proj_read = read_json_object_or_quarantine(pp)
+            project_quarantined = move proj_read.quarantined_path
+            if proj_read.doc is .Some(raw_proj) {
+                let mig = pi_bloodmode.config.migrations.migrate_config_document(raw_proj)?
+                if mig.changed {
+                    let formatted = format_document(mig.document)
+                    write_json_atomic(pp, formatted)?
+                    project_migrated = true
+                }
+                merged_doc = pi_bloodmode.config.merge_config_json_documents(
+                    global_doc,
+                    mig.document,
+                    true,
+                )
+            }
+        }
+    }
+
+    let cfg = pi_bloodmode.config.parse_config_value(merged_doc)?
+    .Ok(LoadConfigOutcome {
+        config: move cfg,
+        global_migrated: global_migrated,
+        project_migrated: project_migrated,
+        global_quarantined: move global_read.quarantined_path,
+        project_quarantined: move project_quarantined,
+    })
+}
+
+/// Validates and atomically persists a sparse partial JSON update to `file_path`.
+/// Refuses writes to untrusted project configs and rejects global-only keys in project scope.
+pub fn save_fabric_config(
+    file_path: str,
+    partial_json: str,
+    scope: ConfigSaveScope,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let val = match try { std.json.Value.parse(partial_json)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err("Fabric configuration update is not valid JSON"),
+    }
+    save_fabric_config_value(file_path, val, scope)
+}
+
+pub fn save_fabric_config_value(
+    file_path: str,
+    partial: std.json.Value,
+    scope: ConfigSaveScope,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let is_project = match scope {
+        .Global => false,
+        .Project { trusted } => {
+            if !trusted {
+                return .Err("Cannot save project Fabric configuration for an untrusted project")
+            }
+            true
+        },
+    }
+    if !(partial is .Object { .. }) {
+        return .Err("Fabric configuration update must be a JSON object")
+    }
+    if obj_has_key(partial, "configVersion") || obj_has_key(partial, "subagents") {
+        return .Err("Fabric configuration updates must use the current schema")
+    }
+    if is_project {
+        if obj_get_key(partial, "agents") is .Some(ag) {
+            if obj_has_key(ag, "launchWrapper") {
+                return .Err("agents.launchWrapper can only be set in global Fabric configuration")
+            }
+            if obj_has_key(ag, "runnerModules") {
+                return .Err("agents.runnerModules can only be set in global Fabric configuration")
+            }
+        }
+    }
+
+    let existing_read = read_json_object_or_quarantine(file_path)
+    let existing_doc = match existing_read.doc {
+        .Some(raw) => {
+            let mig = pi_bloodmode.config.migrations.migrate_config_document(raw)?
+            mig.document
+        },
+        .None => std.json.object().finish(),
+    }
+
+    let merged = pi_bloodmode.config.migrations.merge_json_objects(existing_doc, partial)
+    validate_sparse_security_fields(merged, is_project)?
+
+    let existing_ver = read_version_or_zero(merged)
+    let stamped_ver = if existing_ver > pi_bloodmode.config.migrations.CURRENT_CONFIG_VERSION {
+        existing_ver
+    } else {
+        pi_bloodmode.config.migrations.CURRENT_CONFIG_VERSION
+    }
+    let stamped = set_config_version(merged, stamped_ver)
+    let formatted = format_document(stamped)
+    write_json_atomic(file_path, formatted)?
+    .Ok(file_path.clone())
+}
+
+priv fn validate_sparse_security_fields(doc: std.json.Value, is_project: bool) -> Result<(), str> {
+    if obj_get_key(doc, "mcp") is .Some(mcp) {
+        if obj_get_key(mcp, "nativeServers") is .Some(ns) {
+            let _ = pi_bloodmode.config.validate_native_mcp_servers(ns)?
+        }
+    }
+    if obj_get_key(doc, "approvals") is .Some(ap) {
+        if obj_get_key(ap, "actions") is .Some(acts) {
+            let _ = pi_bloodmode.config.validate_approval_action_overrides(acts)?
+        }
+    }
+    if obj_get_key(doc, "foreground") is .Some(fg) {
+        let _ = pi_bloodmode.config.validate_foreground_config(fg)?
+    }
+    if obj_get_key(doc, "thinking") is .Some(th) {
+        if obj_get_key(th, "bounds") is .Some(b) {
+            let _ = pi_bloodmode.protocol.thinking.parse_bounds_value(b, "thinking.bounds")?
+        }
+    }
+    if !is_project {
+        if obj_get_key(doc, "agents") is .Some(ag) {
+            if obj_get_key(ag, "launchWrapper") is .Some(lw) {
+                let _ = pi_bloodmode.config.validate_launch_wrapper(lw)?
+            }
+            if obj_get_key(ag, "runnerModules") is .Some(rm) {
+                let _ = pi_bloodmode.config.validate_runner_modules(rm)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_json_object_or_quarantine(file_path: str) -> ReadDocOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let source = try {
+        std.sys.Fs.read_text(file_path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return ReadDocOutcome { doc: .None, quarantined_path: .None },
+        std.sys.IoError { .. } => return ReadDocOutcome { doc: .None, quarantined_path: .None },
+        std.Malformed { .. } => {
+            let q = quarantine_damaged_file(file_path)
+            return ReadDocOutcome { doc: .None, quarantined_path: move q }
+        },
+    }
+    if source.trim().is_empty() {
+        return ReadDocOutcome {
+            doc: .Some(std.json.object().finish()),
+            quarantined_path: .None,
+        }
+    }
+    let parsed = match try { std.json.Value.parse(source)? } {
+        .Ok(v) => v,
+        .Err(_) => {
+            let q = quarantine_damaged_file(file_path)
+            return ReadDocOutcome { doc: .None, quarantined_path: move q }
+        },
+    }
+    if !(parsed is .Object { .. }) {
+        let q = quarantine_damaged_file(file_path)
+        return ReadDocOutcome { doc: .None, quarantined_path: move q }
+    }
+    ReadDocOutcome {
+        doc: .Some(move parsed),
+        quarantined_path: .None,
+    }
+}
+
+priv fn format_document(doc: std.json.Value) -> str {
+    let compact = std.json.Value.encode(doc)
+    let pretty = try { std.json.format_pretty(compact)? } catch {
+        std.json.Bad { .. } => compact.clone(),
+    }
+    "${pretty}\n"
+}
+
+priv fn wall_time_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1_000_000u64 }
+}
+
+priv fn path_exists_quiet(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn parent_dir_of(p: str) -> Option<str> {
+    try {
+        .Some(std.path.parent_in(std.path.host_flavor(), p)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn obj_has_key(doc: std.json.Value, key: str) -> bool {
+    let .Object { keys, .. } = doc else {
+        return false
+    }
+    for i in 0u64..keys.len() {
+        if keys.get(i) == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn obj_get_key(doc: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = doc else {
+        return .None
+    }
+    let i = keys.len()
+    while i > 0u64 {
+        i -= 1u64
+        if keys.get(i) == key {
+            return .Some(values.get(i).clone())
+        }
+    }
+    .None
+}
+
+priv fn read_version_or_zero(doc: std.json.Value) -> u64 {
+    let .Some(v) = obj_get_key(doc, "configVersion") else {
+        return 0u64
+    }
+    v.as_u64() ?? 0u64
+}
+
+priv fn set_config_version(doc: std.json.Value, ver: u64) -> std.json.Value {
+    let .Object { keys, values } = doc else {
+        let b = std.json.object()
+        b.push("configVersion", std.json.Value.from_u64(ver))
+        return b.finish()
+    }
+    let b = std.json.object()
+    let seen = false
+    for i in 0u64..keys.len() {
+        let k = keys.get(i)
+        if k == "configVersion" {
+            if !seen {
+                b.push("configVersion", std.json.Value.from_u64(ver))
+                seen = true
+            }
+        } else {
+            b.push(k, values.get(i).clone())
+        }
+    }
+    if !seen {
+        b.push("configVersion", std.json.Value.from_u64(ver))
+    }
+    b.finish()
+}

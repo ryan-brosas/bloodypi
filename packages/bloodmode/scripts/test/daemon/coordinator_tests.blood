@@ -1,0 +1,271 @@
+// Tests for pi_bloodmode.daemon: eligibility, extension bridge classification, DaemonCoordinator lifecycle, and shell-hang/watch/adopt monitors.
+namespace pi_bloodmode.tests.daemon.coordinator_tests
+
+priv fn seed_procfs() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/self/ns")?
+    std.sys.Fs.make_dir_all("/proc/sys/kernel/random")?
+    std.sys.Fs.write("/proc/sys/kernel/random/boot_id", std.bytes.of_str("boot-coord-1\n"))?
+    std.sys.Fs.symlink("pid:[4026531836]", "/proc/self/ns/pid")?
+    std.sys.Fs.write("/proc/stat", std.bytes.of_str("cpu 1 2 3\nbtime 100\n"))?
+    std.sys.Fs.write("/proc/self/stat", std.bytes.of_str("1 (coord) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 100"))?
+}
+
+test "extension bridge classification and daemon eligibility wire verified policy kernels" {
+    let exts: Vec<pi_bloodmode.daemon.ExtensionDescriptor> = [
+        pi_bloodmode.daemon.ExtensionDescriptor { name: "pi-fabric", is_fabric: true },
+        pi_bloodmode.daemon.ExtensionDescriptor { name: "durable-ext", has_durable_export: true },
+        pi_bloodmode.daemon.ExtensionDescriptor { name: "provider-ext", registers_provider: true },
+        pi_bloodmode.daemon.ExtensionDescriptor { name: "tool-ext", has_custom_tools: true },
+        pi_bloodmode.daemon.ExtensionDescriptor { name: "ui-only-ext" },
+    ]
+    let summary = pi_bloodmode.daemon.classify_extensions(
+        exts.view_of(),
+        pi_bloodmode.daemon.ExtensionBridgeOptions { bridge_enabled: true, is_interactive: false },
+    )
+    assert !summary.requires_fallback
+    assert summary.native_durable.len() == 2u64
+    assert summary.provider_only.len() == 1u64
+    assert summary.bridged_scoped.len() == 1u64
+    assert summary.skipped_ui_only.len() == 1u64
+
+    // Interactive custom TUI renderer requires isolated worker fallback.
+    let tui_ext = pi_bloodmode.daemon.ExtensionDescriptor {
+        name: "custom-tui",
+        has_custom_tui_renderer: true,
+    }
+    let interactive_dec = pi_bloodmode.daemon.classify_extension(
+        tui_ext,
+        pi_bloodmode.daemon.ExtensionBridgeOptions { bridge_enabled: true, is_interactive: true },
+    )
+    assert interactive_dec.disposition == .RequireIsolatedWorker
+    assert interactive_dec.requires_fallback
+
+    // Eligibility approves Tier-1 shared daemon for default pi-durable + bridgeable extensions.
+    let ok_dec = pi_bloodmode.daemon.evaluate_daemon_eligibility(pi_bloodmode.daemon.DaemonEligibilityRequest {
+        extensions: exts,
+    })
+    assert ok_dec.effective_mode == .Auto
+    assert ok_dec.use_shared_daemon
+
+    // Unsupported custom TUI extension in interactive mode blocks Auto shared daemon.
+    let blocked_exts: Vec<pi_bloodmode.daemon.ExtensionDescriptor> = [tui_ext]
+    let blocked_dec = pi_bloodmode.daemon.evaluate_daemon_eligibility(pi_bloodmode.daemon.DaemonEligibilityRequest {
+        is_interactive: true,
+        extensions: move blocked_exts,
+    })
+    assert !blocked_dec.use_shared_daemon
+
+    // Launch wrapper hard-blocks even under env override Always.
+    let cfg_wrapped = pi_bloodmode.config.AgentsConfig {
+        launch_wrapper: .Some(["sandbox-exec"]),
+    }
+    let wrapped_dec = pi_bloodmode.daemon.evaluate_daemon_eligibility(pi_bloodmode.daemon.DaemonEligibilityRequest {
+        config: move cfg_wrapped,
+        env_override_raw: .Some("always"),
+    })
+    assert wrapped_dec.effective_mode == .Always
+    assert !wrapped_dec.use_shared_daemon
+
+    // Env override Off disables shared daemon.
+    let off_dec = pi_bloodmode.daemon.evaluate_daemon_eligibility(pi_bloodmode.daemon.DaemonEligibilityRequest {
+        env_override_raw: .Some("0"),
+    })
+    assert off_dec.effective_mode == .Off
+    assert !off_dec.use_shared_daemon
+}
+
+test "shell hang auto-spill tasks.watch cursor replay and tasks.adopt monitor tracking" {
+    // Pure decision checks.
+    assert pi_bloodmode.daemon.should_auto_spill_shell(pi_bloodmode.daemon.ShellSpillCheck {
+        started_at_ms: 1_000i64,
+        now_ms: 1_000i64,
+        shell_hang_ms: 0u64,
+    }) == .Disabled
+    assert pi_bloodmode.daemon.should_auto_spill_shell(pi_bloodmode.daemon.ShellSpillCheck {
+        started_at_ms: 1_000i64,
+        now_ms: 50_000i64,
+        shell_hang_ms: 10_000u64,
+        background: true,
+    }) == .Disabled
+    assert pi_bloodmode.daemon.should_auto_spill_shell(pi_bloodmode.daemon.ShellSpillCheck {
+        started_at_ms: 1_000i64,
+        now_ms: 10_999i64,
+        shell_hang_ms: 10_000u64,
+    }) == .KeepAttached
+    assert pi_bloodmode.daemon.should_auto_spill_shell(pi_bloodmode.daemon.ShellSpillCheck {
+        started_at_ms: 1_000i64,
+        now_ms: 11_000i64,
+        shell_hang_ms: 10_000u64,
+    }) == .AutoSpill { elapsed_ms: 10_000u64, threshold_ms: 10_000u64 }
+
+    let reg = pi_bloodmode.daemon.MonitorRegistry.new(10_000u64)
+    let _ = reg.attach(
+        "task-build",
+        "cargo test",
+        "/repo",
+        .Wake,
+        .Some("FAIL"),
+        1_000i64,
+        .Some(60_000u64),
+        .Some(300_000u64),
+        .Some("Test suite"),
+    )
+    assert !reg.has_live_wake_spilled()
+
+    // Exceeding shell_hang_ms transitions monitor to Spilled.
+    let spill = reg.evaluate_hang_spill("task-build", 11_500i64)
+    assert spill == .AutoSpill { elapsed_ms: 10_500u64, threshold_ms: 10_000u64 }
+    assert reg.has_live_wake_spilled()
+
+    // Output lines filter by match_literal and paginate via tasks.watch cursor.
+    let raw_lines: Vec<str> = ["ok 1", "FAIL alpha", "ok 2", "FAIL beta", "FAIL gamma"]
+    assert reg.record_output_lines("task-build", raw_lines.view_of(), 12_000i64) == 3u64
+    let page1 = match reg.watch("task-build", 0u64, .None, 2u64) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return },
+    }
+    assert page1.reason == "event"
+    assert page1.lines.len() == 2u64
+    assert page1.lines[0] == "FAIL alpha"
+    assert page1.lines[1] == "FAIL beta"
+    assert page1.more
+    assert page1.next_cursor == 2u64
+
+    let page2 = match reg.watch("task-build", page1.next_cursor, .None, 2u64) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return },
+    }
+    assert page2.lines.len() == 1u64
+    assert page2.lines[0] == "FAIL gamma"
+    assert !page2.more
+    assert page2.next_cursor == 3u64
+
+    // Cursor beyond next_cursor is rejected.
+    assert reg.watch("task-build", 99u64).is_err()
+
+    // Monitor deadline with process_timeout_ms stops watch only (WatchExpired).
+    let expired = reg.expire_deadlines(61_000i64)
+    assert expired.len() == 1u64
+    let .Some(after_exp) = reg.get("task-build") else { assert false; return }
+    assert after_exp.state == .WatchExpired
+
+    // tasks.adopt attaches an external durable job and rejects duplicates.
+    let adopted = match reg.adopt("ext-dev-server", "vite dev", "/repo", .Some("dev server"), 20_000i64) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    assert adopted.adopted
+    assert adopted.state == .Spilled
+    assert adopted.durable_task_id == pi_bloodmode.daemon.tasks.durable_id_for("ext-dev-server")
+    assert reg.adopt("ext-dev-server", "vite dev", "/repo", .None, 20_000i64).is_err()
+    assert reg.adopt("", "vite dev", "/repo", .None, 20_000i64).is_err()
+}
+
+test "daemon coordinator integrates residency owner shards IPC auth approvals UI prompts and idle shutdown" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("coord-node")
+        seed_procfs()?
+        std.sys.Clock.Test.advance(std.time.millis(1_000i64))
+
+        // Seed an interrupted spool file before startup to verify crash-conservative recovery.
+        let pre_spool = pi_bloodmode.daemon.residency.ResidencySpool.open("/daemon/res")?
+        let _ = pre_spool.enqueue(pi_bloodmode.daemon.residency.SpoolRequest {
+            request_id: "crashed-req",
+            root_id: "root-coord",
+            operation: "spawn",
+            created_at_ms: 500i64,
+        })?
+        let _ = pre_spool.claim_next()
+
+        let coord = match pi_bloodmode.daemon.DaemonCoordinator.start(pi_bloodmode.daemon.DaemonCoordinatorConfig {
+            host_id: "resident:coord",
+            residency_root: "/daemon/res",
+            state_dir: "/daemon/state",
+            socket_or_spool_path: "/daemon/res/d.sock",
+            auth_token: pi_bloodmode.daemon.ipc.DaemonAuthToken.new("coord-secret-42"),
+            daemon_config: pi_bloodmode.config.SharedDaemonConfig {
+                max_shards: 4u64,
+                idle_exit_ms: 20_000u64,
+                context_retention_ms: 60_000u64,
+                document_retention_ms: 60_000u64,
+            },
+            shard_soft_limit: 1u64,
+            shell_hang_ms: 5_000u64,
+        })? {
+            .Ok(c) => move c,
+            .Err(_) => { assert false; return },
+        }
+        assert coord.recovered_spool_requests.len() == 1u64
+        assert coord.recovered_spool_requests[0] == "crashed-req"
+
+        // Second coordinator cannot take over while first owner is live.
+        let dup = pi_bloodmode.daemon.DaemonCoordinator.start(pi_bloodmode.daemon.DaemonCoordinatorConfig {
+            host_id: "resident:rival",
+            residency_root: "/daemon/res",
+            state_dir: "/daemon/state2",
+            socket_or_spool_path: "/daemon/res/d2.sock",
+            auth_token: pi_bloodmode.daemon.ipc.DaemonAuthToken.new("rival-secret"),
+        })?
+        assert dup.is_err()
+
+        // Connect and authenticate IPC client via verified daemon_auth_gate.
+        let _ = coord.connect_client("tui-1")
+        let bad = coord.admit_ipc_frame("tui-1", .Request { id: 1u64, method: "status" })
+        assert !bad.allowed
+        let ok = coord.admit_ipc_frame("tui-1", .Hello {
+            id: 2u64,
+            protocol_version: 1u64,
+            token: std.Redacted.new("coord-secret-42"),
+        })
+        assert ok.allowed
+
+        // Create conversations across shards via verified daemon_shard_routing.
+        let a1 = match coord.create_conversation("conv-a", "Alpha", 2_000i64)? {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        let a2 = match coord.create_conversation("conv-b", "Beta", 2_000i64)? {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert a1.shard_id == 0u64
+        assert a2.shard_id == 1u64
+
+        // Active run + pending approval + pending UI prompt; client disconnect aborts prompt.
+        assert coord.start_run("conv-a", 2_100i64)
+        let app_park = coord.approvals.request(pi_bloodmode.daemon.ipc.ApprovalRequestSpec {
+            key: "coord-ap-1",
+            conversation_id: "conv-a",
+            task_id: 7u64,
+            tool_name: "bash",
+            reason: "run command",
+            requires_approval: true,
+            now_ms: 2_100i64,
+            timeout_ms: .Some(5_000u64),
+        })
+        assert app_park.phase == .Pending
+        let prompt = coord.ui_prompts.request("uip-1", "conv-a", .Some("tui-1"), .Some("sub-1"), .Confirm, "Deploy?", 2_100i64)
+        assert prompt.phase == .Pending
+        let aborted = coord.disconnect_client("tui-1")
+        assert aborted.len() == 1u64
+        assert coord.ui_prompts.phase_of("uip-1") == .Cancelled
+
+        // End run, tick to expire overdue approval and arm idle, then tick past idle_exit_ms -> should_close & IPC shutdown.
+        assert coord.end_run("conv-a", 3_000i64)
+        let t_arm = coord.tick(10_000i64)
+        assert t_arm.expired_approvals.len() == 1u64
+        assert t_arm.expired_approvals[0] == "coord-ap-1"
+        assert coord.approvals.phase_of("coord-ap-1") == .Expired
+        assert t_arm.idle_outcome.next.phase == .IdleArmed
+        assert !t_arm.idle_outcome.should_close
+
+        let t_close = coord.tick(30_000i64)
+        assert t_close.idle_outcome.next.phase == .Closing
+        assert t_close.idle_outcome.should_close
+        assert coord.ipc.closing
+
+        // Explicit shutdown releases owner.json cleanly.
+        assert coord.shutdown()?
+        assert pi_bloodmode.daemon.residency.read_resident_owner("/daemon/res").is_none()
+    }
+}

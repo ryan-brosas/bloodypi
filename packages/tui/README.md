@@ -43,12 +43,14 @@ Follow [Pi’s TUI package](https://github.com/earendil-works/pi/tree/6549fef836
 
 | Pi area | Native files under `src/` | Entry points and responsibilities |
 | --- | --- | --- |
-| `index.ts`, `tui.ts` | `lib.blood`, `tui.blood`, `state.blood` | `TuiState`, `UiCommand`, `Msg`, `run_interactive` and the `UiSync` service |
-| `tui-alt-screen.ts`, `layout.ts` | `tui_alt_screen.blood`, `layout.blood`, `alt_screen_search.blood` | `draw`, scrollback row counts, search and tail following |
-| `terminal.ts`, `wheel-scroll.ts` | `terminal.blood`, `wheel_scroll.blood` | `handle_terminal_event_with_raw`, mouse routing and `WheelScrollAccelerator` |
+| `index.ts`, `tui.ts` | `lib.blood`, `tui.blood`, `state.blood`, `components/overlay.blood` | `TuiState`, `UiCommand`, `Msg`, `run_interactive`, `UiSync`, `OverlayOptions`, `compute_overlay_rect`, and `OverlayStack` |
+| `tui-alt-screen.ts`, `tui-main-screen.ts`, `layout.ts`, `layout-node.ts` | `tui_alt_screen.blood`, `tui_main_screen.blood`, `layout.blood`, `layout_node.blood`, `alt_screen_search.blood` | `draw`, `MainScreenRenderer`, scrollback row counts, search, tail following, `LayoutRect`, and `SizeSpec` |
+| `terminal.ts`, `stdin-buffer.ts`, `wheel-scroll.ts` | `terminal.blood`, `stdin_buffer.blood`, `wheel_scroll.blood` | `handle_terminal_event_with_raw`, `StdinBuffer`, mouse routing, and `WheelScrollAccelerator` |
+| `terminal-colors.ts`, `program-status.ts`, `program-resume.ts`, `utils.ts` | `terminal_colors.blood`, `program_status.blood`, `program_resume.blood`, `utils.blood` | OSC 10/11/12/4 & CSI 997 color codecs, OSC 7501/9;4 status & keepalive, OSC 7577 resume, ANSI width/truncation/wrapping |
 | `keys.ts`, `keybindings.ts` | `keys.blood`, `keybindings.blood`, `components/input.blood` | `Chord`, `KeyBindings` and `handle_key_event_with_raw` |
 | `components/editor.ts` | `components/{editor,paste}.blood`, `paste_markers.blood`, `editor_history.blood`, `word_{navigation,segmenter,trie}.blood`, `undo_stack.blood`, `kill_ring.blood` | `replace_draft`, `handle_paste_text`, `TuiState.expand_pasted_chunks`, prompt history, `UndoStack` and `KillRing` |
-| `autocomplete.ts`, `components/select-list.ts` | `autocomplete.blood`, `commands.blood`, `components/{autocomplete,select_list,overlays}.blood` | `TuiState.refresh_arguments`, candidate ranking, picker navigation, preview and `execute_slash_command` |
+| `autocomplete.ts`, `components/select-list.ts`, `components/settings-list.ts` | `autocomplete.blood`, `commands.blood`, `components/{autocomplete,select_list,settings_list,overlays}.blood` | `TuiState.refresh_arguments`, candidate ranking, picker navigation, `SettingsListState`, preview, and `execute_slash_command` |
+| `components/{box,spacer,stack,v-stack,h-stack,scroll-view,truncated-text,loader,mouse-region}.ts` | `components/{box,spacer,stack,v_stack,h_stack,scroll_view,truncated_text,loader,mouse_region}.blood` | Composable layout stacks, bordered boxes, spacers, truncated text, loaders, mouse hit-testing, and scroll view with OSC 133 jumps |
 | `colors.ts`, `oklab.ts` | `colors.blood`, `oklab.blood` | `UiPalette`, `load_theme_json`, Omarchy and OkHSL conversion |
 | `components/text.ts`, `components/markdown.ts`, `latex.ts` | `components/{text,markdown,diff,mermaid,tool_cards}.blood`, `latex.blood` | Styled text, markdown, diffs, diagrams, tool output and math |
 | `terminal-image.ts`, `components/image.ts` | `terminal_image.blood`, `components/{image,kitty}.blood` | `Image.render`, `ImageCache`, Kitty virtual placements, iTerm2 encoding and text fallback |
@@ -79,6 +81,9 @@ Use [Pi’s test directory](https://github.com/earendil-works/pi/tree/6549fef836
 | `tui-render`, `tui-alt-screen`, `wheel-scroll` | `tui_tests.blood`, `wheel_scroll_tests.blood` | Rendering, streamed events, overlays, resizing and wheel gestures |
 | `visible-width`, `regression-regional-indicator-width`, `tab-width` | `layout_tests.blood` | ANSI controls, grapheme widths, tab expansion and scrollback rows |
 | `terminal-image`, `tui-alt-screen`, `bug-regression-isimageline-startswith-bug` | `terminal_image_tests.blood`, `kitty_display_tests.blood` | Image conversion, cache eviction, packet sizes, resize, redraw, cleanup and fallback |
+| `stdin-buffer`, `terminal-colors`, `program-status`, `program-resume`, `wrap-ansi`, `truncate-to-width`, `slice-graphemes` | `terminal_protocols_tests.blood` | Stream framing, bracketed paste, OSC color/status/resume codecs, ANSI width, truncation, slicing, wrapping, and OSC 8 lookup |
+| `layout`, `settings-list`, `truncated-text`, `mouse-components`, `tui-render`, `tui-shrink` | `components_layout_tests.blood` | Stack allocation, bordered boxes, spacers, truncated text, loaders, settings list, mouse regions, scroll view, OSC 133 jumps, and main-screen diff rendering |
+| `overlay-options`, `overlay-short-content`, `overlay-non-capturing` | `overlay_options_tests.blood` | All 9 anchors, fixed/percent sizing, margins, offsets, short-content compositing, and non-capturing stacks |
 | `markdown`, `latex`, `colors` and coding-agent components | `rich_tests.blood`, `logo_tests.blood`, `theme_tests.blood`, `oklab_tests.blood` | Tool cards, markup, hints, themes and color conversion |
 
 The [coding-agent tests](../coding-agent/scripts/test/) exercise providers in `interactive_autocomplete_tests.blood`, replay in `interactive_tests.blood`, orientation in `read_image_tests.blood`, settings reload in `keybindings_tests.blood` and actor queue handling in `interactive_queue_tests.blood`. For a real terminal, build the release binary and run the PTY harness.

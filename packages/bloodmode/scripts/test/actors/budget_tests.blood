@@ -1,0 +1,130 @@
+// Tests for verified actor name admission, strict USD budget admission, JSONL spend ledger, and ExecutionSemaphore.
+namespace pi_bloodmode.actors.budget
+
+test "verified actor_name and strict ordered USD budget_admission kernels" {
+    assert check_actor_name_availability(pi_bloodmode.verified.actor_name.ActorNameSnapshot { has_active: true, has_stopped: true }) == .Active
+    assert check_actor_name_availability(pi_bloodmode.verified.actor_name.ActorNameSnapshot { has_active: true, has_stopped: false }) == .Active
+    assert check_actor_name_availability(pi_bloodmode.verified.actor_name.ActorNameSnapshot { has_active: false, has_stopped: true }) == .Stopped
+    assert check_actor_name_availability(pi_bloodmode.verified.actor_name.ActorNameSnapshot { has_active: false, has_stopped: false }) == .Available
+
+    // Strict spend < limit admission with binary64 edge cases.
+    assert check_usd_budget(0.0f64, 5.0f64)
+    assert check_usd_budget(-0.0f64, 5.0f64)
+    assert check_usd_budget(4.999999f64, 5.0f64)
+    assert !check_usd_budget(5.0f64, 5.0f64)
+    assert !check_usd_budget(5.000001f64, 5.0f64)
+    assert !check_usd_budget(0.0f64, 0.0f64)
+    assert !check_usd_budget(0.0f64, -1.0f64)
+    assert !check_usd_budget(std.f64.NAN, 5.0f64)
+    assert !check_usd_budget(std.f64.INFINITY, 5.0f64)
+    assert !check_usd_budget(1.0f64, std.f64.INFINITY)
+}
+
+test "child token and turn caps reject at ceiling and admit below ceiling" {
+    let limits = BudgetLimits {
+        max_tokens_per_child: 50_000u64,
+        max_turns_per_child: 12u64,
+    }
+    assert check_child_caps(49_999u64, 11u64, limits) == .Admitted
+    assert check_child_caps(50_000u64, 5u64, limits) is .DeniedMaxTokens { .. }
+    assert check_child_caps(1_000u64, 12u64, limits) is .DeniedMaxTurns { .. }
+}
+
+test "execution semaphore enforces max_concurrent, max_per_execution, max_depth, and idempotent release" {
+    let sem = ExecutionSemaphore.new(2u64, 3u64, 2u64)
+
+    // Depth past max_depth is rejected without consuming slots.
+    assert sem.try_acquire(3u64) is .Err(.DeniedMaxDepth { depth: 3u64, limit: 2u64 })
+    assert sem.total_spawned() == 0u64
+
+    let .Ok(permit1) = sem.try_acquire(1u64) else { assert false; return }
+    let .Ok(permit2) = sem.try_acquire(2u64) else { assert false; return }
+    assert sem.active_count() == 2u64 && sem.available_slots() == 0u64
+
+    // Third concurrent acquire is blocked.
+    assert sem.try_acquire(1u64) is .Err(.DeniedMaxConcurrent { active: 2u64, limit: 2u64 })
+
+    // Release permit1 once -> ok; second release is idempotent no-op.
+    assert sem.release(mut permit1)
+    assert !sem.release(mut permit1)
+    assert sem.active_count() == 1u64
+
+    // Third total spawn succeeds; fourth exceeds max_per_execution=3 even after releases.
+    let .Ok(permit3) = sem.try_acquire(1u64) else { assert false; return }
+    assert sem.release(mut permit2)
+    assert sem.release(mut permit3)
+    assert sem.try_acquire(1u64) is .Err(.DeniedMaxPerExecution { spawned: 3u64, limit: 3u64 })
+}
+
+test "budget ledger JSONL append/read tolerates corrupt lines and BudgetAdmissionController blocks on spend" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("bm-budget-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ledger = std.path.join(dir.path(), "cost.jsonl")
+
+        append_budget_entry(ledger, BudgetLedgerEntry {
+            id: "run-1",
+            depth: 1u64,
+            cost_usd: 0.40f64,
+            tokens: 10_000u64,
+            ts_ms: 1_000u64,
+            runner: .Some("pi-durable"),
+            actor_id: .Some("act-1"),
+        })?
+
+        // Inject a corrupted JSONL line to prove tolerant parsing.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(ledger), .Append, 0o600u32)?
+        let wres = try { std.sys.Fs.write_all(fd, std.bytes.of_str("{corrupt line\n").view_of())? }
+        std.sys.Fs.close_quiet(move fd)
+        assert wres is .Ok(_)
+
+        append_budget_entry(ledger, BudgetLedgerEntry {
+            id: "run-2",
+            depth: 1u64,
+            cost_usd: 0.60f64,
+            tokens: 15_000u64,
+            ts_ms: 2_000u64,
+            runner: .Some("claude"),
+            actor_id: .Some("act-1"),
+        })?
+
+        let detail = read_budget_detail(ledger)
+        assert detail.entries.len() == 2u64
+        assert detail.tokens == 25_000u64
+        assert detail.cost_usd > 0.99f64 && detail.cost_usd < 1.01f64
+        assert detail.by_runner.lookup("pi-durable") is .Some(r_pi) && r_pi.tokens == 10_000u64
+        assert detail.by_actor.lookup("act-1") is .Some(r_a1) && r_a1.tokens == 25_000u64
+
+        // Controller with $1.00 budget sees $1.00 spent in ledger and denies next spawn!
+        let ctrl = BudgetAdmissionController.new(BudgetLimits {
+            budget_usd: 1.00f64,
+            max_concurrent: 4u64,
+            max_per_execution: 10u64,
+            max_depth: 2u64,
+        }, .Some(ledger.clone()))
+        assert ctrl.admit_spawn(SpawnAdmissionRequest {
+            actor_name: .Some("w1"),
+            name_snapshot: pi_bloodmode.verified.actor_name.ActorNameSnapshot { has_active: false, has_stopped: false },
+            depth: 1u64,
+        }) is .Err(.DeniedBudgetUsd { .. })
+
+        // Controller with $2.00 budget admits spawn, rejects active actor name.
+        let ctrl2 = BudgetAdmissionController.new(BudgetLimits {
+            budget_usd: 2.00f64,
+            max_concurrent: 4u64,
+            max_per_execution: 10u64,
+            max_depth: 2u64,
+        }, .Some(ledger))
+        assert ctrl2.admit_spawn(SpawnAdmissionRequest {
+            actor_name: .Some("busy"),
+            name_snapshot: pi_bloodmode.verified.actor_name.ActorNameSnapshot { has_active: true, has_stopped: false },
+            depth: 1u64,
+        }) is .Err(.DeniedActorNameActive { .. })
+        let .Ok(permit) = ctrl2.admit_spawn(SpawnAdmissionRequest {
+            actor_name: .Some("fresh"),
+            name_snapshot: pi_bloodmode.verified.actor_name.ActorNameSnapshot { has_active: false, has_stopped: true },
+            depth: 1u64,
+        }) else { assert false; return }
+        assert ctrl2.release_permit(mut permit)
+    }
+}

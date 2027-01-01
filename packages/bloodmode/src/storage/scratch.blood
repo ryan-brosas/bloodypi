@@ -1,0 +1,487 @@
+// Owner-marked managed temporary scratch pool (.fabric-scratch.json) with TTL, pressure eviction, and checkpoint protection.
+namespace pi_bloodmode.storage.scratch
+
+pub const SCRATCH_OWNER_FILE: str = ".fabric-scratch.json"
+pub const SCRATCH_APP: str = "pi-fabric-scratch"
+pub const SCRATCH_VERSION: u64 = 1u64
+pub const SCRATCH_OWNER_MAX_BYTES: u64 = 4_096u64
+
+pub const SCRATCH_MAX_AGE_MS: u64 = 86_400_000u64
+pub const SCRATCH_RECENT_MS: u64 = 3_600_000u64
+pub const SCRATCH_ORPHAN_GRACE_MS: u64 = 21_600_000u64
+pub const SCRATCH_MAX_BYTES: u64 = 134_217_728u64
+pub const SCRATCH_MAX_ITEMS: u64 = 256u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ScratchKind {
+    Output,
+    Shell,
+    Checkpoint,
+    Audit,
+}
+
+pub fn ScratchKind.as_str(k: ScratchKind) -> str {
+    match k {
+        .Output => "output",
+        .Shell => "shell",
+        .Checkpoint => "checkpoint",
+        .Audit => "audit",
+    }
+}
+
+pub fn ScratchKind.from_str(s: str) -> Option<ScratchKind> {
+    match s {
+        "output" => .Some(.Output),
+        "shell" => .Some(.Shell),
+        "checkpoint" => .Some(.Checkpoint),
+        "audit" => .Some(.Audit),
+        _ => .None,
+    }
+}
+
+pub fn ScratchKind.prefix(k: ScratchKind) -> str {
+    match k {
+        .Output => "pi-fabric-output-",
+        .Shell => "pi-fabric-shell-",
+        .Checkpoint => "pi-native-reader-",
+        .Audit => "pi-fabric-audit-",
+    }
+}
+
+pub fn ScratchKind.allows_file(k: ScratchKind, name: str) -> bool {
+    if name == SCRATCH_OWNER_FILE { return true }
+    match k {
+        .Output => name == "output.txt",
+        .Shell => name == "output.log" || name == "child.pid",
+        .Checkpoint => name == "checkpoint" || name == "pending",
+        .Audit => name == "audits.json",
+    }
+}
+
+/// Lossless checkpoints are excluded from cache pressure accounting and eviction.
+pub fn ScratchKind.is_cache_evictable(k: ScratchKind) -> bool {
+    k != .Checkpoint
+}
+
+pub struct ScratchOwner {
+    pub kind: ScratchKind,
+    pub pid: u64,
+    pub created_at_ms: u64,
+    pub closed_at_ms: Option<u64> = .None,
+    pub orphaned_at_ms: Option<u64> = .None,
+    pub hostname: Option<str> = .None,
+    pub pid_namespace: Option<str> = .None,
+    pub boot_id: Option<str> = .None,
+    pub started_at_ms: Option<u64> = .None,
+}
+
+pub struct ScratchSweepOptions {
+    pub temp_root: str,
+    pub now_ms: u64,
+    pub dry_run: bool = false,
+    pub max_age_ms: u64 = SCRATCH_MAX_AGE_MS,
+    pub recent_ms: u64 = SCRATCH_RECENT_MS,
+    pub orphan_grace_ms: u64 = SCRATCH_ORPHAN_GRACE_MS,
+    pub max_bytes: u64 = SCRATCH_MAX_BYTES,
+    pub max_items: u64 = SCRATCH_MAX_ITEMS,
+    pub liveness: pi_bloodmode.storage.LivenessMode = .Host,
+    pub local_pid_namespace: Option<str> = .None,
+}
+
+pub struct ScratchSweepResult {
+    pub eligible: Vec<str> = [],
+    pub removed: Vec<str> = [],
+    pub orphaned: Vec<str> = [],
+}
+
+priv struct ScratchCandidate {
+    directory: str,
+    root_stat: std.sys.Stat,
+    file_names: Vec<str>,
+    file_stats: Vec<std.sys.Stat>,
+    owner: ScratchOwner,
+    child_pid: Option<u64>,
+    age_ms: u64,
+    bytes: u64,
+    cache_evictable: bool,
+    expired: bool,
+}
+
+pub fn encode_scratch_owner(owner: ScratchOwner) -> str {
+    let out = "{\"app\":${std.json.encode(SCRATCH_APP)},\"version\":${SCRATCH_VERSION},\"kind\":${std.json.encode(owner.kind.as_str())},\"pid\":${owner.pid},\"createdAt\":${owner.created_at_ms}"
+    if owner.closed_at_ms is .Some(ts) {
+        out.push(",\"closedAt\":${ts}")
+    }
+    if owner.orphaned_at_ms is .Some(ts) {
+        out.push(",\"orphanedAt\":${ts}")
+    }
+    if owner.hostname is .Some(h) {
+        out.push(",\"hostname\":${std.json.encode(h)}")
+    }
+    if owner.pid_namespace is .Some(ns) {
+        out.push(",\"pidNamespace\":${std.json.encode(ns)}")
+    }
+    if owner.boot_id is .Some(bid) {
+        out.push(",\"bootId\":${std.json.encode(bid)}")
+    }
+    if owner.started_at_ms is .Some(st) {
+        out.push(",\"startedAt\":${st}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn parse_opt_u64(v: std.json.Value, key: str) -> Result<Option<u64>, ()> {
+    match v.get_view(key) {
+        .None => .Ok(.None),
+        .Some(node) => match node.as_u64() {
+            .Some(n) => .Ok(.Some(n)),
+            .None => .Err(()),
+        },
+    }
+}
+
+priv fn parse_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(node) => node.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn decode_scratch_owner(raw: str) -> Option<ScratchOwner> {
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    if !parsed.is_object() { return .None }
+    let .Some(app) = parse_opt_str(parsed, "app") else { return .None }
+    if app != SCRATCH_APP { return .None }
+    let .Some(ver_node) = parsed.get_view("version") else { return .None }
+    let .Some(ver) = ver_node.as_u64() else { return .None }
+    if ver != SCRATCH_VERSION { return .None }
+    let .Some(kind_s) = parse_opt_str(parsed, "kind") else { return .None }
+    let .Some(kind) = ScratchKind.from_str(kind_s) else { return .None }
+    let .Some(pid_node) = parsed.get_view("pid") else { return .None }
+    let .Some(pid) = pid_node.as_u64() else { return .None }
+    if pid == 0u64 { return .None }
+    let .Some(created_node) = parsed.get_view("createdAt") else { return .None }
+    let .Some(created_at) = created_node.as_u64() else { return .None }
+    let .Ok(closed_at) = parse_opt_u64(parsed, "closedAt") else { return .None }
+    let .Ok(orphaned_at) = parse_opt_u64(parsed, "orphanedAt") else { return .None }
+    .Some(ScratchOwner {
+        kind: kind,
+        pid: pid,
+        created_at_ms: created_at,
+        closed_at_ms: closed_at,
+        orphaned_at_ms: orphaned_at,
+        hostname: parse_opt_str(parsed, "hostname"),
+        pid_namespace: parse_opt_str(parsed, "pidNamespace"),
+        boot_id: parse_opt_str(parsed, "bootId"),
+        started_at_ms: match parse_opt_u64(parsed, "startedAt") { .Ok(v) => v, .Err(_) => .None },
+    })
+}
+
+priv fn has_matching_dir_name(directory: str, kind: ScratchKind) -> bool {
+    let base = try { std.path.file_name_in(std.path.host_flavor(), directory)? } catch {
+        std.NotFound { .. } => return false,
+    }
+    let prefix = kind.prefix()
+    if !base.starts_with(prefix) { return false }
+    let suffix = base[prefix.len()..base.len()]
+    pi_bloodmode.storage.is_valid_alnum_suffix(suffix, 6u64)
+}
+
+pub fn read_scratch_owner(directory: str) -> Option<ScratchOwner> needs { std.sys.Fs } {
+    let marker = std.path.join(directory, SCRATCH_OWNER_FILE)
+    let .Some(raw) = pi_bloodmode.storage.read_bounded_private(marker, SCRATCH_OWNER_MAX_BYTES) else {
+        return .None
+    }
+    let .Some(owner) = decode_scratch_owner(raw) else { return .None }
+    if !has_matching_dir_name(directory, owner.kind) { return .None }
+    .Some(owner)
+}
+
+pub fn is_owned_scratch_directory(directory: str, kind: ScratchKind) -> bool needs { std.sys.Fs } {
+    let .Some(st) = pi_bloodmode.storage.owned_stat(directory) else { return false }
+    if st.kind != .Dir { return false }
+    match read_scratch_owner(directory) {
+        .Some(owner) => owner.kind == kind,
+        .None => false,
+    }
+}
+
+/// Allocates a new mode-0700 managed scratch directory with an exclusive mode-0600 owner marker.
+pub fn register_scratch(
+    kind: ScratchKind,
+    temp_root: str,
+    now_ms: u64,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = pi_bloodmode.storage.make_unique_private_dir(temp_root, kind.prefix())?
+    let owner = ScratchOwner {
+        kind: kind,
+        pid: pi_bloodmode.storage.current_pid(),
+        created_at_ms: now_ms,
+        started_at_ms: .Some(now_ms),
+    }
+    let marker_path = std.path.join(dir, SCRATCH_OWNER_FILE)
+    let payload = encode_scratch_owner(owner)
+    try {
+        pi_bloodmode.storage.write_exclusive_private(marker_path, std.bytes.of_str(payload).view_of())?
+    } catch {
+        std.sys.IoError { kind: io_kind, path } => {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+            fail std.sys.IoError { kind: io_kind, path: path }
+        },
+    }
+    dir
+}
+
+pub fn create_scratch(
+    kind: ScratchKind,
+    temp_root: str,
+    now_ms: u64,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    register_scratch(kind, temp_root, now_ms)?
+}
+
+/// Marks a scratch directory owned by this process as closed.
+pub fn close_scratch(directory: str, now_ms: u64) -> bool needs { std.sys.Fs } {
+    let .Some(st) = pi_bloodmode.storage.owned_stat(directory) else { return false }
+    if st.kind != .Dir { return false }
+    let .Some(owner) = read_scratch_owner(directory) else { return false }
+    if owner.pid != pi_bloodmode.storage.current_pid() { return false }
+    let updated = ScratchOwner {
+        kind: owner.kind,
+        pid: owner.pid,
+        created_at_ms: owner.created_at_ms,
+        closed_at_ms: .Some(now_ms),
+        orphaned_at_ms: owner.orphaned_at_ms,
+        hostname: owner.hostname,
+        pid_namespace: owner.pid_namespace,
+        boot_id: owner.boot_id,
+        started_at_ms: owner.started_at_ms,
+    }
+    let marker_path = std.path.join(directory, SCRATCH_OWNER_FILE)
+    try {
+        pi_bloodmode.storage.write_text_atomic_private(marker_path, encode_scratch_owner(updated))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn matches_any_scratch_prefix(name: str) -> bool {
+    name.starts_with(ScratchKind.Output.prefix())
+        || name.starts_with(ScratchKind.Shell.prefix())
+        || name.starts_with(ScratchKind.Checkpoint.prefix())
+        || name.starts_with(ScratchKind.Audit.prefix())
+}
+
+priv fn is_foreign_namespace(owner: ScratchOwner, local_ns: Option<str>) -> bool {
+    let .Some(owner_ns) = owner.pid_namespace else { return false }
+    match local_ns {
+        .Some(local) => owner_ns != local,
+        .None => true,
+    }
+}
+
+priv fn saturating_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn candidate_files_unchanged(cand: ScratchCandidate) -> bool needs { std.sys.Fs } {
+    if !pi_bloodmode.storage.stat_unchanged(cand.root_stat, pi_bloodmode.storage.owned_stat(cand.directory)) {
+        return false
+    }
+    let entries = try { std.sys.Fs.list(cand.directory)? } catch { std.sys.IoError { .. } => return false }
+    if entries.len() != cand.file_names.len() { return false }
+    for i in 0u64..cand.file_names.len() {
+        let name = cand.file_names[i]
+        let found = for e in entries {
+            if e.name == name { break true }
+        } else { false }
+        if !found { return false }
+        let file_path = std.path.join(cand.directory, name)
+        if !pi_bloodmode.storage.stat_unchanged(cand.file_stats[i], pi_bloodmode.storage.owned_stat(file_path)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Sweeps expired or over-quota owner-marked scratch directories while protecting active owners,
+/// recent artifacts (1h), shell children, lossless checkpoints, and foreign namespaces.
+pub fn sweep_scratch(options: ScratchSweepOptions) -> ScratchSweepResult needs { std.sys.Fs } {
+    let result = ScratchSweepResult {}
+    let entries = try { std.sys.Fs.list(options.temp_root)? } catch { std.sys.IoError { .. } => return result }
+    let candidates: Vec<ScratchCandidate> = []
+    let total_bytes = 0u64
+    let total_items = 0u64
+
+    for entry in entries {
+        if entry.kind != .Dir || !matches_any_scratch_prefix(entry.name) { continue }
+        let directory = std.path.join(options.temp_root, entry.name)
+        let .Some(root_stat) = pi_bloodmode.storage.owned_stat(directory) else { continue }
+        if root_stat.kind != .Dir { continue }
+        let .Some(owner) = read_scratch_owner(directory) else { continue }
+        let children = try { std.sys.Fs.list(directory)? } catch { std.sys.IoError { .. } => continue }
+        let file_names: Vec<str> = []
+        let file_stats: Vec<std.sys.Stat> = []
+        let bytes = 0u64
+        let safe = true
+        let has_child_pid = false
+        for child in children {
+            let child_path = std.path.join(directory, child.name)
+            let .Some(st) = pi_bloodmode.storage.owned_stat(child_path) else { safe = false; break }
+            if st.kind != .File || !owner.kind.allows_file(child.name) {
+                safe = false
+                break
+            }
+            if child.name == "child.pid" { has_child_pid = true }
+            file_names.push(child.name.clone())
+            file_stats.push(st)
+            bytes += st.len
+        }
+        if !safe { continue }
+
+        let cache_evictable = owner.kind.is_cache_evictable()
+        if cache_evictable {
+            total_bytes += bytes
+            total_items += 1u64
+        }
+
+        let foreign_ns = is_foreign_namespace(owner, options.local_pid_namespace)
+        let child_pid_opt: Option<u64> = .None
+        if owner.kind == .Shell && has_child_pid {
+            let pid_path = std.path.join(directory, "child.pid")
+            let .Some(raw_pid) = pi_bloodmode.storage.read_bounded_private(pid_path, 64u64) else { continue }
+            let parsed_pid = try { std.num.parse_u64(raw_pid.trim())? } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if pi_bloodmode.storage.is_pid_alive(parsed_pid, foreign_ns, options.liveness) {
+                continue
+            }
+            child_pid_opt = .Some(parsed_pid)
+        }
+
+        if owner.closed_at_ms.is_none() {
+            if pi_bloodmode.storage.is_pid_alive(owner.pid, foreign_ns, options.liveness) {
+                continue
+            }
+            match owner.orphaned_at_ms {
+                .None => {
+                    result.orphaned.push(directory.clone())
+                    if !options.dry_run {
+                        let marked = ScratchOwner {
+                            kind: owner.kind,
+                            pid: owner.pid,
+                            created_at_ms: owner.created_at_ms,
+                            closed_at_ms: owner.closed_at_ms,
+                            orphaned_at_ms: .Some(options.now_ms),
+                            hostname: owner.hostname,
+                            pid_namespace: owner.pid_namespace,
+                            boot_id: owner.boot_id,
+                            started_at_ms: owner.started_at_ms,
+                        }
+                        let marker = std.path.join(directory, SCRATCH_OWNER_FILE)
+                        let _ = try {
+                            pi_bloodmode.storage.write_text_atomic_private(marker, encode_scratch_owner(marked))?
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                    }
+                    continue
+                },
+                .Some(orphaned_at) => {
+                    if saturating_sub(options.now_ms, orphaned_at) < options.orphan_grace_ms {
+                        continue
+                    }
+                },
+            }
+        }
+
+        let ref_ts = match owner.closed_at_ms {
+            .Some(ts) => ts,
+            .None => match owner.orphaned_at_ms {
+                .Some(ts) => ts,
+                .None => owner.created_at_ms,
+            },
+        }
+        let age = saturating_sub(options.now_ms, ref_ts)
+        let expired = owner.closed_at_ms.is_none() || age >= options.max_age_ms
+        candidates.push(ScratchCandidate {
+            directory: move directory,
+            root_stat: root_stat,
+            file_names: move file_names,
+            file_stats: move file_stats,
+            owner: owner,
+            child_pid: child_pid_opt,
+            age_ms: age,
+            bytes: bytes,
+            cache_evictable: cache_evictable,
+            expired: expired,
+        })
+    }
+
+    // Sort oldest-first deterministically by (age_ms desc, directory asc).
+    let i = 1u64
+    while i < candidates.len() {
+        let j = i
+        while j > 0u64 {
+            let prev = candidates[j - 1u64].clone()
+            let cur = candidates[j].clone()
+            let swap = cur.age_ms > prev.age_ms
+                || (cur.age_ms == prev.age_ms && pi_bloodmode.storage.compare_code_units(cur.directory, prev.directory) == .Less)
+            if swap {
+                candidates[j - 1u64] = cur
+                candidates[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+
+    for cand in candidates {
+        let under_pressure = cand.cache_evictable
+            && (total_bytes > options.max_bytes || total_items > options.max_items)
+        // Lossless checkpoints are never evicted under pressure and only removed if explicitly expired
+        // after orphan grace (dead host) or closed past max_age_ms; live checkpoints never reach here.
+        let allow_pressure = under_pressure && cand.age_ms >= options.recent_ms
+        if !cand.expired && !allow_pressure {
+            continue
+        }
+        result.eligible.push(cand.directory.clone())
+        if options.dry_run {
+            if cand.cache_evictable {
+                total_bytes = saturating_sub(total_bytes, cand.bytes)
+                total_items = saturating_sub(total_items, 1u64)
+            }
+            continue
+        }
+        if !candidate_files_unchanged(cand) { continue }
+        let foreign_ns = is_foreign_namespace(cand.owner, options.local_pid_namespace)
+        if cand.owner.closed_at_ms.is_none()
+            && pi_bloodmode.storage.is_pid_alive(cand.owner.pid, foreign_ns, options.liveness)
+        {
+            continue
+        }
+        if cand.child_pid is .Some(cpid)
+            && pi_bloodmode.storage.is_pid_alive(cpid, foreign_ns, options.liveness)
+        {
+            continue
+        }
+        let removed = try {
+            std.sys.Fs.remove_tree(cand.directory)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if removed {
+            result.removed.push(cand.directory.clone())
+            if cand.cache_evictable {
+                total_bytes = saturating_sub(total_bytes, cand.bytes)
+                total_items = saturating_sub(total_items, 1u64)
+            }
+        }
+    }
+    result
+}

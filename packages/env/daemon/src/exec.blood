@@ -1,0 +1,1378 @@
+// Output queue (4 MiB bulk gate), WHATWG UTF-8 stream decoder, output window, process groups, and `exec`.
+namespace pi_env_daemon.exec
+
+const BULK_LIMIT: u64 = 4_194_304u64
+const EXIT_STDIO_GRACE_MS: u64 = 100u64
+const IO_POLL_NS: u64 = 10_000_000u64
+const BACKPRESSURE_POLL_MS: i64 = 5i64
+const STDOUT_NAME: str = "stdout"
+const STDERR_NAME: str = "stderr"
+
+struct BulkItem {
+    frame: pi_env_daemon.frame.Frame,
+    track_id: u32,
+}
+
+struct OutputState {
+    control: Vec<pi_env_daemon.frame.Frame>,
+    control_head: u64,
+    bulk: Vec<BulkItem>,
+    bulk_head: u64,
+    bulk_bytes: u64,
+    unsent: Map<u32, u64>,
+    closed: bool,
+}
+
+/// Shared stdout frame queue sending control frames ahead of bulk command output with a 4 MiB gate.
+pub linear struct Output {
+    priv state: std.sync.Shared<std.sync.Mutex<OutputState>>,
+    priv wake_tx: std.sync.Sink<u8>,
+}
+
+@derive(Copy)
+struct ControlState {
+    aborted: bool,
+    killed: bool,
+}
+
+/// Registry of active request cancellation flags, registered before dispatch so cancels are never lost.
+pub linear struct Controls {
+    priv map: std.sync.Shared<std.sync.Mutex<Map<u32, ControlState>>>,
+}
+
+/// Create a `Controls` handle from its shared map.
+pub fn Controls.from_raw(move map: std.sync.Shared<std.sync.Mutex<Map<u32, ControlState>>>) -> Controls {
+    Controls { map }
+}
+
+/// Extract the underlying shared map from a `Controls` handle.
+pub fn Controls.into_raw(move c: Controls) -> std.sync.Shared<std.sync.Mutex<Map<u32, ControlState>>> {
+    let Controls { map } = move c
+    map
+}
+
+/// Create a fresh `Controls` registry.
+pub fn Controls.new() -> Controls {
+    Controls {
+        map: std.sync.Shared.new_mutex<Map<u32, ControlState>>(Map.new<u32, ControlState>()),
+    }
+}
+
+/// Share a `Controls` registry handle.
+pub fn Controls.share(c: Controls) -> Controls {
+    Controls { map: c.map.share() }
+}
+
+/// Release a `Controls` registry handle.
+pub fn Controls.release(move c: Controls) {
+    let Controls { map } = move c
+    std.sync.Shared.release_mutex(move map)
+}
+
+/// Register request `id` before it runs.
+pub fn Controls.register(c: Controls, id: u32) {
+    std.sync.Shared.with_mutex(c.map) { mut m =>
+        m.insert(id, ControlState { aborted: false, killed: false })
+    }
+}
+
+/// Mark request `id` cancelled (`kill = true` settles with killed status rather than `aborted`).
+pub fn Controls.cancel(c: Controls, id: u32, kill: bool) {
+    std.sync.Shared.with_mutex(c.map) { mut m =>
+        let prev = m.lookup(id) ?? return
+        let next = if kill {
+            ControlState { aborted: prev.aborted, killed: true }
+        } else {
+            ControlState { aborted: true, killed: prev.killed }
+        }
+        m.insert(id, next)
+    }
+}
+
+/// Mark every registered request aborted (used on stdin EOF).
+pub fn Controls.cancel_all(c: Controls) {
+    std.sync.Shared.with_mutex(c.map) { mut m =>
+        let ids: Vec<u32> = []
+        for k in m.keys_view() {
+            ids.push(k)
+        }
+        for id in ids {
+            if m.lookup(id) is .Some(prev) {
+                m.insert(id, ControlState { aborted: true, killed: prev.killed })
+            }
+        }
+    }
+}
+
+/// Remove request `id` after completion.
+pub fn Controls.remove(c: Controls, id: u32) {
+    std.sync.Shared.with_mutex(c.map) { mut m =>
+        let _ = m.remove(id)
+    }
+}
+
+/// Whether request `id` was aborted.
+pub fn Controls.is_aborted(c: Controls, id: u32) -> bool {
+    std.sync.Shared.with_mutex(c.map) { mut m =>
+        match m.lookup(id) {
+            .Some(st) => st.aborted,
+            .None => false,
+        }
+    }
+}
+
+/// Whether request `id` was killed (`cleanup()` mode).
+pub fn Controls.is_killed(c: Controls, id: u32) -> bool {
+    std.sync.Shared.with_mutex(c.map) { mut m =>
+        match m.lookup(id) {
+            .Some(st) => st.killed,
+            .None => false,
+        }
+    }
+}
+
+/// Registry of active command session ids (`POSIX_SPAWN_SETSID`), killed on cancel, timeout, or EOF.
+pub linear struct Groups {
+    priv map: std.sync.Shared<std.sync.Mutex<Map<u64, i32>>>,
+    priv next_token: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+/// Parsed `exec` request parameters matching `upstream-pi/packages/env/daemon/src/exec.rs`.
+pub struct ExecRequest {
+    pub command: Option<str>,
+    pub argv: Option<Vec<str>>,
+    pub cwd: str,
+    pub env: Vec<(str, str)>,
+    pub inherit_env: bool,
+    pub shell_path: Option<str>,
+    pub timeout_ms: Option<u64>,
+    pub spill_after_bytes: Option<u64>,
+    pub spill_after_lines: Option<u64>,
+    pub window: Option<Window>,
+}
+
+/// Coalescing output window parameters (`ShellExecOptions.window`).
+@derive(Copy)
+pub struct Window {
+    pub max_bytes: u64,
+    pub max_lines: u64,
+    pub min_interval_ms: u64,
+    pub bytes_per_second: f64,
+}
+
+@derive(Copy)
+struct Skipped {
+    bytes: u64,
+    newlines: u64,
+    ends_with_newline: bool,
+}
+
+struct WindowSegment {
+    stream: str,
+    text: str,
+}
+
+struct WindowEvent {
+    stream: str,
+    text: str,
+    skipped: Option<Skipped>,
+}
+
+struct Pending {
+    window: Window,
+    segments: Vec<WindowSegment>,
+    bytes: u64,
+    newlines: u64,
+    skipped: Option<Skipped>,
+    next_send_ms: u64,
+}
+
+struct StreamDecoder {
+    pending: Vec<u8>,
+    at_start: bool,
+}
+
+struct Spill {
+    after_bytes: u64,
+    after_lines: u64,
+    seen_bytes: u64,
+    seen_newlines: u64,
+    prefix: Vec<Vec<u8>>,
+    fd: Option<std.os.Fd>,
+    path: Option<str>,
+    failed: Option<str>,
+}
+
+/// Create an `Output` handle from its shared state and wake sink.
+pub fn Output.from_raw(
+    move state: std.sync.Shared<std.sync.Mutex<OutputState>>,
+    move wake_tx: std.sync.Sink<u8>,
+) -> Output {
+    Output { state, wake_tx }
+}
+
+/// Extract the shared state and wake sink from an `Output` handle.
+pub fn Output.into_raw(move o: Output) -> (std.sync.Shared<std.sync.Mutex<OutputState>>, std.sync.Sink<u8>) {
+    let Output { state, wake_tx } = move o
+    (state, wake_tx)
+}
+
+/// Create a new `Output` paired with its wake receiver for `run_writer`.
+pub fn Output.new_with_wake() -> (Output, std.sync.Channel<u8>) {
+    let wake_ch = std.sync.Channel.new<u8>(1u64)
+    let wake_tx = wake_ch.sink()
+    let init = OutputState {
+        control: [],
+        control_head: 0u64,
+        bulk: [],
+        bulk_head: 0u64,
+        bulk_bytes: 0u64,
+        unsent: Map.new<u32, u64>(),
+        closed: false,
+    }
+    let state = std.sync.Shared.new_mutex<OutputState>(move init)
+    (Output { state, wake_tx }, wake_ch)
+}
+
+/// Duplicate a handle to the shared `Output`.
+pub fn Output.share(o: Output) -> Output {
+    Output { state: o.state.share(), wake_tx: o.wake_tx.share() }
+}
+
+/// Release one handle to the shared `Output`.
+pub fn Output.release(move o: Output) {
+    let Output { state, wake_tx } = move o
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Sink.release(move wake_tx)
+}
+
+/// Enqueue a high-priority control frame (result/error/ping/watch event).
+pub fn Output.control(o: Output, move frame: pi_env_daemon.frame.Frame) {
+    std.sync.Shared.with_mutex(o.state) { mut st =>
+        st.control.push(move frame)
+    }
+    let _ = o.wake_tx.try_send(1u8)
+}
+
+/// Enqueue bulk command output (or large >64 KiB reply); `track_id != 0` tracks unsent window frames.
+pub fn Output.bulk(
+    o: Output,
+    move frame: pi_env_daemon.frame.Frame,
+    track_id: u32,
+) {
+    let plen = frame.payload.len()
+    std.sync.Shared.with_mutex(o.state) { mut st =>
+        st.bulk_bytes += plen
+        if track_id != 0u32 {
+            let prev = st.unsent.lookup(track_id) ?? 0u64
+            st.unsent.insert(track_id, prev + 1u64)
+        }
+        st.bulk.push(BulkItem { frame, track_id })
+    }
+    let _ = o.wake_tx.try_send(1u8)
+}
+
+/// Return how many tracked bulk frames for `track_id` have not yet been written.
+pub fn Output.unsent_for(o: Output, track_id: u32) -> u64 {
+    std.sync.Shared.with_mutex(o.state) { mut st =>
+        st.unsent.lookup(track_id) ?? 0u64
+    }
+}
+
+/// Wait while unsent bulk output exceeds 4 MiB, unless closed or cancelled.
+pub fn Output.wait_for_room(o: Output, controls: Controls, id: u32) needs { std.tasks.Tasks } {
+    loop {
+        if Controls.is_aborted(controls, id) || Controls.is_killed(controls, id) {
+            return
+        }
+        let full = std.sync.Shared.with_mutex(o.state) { mut st =>
+            !st.closed && st.bulk_bytes > BULK_LIMIT
+        }
+        if !full {
+            return
+        }
+        if (try std.tasks.sleep(std.time.millis(BACKPRESSURE_POLL_MS))) is .Err(_) {
+            return
+        }
+    }
+}
+
+/// Close the output queue so `run_writer` flushes queued frames and exits.
+pub fn Output.close(o: Output) {
+    std.sync.Shared.with_mutex(o.state) { mut st =>
+        st.closed = true
+    }
+    std.sync.Sink.close(o.wake_tx)
+    let _ = o.wake_tx.try_send(1u8)
+}
+
+/// Drain frames onto stdout until closed or a write fails (control frames always precede bulk frames).
+pub fn Output.run_writer(o: Output, rx: std.sync.Receiver<u8>) needs { std.sys.Stdio } {
+    loop {
+        let item_opt = pop_next_output(o.state)
+        if item_opt is .Some((frame, track_id)) {
+            let encoded_res = try pi_env_daemon.frame.encode_frame(frame.kind, frame.id, frame.json, frame.payload.view_of())
+            let failed = match encoded_res {
+                .Ok(bytes) => {
+                    let w = try std.sys.Stdio.write_out_no_sigpipe(bytes.view_of())
+                    w is .Err(_)
+                }
+                .Err(_) => true,
+            }
+            if track_id != 0u32 {
+                std.sync.Shared.with_mutex(o.state) { mut st =>
+                    let cur = st.unsent.lookup(track_id) ?? 0u64
+                    if cur <= 1u64 {
+                        let _ = st.unsent.remove(track_id)
+                    } else {
+                        st.unsent.insert(track_id, cur - 1u64)
+                    }
+                }
+            }
+            if failed {
+                Output.close(o)
+                return
+            }
+            continue
+        }
+        let done = std.sync.Shared.with_mutex(o.state) { mut st =>
+            st.closed
+        }
+        if done {
+            return
+        }
+        let _ = rx.recv() catch {
+            std.sync.ChannelClosed { .. } => return,
+        }
+    }
+}
+
+fn pop_next_output(
+    state: std.sync.Shared<std.sync.Mutex<OutputState>>,
+) -> Option<(pi_env_daemon.frame.Frame, u32)> {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if st.control_head < st.control.len() {
+            let idx = st.control_head
+            st.control_head += 1u64
+            let frame = st.control[idx].clone()
+            if st.control_head == st.control.len() {
+                st.control.clear()
+                st.control_head = 0u64
+            }
+            return .Some((frame, 0u32))
+        }
+        if st.bulk_head < st.bulk.len() {
+            let idx = st.bulk_head
+            st.bulk_head += 1u64
+            let frame = st.bulk[idx].frame.clone()
+            let plen = frame.payload.len()
+            if st.bulk_bytes >= plen {
+                st.bulk_bytes -= plen
+            } else {
+                st.bulk_bytes = 0u64
+            }
+            let track_id = st.bulk[idx].track_id
+            if st.bulk_head == st.bulk.len() {
+                st.bulk.clear()
+                st.bulk_head = 0u64
+            }
+            return .Some((frame, track_id))
+        }
+        .None
+    }
+}
+
+/// Create a `Groups` handle from its shared map and token counter.
+pub fn Groups.from_raw(
+    move map: std.sync.Shared<std.sync.Mutex<Map<u64, i32>>>,
+    move next_token: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Groups {
+    Groups { map, next_token }
+}
+
+/// Extract the shared map and token counter from a `Groups` handle.
+pub fn Groups.into_raw(move g: Groups) -> (std.sync.Shared<std.sync.Mutex<Map<u64, i32>>>, std.sync.Shared<std.sync.Atomic<u64>>) {
+    let Groups { map, next_token } = move g
+    (map, next_token)
+}
+
+/// Create an empty `Groups` registry.
+pub fn Groups.new() -> Groups {
+    Groups {
+        map: std.sync.Shared.new_mutex<Map<u64, i32>>(Map.new<u64, i32>()),
+        next_token: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(1u64)),
+    }
+}
+
+/// Share a `Groups` registry handle.
+pub fn Groups.share(g: Groups) -> Groups {
+    Groups { map: g.map.share(), next_token: g.next_token.share() }
+}
+
+/// Release a `Groups` registry handle.
+pub fn Groups.release(move g: Groups) {
+    let Groups { map, next_token } = move g
+    std.sync.Shared.release_mutex(move map)
+    std.sync.Shared.release(move next_token)
+}
+
+/// Register a session leader pid (`sid`) and return its unique registration token.
+pub fn Groups.register(g: Groups, sid: i32) -> u64 {
+    let token = std.sync.Shared.with(g.next_token) { a => a.fetch_add(1u64, .Relaxed) }
+    std.sync.Shared.with_mutex(g.map) { mut m =>
+        m.insert(token, sid)
+    }
+    token
+}
+
+/// Kill the registered session without removing it (reaper forgets before `wait`).
+pub fn Groups.kill(g: Groups, token: u64) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Fs } {
+    let sid_opt = std.sync.Shared.with_mutex(g.map) { mut m => m.lookup(token) }
+    if sid_opt is .Some(sid) {
+        pi_env_daemon.sys.kill_tree(sid)
+    }
+}
+
+/// Remove a registration token before reaping so reused pids are never signalled.
+pub fn Groups.forget(g: Groups, token: u64) {
+    std.sync.Shared.with_mutex(g.map) { mut m =>
+        let _ = m.remove(token)
+    }
+}
+
+/// Kill every currently registered command session.
+pub fn Groups.kill_all(g: Groups) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Fs } {
+    let sids: Vec<i32> = []
+    std.sync.Shared.with_mutex(g.map) { mut m =>
+        let keys = m.keys_view()
+        for k in keys {
+            if m.lookup(k) is .Some(sid) {
+                sids.push(sid)
+            }
+        }
+    }
+    for sid in sids {
+        pi_env_daemon.sys.kill_tree(sid)
+    }
+}
+
+/// Parse an `exec` request JSON object.
+pub fn ExecRequest.from_json(json: std.json.Value) -> ExecRequest fails { pi_env_daemon.frame.Failure } {
+    let cwd = pi_env_daemon.frame.json_str(json, "cwd") ?? {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "exec needs cwd")
+    }
+    let command = pi_env_daemon.frame.json_str(json, "command")
+    let argv = parse_string_array(json, "argv")
+    let env = parse_env_map(json)
+    let inherit_env = pi_env_daemon.frame.json_bool(json, "inheritEnv") ?? true
+    let shell_path = pi_env_daemon.frame.json_str(json, "shellPath")
+    let timeout_ms: Option<u64> = match json.get_view("timeoutMs") {
+        .Some(v) => match v.as_f64() {
+            .Some(ms) => if ms >= 0.0 { .Some(ms.to_u64()) } else { .Some(0u64) },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let spill_after_bytes: Option<u64> = .None
+    let spill_after_lines: Option<u64> = .None
+    if json.get_view("spill") is .Some(sp) {
+        if sp.is_object() {
+            let ab = sp.get_view("afterBytes")
+            let al = sp.get_view("afterLines")
+            if ab is .Some(b) && al is .Some(l) {
+                if b.as_u64() is .Some(bv) && l.as_u64() is .Some(lv) {
+                    spill_after_bytes = .Some(bv)
+                    spill_after_lines = .Some(lv)
+                }
+            }
+        }
+    }
+    let window = parse_window(json)
+    ExecRequest {
+        command,
+        argv,
+        cwd,
+        env,
+        inherit_env,
+        shell_path,
+        timeout_ms,
+        spill_after_bytes,
+        spill_after_lines,
+        window,
+    }
+}
+
+/// Run one `exec` request until exit, timeout, abort, or spill failure.
+pub fn run(
+    id: u32,
+    req: ExecRequest,
+    tmpdir: str,
+    output: Output,
+    controls: Controls,
+    groups: Groups,
+) -> std.json.Value needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { pi_env_daemon.frame.Failure } {
+    if Controls.is_aborted(controls, id) {
+        fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+    }
+    let (program, args) = resolve_command(req)?
+    let cwd_exists = (try std.sys.Fs.exists(req.cwd)).unwrap_or(false)
+    if !cwd_exists {
+        fail pi_env_daemon.frame.Failure.new(
+            "spawn_error",
+            "Working directory does not exist: ${req.cwd}\nCannot execute bash commands.",
+        )
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.cwd = req.cwd.clone()
+    cmd.env = build_child_env(req.env.view_of(), req.inherit_env)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        err => fail pi_env_daemon.frame.Failure.new("spawn_error", pi_env_daemon.fs.io_failure(err, "spawn", req.cwd).message),
+    }
+    let timer = std.time.Timer.start()
+    let sid = child.pid().to_i32()
+    let token = Groups.register(groups, sid)
+    let dec_out = StreamDecoder.new()
+    let dec_err = StreamDecoder.new()
+    let spill = Spill {
+        after_bytes: req.spill_after_bytes ?? 0u64,
+        after_lines: req.spill_after_lines ?? 0u64,
+        seen_bytes: 0u64,
+        seen_newlines: 0u64,
+        prefix: [],
+        fd: .None,
+        path: .None,
+        failed: .None,
+    }
+    let spill_enabled = req.spill_after_bytes.is_some()
+    let pending: Option<Pending> = match req.window {
+        .Some(w) => .Some(Pending.new(w, timer.elapsed_ms())),
+        .None => .None,
+    }
+    let track_id: u32 = if req.window.is_some() { id } else { 0u32 }
+    let stdout_eof = false
+    let stderr_eof = false
+    let exit_opt: Option<std.sys.Exit> = .None
+    let exited_before_ms: Option<u64> = .None
+    let idle_deadline_ms: Option<u64> = .None
+    let timed_out = false
+    let aborted = false
+    let killed = false
+    let out_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let err_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    if Controls.is_killed(controls, id) {
+        killed = true
+        Groups.kill(groups, token)
+    }
+    loop {
+        let now_ms = timer.elapsed_ms()
+        if !timed_out {
+            if req.timeout_ms is .Some(limit_ms) {
+                if now_ms >= limit_ms {
+                    timed_out = true
+                    if !killed {
+                        killed = true
+                        Groups.kill(groups, token)
+                    }
+                }
+            }
+        }
+        if !aborted && Controls.is_aborted(controls, id) {
+            aborted = true
+            if !killed {
+                killed = true
+                Groups.kill(groups, token)
+            }
+        }
+        if !killed && Controls.is_killed(controls, id) {
+            killed = true
+            Groups.kill(groups, token)
+        }
+        if exit_opt.is_some() && stdout_eof && stderr_eof {
+            break
+        }
+        if idle_deadline_ms is .Some(idle_ms) {
+            if now_ms >= idle_ms {
+                break
+            }
+        }
+        if pending.is_some() {
+            if std.mem.replace(mut pending, .None) is .Some(p) {
+                let p_cur = p
+                if !p_cur.is_empty() && now_ms >= p_cur.next_send_ms && Output.unsent_for(output, track_id) == 0u64 {
+                    deliver_pending(id, output, mut p_cur, track_id, now_ms)
+                }
+                pending = .Some(p_cur)
+            }
+        }
+        let got_out = false
+        if !stdout_eof {
+            out_buf.clear()
+            let r = try child.read_stdout_within(mut out_buf, IO_POLL_NS)
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        stdout_eof = true
+                    } else {
+                        got_out = true
+                        handle_chunk(
+                            id, STDOUT_NAME, out_buf.view_of(), tmpdir, spill_enabled,
+                            mut dec_out, mut spill, mut pending, output,
+                            groups, token, mut killed,
+                        )
+                    }
+                }
+                .Err(e) => {
+                    if !(e.kind is .TimedOut) {
+                        stdout_eof = true
+                    }
+                }
+            }
+        }
+        let got_err = false
+        if !stderr_eof {
+            err_buf.clear()
+            let wait_ns = if stdout_eof { IO_POLL_NS } else { 0u64 }
+            let r = try child.read_stderr_within(mut err_buf, wait_ns)
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        stderr_eof = true
+                    } else {
+                        got_err = true
+                        handle_chunk(
+                            id, STDERR_NAME, err_buf.view_of(), tmpdir, spill_enabled,
+                            mut dec_err, mut spill, mut pending, output,
+                            groups, token, mut killed,
+                        )
+                    }
+                }
+                .Err(e) => {
+                    if !(e.kind is .TimedOut) {
+                        stderr_eof = true
+                    }
+                }
+            }
+        }
+        if (got_out || got_err) && exit_opt.is_some() {
+            idle_deadline_ms = .Some(timer.elapsed_ms() + EXIT_STDIO_GRACE_MS)
+        }
+        if exit_opt.is_none() {
+            let tw = try child.try_wait()
+            if tw is .Ok(opt) {
+                if opt is .Some(ex) {
+                    if !timed_out && !aborted {
+                        exited_before_ms = .Some(timer.elapsed_ms())
+                    }
+                    exit_opt = .Some(ex)
+                    idle_deadline_ms = .Some(timer.elapsed_ms() + EXIT_STDIO_GRACE_MS)
+                }
+            } else {
+                break
+            }
+        }
+        if pending.is_none() && (got_out || got_err) {
+            Output.wait_for_room(output, controls, id)
+        }
+    }
+    Groups.forget(groups, token)
+    child.abort()
+    let tail_out = dec_out.decode([], true)
+    if !tail_out.is_empty() {
+        emit_text(id, STDOUT_NAME, tail_out, mut pending, output)
+    }
+    let tail_err = dec_err.decode([], true)
+    if !tail_err.is_empty() {
+        emit_text(id, STDERR_NAME, tail_err, mut pending, output)
+    }
+    if pending.is_some() {
+        if std.mem.replace(mut pending, .None) is .Some(p) {
+            let p_cur = p
+            if !p_cur.is_empty() {
+                deliver_pending(id, output, mut p_cur, track_id, timer.elapsed_ms())
+            }
+        }
+    }
+    let (spill_path, spill_failed) = Spill.close_and_path(move spill)
+    if timed_out {
+        fail interrupted_failure("timeout", spill_path, exited_before_ms, exit_opt)
+    }
+    if aborted {
+        fail interrupted_failure("aborted", spill_path, exited_before_ms, exit_opt)
+    }
+    if spill_failed is .Some(err_msg) {
+        fail pi_env_daemon.frame.Failure.new(
+            "unknown",
+            "Failed to preserve complete shell output: ${err_msg}",
+        )
+    }
+    let ex = exit_opt ?? {
+        fail pi_env_daemon.frame.Failure.new("spawn_error", "process did not report its exit")
+    }
+    let res = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_i64(mut res, "exitCode", exit_code_of(ex))
+    if spill_path is .Some(sp) {
+        pi_env_daemon.frame.obj_str(mut res, "spillPath", sp)
+    }
+    res.finish()
+}
+
+fn handle_chunk(
+    id: u32,
+    stream: str,
+    bytes: [u8],
+    tmpdir: str,
+    spill_enabled: bool,
+    mut dec: StreamDecoder,
+    mut spill: Spill,
+    mut pending: Option<Pending>,
+    output: Output,
+    groups: Groups,
+    token: u64,
+    mut killed: bool,
+) needs { pi_env_daemon.sys.DaemonPosix, std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let text = dec.decode(bytes, false)
+    if !text.is_empty() {
+        emit_text(id, stream, text, mut pending, output)
+    }
+    if spill_enabled {
+        spill.push(bytes, tmpdir)
+        if spill.failed.is_some() && !killed {
+            killed = true
+            Groups.kill(groups, token)
+        }
+    }
+}
+
+fn emit_text(
+    id: u32,
+    stream: str,
+    text: str,
+    mut pending: Option<Pending>,
+    output: Output,
+) {
+    if pending.is_some() {
+        if std.mem.replace(mut pending, .None) is .Some(p) {
+            let p_cur = p
+            p_cur.push(stream, text)
+            pending = .Some(p_cur)
+        }
+        return
+    }
+    let json = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut json, "kind", "output")
+    pi_env_daemon.frame.obj_str(mut json, "stream", stream)
+    let frame = pi_env_daemon.frame.Frame {
+        kind: pi_env_daemon.frame.EVENT,
+        id,
+        json: json.finish(),
+        payload: std.bytes.of_str(text),
+    }
+    Output.bulk(output, move frame, 0u32)
+}
+
+fn deliver_pending(
+    id: u32,
+    output: Output,
+    mut p: Pending,
+    track_id: u32,
+    now_ms: u64,
+) {
+    let events = p.take(now_ms)
+    for ev in events {
+        let json = pi_env_daemon.frame.new_obj()
+        pi_env_daemon.frame.obj_str(mut json, "kind", "output")
+        pi_env_daemon.frame.obj_str(mut json, "stream", ev.stream)
+        if ev.skipped is .Some(sk) {
+            let sk_obj = pi_env_daemon.frame.new_obj()
+            pi_env_daemon.frame.obj_u64(mut sk_obj, "bytes", sk.bytes)
+            pi_env_daemon.frame.obj_u64(mut sk_obj, "newlines", sk.newlines)
+            pi_env_daemon.frame.obj_bool(mut sk_obj, "endsWithNewline", sk.ends_with_newline)
+            json.push("skipped", sk_obj.finish())
+        }
+        let frame = pi_env_daemon.frame.Frame {
+            kind: pi_env_daemon.frame.EVENT,
+            id,
+            json: json.finish(),
+            payload: std.bytes.of_str(ev.text),
+        }
+        Output.bulk(output, move frame, track_id)
+    }
+}
+
+fn interrupted_failure(
+    code: str,
+    spill_path: Option<str>,
+    exited_before_ms: Option<u64>,
+    exit_opt: Option<std.sys.Exit>,
+) -> pi_env_daemon.frame.Failure {
+    let f = pi_env_daemon.frame.Failure.new(code, code)
+    if spill_path is .Some(sp) {
+        f = pi_env_daemon.frame.Failure.with_extra(move f, "spillPath", std.json.Value.Str { value: sp.clone() })
+    }
+    if exited_before_ms is .Some(after_ms) {
+        if exit_opt is .Some(ex) {
+            f = pi_env_daemon.frame.Failure.with_extra(move f, "exitCode", std.json.Value.from_i64(exit_code_of(ex)))
+            f = pi_env_daemon.frame.Failure.with_extra(move f, "exitedAfterMs", std.json.Value.from_u64(after_ms))
+        }
+    }
+    f
+}
+
+fn exit_code_of(ex: std.sys.Exit) -> i64 {
+    match ex {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => 1i64,
+    }
+}
+
+fn resolve_command(req: ExecRequest) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { pi_env_daemon.frame.Failure } {
+    if req.command is .Some(command) {
+        let shell = resolve_shell(req.shell_path)?
+        return (shell, ["-c", command.clone()])
+    }
+    if req.argv is .Some(argv) {
+        if argv.is_empty() {
+            fail pi_env_daemon.frame.Failure.new("spawn_error", "Empty argv: no program to run")
+        }
+        let rest = argv.slice(1u64, argv.len())
+        return (argv[0u64].clone(), rest)
+    }
+    fail pi_env_daemon.frame.Failure.new("EINVAL", "exec needs command or argv")
+}
+
+fn resolve_shell(shell_path: Option<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { pi_env_daemon.frame.Failure } {
+    if shell_path is .Some(configured) {
+        if (try std.sys.Fs.exists(configured)).unwrap_or(false) {
+            return configured.clone()
+        }
+        fail pi_env_daemon.frame.Failure.new(
+            "shell_unavailable",
+            "Custom shell path not found: ${configured}",
+        )
+    }
+    if (try std.sys.Fs.exists("/bin/bash")).unwrap_or(false) {
+        return "/bin/bash"
+    }
+    let which_cmd = std.sys.command("which")
+    which_cmd.args = ["bash"]
+    let res = std.sys.Process.run_status(which_cmd) catch {
+        std.sys.IoError { .. } => return "sh",
+    }
+    if res.status is .Code { code: 0u8 } {
+        let first = res.stdout.trim()
+        if !first.is_empty() && (try std.sys.Fs.exists(first)).unwrap_or(false) {
+            return first.clone()
+        }
+    }
+    "sh"
+}
+
+fn build_child_env(extra: [(str, str)], inherit_env: bool) -> Option<Vec<str>> needs { std.sys.Env } {
+    if inherit_env && extra.len() == 0u64 {
+        return .None
+    }
+    let merged: Map<str, str> = Map.new<str, str>()
+    if inherit_env {
+        let base = std.sys.Env.vars()
+        for pair in base {
+            merged.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    for pair in extra {
+        merged.insert(pair.0.clone(), pair.1.clone())
+    }
+    let entries: Vec<str> = []
+    let keys = merged.keys_view()
+    for k in keys {
+        if merged.lookup(k) is .Some(v) {
+            entries.push("${k}=${v}")
+        }
+    }
+    .Some(entries)
+}
+
+fn parse_string_array(json: std.json.Value, key: str) -> Option<Vec<str>> {
+    let arr = json.get_view(key) ?? return .None
+    if !arr.is_array() {
+        return .None
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let item = arr.at_view(i) ?? return .None
+        let s = item.as_str() ?? return .None
+        out.push(s)
+        i += 1u64
+    }
+    .Some(out)
+}
+
+fn parse_env_map(json: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if json is .Object { keys, values } {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i] == "env" {
+                if values[i] is .Object { keys: ek, values: ev } {
+                    let j: u64 = 0u64
+                    while j < ek.len() {
+                        if ev[j] is .Str { value } {
+                            out.push((ek[j].clone(), value.clone()))
+                        }
+                        j += 1u64
+                    }
+                }
+                return out
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn parse_window(json: std.json.Value) -> Option<Window> {
+    let w = json.get_view("window") ?? return .None
+    if !w.is_object() {
+        return .None
+    }
+    let mb = w.get_view("maxBytes")?.as_u64()?
+    let ml = w.get_view("maxLines")?.as_u64()?
+    let min_ms_f = w.get_view("minIntervalMs")?.as_f64()?
+    let bps_f = w.get_view("bytesPerSecond")?.as_f64()?
+    let min_ms = if min_ms_f > 0.0 { min_ms_f.to_u64() } else { 0u64 }
+    let bps = if bps_f > 1.0 { bps_f } else { 1.0 }
+    .Some(Window {
+        max_bytes: mb,
+        max_lines: ml,
+        min_interval_ms: min_ms,
+        bytes_per_second: bps,
+    })
+}
+
+fn Spill.push(mut s: Spill, chunk: [u8], tmpdir: str) needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    if s.failed.is_some() || chunk.len() == 0u64 {
+        return
+    }
+    if s.fd.is_none() {
+        s.seen_bytes += chunk.len()
+        s.seen_newlines += count_newlines_bytes(chunk)
+        let last_is_nl = chunk[chunk.len() - 1u64] == 10u8
+        let lines = s.seen_newlines + (if last_is_nl { 0u64 } else { 1u64 })
+        if s.seen_bytes <= s.after_bytes && lines <= s.after_lines {
+            s.prefix.push(chunk.to_vec())
+            return
+        }
+        let started = try s.start(tmpdir)
+        if started is .Err(err) {
+            s.failed = .Some(err.message)
+            return
+        }
+    }
+    if s.fd is .Some(fd) {
+        let wr = try std.os.write_all(fd, chunk)
+        if wr is .Err(e) {
+            s.failed = .Some(e.message())
+        }
+    }
+}
+
+struct SpillErr {
+    message: str,
+}
+
+fn Spill.start(mut s: Spill, tmpdir: str) needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { SpillErr } {
+    let prefix = "${tmpdir}/tmp-"
+    let dir_val = pi_env_daemon.fs.mkdtemp(prefix) catch {
+        f => fail SpillErr { message: f.message },
+    }
+    let dir_path = pi_env_daemon.frame.json_str(dir_val, "path") ?? {
+        fail SpillErr { message: "mkdtemp missing path" }
+    }
+    let uuid = random_uuid()
+    let path = "${dir_path}/pi-output-${uuid}.log"
+    let fd = std.sys.Fs.open(path, .Append) catch {
+        err => fail SpillErr { message: pi_env_daemon.fs.io_failure(err, "open", path).message },
+    }
+    for piece in s.prefix {
+        let wr = try std.os.write_all(fd, piece.view_of())
+        if wr is .Err(e) {
+            close_quiet(move fd)
+            fail SpillErr { message: e.message() }
+        }
+    }
+    s.prefix.clear()
+    let old_fd = std.mem.replace(mut s.fd, .Some(move fd))
+    match move old_fd {
+        .Some(prev) => close_quiet(move prev),
+        .None => {}
+    }
+    s.path = .Some(path)
+}
+
+fn Spill.close_and_path(move s: Spill) -> (Option<str>, Option<str>) needs { std.os.Libc } {
+    let Spill { after_bytes: _, after_lines: _, seen_bytes: _, seen_newlines: _, prefix: _, fd: fd_opt, path, failed } = move s
+    match move fd_opt {
+        .Some(fd) => close_quiet(move fd),
+        .None => {}
+    }
+    (path, failed)
+}
+
+fn close_quiet(move fd: std.os.Fd) needs { std.os.Libc } {
+    let closed = try std.os.close(move fd)
+    let _ = match closed {
+        .Ok(()) => 0i32,
+        .Err(err) => err.code,
+    }
+}
+
+fn random_uuid() -> str needs { std.sys.Random } {
+    let raw_res = try std.sys.Random.bytes(16u64)
+    let b = match raw_res {
+        .Ok(raw) => raw.view_of().to_vec(),
+        .Err(_) => Vec.filled<u8>(16u64, 0u8),
+    }
+    b[6u64] = (b[6u64] & 15u8) | 64u8
+    b[8u64] = (b[8u64] & 63u8) | 128u8
+    let hex = std.enc.hex_str(b.view_of())
+    "${hex[0u64..8u64]}-${hex[8u64..12u64]}-${hex[12u64..16u64]}-${hex[16u64..20u64]}-${hex[20u64..32u64]}"
+}
+
+fn Pending.new(window: Window, now_ms: u64) -> Pending {
+    Pending {
+        window,
+        segments: [],
+        bytes: 0u64,
+        newlines: 0u64,
+        skipped: .None,
+        next_send_ms: now_ms,
+    }
+}
+
+fn Pending.is_empty(p: Pending) -> bool {
+    p.segments.is_empty()
+}
+
+fn Pending.push(mut p: Pending, stream: str, text: str) {
+    if text.is_empty() {
+        return
+    }
+    p.bytes += text.len()
+    p.newlines += count_newlines_str(text)
+    if !p.segments.is_empty() && p.segments[p.segments.len() - 1u64].stream == stream {
+        let idx = p.segments.len() - 1u64
+        p.segments[idx].text.push(text)
+    } else {
+        p.segments.push(WindowSegment { stream: stream.clone(), text: text.clone() })
+    }
+    if p.bytes > 4u64 * (p.window.max_bytes + 1u64) || p.newlines > 4u64 * (p.window.max_lines + 1u64) {
+        p.trim()
+    }
+}
+
+fn Pending.proves(p: Pending, bytes: u64, newlines: u64) -> bool {
+    bytes > p.window.max_bytes || newlines > p.window.max_lines
+}
+
+fn Pending.trim(mut p: Pending) {
+    let removed = ""
+    while p.segments.len() > 1u64 {
+        let first_len = p.segments[0u64].text.len()
+        let first_nl = count_newlines_str(p.segments[0u64].text)
+        if !p.proves(p.bytes - first_len, p.newlines - first_nl) {
+            break
+        }
+        let seg = remove_first_segment(mut p.segments)
+        p.bytes -= first_len
+        p.newlines -= first_nl
+        removed.push(seg.text)
+    }
+    if !p.segments.is_empty() {
+        let first_len = p.segments[0u64].text.len()
+        let first_nl = count_newlines_str(p.segments[0u64].text)
+        let rest_bytes = p.bytes - first_len
+        let rest_nl = p.newlines - first_nl
+        let first = p.segments[0u64].text
+        let cut: u64 = 0u64
+        let keep_bytes = if p.window.max_bytes + 1u64 > rest_bytes {
+            p.window.max_bytes + 1u64 - rest_bytes
+        } else {
+            0u64
+        }
+        if first.len() > keep_bytes {
+            let idx = first.floor_char_boundary(first.len() - keep_bytes)
+            if idx > cut {
+                cut = idx
+            }
+        }
+        let keep_nl = if p.window.max_lines + 1u64 > rest_nl {
+            p.window.max_lines + 1u64 - rest_nl
+        } else {
+            0u64
+        }
+        if keep_nl > 0u64 {
+            let positions: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < first.len() {
+                if first.byte(i) == 10u8 {
+                    positions.push(i)
+                }
+                i += 1u64
+            }
+            if positions.len() >= keep_nl {
+                let pos = positions[positions.len() - keep_nl]
+                if pos > cut {
+                    cut = pos
+                }
+            }
+        } else {
+            cut = first.len()
+        }
+        if cut > 0u64 {
+            let prefix = first[0u64..cut].clone()
+            let suffix = first[cut..first.len()].clone()
+            p.bytes -= prefix.len()
+            p.newlines -= count_newlines_str(prefix)
+            removed.push(prefix)
+            if suffix.is_empty() {
+                let _ = remove_first_segment(mut p.segments)
+            } else {
+                p.segments[0u64].text = suffix
+            }
+        }
+    }
+    if !removed.is_empty() {
+        let ends_nl = removed.byte(removed.len() - 1u64) == 10u8
+        let r_nl = count_newlines_str(removed)
+        let prev = match p.skipped {
+            .Some(sk) => sk,
+            .None => Skipped { bytes: 0u64, newlines: 0u64, ends_with_newline: false },
+        }
+        p.skipped = .Some(Skipped {
+            bytes: prev.bytes + removed.len(),
+            newlines: prev.newlines + r_nl,
+            ends_with_newline: ends_nl,
+        })
+    }
+}
+
+/// Compute the next output-window send deadline on the caller's monotonic command timeline.
+pub fn next_send_deadline_ms(
+    now_ms: u64,
+    delivered: u64,
+    max_bytes: u64,
+    min_interval_ms: u64,
+    bytes_per_second: f64,
+) -> u64 {
+    let capped = if delivered < max_bytes { delivered } else { max_bytes }
+    let pace_ms = (capped.to_f64() * 1000.0 / bytes_per_second).to_u64()
+    let wait_ms = if min_interval_ms > pace_ms { min_interval_ms } else { pace_ms }
+    now_ms + wait_ms
+}
+
+fn Pending.take(mut p: Pending, now_ms: u64) -> Vec<WindowEvent> {
+    let segs = std.mem.replace(mut p.segments, [])
+    let delivered = p.bytes
+    p.bytes = 0u64
+    p.newlines = 0u64
+    p.next_send_ms = next_send_deadline_ms(
+        now_ms,
+        delivered,
+        p.window.max_bytes,
+        p.window.min_interval_ms,
+        p.window.bytes_per_second,
+    )
+    let skip_opt = std.mem.replace(mut p.skipped, .None)
+    if skip_opt is .Some(sk) {
+        let stream = if !segs.is_empty() { segs[segs.len() - 1u64].stream.clone() } else { STDOUT_NAME }
+        let joined = ""
+        for seg in segs {
+            joined.push(seg.text)
+        }
+        return [WindowEvent { stream, text: joined, skipped: .Some(sk) }]
+    }
+    let out: Vec<WindowEvent> = []
+    for seg in segs {
+        out.push(WindowEvent { stream: seg.stream.clone(), text: seg.text.clone(), skipped: .None })
+    }
+    out
+}
+
+fn remove_first_segment(mut segs: Vec<WindowSegment>) -> WindowSegment {
+    let first = WindowSegment { stream: segs[0u64].stream.clone(), text: segs[0u64].text.clone() }
+    let rest: Vec<WindowSegment> = []
+    let i: u64 = 1u64
+    while i < segs.len() {
+        rest.push(WindowSegment { stream: segs[i].stream.clone(), text: segs[i].text.clone() })
+        i += 1u64
+    }
+    segs = rest
+    first
+}
+
+fn StreamDecoder.new() -> StreamDecoder {
+    StreamDecoder { pending: [], at_start: true }
+}
+
+/// WHATWG UTF-8 streaming decoder: maximal-subpart U+FFFD replacement and leading-BOM-only removal.
+fn StreamDecoder.decode(mut d: StreamDecoder, chunk: [u8], last: bool) -> str {
+    let input = std.bytes.Bytes.with_capacity(d.pending.len() + chunk.len())
+    if !d.pending.is_empty() {
+        input.push_bytes(d.pending.view_of())
+        d.pending.clear()
+    }
+    if chunk.len() > 0u64 {
+        input.push_bytes(chunk)
+    }
+    let bytes = input.view_of()
+    let i: u64 = 0u64
+    if d.at_start {
+        if bytes.len() >= 3u64 {
+            d.at_start = false
+            if bytes[0u64] == 239u8 && bytes[1u64] == 187u8 && bytes[2u64] == 191u8 {
+                i = 3u64
+            }
+        } else if !last {
+            if is_bom_prefix(bytes) {
+                d.pending = bytes.to_vec()
+                return ""
+            }
+            d.at_start = false
+        } else {
+            d.at_start = false
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 4u64)
+    while i < bytes.len() {
+        let b0 = bytes[i]
+        if b0 < 128u8 {
+            out.push_byte(b0)
+            i += 1u64
+            continue
+        }
+        let needed = utf8_seq_len(b0)
+        if needed == 0u64 {
+            push_fffd(mut out)
+            i += 1u64
+            continue
+        }
+        let avail = bytes.len() - i
+        if avail < needed && !last {
+            if valid_utf8_prefix(bytes[i..bytes.len()], b0) {
+                d.pending = bytes[i..bytes.len()].to_vec()
+                break
+            }
+        }
+        let valid_len = maximal_valid_prefix(bytes, i, needed)
+        if valid_len == needed {
+            out.push_bytes(bytes[i..(i + needed)])
+            i += needed
+        } else {
+            push_fffd(mut out)
+            i += if valid_len > 0u64 { valid_len } else { 1u64 }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn is_bom_prefix(b: [u8]) -> bool {
+    if b.len() == 0u64 {
+        return true
+    }
+    if b[0u64] != 239u8 {
+        return false
+    }
+    if b.len() >= 2u64 && b[1u64] != 187u8 {
+        return false
+    }
+    true
+}
+
+fn utf8_seq_len(b0: u8) -> u64 {
+    if b0 >= 194u8 && b0 <= 223u8 { return 2u64 }
+    if b0 >= 224u8 && b0 <= 239u8 { return 3u64 }
+    if b0 >= 240u8 && b0 <= 244u8 { return 4u64 }
+    0u64
+}
+
+fn second_byte_ok(b0: u8, b1: u8) -> bool {
+    if b0 == 224u8 { return b1 >= 160u8 && b1 <= 191u8 }
+    if b0 == 237u8 { return b1 >= 128u8 && b1 <= 159u8 }
+    if b0 == 240u8 { return b1 >= 144u8 && b1 <= 191u8 }
+    if b0 == 244u8 { return b1 >= 128u8 && b1 <= 143u8 }
+    b1 >= 128u8 && b1 <= 191u8
+}
+
+fn is_cont(b: u8) -> bool {
+    b >= 128u8 && b <= 191u8
+}
+
+fn valid_utf8_prefix(slice: [u8], b0: u8) -> bool {
+    if slice.len() >= 2u64 && !second_byte_ok(b0, slice[1u64]) {
+        return false
+    }
+    if slice.len() >= 3u64 && !is_cont(slice[2u64]) {
+        return false
+    }
+    true
+}
+
+fn maximal_valid_prefix(bytes: [u8], start: u64, needed: u64) -> u64 {
+    let b0 = bytes[start]
+    if start + 1u64 >= bytes.len() || !second_byte_ok(b0, bytes[start + 1u64]) {
+        return 0u64
+    }
+    if needed == 2u64 {
+        return 2u64
+    }
+    if start + 2u64 >= bytes.len() || !is_cont(bytes[start + 2u64]) {
+        return 2u64
+    }
+    if needed == 3u64 {
+        return 3u64
+    }
+    if start + 3u64 >= bytes.len() || !is_cont(bytes[start + 3u64]) {
+        return 3u64
+    }
+    4u64
+}
+
+fn push_fffd(mut out: std.bytes.Bytes) {
+    out.push_byte(239u8)
+    out.push_byte(191u8)
+    out.push_byte(189u8)
+}
+
+fn count_newlines_bytes(b: [u8]) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+fn count_newlines_str(s: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 10u8 {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}

@@ -1,0 +1,317 @@
+// Prewalk plan validation, handoff state machine transitions, reminder caps, model-switch guard, and return compaction contract.
+namespace pi_bloodmode.prewalk.handoff
+
+pub const MAX_PREWALK_PLAN_REMINDERS: u64 = 2u64
+pub const MAX_PLAN_FIELD_CHARS: u64 = 4_000u64
+pub const MAX_PLAN_LIST_ITEMS: u64 = 32u64
+pub const MAX_PLAN_TOTAL_CHARS: u64 = 20_000u64
+
+pub const PREWALK_PLAN_MESSAGE_TYPE: str = "pi-fabric-prewalk-plan"
+pub const PREWALK_ARMED_MESSAGE_TYPE: str = "pi-fabric-prewalk-armed"
+pub const PREWALK_CONTINUE_MESSAGE_TYPE: str = "pi-fabric-prewalk-continue"
+pub const PREWALK_FS_DRIFT_REF: str = "fs.drift"
+
+pub const PREWALK_RETURN_COMPACTION_INSTRUCTIONS: str = "Compact before Main returns to its boundary model after an in-place prewalk continuation. Preserve the executor's final report and verification results; summarize implementation scratch work, file reads, and command output."
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PrewalkMode {
+    InPlace,
+    Trajectory,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PrewalkPhase {
+    Idle,
+    Armed,
+    PlanPending,
+    HandedOff,
+    Returned,
+}
+
+@derive(Eq, Show)
+pub struct PrewalkPlan {
+    pub outcome: str,
+    pub steps: Vec<str>,
+    pub verification: Vec<str>,
+    pub risks: str,
+}
+
+@derive(Eq, Show)
+pub enum PrewalkReadiness {
+    Planned { plan: PrewalkPlan },
+    Disabled,
+    Unplanned { reminders: u64 },
+}
+
+@derive(Eq, Show)
+pub struct BorrowedMainModel {
+    pub return_model: str,
+    pub executor_model: str,
+}
+
+@derive(Eq, Show)
+pub enum ModelSwitchAction {
+    NoSwitch,
+    SwitchToExecutor { from_model: str, to_model: str },
+    RestoreMain { from_model: str, to_model: str },
+}
+
+@derive(Eq, Show)
+pub struct ReturnCompactionContract {
+    pub should_compact: bool,
+    pub reason: str,
+    pub instructions: str,
+    pub requested_by: str,
+    pub target_return_model: str,
+    pub executor_model: str,
+    pub preserve_existing_pending_compaction: bool,
+}
+
+@derive(Eq, Show)
+pub struct MutationTrigger {
+    pub ref_name: str,
+    pub files: Vec<str> = [],
+    pub occurred_at_ms: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub enum PrewalkTransition {
+    Ignored,
+    PlanReminder {
+        reminder_number: u64,
+        remaining_reminders: u64,
+        prompt: str,
+        trigger_ref: str,
+    },
+    HandoffClaimed {
+        seq: u64,
+        mode: PrewalkMode,
+        executor_model: str,
+        readiness: PrewalkReadiness,
+        trigger_ref: str,
+        trigger_files: Vec<str>,
+        switch_action: ModelSwitchAction,
+    },
+    ReturnedToMain {
+        switch_action: ModelSwitchAction,
+        compaction: ReturnCompactionContract,
+        rearmed: bool,
+    },
+}
+
+// --- Codecs & predicates ---
+
+pub fn PrewalkMode.as_str(mode: PrewalkMode) -> str {
+    match mode {
+        .InPlace => "in-place",
+        .Trajectory => "trajectory",
+    }
+}
+
+pub fn PrewalkMode.parse(raw: str) -> Result<PrewalkMode, str> {
+    match raw {
+        "in-place" | "in_place" => .Ok(.InPlace),
+        "trajectory" => .Ok(.Trajectory),
+        _ => .Err("invalid prewalk mode '${raw}' (expected in-place or trajectory)"),
+    }
+}
+
+pub fn PrewalkMode.from_config(mode: pi_bloodmode.config.PrewalkMode) -> PrewalkMode {
+    match mode {
+        .InPlace => .InPlace,
+        .Trajectory => .Trajectory,
+    }
+}
+
+pub fn PrewalkPhase.as_str(phase: PrewalkPhase) -> str {
+    match phase {
+        .Idle => "idle",
+        .Armed => "armed",
+        .PlanPending => "plan_pending",
+        .HandedOff => "handed_off",
+        .Returned => "returned",
+    }
+}
+
+/// Validates legal phase transitions in the prewalk lifecycle:
+/// `Idle -> Armed -> PlanPending -> Armed/HandedOff -> Returned -> Idle/Armed`.
+pub fn is_valid_phase_transition(from: PrewalkPhase, to: PrewalkPhase) -> bool {
+    match (from, to) {
+        (.Idle, .Armed) => true,
+        (.Armed, .PlanPending) | (.Armed, .HandedOff) | (.Armed, .Idle) | (.Armed, .Armed) => true,
+        (.PlanPending, .PlanPending) | (.PlanPending, .Armed) | (.PlanPending, .HandedOff) | (.PlanPending, .Idle) => true,
+        (.HandedOff, .Returned) | (.HandedOff, .Armed) | (.HandedOff, .Idle) => true,
+        (.Returned, .Idle) | (.Returned, .Armed) => true,
+        _ => false,
+    }
+}
+
+/// Returns true for mutation refs that trigger a prewalk claim (plus synthetic `fs.drift`).
+pub fn is_prewalk_trigger_ref(ref_name: str) -> bool {
+    match ref_name {
+        "pi.edit" | "pi.write" | "schema.commit" | "fs.drift" => true,
+        _ => false,
+    }
+}
+
+/// Validates `provider/model` target keys (both sides non-empty, no whitespace).
+pub fn is_valid_model_key(model: str) -> bool {
+    let trimmed = model.trim()
+    let sep = match try { trimmed.find("/")? } {
+        .Ok(pos) => pos,
+        .Err(_) => return false,
+    }
+    if sep == 0u64 || sep + 1u64 >= trimmed.len() {
+        return false
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+// --- Plan validation & formatting ---
+
+/// Validates and trims a `PrewalkPlan`, enforcing non-blank fields (1..=4000 chars),
+/// 1..=32 entries for `steps` and `verification`, and total serialized budget <= 20,000 chars.
+pub fn validate_prewalk_plan(plan: PrewalkPlan) -> Result<PrewalkPlan, str> {
+    let outcome = check_plan_text(plan.outcome, "outcome")?
+    let risks = check_plan_text(plan.risks, "risks")?
+    let steps = check_plan_list(plan.steps, "steps")?
+    let verification = check_plan_list(plan.verification, "verification")?
+
+    let normalized = PrewalkPlan {
+        outcome: move outcome,
+        steps: move steps,
+        verification: move verification,
+        risks: move risks,
+    }
+    let approx_json = encode_plan_json(normalized)
+    if approx_json.len() > MAX_PLAN_TOTAL_CHARS {
+        return .Err("Prewalk plan exceeds ${MAX_PLAN_TOTAL_CHARS} characters")
+    }
+    .Ok(move normalized)
+}
+
+pub fn format_prewalk_plan(plan: PrewalkPlan) -> str {
+    let lines: Vec<str> = [
+        "Prewalk plan captured",
+        plan.outcome.clone(),
+        "Steps:",
+    ]
+    for i in 0u64..plan.steps.len() {
+        lines.push("${i + 1u64}. ${plan.steps[i]}")
+    }
+    lines.push("Verification:")
+    for i in 0u64..plan.verification.len() {
+        lines.push("- ${plan.verification[i]}")
+    }
+    lines.push("Risks: ${plan.risks}")
+    std.text.join(lines, "\n")
+}
+
+// --- Model-switch & return-compaction contract ---
+
+@derive(Eq, Show)
+pub struct ReturnCompactionInput {
+    pub borrowed: BorrowedMainModel,
+    pub compact_on_return: bool = true,
+    pub has_existing_pending_compaction: bool = false,
+}
+
+/// Computes the return-compaction contract before switching Main back from the executor.
+/// Compaction runs while the executor is still active so Main re-ingests a compacted transcript;
+/// an already-pending model-requested compaction takes precedence.
+pub fn plan_return_compaction(input: ReturnCompactionInput) -> ReturnCompactionContract {
+    let should_compact = input.compact_on_return && !input.has_existing_pending_compaction
+    ReturnCompactionContract {
+        should_compact: should_compact,
+        reason: "in-place prewalk return",
+        instructions: PREWALK_RETURN_COMPACTION_INSTRUCTIONS,
+        requested_by: "prewalk",
+        target_return_model: input.borrowed.return_model.clone(),
+        executor_model: input.borrowed.executor_model.clone(),
+        preserve_existing_pending_compaction: input.has_existing_pending_compaction,
+    }
+}
+
+/// Decides whether a borrowed Main model should be restored on session start / reload.
+/// Only snaps back when `current_model` is still on `borrowed.executor_model` (or unknown)
+/// and differs from `borrowed.return_model`.
+pub fn plan_borrowed_restore(
+    borrowed: BorrowedMainModel,
+    current_model: Option<str>,
+) -> Option<ModelSwitchAction> {
+    if !is_valid_model_key(borrowed.return_model) || !is_valid_model_key(borrowed.executor_model) {
+        return .None
+    }
+    if borrowed.return_model == borrowed.executor_model {
+        return .None
+    }
+    if current_model is .Some(cur) {
+        if cur != borrowed.executor_model || cur == borrowed.return_model {
+            return .None
+        }
+    }
+    .Some(.RestoreMain {
+        from_model: borrowed.executor_model.clone(),
+        to_model: borrowed.return_model.clone(),
+    })
+}
+
+pub fn prewalk_plan_reminder_prompt(executor_model: str, reminder_number: u64) -> str {
+    "Prewalk plan checkpoint (${reminder_number}/${MAX_PREWALK_PLAN_REMINDERS}) -> ${executor_model}: no plan is recorded for this task, so this boundary is withheld. Record the plan with prewalk.plan({ outcome, steps, verification, risks }) before continuing; handoff fires on the next mutation once recorded."
+}
+
+pub fn prewalk_armed_prompt(mode: PrewalkMode, executor_model: str, require_plan: bool) -> str {
+    if require_plan {
+        "Prewalk armed -> ${executor_model} (${PrewalkMode.as_str(mode)}): record a plan before the first edit (up to ${MAX_PREWALK_PLAN_REMINDERS} reminders before fail-open unplanned handoff)."
+    } else {
+        "Prewalk armed -> ${executor_model} (${PrewalkMode.as_str(mode)}): first mutating edit or shell workspace drift hands off automatically."
+    }
+}
+
+// --- Private helpers ---
+
+priv fn check_plan_text(raw: str, field_name: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || raw.len() > MAX_PLAN_FIELD_CHARS {
+        return .Err("Prewalk plan field '${field_name}' must contain 1-${MAX_PLAN_FIELD_CHARS} characters of nonblank text")
+    }
+    .Ok(move trimmed)
+}
+
+priv fn check_plan_list(items: Vec<str>, field_name: str) -> Result<Vec<str>, str> {
+    if items.is_empty() || items.len() > MAX_PLAN_LIST_ITEMS {
+        return .Err("Prewalk plan '${field_name}' needs 1-${MAX_PLAN_LIST_ITEMS} entries")
+    }
+    let out: Vec<str> = []
+    for i in 0u64..items.len() {
+        out.push(check_plan_text(items[i], field_name)?)
+    }
+    .Ok(move out)
+}
+
+priv fn jstr(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn encode_plan_json(plan: PrewalkPlan) -> str {
+    let out: str = "{\"outcome\":"
+    out.push(jstr(plan.outcome))
+    out.push(",\"steps\":[")
+    for i in 0u64..plan.steps.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(jstr(plan.steps[i]))
+    }
+    out.push("],\"verification\":[")
+    for i in 0u64..plan.verification.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(jstr(plan.verification[i]))
+    }
+    out.push("],\"risks\":")
+    out.push(jstr(plan.risks))
+    out.push("}")
+    out
+}

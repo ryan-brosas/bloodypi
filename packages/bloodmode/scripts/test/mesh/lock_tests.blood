@@ -1,0 +1,239 @@
+// Tests for pi_bloodmode.mesh.lock: owner identity, heartbeat refresh, stale lock recovery, and durability.
+namespace pi_bloodmode.mesh.lock
+
+// Process 77 is live, 88 is EPERM-protected live, 99 returns unknown errno.
+priv layer MockLockProcess: std.sys.Process needs { std.sys.Process } {
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        if pid == 77u64 { return }
+        if pid == 88u64 { fail std.os.Errno { code: std.os.EPERM } }
+        if pid == 99u64 { fail std.os.Errno { code: std.os.EINVAL } }
+        std.sys.Process.kill(pid, sig)?
+    }
+    ..
+}
+
+priv fn proc_stat_line(ticks: u64) -> str {
+    "77 (worker) proc) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ${ticks}"
+}
+
+priv fn seed_procfs(ticks: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/self/ns")?
+    std.sys.Fs.make_dir_all("/proc/sys/kernel/random")?
+    std.sys.Fs.write("/proc/sys/kernel/random/boot_id", std.bytes.of_str("boot-1\n"))?
+    std.sys.Fs.symlink("pid:[4026531836]", "/proc/self/ns/pid")?
+    std.sys.Fs.write("/proc/stat", std.bytes.of_str("cpu 1 2 3\nbtime 100\n"))?
+    std.sys.Fs.write("/proc/self/stat", std.bytes.of_str(proc_stat_line(ticks)))?
+}
+
+priv fn seed_owner_lock(lock_path: str, owner_text: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(lock_path, MODE_PRIVATE_DIR)?
+    if owner_text is .Some(text) {
+        std.sys.Fs.write(std.path.join(lock_path, "owner"), std.bytes.of_str(text))?
+    }
+}
+
+priv fn bump_counter_file(path: str, marker: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = if std.sys.Fs.exists(path)? {
+        std.sys.Fs.read(path)?
+    } else {
+        Vec.new<u8>()
+    }
+    bytes.push(marker)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv layer SyncCounterFs: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        bump_counter_file("/sync-fd-count", 120u8)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        bump_counter_file("/sync-dir-count", 100u8)?
+    }
+    ..
+}
+
+priv fn count_file_len(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return 0u64 }
+    std.sys.Fs.read(path)?.len()
+}
+
+test "lock acquire heartbeat refresh preserves token and release cleans up" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockLockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("mesh-host")
+        seed_procfs(100u64)?
+        std.sys.Clock.Test.advance(std.time.millis(5_000i64))
+        let lock_path = lock_path_for_root("/mesh")
+        let handle = acquire(lock_path, LockOptions {})?
+        assert std.sys.Fs.exists(lock_path)?
+        assert handle.owner.host == "mesh-host"
+        assert handle.owner.pid == 1u64
+        assert handle.owner.start_time_ms == 101_000i64
+        assert handle.owner.heartbeat_ms == 5_000i64
+        assert handle.owner.pid_namespace == .Some("pid:[4026531836]")
+        assert handle.owner.boot_id == .Some("boot-1")
+
+        let raw1 = std.sys.Fs.read_text(std.path.join(lock_path, "owner"))?
+        let .Some((tok1, id1)) = decode_owner_record(raw1) else { assert false; return }
+        assert tok1 == handle.token
+        assert id1 == handle.owner
+
+        // Contended try_acquire returns None while held.
+        assert try_acquire(lock_path, LockOptions {})?.is_none()
+
+        // Heartbeat refresh advances timestamp atomically while preserving token.
+        std.sys.Clock.Test.advance(std.time.millis(12_000i64))
+        assert refresh_heartbeat(mut handle)?
+        assert handle.owner.heartbeat_ms == 17_000i64
+        let raw2 = std.sys.Fs.read_text(std.path.join(lock_path, "owner"))?
+        let .Some((tok2, id2)) = decode_owner_record(raw2) else { assert false; return }
+        assert tok2 == handle.token
+        assert id2.heartbeat_ms == 17_000i64
+        assert id2.start_time_ms == 101_000i64
+
+        // Release deletes lock directory and further heartbeats refuse gracefully.
+        assert release(handle)
+        assert !std.sys.Fs.exists(lock_path)?
+        assert !refresh_heartbeat(mut handle)?
+        assert !std.sys.Fs.exists(lock_path)?
+    }
+}
+
+test "stale lock recovery reaps dead local PID and PID reuse immediately" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockLockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("mesh-host")
+        seed_procfs(100u64)?
+        std.sys.Fs.make_dir_all("/mesh")?
+        let lock_path = lock_path_for_root("/mesh")
+
+        // Dead same-namespace PID is reaped immediately without waiting for stale_ms.
+        let dead_owner = OwnerIdentity {
+            host: "mesh-host",
+            pid: 999_999u64,
+            start_time_ms: 101_000i64,
+            heartbeat_ms: 0i64,
+            pid_namespace: .Some("pid:[4026531836]"),
+            boot_id: .Some("boot-1"),
+        }
+        seed_owner_lock(lock_path, .Some(encode_owner_record("dead-tok", dead_owner)))?
+        std.sys.Clock.Test.advance(std.time.millis(5i64))
+        let h1 = acquire(lock_path, LockOptions { timeout_ms: 50u64, stale_ms: 30_000i64 })?
+        assert std.sys.Clock.now() == 5_000_000u64
+        assert release(h1)
+
+        // PID reuse: PID 77 is live in MockLockProcess, but its start time differs by > 2000ms.
+        std.sys.Fs.make_dir_all("/proc/77")?
+        std.sys.Fs.write("/proc/77/stat", std.bytes.of_str(proc_stat_line(900u64)))?
+        let reused_owner = OwnerIdentity {
+            host: "mesh-host",
+            pid: 77u64,
+            start_time_ms: 101_000i64,
+            heartbeat_ms: 5i64,
+            pid_namespace: .Some("pid:[4026531836]"),
+            boot_id: .Some("boot-1"),
+        }
+        assert check_owner_liveness(reused_owner, 5i64, OWNER_HEARTBEAT_TTL_MS) == .Dead
+        seed_owner_lock(lock_path, .Some(encode_owner_record("reused-tok", reused_owner)))?
+        let h2 = acquire(lock_path, LockOptions { timeout_ms: 50u64, stale_ms: 30_000i64 })?
+        assert release(h2)
+    }
+}
+
+test "foreign host lock respects heartbeat TTL and rebooted same host reaps immediately" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockLockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("local-host")
+        seed_procfs(100u64)?
+        std.sys.Fs.make_dir_all("/mesh")?
+        let lock_path = lock_path_for_root("/mesh")
+        let opts = LockOptions { timeout_ms: 25u64, stale_ms: 30_000i64, heartbeat_ttl_ms: 45_000i64 }
+
+        // Foreign host with fresh heartbeat is considered alive and blocks acquisition.
+        let foreign = OwnerIdentity {
+            host: "remote-host",
+            pid: 999_999u64,
+            start_time_ms: 1_000i64,
+            heartbeat_ms: 10_000i64,
+            pid_namespace: .Some("pid:[999]"),
+            boot_id: .Some("remote-boot"),
+        }
+        let foreign_text = encode_owner_record("remote-tok", foreign)
+        std.sys.Clock.Test.advance(std.time.millis(20_000i64))
+        assert check_owner_liveness(foreign, 20_000i64, 45_000i64) == .Alive
+        assert !is_lock_stale(.Some(foreign_text.clone()), .Some(10_000i64), 20_000i64, opts)
+        seed_owner_lock(lock_path, .Some(foreign_text.clone()))?
+        let timed_out = try {
+            let _ = acquire(lock_path, opts)?
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true,
+            _ => ?,
+        }
+        assert timed_out
+        assert std.sys.Fs.read_text(std.path.join(lock_path, "owner"))? == foreign_text
+
+        // Advance past heartbeat_ttl_ms (10_000 + 45_000 = 55_000) -> stale & reaped.
+        std.sys.Clock.Test.advance(std.time.millis(40_000i64))
+        assert check_owner_liveness(foreign, 60_000i64, 45_000i64) == .Dead
+        assert is_lock_stale(.Some(foreign_text), .Some(10_000i64), 60_000i64, opts)
+        let acquired = acquire(lock_path, opts)?
+        assert release(acquired)
+
+        // Same host with an older boot_id cannot still be alive -> immediately dead & reaped.
+        let rebooted = OwnerIdentity {
+            host: "local-host",
+            pid: 77u64,
+            start_time_ms: 1_000i64,
+            heartbeat_ms: 60_000i64,
+            pid_namespace: .Some("pid:[4026531836]"),
+            boot_id: .Some("old-boot-0"),
+        }
+        assert check_owner_liveness(rebooted, 60_000i64, 45_000i64) == .Dead
+        seed_owner_lock(lock_path, .Some(encode_owner_record("boot-tok", rebooted)))?
+        let after_reboot = acquire(lock_path, opts)?
+        assert release(after_reboot)
+    }
+}
+
+test "atomic write and append honor Default vs Fsync durability modes" {
+    provide { std.sys.MemFs, SyncCounterFs, std.sys.Clock.Test, std.sys.Process.Test, MockLockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("mesh-host")
+        write_text_atomic("/mesh/default.json", "{\"ok\":1}", .Default)?
+        append_line_durable("/mesh/default.jsonl", "{\"a\":1}\n", .Default)?
+        assert count_file_len("/sync-fd-count")? == 0u64
+        assert count_file_len("/sync-dir-count")? == 0u64
+        assert std.sys.Fs.read_text("/mesh/default.json")? == "{\"ok\":1}"
+        assert std.sys.Fs.read_text("/mesh/default.jsonl")? == "{\"a\":1}\n"
+
+        write_text_atomic("/mesh/durable.json", "{\"ok\":2}", .Fsync)?
+        let fd_after_write = count_file_len("/sync-fd-count")?
+        let dir_after_write = count_file_len("/sync-dir-count")?
+        assert fd_after_write >= 1u64
+        assert dir_after_write >= 1u64
+
+        append_line_durable("/mesh/durable.jsonl", "{\"b\":2}\n", .Fsync)?
+        assert count_file_len("/sync-fd-count")? > fd_after_write
+        assert count_file_len("/sync-dir-count")? > dir_after_write
+        assert std.sys.Fs.read_text("/mesh/durable.json")? == "{\"ok\":2}"
+        assert std.sys.Fs.read_text("/mesh/durable.jsonl")? == "{\"b\":2}\n"
+
+        // No temporary files leaked in /mesh.
+        let entries = std.sys.Fs.list("/mesh")?
+        for e in entries {
+            assert !e.name.ends_with(".tmp")
+        }
+
+        // with_lock cleans up on error too.
+        let failed = try {
+            with_lock(lock_path_for_root("/mesh"), LockOptions { durability: .Fsync }) { =>
+                fail std.Malformed { at: 0u64 }
+            }?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        assert !std.sys.Fs.exists(lock_path_for_root("/mesh"))?
+    }
+}

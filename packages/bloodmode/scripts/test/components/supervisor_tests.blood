@@ -1,0 +1,494 @@
+// Comprehensive tests for pi_bloodmode.components supervisor: 7-state lifecycle, stale transition_epoch refusal, rolling replacement, quiescence, parent-child cascade, revertible conflicts, and cycle rejection.
+namespace pi_bloodmode.tests.components.supervisor_tests
+
+priv fn read_action(provider: str, action: str) -> pi_bloodmode.protocol.ActionDescriptor {
+    let .Ok(aref) = pi_bloodmode.protocol.ActionRef.new(provider, action) else {
+        return pi_bloodmode.protocol.ActionDescriptor {
+            action_ref: pi_bloodmode.protocol.ActionRef { provider: "x", action: "y" },
+            name: action.clone(),
+            description: "fallback",
+            input_schema: std.json.object().finish(),
+        }
+    }
+    pi_bloodmode.protocol.ActionDescriptor {
+        action_ref: aref,
+        name: action.clone(),
+        description: "${provider}.${action}",
+        input_schema: std.json.object().finish(),
+        risk: .Read,
+        effect: .Some(pi_bloodmode.protocol.ActionEffect {
+            kind: .None,
+            footprint: .ReadOnly,
+            resources: ["fabric:${provider}"],
+            ordering: .Commutative,
+        }),
+    }
+}
+
+priv fn req(raw: str) -> pi_bloodmode.protocol.capability.CapabilityRequirement {
+    let .Ok(r) = pi_bloodmode.protocol.capability.CapabilityRequirement.required(raw) else {
+        return pi_bloodmode.protocol.capability.CapabilityRequirement {
+            action_ref: pi_bloodmode.protocol.ActionRef { provider: "bad", action: "bad" },
+        }
+    }
+    r
+}
+
+priv fn provider_spec(name: str, action: str) -> pi_bloodmode.components.ProviderMountSpec {
+    pi_bloodmode.components.ProviderMountSpec {
+        name: name.clone(),
+        description: "provider ${name}",
+        actions: [read_action(name, action)],
+        has_close: true,
+        fail_close_error: .None,
+    }
+}
+
+test "staged atomic publication hides uncommitted providers and rejects stale transition_epoch via verified.policy.transition_current" {
+    let sup = pi_bloodmode.components.ComponentSupervisor.new()
+    let desc = pi_bloodmode.components.ComponentDescriptor {
+        name: "svc",
+        description: "Staged service",
+        provides: ["svc"],
+        guarantee: .Revertible,
+    }
+    assert sup.register_descriptor(desc, false).is_ok()
+    let entry = pi_bloodmode.components.ComponentEntry { id: "svc", component: "svc" }
+    let .Ok(_) = sup.install(entry, desc, .None, 100u64) else { assert false; return }
+
+    // Initial state is Waiting.
+    let .Ok(w_info) = sup.status("svc") else { assert false; return }
+    assert w_info.state == .Waiting
+
+    // Phase 1: begin_load -> Loading, stage provider + guidance; neither is visible before commit.
+    let .Ok(staged) = sup.begin_load("svc", 110u64) else { assert false; return }
+    assert sup.check_transition_current("svc", staged.transition_epoch, staged.owner_token)
+    let .Ok(l_info) = sup.status("svc") else { assert false; return }
+    assert l_info.state == .Loading
+
+    assert sup.stage_provider(mut staged, provider_spec("svc", "get")).is_ok()
+    assert sup.stage_guidance(mut staged, pi_bloodmode.components.guidance.ModelGuidanceInput {
+        label: "svc-note",
+        models: ["openai/*"],
+        content: "Use svc.get",
+    }).is_ok()
+    assert sup.active_binding_for_provider("svc").is_none()
+    assert sup.guidance_projection().is_empty()
+
+    // Simulate retirement between yield points -> bumps transition_epoch and invalidates staged commit!
+    let .Ok(bumped_epoch) = sup.retire("svc", 120u64) else { assert false; return }
+    assert bumped_epoch > staged.transition_epoch
+    assert !sup.check_transition_current("svc", staged.transition_epoch, staged.owner_token)
+
+    let stale_res = sup.commit_load(move staged, 130u64)
+    assert stale_res.is_err()
+    // Staged provider & guidance must NEVER leak into live views after stale refusal!
+    assert sup.active_binding_for_provider("svc").is_none()
+    assert sup.guidance_projection().is_empty()
+
+    // Fresh replacement succeeds and atomically publishes both provider and guidance.
+    let desc_with_defaults = pi_bloodmode.components.ComponentDescriptor {
+        name: "svc",
+        description: "Staged service",
+        provides: ["svc"],
+        guarantee: .Revertible,
+        default_providers: [provider_spec("svc", "get")],
+        default_guidance: [
+            pi_bloodmode.components.guidance.ModelGuidanceInput {
+                label: "svc-note",
+                models: ["openai/*"],
+                content: "Use svc.get",
+            },
+        ],
+    }
+    let .Ok(active_info) = sup.replace_simple("svc", entry, desc_with_defaults, 140u64) else {
+        assert false
+        return
+    }
+    assert active_info.state == .Active
+    assert sup.active_binding_for_provider("svc").is_some()
+    assert sup.guidance_projection().len() == 1u64
+}
+
+test "rolling replacement enforces active lease and in-flight call quiescence before closing retired generation" {
+    let sup = pi_bloodmode.components.ComponentSupervisor.new()
+    let desc = pi_bloodmode.components.ComponentDescriptor {
+        name: "demo",
+        provides: ["demo"],
+        default_providers: [provider_spec("demo", "get")],
+    }
+    let e1 = pi_bloodmode.components.ComponentEntry {
+        id: "demo",
+        component: "demo",
+        config: .Some(.Str { value: "v1" }),
+    }
+    let .Ok(i1) = sup.start_simple(e1, desc, 100u64) else { assert false; return }
+    assert i1.state == .Active
+    assert i1.revision == 1u64
+
+    let .Some(gen1) = sup.active_binding_for_provider("demo") else { assert false; return }
+    assert gen1.generation == 1u64
+    // Pin a committed view hold and an in-flight call on generation 1.
+    assert sup.acquire_view_hold(gen1.binding_id).is_ok()
+    assert sup.begin_binding_call(gen1.binding_id).is_ok()
+
+    // Rolling replace with v2: gen1 retires (NOT closed yet), gen2 becomes active immediately!
+    let e2 = pi_bloodmode.components.ComponentEntry {
+        id: "demo",
+        component: "demo",
+        config: .Some(.Str { value: "v2" }),
+    }
+    let .Ok(i2) = sup.replace_simple("demo", e2, desc, 200u64) else { assert false; return }
+    assert i2.state == .Active
+    assert i2.revision == 2u64
+
+    let .Some(gen2) = sup.active_binding_for_provider("demo") else { assert false; return }
+    assert gen2.generation == 2u64
+    assert gen2.binding_id != gen1.binding_id
+
+    let .Some(life1_draining) = sup.binding_life(gen1.binding_id) else { assert false; return }
+    assert life1_draining.phase == .Retiring
+    assert life1_draining.holds == 1u64
+    assert life1_draining.calls == 1u64
+
+    // Release hold: still draining because 1 call is in flight.
+    assert sup.release_view_hold(gen1.binding_id) == .Ok(false)
+    let .Some(life1_call_only) = sup.binding_life(gen1.binding_id) else { assert false; return }
+    assert life1_call_only.phase == .Retiring
+
+    // End in-flight call: reaches quiescence (holds=0, calls=0) and closes automatically!
+    assert sup.end_binding_call(gen1.binding_id) == .Ok(true)
+    let .Some(life1_closed) = sup.binding_life(gen1.binding_id) else { assert false; return }
+    assert life1_closed.phase == .Closed
+}
+
+test "rolling replacement rolls back on clean candidate failure and quarantines on failed inverse cleanup" {
+    let sup = pi_bloodmode.components.ComponentSupervisor.new()
+    let desc = pi_bloodmode.components.ComponentDescriptor {
+        name: "svc",
+        provides: ["svc"],
+        default_providers: [provider_spec("svc", "get")],
+    }
+    let e1 = pi_bloodmode.components.ComponentEntry { id: "svc", component: "svc" }
+    assert sup.start_simple(e1, desc, 100u64).is_ok()
+
+    // Clean activation failure during replace restores previous revision at revision + 2.
+    let rep_res = sup.replace_with("svc", e1, desc, 200u64) { _s, _st, _d, _c =>
+        .Err("candidate exploded")
+    }
+    assert rep_res.is_err()
+    if rep_res is .Err(msg) {
+        assert msg.contains("previous revision restored")
+    }
+    let .Ok(after_rb) = sup.status("svc") else { assert false; return }
+    assert after_rb.state == .Active
+    assert after_rb.revision == 3u64
+    assert sup.active_binding_for_provider("svc").is_some()
+
+    // Failed inverse cleanup during unload/stop transitions to Quarantined and refuses non-forced stop.
+    let q_desc = pi_bloodmode.components.ComponentDescriptor { name: "leaky" }
+    let q_entry = pi_bloodmode.components.ComponentEntry { id: "leaky", component: "leaky" }
+    let .Ok(_) = sup.start_with(q_entry, q_desc, 300u64) { s, mut st, _d, _c =>
+        let _ = s.stage_defer(mut st, "leak-hook", .None, .Fail { message: "fd stuck" }, .None)?
+        .Ok(())
+    } else { assert false; return }
+
+    let stop_normal = sup.stop("leaky", false, 310u64)
+    assert stop_normal.is_err()
+    let .Ok(q_info) = sup.status("leaky") else { assert false; return }
+    assert q_info.state == .Quarantined
+    assert q_info.cleanup_errors.len() == 1u64
+    assert q_info.cleanup_errors[0u64].contains("fd stuck")
+
+    // Forced stop removes the quarantined record cleanly.
+    assert sup.stop("leaky", true, 320u64).is_ok()
+    assert sup.status("leaky").is_err()
+}
+
+test "parent-owned child disposal cascades bottom-up before parent scope unwinds" {
+    let sup = pi_bloodmode.components.ComponentSupervisor.new()
+    let grandchild_desc = pi_bloodmode.components.ComponentDescriptor { name: "gc" }
+    let child_desc = pi_bloodmode.components.ComponentDescriptor { name: "child" }
+    let parent_desc = pi_bloodmode.components.ComponentDescriptor { name: "parent" }
+
+    let parent_entry = pi_bloodmode.components.ComponentEntry { id: "root", component: "parent" }
+    let child1_id = ""
+    let child2_id = ""
+
+    let .Ok(_) = sup.start_with(parent_entry, parent_desc, 100u64) { mut s, mut st, _d, _c =>
+        let _ = s.stage_defer(mut st, "parent-inverse", .None, .Noop, .None)?
+        child1_id = s.spawn_child(mut st, child_desc, .Some("c1"), .None, 101u64)?
+        child2_id = s.spawn_child(mut st, child_desc, .Some("c2"), .None, 102u64)?
+        .Ok(())
+    } else { assert false; return }
+
+    assert child1_id == "root.c1"
+    assert child2_id == "root.c2"
+
+    // Activate child1 so it spawns a grandchild.
+    let gc_id = ""
+    let .Ok(c1_staged) = sup.begin_load("root.c1", 110u64) else { assert false; return }
+    let .Ok(_) = sup.stage_defer(mut c1_staged, "c1-inverse", .None, .Noop, .None) else { assert false; return }
+    let .Ok(spawned_gc) = sup.spawn_child(mut c1_staged, grandchild_desc, .Some("gc"), .None, 111u64) else {
+        assert false
+        return
+    }
+    gc_id = spawned_gc
+    assert gc_id == "root.c1.gc"
+    assert sup.commit_load(move c1_staged, 112u64).is_ok()
+    assert sup.activate_simple("root.c1.gc", 113u64).is_ok()
+    assert sup.activate_simple("root.c2", 114u64).is_ok()
+
+    // Ownership edges appear in graph.
+    let g = sup.graph()
+    assert g.acyclic
+    let own_count = 0u64
+    for i in 0u64..g.edges.len() {
+        if g.edges[i].kind == .Ownership {
+            own_count += 1u64
+        }
+    }
+    assert own_count == 3u64
+
+    // Stop parent: must dispose descendants bottom-up (gc before c1, children before root) AND run child inverses before parent inverse.
+    let inverse_trace: Vec<str> = []
+    assert sup.stop_with("root", false, 200u64) { action =>
+        inverse_trace.push(action.label.clone())
+        .Ok(())
+    }.is_ok()
+
+    assert sup.list().is_empty()
+    // Locate indices in disposal_order: grandchild must precede c1, both c1 & c2 must precede root.
+    let idx_gc = 999u64
+    let idx_c1 = 999u64
+    let idx_c2 = 999u64
+    let idx_root = 999u64
+    for i in 0u64..sup.disposal_order.len() {
+        let cid = sup.disposal_order[i]
+        if cid == "root.c1.gc" { idx_gc = i }
+        if cid == "root.c1" { idx_c1 = i }
+        if cid == "root.c2" { idx_c2 = i }
+        if cid == "root" { idx_root = i }
+    }
+    assert idx_gc < idx_c1
+    assert idx_c1 < idx_root
+    assert idx_c2 < idx_root
+
+    let idx_c1_inv = 999u64
+    let idx_parent_inv = 999u64
+    for i in 0u64..inverse_trace.len() {
+        if inverse_trace[i] == "c1-inverse" { idx_c1_inv = i }
+        if inverse_trace[i] == "parent-inverse" { idx_parent_inv = i }
+    }
+    assert idx_c1_inv < idx_parent_inv
+}
+
+test "revertible components enforce resource-conflict independence and reject emissions" {
+    let sup = pi_bloodmode.components.ComponentSupervisor.new()
+    let d1 = pi_bloodmode.components.ComponentDescriptor {
+        name: "w1",
+        guarantee: .Revertible,
+        default_effects: [
+            pi_bloodmode.components.effect_scope.ResourceEffect {
+                label: "write-a",
+                kind: .Transactional,
+                resources: ["workspace:a"],
+                ordering: .Ordered,
+            },
+        ],
+    }
+    let d_disjoint = pi_bloodmode.components.ComponentDescriptor {
+        name: "w2",
+        guarantee: .Revertible,
+        default_effects: [
+            pi_bloodmode.components.effect_scope.ResourceEffect {
+                label: "write-b",
+                kind: .Transactional,
+                resources: ["workspace:b"],
+                ordering: .Ordered,
+            },
+        ],
+    }
+    let d_conflict = pi_bloodmode.components.ComponentDescriptor {
+        name: "w3",
+        guarantee: .Revertible,
+        default_effects: [
+            pi_bloodmode.components.effect_scope.ResourceEffect {
+                label: "write-a-again",
+                kind: .Transactional,
+                resources: ["workspace:a"],
+                ordering: .Ordered,
+            },
+        ],
+    }
+    let d_emission = pi_bloodmode.components.ComponentDescriptor {
+        name: "w4",
+        guarantee: .Revertible,
+        default_effects: [
+            pi_bloodmode.components.effect_scope.ResourceEffect {
+                label: "emit",
+                kind: .Emission,
+                resources: ["net:webhook"],
+                ordering: .Ordered,
+            },
+        ],
+    }
+
+    assert sup.start_simple(pi_bloodmode.components.ComponentEntry { id: "w1", component: "w1" }, d1, 100u64).is_ok()
+    assert sup.start_simple(pi_bloodmode.components.ComponentEntry { id: "w2", component: "w2" }, d_disjoint, 101u64).is_ok()
+
+    // Shared ordered resource conflicts -> refused, moves to Failed.
+    let conf_res = sup.start_simple(pi_bloodmode.components.ComponentEntry { id: "w3", component: "w3" }, d_conflict, 102u64)
+    assert conf_res.is_err()
+    if conf_res is .Err(msg) {
+        assert msg.contains("non-independent")
+        assert msg.contains("workspace:a")
+    }
+    let .Ok(w3_info) = sup.status("w3") else { assert false; return }
+    assert w3_info.state == .Failed
+
+    // Emission banned on Revertible components.
+    let emit_res = sup.start_simple(pi_bloodmode.components.ComponentEntry { id: "w4", component: "w4" }, d_emission, 103u64)
+    assert emit_res.is_err()
+    if emit_res is .Err(msg) {
+        assert msg.contains("emission")
+    }
+}
+
+test "graph reports acyclic dependency edges, rejects cycles, and describe inspects schema before activation" {
+    let sup = pi_bloodmode.components.ComponentSupervisor.new()
+    let .Ok(schema_val) = try {
+        std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"port\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"port\"],\"additionalProperties\":false}")?
+    } else {
+        assert false
+        return
+    }
+    let d_a = pi_bloodmode.components.ComponentDescriptor {
+        name: "alpha",
+        description: "Alpha service",
+        config_schema: .Some(schema_val),
+        requirements: [req("beta.get")],
+        provides: ["alpha"],
+    }
+    let d_b = pi_bloodmode.components.ComponentDescriptor {
+        name: "beta",
+        description: "Beta service",
+        requirements: [req("alpha.get")],
+        provides: ["beta"],
+    }
+    assert sup.register_descriptor(d_a, false).is_ok()
+    assert sup.register_descriptor(d_b, false).is_ok()
+
+    // describe works before any instance is installed.
+    let .Ok(desc_view) = sup.describe("alpha") else { assert false; return }
+    assert desc_view.name == "alpha"
+    assert desc_view.provisions == ["alpha"]
+    assert desc_view.requirements == ["beta.get"]
+    assert desc_view.config_schema.is_some()
+    assert desc_view.instances.is_empty()
+
+    // Invalid config rejected before install/activation.
+    let .Ok(bad_cfg) = try { std.json.Value.parse("{\"port\":0}")? } else { assert false; return }
+    assert sup.install(
+        pi_bloodmode.components.ComponentEntry { id: "a", component: "alpha", config: .Some(bad_cfg) },
+        d_a,
+        .None,
+        100u64,
+    ).is_err()
+
+    // Install valid cyclic pair A <-> B.
+    let .Ok(good_cfg) = try { std.json.Value.parse("{\"port\":8080}")? } else { assert false; return }
+    assert sup.install(
+        pi_bloodmode.components.ComponentEntry { id: "a", component: "alpha", config: .Some(good_cfg) },
+        d_a,
+        .None,
+        100u64,
+    ).is_ok()
+    assert sup.install(
+        pi_bloodmode.components.ComponentEntry { id: "b", component: "beta" },
+        d_b,
+        .None,
+        101u64,
+    ).is_ok()
+
+    let g = sup.graph()
+    assert !g.acyclic
+    assert g.cycles.len() == 1u64
+    assert g.cycles[0u64] == ["a", "b"]
+    assert sup.check_acyclic().is_err()
+
+    // Activating a component in a dependency cycle is rejected!
+    let load_res = sup.begin_load("a", 105u64)
+    assert load_res.is_err()
+    if load_res is .Err(msg) {
+        assert msg.contains("cycle")
+    }
+}
+
+test "acyclic dependency chain activates cleanly, unloads dependents on provider stop, and quarantines on provider close failure" {
+    let sup = pi_bloodmode.components.ComponentSupervisor.new()
+    let d_base = pi_bloodmode.components.ComponentDescriptor {
+        name: "base",
+        provides: ["base"],
+        default_providers: [provider_spec("base", "read")],
+    }
+    let d_mid = pi_bloodmode.components.ComponentDescriptor {
+        name: "mid",
+        requirements: [req("base.read")],
+        provides: ["mid"],
+        default_providers: [provider_spec("mid", "eval")],
+    }
+    let d_leaf = pi_bloodmode.components.ComponentDescriptor {
+        name: "leaf",
+        requirements: [req("mid.eval")],
+    }
+
+    assert sup.start_simple(pi_bloodmode.components.ComponentEntry { id: "base", component: "base" }, d_base, 10u64).is_ok()
+    assert sup.start_simple(pi_bloodmode.components.ComponentEntry { id: "mid", component: "mid" }, d_mid, 20u64).is_ok()
+    assert sup.start_simple(pi_bloodmode.components.ComponentEntry { id: "leaf", component: "leaf" }, d_leaf, 30u64).is_ok()
+
+    let .Ok(g) = sup.check_acyclic() else { assert false; return }
+    assert g.acyclic
+    assert g.cycles.is_empty()
+    assert g.edges.len() == 2u64
+
+    // Stopping `base` must cascade-unload dependent `mid` (and transitively `leaf`) cleanly!
+    assert sup.stop("base", false, 40u64).is_ok()
+    let .Ok(mid_after) = sup.status("mid") else { assert false; return }
+    let .Ok(leaf_after) = sup.status("leaf") else { assert false; return }
+    assert mid_after.state == .Waiting
+    assert leaf_after.state == .Waiting
+
+    // Provider whose close() fails transitions component to Quarantined on rolling replacement.
+    let bad_close_desc = pi_bloodmode.components.ComponentDescriptor {
+        name: "badclose",
+        provides: ["badclose"],
+        default_providers: [
+            pi_bloodmode.components.ProviderMountSpec {
+                name: "badclose",
+                description: "fails on close",
+                actions: [read_action("badclose", "ping")],
+                has_close: true,
+                fail_close_error: .Some("socket busy"),
+            },
+        ],
+    }
+    let bc_entry = pi_bloodmode.components.ComponentEntry { id: "bc", component: "badclose" }
+    assert sup.start_simple(bc_entry, bad_close_desc, 50u64).is_ok()
+    let rep_err = sup.replace_simple("bc", bc_entry, bad_close_desc, 60u64)
+    assert rep_err.is_err()
+    let .Ok(bc_info) = sup.status("bc") else { assert false; return }
+    assert bc_info.state == .Quarantined
+    assert bc_info.cleanup_errors.len() == 1u64
+    assert bc_info.cleanup_errors[0u64].contains("socket busy")
+
+    // Closing supervisor rejects in-flight staged commit via verified.policy.transition_current.
+    let sup2 = pi_bloodmode.components.ComponentSupervisor.new()
+    let d_ok = pi_bloodmode.components.ComponentDescriptor { name: "ok" }
+    let e_ok = pi_bloodmode.components.ComponentEntry { id: "ok", component: "ok" }
+    assert sup2.install(e_ok, d_ok, .None, 1u64).is_ok()
+    let .Ok(staged2) = sup2.begin_load("ok", 2u64) else { assert false; return }
+    sup2.close(3u64)
+    assert !sup2.check_transition_current("ok", staged2.transition_epoch, staged2.owner_token)
+    assert sup2.commit_load(move staged2, 4u64).is_err()
+}

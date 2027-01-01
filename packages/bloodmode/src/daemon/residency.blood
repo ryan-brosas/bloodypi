@@ -1,0 +1,776 @@
+// Resident host ownership (owner.json), PID-namespace stale takeover, crash-conservative IPC spool, and verified idle-exit policy.
+namespace pi_bloodmode.daemon.residency
+
+pub const RESIDENT_OWNER_FORMAT: u64 = 1u64
+pub const DEFAULT_OWNER_HEARTBEAT_TTL_MS: i64 = pi_bloodmode.mesh.lock.OWNER_HEARTBEAT_TTL_MS
+pub const DEFAULT_RESIDENT_IDLE_EXIT_MS: u64 = 30_000u64
+pub const OWNER_FILENAME: str = "owner.json"
+pub const OWNER_CLAIM_LOCK_NAME: str = "owner.lock"
+
+pub struct ResidentOwnerRecord {
+    pub format: u64 = RESIDENT_OWNER_FORMAT,
+    pub host_id: str,
+    pub incarnation: u64,
+    pub pid: u64,
+    pub hostname: str = "",
+    pub pid_namespace: Option<str> = .None,
+    pub boot_id: Option<str> = .None,
+    pub started_at_ms: i64,
+    pub heartbeat_ms: i64,
+    pub socket_or_spool_path: str,
+    pub owner_token: Option<std.Redacted<str>> = .None,
+}
+
+pub struct ClaimOwnerOptions {
+    pub host_id: str,
+    pub socket_or_spool_path: str,
+    pub heartbeat_ttl_ms: i64 = DEFAULT_OWNER_HEARTBEAT_TTL_MS,
+    pub durability: pi_bloodmode.config.MeshDurability = .Default,
+    pub owner_token: Option<std.Redacted<str>> = .None,
+}
+
+pub enum OwnerClaimOutcome {
+    Claimed { record: ResidentOwnerRecord, took_over_stale: bool },
+    AlreadyOwned { current: ResidentOwnerRecord },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SpoolOutcome {
+    Completed,
+    Failed,
+    Indeterminate,
+}
+
+@derive(Eq, Show)
+pub struct SpoolRequest {
+    pub format: u64 = RESIDENT_OWNER_FORMAT,
+    pub request_id: str,
+    pub root_id: str,
+    pub operation: str,
+    pub payload_json: str = "{}",
+    pub created_at_ms: i64,
+}
+
+@derive(Eq, Show)
+pub struct SpoolResponse {
+    pub format: u64 = RESIDENT_OWNER_FORMAT,
+    pub request_id: str,
+    pub ok: bool,
+    pub outcome: SpoolOutcome,
+    pub result_json: Option<str> = .None,
+    pub error: Option<str> = .None,
+    pub completed_at_ms: i64,
+}
+
+@derive(Eq, Show)
+pub struct ResidencySpool {
+    pub root: str,
+    pub requests_dir: str,
+    pub processing_dir: str,
+    pub responses_dir: str,
+    pub durability: pi_bloodmode.config.MeshDurability = .Default,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResidentIdleController {
+    pub idle_exit_ms: u64 = DEFAULT_RESIDENT_IDLE_EXIT_MS,
+    pub state: pi_bloodmode.verified.daemon.IdleState = pi_bloodmode.verified.daemon.IdleState {},
+    pub next_schedule_due_at_ms: Option<i64> = .None,
+}
+
+pub fn resident_host_id(root_id: str) -> str {
+    let raw = std.bytes.of_str(root_id)
+    let hex = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+    "resident:${hex[0u64..24u64]}"
+}
+
+pub fn owner_json_path(residency_root: str) -> str {
+    std.path.join(residency_root, OWNER_FILENAME)
+}
+
+pub fn ResidentOwnerRecord.clone_record(rec: ResidentOwnerRecord) -> ResidentOwnerRecord {
+    let tok: Option<std.Redacted<str>> = match rec.owner_token {
+        .Some(t) => .Some(std.Redacted.new(t.expose().to_owned())),
+        .None => .None,
+    }
+    ResidentOwnerRecord {
+        format: rec.format,
+        host_id: rec.host_id.clone(),
+        incarnation: rec.incarnation,
+        pid: rec.pid,
+        hostname: rec.hostname.clone(),
+        pid_namespace: rec.pid_namespace.clone(),
+        boot_id: rec.boot_id.clone(),
+        started_at_ms: rec.started_at_ms,
+        heartbeat_ms: rec.heartbeat_ms,
+        socket_or_spool_path: rec.socket_or_spool_path.clone(),
+        owner_token: move tok,
+    }
+}
+
+pub fn ResidentOwnerRecord.to_owner_identity(rec: ResidentOwnerRecord) -> pi_bloodmode.mesh.lock.OwnerIdentity {
+    let host = if rec.hostname.is_empty() { rec.host_id.clone() } else { rec.hostname.clone() }
+    pi_bloodmode.mesh.lock.OwnerIdentity {
+        host: move host,
+        pid: rec.pid,
+        start_time_ms: rec.started_at_ms,
+        heartbeat_ms: rec.heartbeat_ms,
+        pid_namespace: rec.pid_namespace.clone(),
+        boot_id: rec.boot_id.clone(),
+    }
+}
+
+pub fn encode_owner_record_json(rec: ResidentOwnerRecord) -> str {
+    let out: str = "{\"format\":"
+    std.text.push_u64(mut out, rec.format)
+    out.push(",\"hostId\":")
+    out.push(json_str(rec.host_id))
+    out.push(",\"incarnation\":")
+    std.text.push_u64(mut out, rec.incarnation)
+    out.push(",\"pid\":")
+    std.text.push_u64(mut out, rec.pid)
+    if !rec.hostname.is_empty() {
+        out.push(",\"hostname\":")
+        out.push(json_str(rec.hostname))
+    }
+    if rec.pid_namespace is .Some(ns) {
+        out.push(",\"pidNamespace\":")
+        out.push(json_str(ns))
+    }
+    if rec.boot_id is .Some(boot) {
+        out.push(",\"bootId\":")
+        out.push(json_str(boot))
+    }
+    out.push(",\"startedAtMs\":")
+    std.text.push_i64(mut out, rec.started_at_ms)
+    out.push(",\"heartbeatMs\":")
+    std.text.push_i64(mut out, rec.heartbeat_ms)
+    out.push(",\"socketOrSpoolPath\":")
+    out.push(json_str(rec.socket_or_spool_path))
+    if rec.owner_token is .Some(tok) {
+        out.push(",\"token\":")
+        out.push(json_str(tok.expose().to_owned()))
+    }
+    out.push("}\n")
+    out
+}
+
+pub fn decode_owner_record_json(raw: str) -> Result<ResidentOwnerRecord, str> {
+    let doc = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => return .Err("invalid owner.json payload"),
+    }
+    let .Some(fmt) = field_u64(doc, "format") else {
+        return .Err("owner.json missing integer format")
+    }
+    if fmt != RESIDENT_OWNER_FORMAT {
+        return .Err("unsupported owner.json format ${fmt}")
+    }
+    let .Some(host_id) = field_nonempty_str(doc, "hostId") else {
+        return .Err("owner.json missing hostId")
+    }
+    let .Some(incarnation) = field_u64(doc, "incarnation") else {
+        return .Err("owner.json missing incarnation")
+    }
+    let .Some(pid) = field_u64(doc, "pid") else {
+        return .Err("owner.json missing pid")
+    }
+    let .Some(started_at_ms) = field_i64(doc, "startedAtMs") else {
+        return .Err("owner.json missing startedAtMs")
+    }
+    let .Some(heartbeat_ms) = field_i64(doc, "heartbeatMs") else {
+        return .Err("owner.json missing heartbeatMs")
+    }
+    let .Some(socket_or_spool_path) = field_nonempty_str(doc, "socketOrSpoolPath") else {
+        return .Err("owner.json missing socketOrSpoolPath")
+    }
+    let hostname = field_nonempty_str(doc, "hostname") ?? ""
+    let pid_namespace = field_nonempty_str(doc, "pidNamespace")
+    let boot_id = field_nonempty_str(doc, "bootId")
+    let owner_token: Option<std.Redacted<str>> = match field_nonempty_str(doc, "token") {
+        .Some(t) => .Some(std.Redacted.new(move t)),
+        .None => .None,
+    }
+    .Ok(ResidentOwnerRecord {
+        format: fmt,
+        host_id: move host_id,
+        incarnation: incarnation,
+        pid: pid,
+        hostname: move hostname,
+        pid_namespace: move pid_namespace,
+        boot_id: move boot_id,
+        started_at_ms: started_at_ms,
+        heartbeat_ms: heartbeat_ms,
+        socket_or_spool_path: move socket_or_spool_path,
+        owner_token: move owner_token,
+    })
+}
+
+pub fn read_resident_owner(residency_root: str) -> Option<ResidentOwnerRecord> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(owner_json_path(residency_root))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    match decode_owner_record_json(raw) {
+        .Ok(rec) => .Some(move rec),
+        .Err(_) => .None,
+    }
+}
+
+/// PID-namespace and heartbeat-TTL aware staleness judgment via `mesh.lock.OwnerIdentity`.
+pub fn is_owner_stale(
+    rec: ResidentOwnerRecord,
+    now_ms: i64,
+    heartbeat_ttl_ms: i64 = DEFAULT_OWNER_HEARTBEAT_TTL_MS,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let identity = rec.to_owner_identity()
+    let is_self_alive = match pi_bloodmode.mesh.lock.current_owner_identity() {
+        .Some(local) => {
+            let delta = local.start_time_ms - identity.start_time_ms
+            let start_matches = delta <= pi_bloodmode.mesh.lock.PID_START_TOLERANCE_MS
+                && delta >= -pi_bloodmode.mesh.lock.PID_START_TOLERANCE_MS
+            identity.host == local.host
+                && identity.pid_namespace == local.pid_namespace
+                && identity.boot_id == local.boot_id
+                && identity.pid == local.pid
+                && start_matches
+        },
+        .None => false,
+    }
+    if !is_self_alive {
+        let liveness = pi_bloodmode.mesh.lock.check_owner_liveness(identity, now_ms, heartbeat_ttl_ms)
+        if liveness == .Dead {
+            return true
+        }
+    }
+    // Even if a same-namespace PID is still present in the process table, missing
+    // heartbeats past the TTL indicates a wedged or stopped owner eligible for takeover.
+    now_ms - rec.heartbeat_ms > heartbeat_ttl_ms
+}
+
+pub fn claim_resident_owner(
+    residency_root: str,
+    opts: ClaimOwnerOptions,
+) -> OwnerClaimOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    pi_bloodmode.mesh.lock.ensure_dir_durable(residency_root, opts.durability)?
+    let lock_path = std.path.join(residency_root, OWNER_CLAIM_LOCK_NAME)
+    let lock_opts = pi_bloodmode.mesh.lock.LockOptions {
+        heartbeat_ttl_ms: opts.heartbeat_ttl_ms,
+        durability: opts.durability,
+    }
+    pi_bloodmode.mesh.lock.with_lock(lock_path, lock_opts) { =>
+        let now_ms = pi_bloodmode.mesh.lock.now_wall_ms()
+        let existing = read_resident_owner(residency_root)
+        if existing is .Some(cur) {
+            if !is_owner_stale(cur, now_ms, opts.heartbeat_ttl_ms) {
+                return OwnerClaimOutcome.AlreadyOwned { current: move cur }
+            }
+            let next_inc = cur.incarnation + 1u64
+            let rec = build_local_owner_record(opts, next_inc, now_ms)
+            pi_bloodmode.mesh.lock.write_text_atomic(
+                owner_json_path(residency_root),
+                encode_owner_record_json(rec),
+                opts.durability,
+            )?
+            return OwnerClaimOutcome.Claimed { record: move rec, took_over_stale: true }
+        }
+        let rec = build_local_owner_record(opts, 1u64, now_ms)
+        pi_bloodmode.mesh.lock.write_text_atomic(
+            owner_json_path(residency_root),
+            encode_owner_record_json(rec),
+            opts.durability,
+        )?
+        OwnerClaimOutcome.Claimed { record: move rec, took_over_stale: false }
+    }?
+}
+
+pub fn refresh_owner_heartbeat(
+    residency_root: str,
+    mut record: ResidentOwnerRecord,
+    durability: pi_bloodmode.config.MeshDurability = .Default,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let lock_path = std.path.join(residency_root, OWNER_CLAIM_LOCK_NAME)
+    let lock_opts = pi_bloodmode.mesh.lock.LockOptions { durability: durability }
+    let updated: Option<i64> = pi_bloodmode.mesh.lock.with_lock(lock_path, lock_opts) { =>
+        let .Some(current) = read_resident_owner(residency_root) else { return .None }
+        if !same_owner_incarnation(current, record) {
+            return .None
+        }
+        let now_ms = pi_bloodmode.mesh.lock.now_wall_ms()
+        let next = record.clone_record()
+        next.heartbeat_ms = now_ms
+        pi_bloodmode.mesh.lock.write_text_atomic(
+            owner_json_path(residency_root),
+            encode_owner_record_json(next),
+            durability,
+        )?
+        .Some(now_ms)
+    }?
+    if updated is .Some(hb) {
+        record.heartbeat_ms = hb
+        true
+    } else {
+        false
+    }
+}
+
+pub fn release_resident_owner(
+    residency_root: str,
+    record: ResidentOwnerRecord,
+    durability: pi_bloodmode.config.MeshDurability = .Default,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let lock_path = std.path.join(residency_root, OWNER_CLAIM_LOCK_NAME)
+    let lock_opts = pi_bloodmode.mesh.lock.LockOptions { durability: durability }
+    pi_bloodmode.mesh.lock.with_lock(lock_path, lock_opts) { =>
+        let .Some(current) = read_resident_owner(residency_root) else { return false }
+        if !same_owner_incarnation(current, record) {
+            return false
+        }
+        try {
+            std.sys.Fs.remove(owner_json_path(residency_root))?
+            true
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            err => fail err,
+        }
+    }?
+}
+
+pub fn ResidencySpool.open(
+    residency_root: str,
+    durability: pi_bloodmode.config.MeshDurability = .Default,
+) -> ResidencySpool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let requests_dir = std.path.join(residency_root, "requests")
+    let processing_dir = std.path.join(residency_root, "processing")
+    let responses_dir = std.path.join(residency_root, "responses")
+    pi_bloodmode.mesh.lock.ensure_dir_durable(residency_root, durability)?
+    pi_bloodmode.mesh.lock.ensure_dir_durable(requests_dir, durability)?
+    pi_bloodmode.mesh.lock.ensure_dir_durable(processing_dir, durability)?
+    pi_bloodmode.mesh.lock.ensure_dir_durable(responses_dir, durability)?
+    ResidencySpool {
+        root: residency_root.clone(),
+        requests_dir: move requests_dir,
+        processing_dir: move processing_dir,
+        responses_dir: move responses_dir,
+        durability: durability,
+    }
+}
+
+pub fn ResidencySpool.enqueue(
+    spool: ResidencySpool,
+    req: SpoolRequest,
+) -> Result<str, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_safe_request_id(req.request_id) {
+        return .Err("invalid residency spool request_id '${req.request_id}'")
+    }
+    let path = std.path.join(spool.requests_dir, "${req.request_id}.json")
+    pi_bloodmode.mesh.lock.write_text_atomic(path, encode_spool_request_json(req), spool.durability)?
+    .Ok(move path)
+}
+
+pub fn ResidencySpool.claim_next(spool: ResidencySpool) -> Option<SpoolRequest> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(spool.requests_dir)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let src = std.path.join(spool.requests_dir, name)
+        let dst = std.path.join(spool.processing_dir, name)
+        let moved = try {
+            std.sys.Fs.rename(src, dst)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !moved { continue }
+        let raw = try { std.sys.Fs.read_text(dst)? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue,
+        }
+        if decode_spool_request_json(raw) is .Ok(req) {
+            return .Some(move req)
+        }
+    }
+    .None
+}
+
+pub fn ResidencySpool.complete(
+    spool: ResidencySpool,
+    resp: SpoolResponse,
+) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_safe_request_id(resp.request_id) {
+        return .Err("invalid residency spool request_id '${resp.request_id}'")
+    }
+    let resp_path = std.path.join(spool.responses_dir, "${resp.request_id}.json")
+    let proc_path = std.path.join(spool.processing_dir, "${resp.request_id}.json")
+    pi_bloodmode.mesh.lock.write_text_atomic(resp_path, encode_spool_response_json(resp), spool.durability)?
+    let _removed = try { std.sys.Fs.remove(proc_path)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    .Ok(())
+}
+
+pub fn ResidencySpool.read_response(spool: ResidencySpool, request_id: str) -> Option<SpoolResponse> needs { std.sys.Fs } {
+    if !is_safe_request_id(request_id) {
+        return .None
+    }
+    let path = std.path.join(spool.responses_dir, "${request_id}.json")
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    match decode_spool_response_json(raw) {
+        .Ok(resp) => .Some(move resp),
+        .Err(_) => .None,
+    }
+}
+
+/// Best-effort cancellation of unstarted requests and cleanup of late responses.
+/// In-flight files already moved to `processing/` are never touched.
+pub fn ResidencySpool.abandon(spool: ResidencySpool, request_id: str) needs { std.sys.Fs } {
+    if !is_safe_request_id(request_id) {
+        return
+    }
+    let req_path = std.path.join(spool.requests_dir, "${request_id}.json")
+    let resp_path = std.path.join(spool.responses_dir, "${request_id}.json")
+    let _r1 = try { std.sys.Fs.remove(req_path)?; true } catch { std.sys.IoError { .. } => false }
+    let _r2 = try { std.sys.Fs.remove(resp_path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Crash-conservative startup recovery: requests found in `processing/` are never
+/// re-executed blindly; they settle as `.Indeterminate` unless a response already exists.
+pub fn ResidencySpool.recover_interrupted(
+    spool: ResidencySpool,
+    now_ms: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = try { std.sys.Fs.list(spool.processing_dir)? } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    let recovered: Vec<str> = []
+    for name in names {
+        let stem = name[0u64..(name.len() - 5u64)].clone()
+        let resp_path = std.path.join(spool.responses_dir, name)
+        let proc_path = std.path.join(spool.processing_dir, name)
+        let has_response = try { std.sys.Fs.exists(resp_path)? } catch { std.sys.IoError { .. } => false }
+        if !has_response {
+            let resp = SpoolResponse {
+                request_id: stem.clone(),
+                ok: false,
+                outcome: .Indeterminate,
+                result_json: .None,
+                error: .Some("Fabric residency outcome is indeterminate after resident host restart"),
+                completed_at_ms: now_ms,
+            }
+            pi_bloodmode.mesh.lock.write_text_atomic(resp_path, encode_spool_response_json(resp), spool.durability)?
+        }
+        let _removed = try { std.sys.Fs.remove(proc_path)?; true } catch { std.sys.IoError { .. } => false }
+        recovered.push(move stem)
+    }
+    recovered
+}
+
+pub fn ResidencySpool.pending_count(spool: ResidencySpool) -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(spool.requests_dir)? } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let count: u64 = 0u64
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn ResidentIdleController.new(idle_exit_ms: u64 = DEFAULT_RESIDENT_IDLE_EXIT_MS) -> ResidentIdleController {
+    ResidentIdleController {
+        idle_exit_ms: idle_exit_ms,
+        state: pi_bloodmode.verified.daemon.IdleState {},
+        next_schedule_due_at_ms: .None,
+    }
+}
+
+pub fn ResidentIdleController.step(
+    mut ctrl: ResidentIdleController,
+    event: pi_bloodmode.verified.daemon.IdleEvent,
+) -> pi_bloodmode.verified.daemon.IdleOutcome {
+    let outcome = pi_bloodmode.verified.daemon.daemon_idle_step(ctrl.idle_exit_ms, ctrl.state, event)
+    ctrl.state = outcome.next
+    outcome
+}
+
+pub fn ResidentIdleController.on_client_connect(mut ctrl: ResidentIdleController) -> pi_bloodmode.verified.daemon.IdleOutcome {
+    ctrl.step(.ClientConnect)
+}
+
+pub fn ResidentIdleController.on_client_disconnect(mut ctrl: ResidentIdleController) -> pi_bloodmode.verified.daemon.IdleOutcome {
+    ctrl.step(.ClientDisconnect)
+}
+
+pub fn ResidentIdleController.on_run_start(mut ctrl: ResidentIdleController) -> pi_bloodmode.verified.daemon.IdleOutcome {
+    ctrl.step(.RunStart)
+}
+
+pub fn ResidentIdleController.on_run_end(mut ctrl: ResidentIdleController) -> pi_bloodmode.verified.daemon.IdleOutcome {
+    ctrl.step(.RunEnd)
+}
+
+/// Reconcile live pending spool requests and due schedules against the verified
+/// `daemon_idle_step` statechart so queued residency work keeps the host alive.
+pub fn ResidentIdleController.tick(
+    mut ctrl: ResidentIdleController,
+    now_ms: u64,
+    pending_requests: u64 = 0u64,
+    next_schedule_due_at_ms: Option<i64> = .None,
+) -> pi_bloodmode.verified.daemon.IdleOutcome {
+    let holds_schedule = next_schedule_due_at_ms.is_some() && ctrl.state.active_runs > 0u64
+    ctrl.next_schedule_due_at_ms = if holds_schedule { next_schedule_due_at_ms } else { .None }
+    let base_runs = ctrl.state.active_runs
+    let effective_runs = pi_bloodmode.verified.saturating_add_nat(base_runs, pending_requests)
+    let eval_state = pi_bloodmode.verified.daemon.IdleState {
+        phase: ctrl.state.phase,
+        clients: ctrl.state.clients,
+        active_runs: effective_runs,
+        idle_since: ctrl.state.idle_since,
+    }
+    let outcome = pi_bloodmode.verified.daemon.daemon_idle_step(ctrl.idle_exit_ms, eval_state, .Tick { now: now_ms })
+    ctrl.state = pi_bloodmode.verified.daemon.IdleState {
+        phase: outcome.next.phase,
+        clients: outcome.next.clients,
+        active_runs: base_runs,
+        idle_since: outcome.next.idle_since,
+    }
+    pi_bloodmode.verified.daemon.IdleOutcome {
+        next: ctrl.state,
+        should_close: outcome.should_close,
+    }
+}
+
+pub fn ResidentIdleController.shutdown(mut ctrl: ResidentIdleController) -> pi_bloodmode.verified.daemon.IdleOutcome {
+    ctrl.step(.Shutdown)
+}
+
+priv fn build_local_owner_record(
+    opts: ClaimOwnerOptions,
+    incarnation: u64,
+    now_ms: i64,
+) -> ResidentOwnerRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let local_opt = pi_bloodmode.mesh.lock.current_owner_identity()
+    let pid = match local_opt {
+        .Some(id) => id.pid,
+        .None => std.sys.Process.pid().to_u64(),
+    }
+    let hostname = match local_opt {
+        .Some(id) => id.host.clone(),
+        .None => "",
+    }
+    let pid_namespace: Option<str> = match local_opt {
+        .Some(id) => id.pid_namespace.clone(),
+        .None => .None,
+    }
+    let boot_id: Option<str> = match local_opt {
+        .Some(id) => id.boot_id.clone(),
+        .None => .None,
+    }
+    let started_at_ms = match local_opt {
+        .Some(id) => id.start_time_ms,
+        .None => now_ms,
+    }
+    let tok: Option<std.Redacted<str>> = match opts.owner_token {
+        .Some(t) => .Some(std.Redacted.new(t.expose().to_owned())),
+        .None => .None,
+    }
+    ResidentOwnerRecord {
+        format: RESIDENT_OWNER_FORMAT,
+        host_id: opts.host_id.clone(),
+        incarnation: incarnation,
+        pid: pid,
+        hostname: move hostname,
+        pid_namespace: move pid_namespace,
+        boot_id: move boot_id,
+        started_at_ms: started_at_ms,
+        heartbeat_ms: now_ms,
+        socket_or_spool_path: opts.socket_or_spool_path.clone(),
+        owner_token: move tok,
+    }
+}
+
+priv fn same_owner_incarnation(a: ResidentOwnerRecord, b: ResidentOwnerRecord) -> bool {
+    if a.host_id != b.host_id || a.incarnation != b.incarnation || a.pid != b.pid {
+        return false
+    }
+    match (a.owner_token, b.owner_token) {
+        (.Some(ta), .Some(tb)) => ta.eq_str(tb.expose().to_owned()),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn is_safe_request_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128u64 {
+        return false
+    }
+    if id == "." || id == ".." {
+        return false
+    }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn spool_outcome_as_str(o: SpoolOutcome) -> str {
+    match o {
+        .Completed => "completed",
+        .Failed => "failed",
+        .Indeterminate => "indeterminate",
+    }
+}
+
+priv fn parse_spool_outcome(raw: str) -> Option<SpoolOutcome> {
+    if raw == "completed" { .Some(.Completed) }
+    else if raw == "failed" { .Some(.Failed) }
+    else if raw == "indeterminate" { .Some(.Indeterminate) }
+    else { .None }
+}
+
+priv fn encode_spool_request_json(req: SpoolRequest) -> str {
+    let out: str = "{\"format\":"
+    std.text.push_u64(mut out, req.format)
+    out.push(",\"requestId\":")
+    out.push(json_str(req.request_id))
+    out.push(",\"rootId\":")
+    out.push(json_str(req.root_id))
+    out.push(",\"operation\":")
+    out.push(json_str(req.operation))
+    out.push(",\"payloadJson\":")
+    out.push(json_str(req.payload_json))
+    out.push(",\"createdAtMs\":")
+    std.text.push_i64(mut out, req.created_at_ms)
+    out.push("}\n")
+    out
+}
+
+priv fn decode_spool_request_json(raw: str) -> Result<SpoolRequest, str> {
+    let doc = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => return .Err("invalid spool request JSON"),
+    }
+    let .Some(fmt) = field_u64(doc, "format") else { return .Err("spool request missing format") }
+    if fmt != RESIDENT_OWNER_FORMAT { return .Err("unsupported spool request format") }
+    let .Some(request_id) = field_nonempty_str(doc, "requestId") else { return .Err("spool request missing requestId") }
+    let .Some(root_id) = field_nonempty_str(doc, "rootId") else { return .Err("spool request missing rootId") }
+    let .Some(operation) = field_nonempty_str(doc, "operation") else { return .Err("spool request missing operation") }
+    let payload_json = field_str(doc, "payloadJson") ?? "{}"
+    let .Some(created_at_ms) = field_i64(doc, "createdAtMs") else { return .Err("spool request missing createdAtMs") }
+    .Ok(SpoolRequest {
+        format: fmt,
+        request_id: move request_id,
+        root_id: move root_id,
+        operation: move operation,
+        payload_json: move payload_json,
+        created_at_ms: created_at_ms,
+    })
+}
+
+priv fn encode_spool_response_json(resp: SpoolResponse) -> str {
+    let out: str = "{\"format\":"
+    std.text.push_u64(mut out, resp.format)
+    out.push(",\"requestId\":")
+    out.push(json_str(resp.request_id))
+    out.push(",\"ok\":")
+    out.push(if resp.ok { "true" } else { "false" })
+    out.push(",\"outcome\":")
+    out.push(json_str(spool_outcome_as_str(resp.outcome)))
+    if resp.result_json is .Some(rj) {
+        out.push(",\"resultJson\":")
+        out.push(json_str(rj))
+    }
+    if resp.error is .Some(err) {
+        out.push(",\"error\":")
+        out.push(json_str(err))
+    }
+    out.push(",\"completedAtMs\":")
+    std.text.push_i64(mut out, resp.completed_at_ms)
+    out.push("}\n")
+    out
+}
+
+priv fn decode_spool_response_json(raw: str) -> Result<SpoolResponse, str> {
+    let doc = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => return .Err("invalid spool response JSON"),
+    }
+    let .Some(fmt) = field_u64(doc, "format") else { return .Err("spool response missing format") }
+    if fmt != RESIDENT_OWNER_FORMAT { return .Err("unsupported spool response format") }
+    let .Some(request_id) = field_nonempty_str(doc, "requestId") else { return .Err("spool response missing requestId") }
+    let .Some(ok) = field_bool(doc, "ok") else { return .Err("spool response missing ok") }
+    let .Some(outcome_str) = field_nonempty_str(doc, "outcome") else { return .Err("spool response missing outcome") }
+    let .Some(outcome) = parse_spool_outcome(outcome_str) else { return .Err("spool response invalid outcome") }
+    let result_json = field_str(doc, "resultJson")
+    let error = field_str(doc, "error")
+    let .Some(completed_at_ms) = field_i64(doc, "completedAtMs") else { return .Err("spool response missing completedAtMs") }
+    .Ok(SpoolResponse {
+        format: fmt,
+        request_id: move request_id,
+        ok: ok,
+        outcome: outcome,
+        result_json: move result_json,
+        error: move error,
+        completed_at_ms: completed_at_ms,
+    })
+}
+
+priv fn json_str(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn field_str(doc: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = doc.get_view(key) else { return .None }
+    v.to_owned().as_str()
+}
+
+priv fn field_nonempty_str(doc: std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = field_str(doc, key) else { return .None }
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+priv fn field_bool(doc: std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = doc.get_view(key) else { return .None }
+    v.to_owned().as_bool()
+}
+
+priv fn field_i64(doc: std.json.Value, key: str) -> Option<i64> {
+    let .Some(v) = doc.get_view(key) else { return .None }
+    let owned = v.to_owned()
+    if owned.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    if owned.as_f64() is .Some(f) {
+        if f >= -9_007_199_254_740_991.0 && f <= 9_007_199_254_740_991.0 {
+            return .Some(f.to_i64())
+        }
+    }
+    .None
+}
+
+priv fn field_u64(doc: std.json.Value, key: str) -> Option<u64> {
+    let .Some(n) = field_i64(doc, key) else { return .None }
+    if n < 0i64 { .None } else { .Some(n.to_u64()) }
+}

@@ -1,0 +1,824 @@
+// Tests JsonRpcLineReader, PipeTransport, InMemoryTransport, MockMcpServer, protocol codecs, and HTTP SSE + 401 handling.
+namespace pi_mcp.tests.transport_client
+
+test "JsonRpcLineReader handles arbitrary chunk splits, CRLF, UTF-8, overflow guard, and stderr tail" {
+    let reader = pi_mcp.transports.lines.JsonRpcLineReader.new()
+    let payload = "\r\n   \n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"msg\":\"café\"}}\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n"
+    let raw: [u8] = payload
+    let collected: Vec<str> = []
+    let pos = 0u64
+    while pos < raw.len() {
+        let end = if pos + 3u64 > raw.len() { raw.len() } else { pos + 3u64 }
+        let .Ok(lines) = reader.feed_bytes(raw[pos..end]) else { assert false; return }
+        for l in lines {
+            collected.push(l.clone())
+        }
+        pos = end
+    }
+    assert collected.len() == 2u64
+    assert collected[0u64] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"msg\":\"café\"}}"
+    assert collected[1u64] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+    assert reader.pending_bytes() == 0u64
+    assert reader.finish() is .Ok(())
+
+    // Split CR and LF directly across two chunks.
+    let .Ok(r1) = reader.feed_str("{\"id\":3}\r") else { assert false; return }
+    assert r1.is_empty()
+    let .Ok(r2) = reader.feed_str("\n") else { assert false; return }
+    assert r2.len() == 1u64 && r2[0u64] == "{\"id\":3}"
+
+    // Max line size guard discards oversized tail until newline and recovers for subsequent lines.
+    let small = pi_mcp.transports.lines.JsonRpcLineReader.with_max_bytes(16u64)
+    let over = small.feed_str("0123456789abcdef_overflow")
+    assert over == .Err(.LineTooLarge { max_bytes: 16u64 })
+    let .Ok(after_over) = small.feed_str("_still_over\n{\"ok\":true}\n") else {
+        assert false
+        return
+    }
+    assert after_over.len() == 1u64 && after_over[0u64] == "{\"ok\":true}"
+
+    // Single-chunk oversized line with newline is also rejected cleanly.
+    let over_inline = small.feed_str("0123456789abcdef01234\n")
+    assert over_inline == .Err(.LineTooLarge { max_bytes: 16u64 })
+
+    // Incomplete trailing message fails finish().
+    let .Ok(partial) = small.feed_str("{\"partial\":1") else { assert false; return }
+    assert partial.is_empty()
+    assert small.finish() == .Err(.IncompleteMessage)
+
+    // Bounded stderr tail keeps the latest bytes.
+    let stderr_reader = pi_mcp.transports.lines.JsonRpcLineReader.with_limits(
+        pi_mcp.transports.lines.MAX_LINE_BYTES,
+        8u64,
+    )
+    let s1: [u8] = "hello-"
+    let s2: [u8] = "world!"
+    stderr_reader.feed_stderr(s1)
+    stderr_reader.feed_stderr(s2)
+    assert stderr_reader.stderr() == "o-world!"
+}
+
+test "PipeTransport frames outbound messages, buffers inbound chunks, and supports callbacks" {
+    let pipe = pi_mcp.transports.pipe.PipeTransport.with_max_bytes(128u64)
+    let encoded = pi_mcp.transports.pipe.PipeTransport.encode_message("{\"id\":1}\r\n")
+    let encoded_str = std.text.from_utf8_slice(encoded.view_of())?
+    assert encoded_str == "{\"id\":1}\n"
+
+    assert pipe.write_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}") is .Ok(())
+    let out = pipe.take_outbound()
+    assert std.text.from_utf8_slice(out.view_of())? == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
+
+    let written = std.bytes.Bytes.new()
+    let write_res = pipe.write_with("{\"id\":2}") { bytes =>
+        written.push_bytes(bytes)
+        .Ok(())
+    }
+    assert write_res is .Ok(())
+    assert written.to_str()? == "{\"id\":2}\n"
+
+    let .Ok(c1) = pipe.feed_str("{\"id\":10}\r\n{\"id\":") else { assert false; return }
+    assert c1 == 1u64 && pipe.pending_messages() == 1u64
+    let read_res = pipe.read_from() {
+        .Ok(.Some(std.bytes.of_str("11}\n")))
+    }
+    assert read_res == .Ok(1u64)
+    assert pipe.next_message() == .Some("{\"id\":10}")
+    assert pipe.next_message() == .Some("{\"id\":11}")
+    assert pipe.next_message() is .None
+
+    assert pipe.close() is .Ok(())
+    assert pipe.is_closed()
+    assert pipe.feed_str("{}\n") == .Err(.Closed)
+    assert pipe.write_message("{}") == .Err(.Closed)
+}
+
+test "InMemoryTransport pair delivers bidirectional messages and surfaces Closed and Timeout" {
+    provide { std.sys.Host } {
+        let pair = pi_mcp.transports.in_memory.InMemoryTransport.pair()
+        let (a, b) = pair.into_pair()
+        assert a.try_recv() == .Ok(.None)
+        assert a.send("ping-1") is .Ok(())
+        assert b.pending_len() == 1u64
+        assert b.recv() == .Ok("ping-1")
+        assert b.send("pong-1") is .Ok(())
+        assert a.try_recv() == .Ok(.Some("pong-1"))
+        assert a.recv_timeout(15u64) == .Err(.Timeout)
+
+        b.close()
+        assert a.is_closed()
+        assert a.recv() == .Err(.Closed)
+        assert a.send("after-close") == .Err(.Closed)
+        a.close()
+
+        let kind = pi_mcp.transports.transport.TransportKind.InMemory
+        assert kind.to_str() == "in-memory"
+        let err = pi_mcp.transports.transport.TransportError.Unauthorized {
+            www_authenticate: .Some("Bearer realm=\"mcp\""),
+        }
+        assert err.describe().contains("Bearer realm=\"mcp\"")
+    }
+}
+
+test "InMemoryMcpClient and MockMcpServer exercise full MCP lifecycle over InMemoryEndpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client_ep, server_ep) = pi_mcp.transports.in_memory.create_in_memory_pair()
+        let cfg = pi_mcp.tests.mock_server.MockMcpServerConfig {
+            server_name: "mock",
+            instructions: .Some("In-memory test server"),
+            tools_page_size: 2u64,
+            prompts_page_size: 2u64,
+            emit_progress_on_tool_call: true,
+            tools: [
+                pi_mcp.tests.mock_server.MockToolSpec {
+                    name: "t1",
+                    description: "First tool",
+                    reply_text: "res-1",
+                    structured_json: .Some("{\"v\":1}"),
+                    annotations: .Some(pi_mcp.types.McpToolAnnotations {
+                        title: .Some("Tool One"),
+                        read_only_hint: .Some(true),
+                    }),
+                },
+                pi_mcp.tests.mock_server.MockToolSpec { name: "t2", description: "Second tool", reply_text: "res-2" },
+                pi_mcp.tests.mock_server.MockToolSpec { name: "t3", description: "Third tool", reply_text: "res-3" },
+                pi_mcp.tests.mock_server.MockToolSpec { name: "t4", description: "Fourth tool", reply_text: "res-4" },
+                pi_mcp.tests.mock_server.MockToolSpec { name: "t5", description: "Fifth tool", reply_text: "res-5" },
+            ],
+            resources: [
+                pi_mcp.tests.mock_server.MockResourceSpec {
+                    uri: "memo://guide",
+                    name: "guide",
+                    mime_type: .Some("text/markdown"),
+                    text: .Some("# Guide"),
+                },
+                pi_mcp.tests.mock_server.MockResourceSpec {
+                    uri: "memo://secret",
+                    name: "secret",
+                    mime_type: .Some("text/plain"),
+                    text: .Some("classified"),
+                },
+            ],
+            resource_templates: [
+                pi_mcp.types.McpResourceTemplate {
+                    server_name: "mock",
+                    uri_template: "memo://{slug}",
+                    name: "memo-template",
+                },
+            ],
+            prompts: [
+                pi_mcp.tests.mock_server.MockPromptSpec {
+                    name: "review",
+                    description: .Some("Code review"),
+                    arguments: [
+                        pi_mcp.types.McpPromptArgument { name: "topic", required: true },
+                        pi_mcp.types.McpPromptArgument { name: "lang", required: false },
+                    ],
+                    message_role: "user",
+                    message_text: "Review {{topic}} in {{lang}}",
+                },
+                pi_mcp.tests.mock_server.MockPromptSpec { name: "summarize", message_text: "Summary" },
+                pi_mcp.tests.mock_server.MockPromptSpec { name: "explain", message_text: "Explain" },
+            ],
+        }
+        let client = pi_mcp.client.InMemoryMcpClient.new("mock", move client_ep)
+        defer server_ep.close()
+
+        let prog_json = ""
+        let done_server_opt: Option<pi_mcp.tests.mock_server.MockMcpServer> = .None
+        scope {
+            let srv_task = fork {
+                let server = pi_mcp.tests.mock_server.MockMcpServer.new(cfg.clone())
+                server.serve(server_ep)
+                server
+            }
+
+            assert client.connect() is .Ok(())
+            assert client.state() == .Ready
+            assert client.protocol_version == .Some("2025-11-25")
+            let caps = client.capabilities()
+            assert caps.tools && caps.resources && caps.prompts && caps.logging && caps.completions
+            assert caps.subscriptions && caps.list_changed_tools && caps.list_changed_resources && caps.list_changed_prompts
+            assert caps.instructions == .Some("In-memory test server")
+
+            assert client.ping() is .Ok(())
+
+            match client.list_tools() {
+                .Ok(tools) => {
+                    assert tools.len() == 5u64
+                    assert tools[0u64].qualified_name == "mcp__mock__t1"
+                    assert tools[4u64].qualified_name == "mcp__mock__t5"
+                },
+                .Err(_) => assert false,
+            }
+
+            let call = client.call_tool("t1", "{\"x\":1}")
+            assert !call.is_error
+            assert call.structured_content_json == .Some("{\"v\":1}")
+            let notifs = client.take_notifications()
+            assert notifs.len() == 1u64
+            assert notifs[0u64].method == "notifications/progress"
+            prog_json = notifs[0u64].params_json.clone()
+
+            match client.list_resources() {
+                .Ok(resources) => assert resources.len() == 2u64,
+                .Err(_) => assert false,
+            }
+            match client.list_resource_templates() {
+                .Ok(templates) => assert templates.len() == 1u64 && templates[0u64].uri_template == "memo://{slug}",
+                .Err(_) => assert false,
+            }
+
+            let read = client.read_resource("memo://guide")
+            assert !read.is_error && read.contents.len() == 1u64
+            assert read.contents[0u64].text == .Some("# Guide")
+
+            assert client.subscribe_resource("memo://guide") is .Ok(())
+            assert client.subscribe_resource("memo://secret") is .Ok(())
+            assert client.unsubscribe_resource("memo://secret") is .Ok(())
+
+            match client.list_prompts() {
+                .Ok(prompts) => {
+                    assert prompts.len() == 3u64
+                    assert prompts[0u64].name == "review" && prompts[0u64].arguments.len() == 2u64
+                    assert prompts[0u64].arguments[0u64].required
+                    assert prompts[2u64].name == "explain"
+                },
+                .Err(_) => assert false,
+            }
+
+            let got_prompt = client.get_prompt("review", .Some("{\"topic\":\"MCP\",\"lang\":\"Blood\"}"))
+            assert !got_prompt.is_error
+            assert got_prompt.description == .Some("Code review")
+            assert got_prompt.messages.len() == 1u64
+            assert got_prompt.messages[0u64].role == "user"
+            if got_prompt.messages[0u64].content[0u64] is .Text { text, .. } {
+                assert text == "Review MCP in Blood"
+            } else {
+                assert false
+            }
+
+            assert client.set_log_level(.Warning) is .Ok(())
+            assert client.send_cancelled(42u64, .Some("user aborted")) is .Ok(())
+            // Ensure cancelled notification is processed before shutdown closes the channel.
+            assert client.ping() is .Ok(())
+
+            client.shutdown()
+            done_server_opt = .Some(srv_task.join_ok())
+        }
+
+        let prog_doc = std.json.Value.parse(prog_json)?
+        let .Some(prog) = pi_mcp.protocol.parse_progress_notification(prog_doc) else {
+            assert false
+            return
+        }
+        assert prog.progress == 1.0 && prog.total == .Some(1.0)
+        assert prog.message == .Some("completed t1")
+
+        let .Some(done_server) = done_server_opt else { assert false; return }
+        assert done_server.initialized
+        assert done_server.log_level == .Some(.Warning)
+        assert done_server.subscribed_uris.len() == 1u64
+        assert done_server.subscribed_uris[0u64] == "memo://guide"
+        assert done_server.cancelled_request_ids.len() == 1u64
+        assert done_server.cancelled_request_ids[0u64] == "42"
+        assert done_server.tool_calls.len() == 1u64
+        assert done_server.tool_calls[0u64].0 == "t1"
+    }
+}
+
+test "InMemoryMcpClient answers server-initiated ping and roots/list while awaiting response" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client_ep, server_ep) = pi_mcp.transports.in_memory.create_in_memory_pair()
+        let client = pi_mcp.client.InMemoryMcpClient.new("roots-srv", move client_ep)
+        client.with_roots([
+            pi_mcp.types.McpRoot { uri: "file:///workspace", name: .Some("workspace") },
+        ])
+        defer server_ep.close()
+
+        scope {
+            let srv = fork {
+                let roots_reply = ""
+                // Receive client ping (id 1).
+                if server_ep.recv() is .Ok(_) {
+                    // Send server-initiated ping and roots/list first.
+                    let _ = server_ep.send(pi_mcp.protocol.build_ping_request(90u64))
+                    let _ = server_ep.recv()
+                    let _ = server_ep.send(pi_mcp.protocol.build_rpc_request(91u64, "roots/list", .None))
+                    if server_ep.recv() is .Ok(rr) {
+                        roots_reply = move rr
+                    }
+                    let _ = server_ep.send(pi_mcp.protocol.build_ping_response(1u64))
+                }
+                roots_reply
+            }
+
+            assert client.ping() is .Ok(())
+            client.shutdown()
+            let raw_roots = srv.join_ok()
+            let .Ok(val) = pi_mcp.protocol.parse_rpc_result(raw_roots) else { assert false; return }
+            let .Ok(roots) = pi_mcp.protocol.parse_roots_list_result(val) else { assert false; return }
+            assert roots.len() == 1u64
+            assert roots[0u64].uri == "file:///workspace"
+            assert roots[0u64].name == .Some("workspace")
+        }
+    }
+}
+
+test "protocol codecs round-trip log levels, annotations, progress, cancelled, and roots" {
+    assert pi_mcp.types.McpLogLevel.parse("emergency") == .Some(.Emergency)
+    assert pi_mcp.types.McpLogLevel.parse("CRITICAL") == .Some(.Critical)
+    assert pi_mcp.types.McpLogLevel.parse("unknown") is .None
+    assert pi_mcp.types.McpLogLevel.Notice.to_wire_str() == "notice"
+
+    let ann_doc = std.json.Value.parse("{\"title\":\"Read\",\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}")?
+    let ann = pi_mcp.protocol.parse_tool_annotations(ann_doc)
+    assert ann.title == .Some("Read")
+    assert ann.read_only_hint == .Some(true)
+    assert ann.destructive_hint == .Some(false)
+    assert ann.idempotent_hint == .Some(true)
+    assert ann.open_world_hint == .Some(false)
+
+    let tool = pi_mcp.types.McpTool { name: "read", annotations: .Some(ann) }
+    assert tool.annotations is .Some(_)
+
+    let cancel_msg = pi_mcp.protocol.build_cancelled_notification(7u64, .Some("timeout"))
+    let .Some(notif) = pi_mcp.protocol.parse_rpc_notification(cancel_msg) else { assert false; return }
+    assert notif.method == "notifications/cancelled"
+    let cdoc = std.json.Value.parse(notif.params_json)?
+    assert pi_mcp.protocol.parse_cancelled_notification(cdoc) == .Some(("7", .Some("timeout")))
+
+    let roots_wire = pi_mcp.protocol.build_roots_list_response(3u64, [
+        pi_mcp.types.McpRoot { uri: "file:///a", name: .Some("a") },
+        pi_mcp.types.McpRoot { uri: "file:///b" },
+    ])
+    let .Ok(rval) = pi_mcp.protocol.parse_rpc_result(roots_wire) else { assert false; return }
+    let .Ok(parsed_roots) = pi_mcp.protocol.parse_roots_list_result(rval) else { assert false; return }
+    assert parsed_roots.len() == 2u64 && parsed_roots[1u64].uri == "file:///b" && parsed_roots[1u64].name is .None
+}
+
+priv fn send_raw_http(conn: std.os.Fd, raw: str) needs { std.sys.Net } {
+    let _ = try { std.sys.Net.send(conn, raw)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "HttpMcpClient consumes loopback SSE stream with Last-Event-ID, retry, notifications, and surfaces 401 WWW-Authenticate" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 16, reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+            let client = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                server_name: "sse-loopback",
+                url: "http://127.0.0.1:${port}/mcp",
+            })
+            let unauth_client = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                server_name: "auth-loopback",
+                url: "http://127.0.0.1:${port}/mcp",
+            })
+            let captured_get = ""
+            scope {
+                let srv = fork {
+                    let get_req_text = ""
+                    // 1. initialize -> SSE response with priming id + retry + notification + JSON-RPC result
+                    if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c1) {
+                        defer std.sys.Net.close_quiet(move c1)
+                        let b1 = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(c1, mut b1)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let sse1 = "id: evt-0\nretry: 2500\n\nevent: message\nid: evt-1\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"hello\"}}\n\nevent: message\nid: evt-2\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{},\"prompts\":{},\"logging\":{}}}}\n\n"
+                        let resp1 = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sess-sse-1\r\nContent-Length: ${sse1.len()}\r\nConnection: close\r\n\r\n${sse1}"
+                        send_raw_http(c1, resp1)
+                    }
+                    // 2. notifications/initialized -> 202 Accepted
+                    if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c2) {
+                        defer std.sys.Net.close_quiet(move c2)
+                        let b2 = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(c2, mut b2)? } catch { std.sys.IoError { .. } => 0u64 }
+                        send_raw_http(c2, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    }
+                    // 3. GET SSE stream resumption -> verify Last-Event-ID header and send another event
+                    if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c3) {
+                        defer std.sys.Net.close_quiet(move c3)
+                        let b3 = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(c3, mut b3)? } catch { std.sys.IoError { .. } => 0u64 }
+                        get_req_text = pi_ai.utils.json.bytes_to_str_lossy(move b3)
+                        let sse3 = "retry: 4000\nid: evt-3\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"memo://guide\"}}\n\n"
+                        let resp3 = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${sse3.len()}\r\nConnection: close\r\n\r\n${sse3}"
+                        send_raw_http(c3, resp3)
+                    }
+                    // 4. 401 Unauthorized with WWW-Authenticate challenge
+                    if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c4) {
+                        defer std.sys.Net.close_quiet(move c4)
+                        let b4 = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(c4, mut b4)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let body4 = "unauthorized"
+                        let resp4 = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\", resource_metadata=\"http://127.0.0.1/meta\"\r\nContent-Length: ${body4.len()}\r\nConnection: close\r\n\r\n${body4}"
+                        send_raw_http(c4, resp4)
+                    }
+                    // 5. DELETE session shutdown
+                    if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c5) {
+                        defer std.sys.Net.close_quiet(move c5)
+                        let b5 = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(c5, mut b5)? } catch { std.sys.IoError { .. } => 0u64 }
+                        send_raw_http(c5, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    }
+                    get_req_text
+                }
+
+                assert client.connect() is .Ok(())
+                assert client.session_id == .Some("sess-sse-1")
+                assert client.last_event_id() == .Some("evt-2")
+                assert client.reconnect_delay_ms() == .Some(2500u64)
+                let init_notifs = client.take_notifications()
+                assert init_notifs.len() == 1u64
+                assert init_notifs[0u64].method == "notifications/message"
+
+                let .Ok(stream_notifs) = client.poll_sse_stream() else { assert false; return }
+                assert stream_notifs.len() == 1u64
+                assert stream_notifs[0u64].method == "notifications/resources/updated"
+                assert client.last_event_id() == .Some("evt-3")
+                assert client.reconnect_delay_ms() == .Some(4000u64)
+
+                assert unauth_client.connect() is .Err(_)
+                assert unauth_client.state() == .NeedsAuth
+                assert unauth_client.last_auth_challenge()
+                    == .Some("Bearer realm=\"mcp\", resource_metadata=\"http://127.0.0.1/meta\"")
+
+                client.shutdown()
+                captured_get = srv.join_ok()
+            }
+
+            assert captured_get.lower().contains("last-event-id: evt-2")
+            assert captured_get.lower().contains("mcp-session-id: sess-sse-1")
+            assert captured_get.lower().contains("mcp-protocol-version: 2025-11-25")
+        }
+    }
+}
+
+test "HttpMcpClient, PersistentStdioClient, and McpManager support ping, prompts, logging, subscribe, and cancel" {
+    provide { std.sys.Host } {
+        // 1. Stub HTTP checks for HttpMcpClient and McpManager.
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let reply = """
+                {"jsonrpc":"2.0","result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{},"prompts":{},"logging":{},"resources":{"subscribe":true}},"tools":[],"prompts":[{"name":"hello","description":"Greet"}],"messages":[{"role":"user","content":{"type":"text","text":"Hi there"}}]}}
+                """
+            http.ClientStubCtrl.on_post("/mcp", 200u16, reply)
+
+            let hc = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                server_name: "stub",
+                url: "https://example.test/mcp",
+            })
+            assert hc.connect() is .Ok(())
+            assert hc.ping() is .Ok(())
+            let .Ok(ps) = hc.list_prompts() else { assert false; return }
+            assert ps.len() == 1u64 && ps[0u64].name == "hello"
+            let gp = hc.get_prompt("hello", .None)
+            assert !gp.is_error && gp.messages.len() == 1u64
+            assert hc.set_log_level(.Debug) is .Ok(())
+            assert hc.subscribe_resource("memo://a") is .Ok(())
+            assert hc.unsubscribe_resource("memo://a") is .Ok(())
+            assert hc.send_cancelled(9u64, .Some("done")) is .Ok(())
+            hc.shutdown()
+
+            let mgr = pi_mcp.client.McpManager.from_configs([pi_mcp.client.McpServerConfig {
+                name: "stub",
+                transport: .Http { url: "https://example.test/mcp" },
+            }])
+            mgr.connect_all()
+            assert mgr.ping_server("stub") is .Ok(())
+            let .Ok(mps) = mgr.list_prompts("stub") else { assert false; return }
+            assert mps.len() == 1u64 && mps[0u64].name == "hello"
+            let mgp = mgr.get_prompt("stub", "hello", .None)
+            assert !mgp.is_error && mgp.messages.len() == 1u64
+            assert mgr.set_log_level("stub", .Info) is .Ok(())
+            assert mgr.subscribe_resource("stub", "memo://a") is .Ok(())
+            assert mgr.unsubscribe_resource("stub", "memo://a") is .Ok(())
+            mgr.shutdown()
+        }
+
+        // 2. PersistentStdioClient checks over a real /bin/sh child process.
+        let tmp = std.r#test.TempDir.with_prefix("pi-mcp-stdio-proto-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script_path = std.path.join(tmp.path(), "proto-mcp.sh")
+        let script = """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+              case "$$line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"prompts":{},"logging":{},"resources":{"subscribe":true}}}}\\n' "$$id"
+                  ;;
+                *'"method":"notifications/initialized"'*|*'"method":"notifications/cancelled"'*)
+                  ;;
+                *'"method":"ping"'*|*'"method":"logging/setLevel"'*|*'"method":"resources/subscribe"'*|*'"method":"resources/unsubscribe"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{}}\\n' "$$id"
+                  ;;
+                *'"method":"prompts/list"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"prompts":[{"name":"greet","description":"Say hi"}]}}\\n' "$$id"
+                  ;;
+                *'"method":"prompts/get"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"description":"Say hi","messages":[{"role":"user","content":{"type":"text","text":"Hello from stdio"}}]}}\\n' "$$id"
+                  ;;
+              esac
+            done
+            """
+        std.sys.write_text(script_path, script)?
+
+        let spec = pi_mcp.stdio_client.StdioConnectSpec {
+            server_name: "stdio-proto",
+            command: "/bin/sh",
+            args: [script_path],
+            cwd: .Some(tmp.path().clone()),
+            timeout_ms: 5_000u64,
+        }
+        let sc = match pi_mcp.stdio_client.PersistentStdioClient.connect(move spec) {
+            .Ok(c) => move c,
+            .Err(_) => { assert false; return },
+        }
+        defer sc.shutdown()
+        assert sc.capabilities().prompts && sc.capabilities().logging && sc.capabilities().subscriptions
+        assert sc.ping() is .Ok(())
+        let .Ok(sps) = sc.list_prompts() else { assert false; return }
+        assert sps.len() == 1u64 && sps[0u64].name == "greet"
+        let sgp = sc.get_prompt("greet", .None)
+        assert !sgp.is_error && sgp.messages.len() == 1u64
+        assert sc.set_log_level(.Error) is .Ok(())
+        assert sc.subscribe_resource("memo://x") is .Ok(())
+        assert sc.unsubscribe_resource("memo://x") is .Ok(())
+        assert sc.send_cancelled(12u64, .None) is .Ok(())
+    }
+}
+
+test "McpTransport sum type, MockMcpServer.drain_once, and SSE edge cases behave cleanly" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // 1. Transport-neutral McpTransport sum type over InMemory, Pipe, and StreamableHttp.
+        let (c_ep, s_ep) = pi_mcp.transports.in_memory.create_in_memory_pair()
+        let mock = pi_mcp.tests.mock_server.MockMcpServer.new(pi_mcp.tests.mock_server.MockMcpServerConfig {})
+        assert c_ep.send(pi_mcp.protocol.build_ping_request(1u64)) is .Ok(())
+        assert mock.drain_once(s_ep) == .Ok(1u64)
+        let .Ok(pong) = c_ep.recv() else { assert false; return }
+        assert pi_mcp.protocol.response_matches_id(pong, 1u64)
+
+        let t_mem = pi_mcp.transports.transport.McpTransport.from_in_memory(move c_ep)
+        assert t_mem.kind() == .InMemory
+        t_mem.close()
+        s_ep.close()
+
+        let t_pipe = pi_mcp.transports.transport.McpTransport.from_pipe(
+            pi_mcp.transports.pipe.PipeTransport.new(),
+        )
+        assert t_pipe.kind() == .Pipe
+        t_pipe.close()
+
+        let t_http = pi_mcp.transports.transport.McpTransport.from_http(
+            pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                server_name: "h",
+                url: "https://example.test/mcp",
+            }),
+        )
+        assert t_http.kind() == .StreamableHttp
+        t_http.close()
+
+        // 2. Stub SSE response with CRLF, ignored custom event type, and missing trailing blank line.
+        let sse_headers = http.ClientHeaders.new()
+        sse_headers.set("Content-Type", "text/event-stream; charset=utf-8")?
+        let sse_body = "event: custom\r\nid: ign-1\r\ndata: ignored\r\n\r\nretry: 1200\r\nid: ev-9\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}}}}"
+        http.ClientStubCtrl.add_route(
+            http.StubRoute.ok(.Post, .Any, 200u16, move sse_headers, std.bytes.of_str(sse_body)),
+        )
+        let client = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+            server_name: "sse-edge",
+            url: "https://example.test/mcp",
+        })
+        assert client.connect() is .Ok(())
+        assert client.last_event_id() == .Some("ev-9")
+        assert client.reconnect_delay_ms() == .Some(1200u64)
+        client.shutdown()
+    }
+}
+
+priv fn u64_to_hex(n: u64) -> str {
+    if n == 0u64 {
+        return "0"
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let v = n
+    while v > 0u64 {
+        let d = v % 16u64
+        out = "${digits[d..(d + 1u64)]}${out}"
+        v = v / 16u64
+    }
+    out
+}
+
+priv fn chunked_sse_frame(payload: str) -> str {
+    "${u64_to_hex(payload.len())}\r\n${payload}\r\n"
+}
+
+test "HttpMcpClient.poll_sse_stream delivers SSE notification before server EOF on an open socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8, reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let gate_rx = std.sync.Channel.unbounded<bool>()
+        let gate_tx = gate_rx.sink()
+        defer {
+            gate_tx.close()
+            gate_tx.release()
+            gate_rx.close()
+            gate_rx.release()
+        }
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+            let client = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                server_name: "sse-live-open",
+                url: "http://127.0.0.1:${port}/mcp",
+            })
+
+            scope {
+                let srv = fork {
+                    let released_after_client_recv = false
+                    if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(conn) {
+                        defer std.sys.Net.close_quiet(move conn)
+                        let req_buf = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        let priming = chunked_sse_frame("id: 41\nretry: 1750\n\n")
+                        let notif_frame = chunked_sse_frame(
+                            "id: 42\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"memo://live\"}}\n\n",
+                        )
+                        send_raw_http(conn, "${head}${priming}${notif_frame}")
+                        // Hold the HTTP stream open without sending 0\r\n\r\n or closing the socket
+                        // until the client proves it received the notification before EOF.
+                        match gate_rx.recv_timeout(5_000_000_000u64) {
+                            .Ok(v) => { released_after_client_recv = v },
+                            .Err(_) => (),
+                        }
+                    }
+                    released_after_client_recv
+                }
+
+                let .Ok(notifs) = client.poll_sse_stream() else {
+                    let _ = gate_tx.send(false)
+                    assert false
+                    return
+                }
+                assert notifs.len() == 1u64
+                assert notifs[0u64].method == "notifications/resources/updated"
+                assert client.last_event_id() == .Some("42")
+                assert client.reconnect_delay_ms() == .Some(1750u64)
+
+                let _ = gate_tx.send(true)
+                assert srv.join_ok()
+            }
+        }
+    }
+}
+
+test "HttpMcpClient.poll_sse_stream_with invokes callback before EOF and preserves parsed events on read error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8, reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let gate1_rx = std.sync.Channel.unbounded<bool>()
+        let gate1_tx = gate1_rx.sink()
+        let gate2_rx = std.sync.Channel.unbounded<bool>()
+        let gate2_tx = gate2_rx.sink()
+        let gate3_rx = std.sync.Channel.unbounded<bool>()
+        let gate3_tx = gate3_rx.sink()
+        defer {
+            gate1_tx.close()
+            gate1_tx.release()
+            gate1_rx.close()
+            gate1_rx.release()
+            gate2_tx.close()
+            gate2_tx.release()
+            gate2_rx.close()
+            gate2_rx.release()
+            gate3_tx.close()
+            gate3_tx.release()
+            gate3_rx.close()
+            gate3_rx.release()
+        }
+
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+            let client = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                server_name: "sse-live-cb",
+                url: "http://127.0.0.1:${port}/mcp",
+            })
+
+            scope {
+                let srv = fork {
+                    let g1_ok = false
+                    let g2_ok = false
+                    let g3_ok = false
+                    // Connection 1: sends event 1, blocks on gate1 until callback receives event 1,
+                    // then sends event 2 and blocks on gate2 (never sends EOF before client stops).
+                    if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c1) {
+                        defer std.sys.Net.close_quiet(move c1)
+                        let b1 = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(c1, mut b1)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        let ev1 = chunked_sse_frame(
+                            "retry: 2222\nid: 100\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"first\"}}\n\n",
+                        )
+                        send_raw_http(c1, "${head}${ev1}")
+                        match gate1_rx.recv_timeout(5_000_000_000u64) {
+                            .Ok(v) => { g1_ok = v },
+                            .Err(_) => (),
+                        }
+                        if g1_ok {
+                            let ev2 = chunked_sse_frame(
+                                "id: 101\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{}}\n\n",
+                            )
+                            send_raw_http(c1, ev2)
+                            match gate2_rx.recv_timeout(5_000_000_000u64) {
+                                .Ok(v) => { g2_ok = v },
+                                .Err(_) => (),
+                            }
+                        }
+                    }
+                    // Connection 2: sends one valid SSE notification chunk, waits until callback
+                    // receives it, then sends malformed chunk framing to fail the subsequent read.
+                    if (try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }) is .Some(c2) {
+                        defer std.sys.Net.close_quiet(move c2)
+                        let b2 = std.bytes.Bytes.new()
+                        let _ = try { std.sys.Net.recv(c2, mut b2)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        let ev1 = chunked_sse_frame(
+                            "retry: 3333\nid: 200\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"before-error\"}}\n\n",
+                        )
+                        send_raw_http(c2, "${head}${ev1}")
+                        match gate3_rx.recv_timeout(5_000_000_000u64) {
+                            .Ok(v) => { g3_ok = v },
+                            .Err(_) => (),
+                        }
+                        if g3_ok {
+                            send_raw_http(c2, "ZZZZ\r\n")
+                        }
+                    }
+                    g1_ok && g2_ok && g3_ok
+                }
+
+                // 1. Live callback receives event 1 and unblocks server to send event 2 before EOF.
+                let delivered: Vec<str> = []
+                let res1 = client.poll_sse_stream_with(.None) { notif =>
+                    delivered.push(notif.method.clone())
+                    if delivered.len() == 1u64 {
+                        let _ = gate1_tx.send(true)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                let _ = gate2_tx.send(true)
+                let .Ok(notifs1) = res1 else { assert false; return }
+                assert delivered.len() == 2u64
+                assert delivered[0u64] == "notifications/message"
+                assert delivered[1u64] == "notifications/tools/list_changed"
+                assert notifs1.len() == 2u64
+                assert client.last_event_id() == .Some("101")
+                assert client.reconnect_delay_ms() == .Some(2222u64)
+                let _ = client.take_notifications()
+
+                // 2. Subsequent framing/read error preserves already-parsed notification, id, and retry.
+                let seen_before_err: Vec<str> = []
+                let res2 = client.poll_sse_stream_with(.Some(2u64)) { notif =>
+                    seen_before_err.push(notif.method.clone())
+                    let _ = gate3_tx.send(true)
+                    true
+                }
+                assert res2.is_err()
+                assert seen_before_err.len() == 1u64
+                assert seen_before_err[0u64] == "notifications/message"
+                let preserved = client.take_notifications()
+                assert preserved.len() == 1u64
+                assert preserved[0u64].method == "notifications/message"
+                assert client.last_event_id() == .Some("200")
+                assert client.reconnect_delay_ms() == .Some(3333u64)
+
+                assert srv.join_ok()
+            }
+        }
+    }
+}

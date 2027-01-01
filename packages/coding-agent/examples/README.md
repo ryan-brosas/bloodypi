@@ -2,7 +2,7 @@
 
 Run from the repository root. Shell examples, `rpc_client`, and Lua bloodmode scripts use `./bloodypi` (build it first) or `$BLOODYPI_BIN`.
 
-All Blood SDK examples run completely offline using `pi_ai.faux.FauxServer` and `std.r#test.TempDir` (no network or live API keys required).
+All Blood SDK examples run completely offline using `pi_ai.providers.faux.FauxServer` and `std.r#test.TempDir` (no network or live API keys required).
 
 ## Runner
 

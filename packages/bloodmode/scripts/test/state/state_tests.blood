@@ -1,0 +1,347 @@
+// Tests for pi_bloodmode.state: StateStore get, transition, history, complexity, verify, goal, and check_goal.
+namespace pi_bloodmode.state
+
+priv fn test_identity() -> pi_bloodmode.mesh.events.MessageSender {
+    pi_bloodmode.mesh.events.MessageSender {
+        id: "session:state-test",
+        name: "main",
+        kind: .Main,
+        session_id: .Some("s-state"),
+    }
+}
+
+test "StateStore transition advances Protocol-v2 head enforces from chain and folds history with archive boundary" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("state-host")
+        let cwd = "/ws-state-1"
+        std.sys.Fs.make_dir_all(cwd)?
+        let store = StateStore.open("/mesh-state-1")?
+        let id = test_identity()
+
+        let empty_snap = store.get()?
+        assert empty_snap.head.is_none()
+        assert empty_snap.goal.is_none()
+        assert empty_snap.complexity.files == 0u64
+
+        let t1 = store.transition(TransitionInput {
+            label: "init",
+            to: "drafted",
+            summary: "first draft",
+            tags: ["doc"],
+        }, id, cwd, .Some(1_000u64))?
+        assert t1.head.value.to == "drafted"
+        assert t1.head.version == 2u64
+        assert t1.head.value.commit_proof == .Some(pi_bloodmode.state.head.HeadCommitProof {
+            version: 1u64,
+            status: .Committed,
+        })
+
+        // From-mismatch rejected without advancing head.
+        let mismatch = try {
+            let _ = store.transition(TransitionInput {
+                label: "bad",
+                from: .Some("wrong"),
+                to: "reviewed",
+                summary: "should fail",
+            }, id, cwd, .Some(1_001u64))?
+            false
+        } catch { StateError.FromMismatch { .. } => true, _ => ? }
+        assert mismatch
+
+        let t2 = store.transition(TransitionInput {
+            label: "review",
+            from: .Some("drafted"),
+            to: "reviewed",
+            summary: "reviewed",
+            kind: .Representation,
+        }, id, cwd, .Some(1_002u64))?
+        assert t2.head.value.to == "reviewed"
+        assert t2.head.version == 4u64
+
+        let t3 = store.transition(TransitionInput {
+            label: "ship",
+            from: .Some("reviewed"),
+            to: "shipped",
+            summary: "shipped",
+        }, id, cwd, .Some(1_003u64))?
+        assert t3.head.value.to == "shipped"
+
+        // Default history starts at last Representation boundary (`review` -> `ship`).
+        let h = store.history(HistoryFilter {})?
+        assert h.transitions.len() == 2u64
+        assert h.transitions[0].label == "review"
+        assert h.transitions[1].label == "ship"
+
+        // include_archived returns all 3 transitions.
+        let full = store.history(HistoryFilter { include_archived: true })?
+        assert full.transitions.len() == 3u64
+        assert full.transitions[0].label == "init"
+
+        // Label filter + limit.
+        let filtered = store.history(HistoryFilter { label: .Some("reviewed"), limit: .Some(1u64) })?
+        assert filtered.transitions.len() == 1u64
+        assert filtered.transitions[0].label == "review"
+
+        // Force overrides from-mismatch.
+        let forced = store.transition(TransitionInput {
+            label: "reset",
+            from: .Some("stale"),
+            to: "fresh",
+            summary: "forced reset",
+            force: true,
+        }, id, cwd, .Some(1_004u64))?
+        assert forced.head.value.to == "fresh"
+    }
+}
+
+test "StateStore tracks complexity ledgers and blocks unsubstantiated complexity reduction" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("state-comp")
+        let cwd = "/ws-state-comp"
+        std.sys.Fs.make_dir_all("${cwd}/src")?
+        std.sys.Fs.write("${cwd}/src/app.blood", std.bytes.of_str("fn f() { if a { if b { 1 } else { 2 } } else { 3 } }\n"))?
+
+        let store = StateStore.open("/mesh-state-comp")?
+        let id = test_identity()
+
+        let base = store.transition(TransitionInput {
+            label: "baseline",
+            to: "v1",
+            summary: "record initial complexity",
+            complexity_files: ["src/app.blood"],
+        }, id, cwd, .Some(2_000u64))?
+        assert base.head.value.complexity is .Some(c) && c.net_delta == 0i64
+
+        // Reduce complexity from 2 -> 1 without evidence: MUST be rejected!
+        std.sys.Fs.write("${cwd}/src/app.blood", std.bytes.of_str("fn f() { if a { 1 } else { 2 } }\n"))?
+        let blocked = try {
+            let _ = store.transition(TransitionInput {
+                label: "reduce-unverified",
+                from: .Some("v1"),
+                to: "v2",
+                summary: "removed a branch without tests",
+                complexity_files: ["src/app.blood"],
+            }, id, cwd, .Some(2_001u64))?
+            false
+        } catch { StateError.ComplexityReductionWithoutEvidence { net_delta: -1i64 } => true, _ => ? }
+        assert blocked
+
+        // Live complexity query reports delta -1 against recorded ledger (2).
+        let comp = store.complexity(.None, cwd)?
+        assert comp.files.len() == 1u64
+        assert comp.files[0].recorded == .Some(2u64)
+        assert comp.files[0].current == .Some(1u64)
+        assert comp.net_delta == -1i64
+
+        // Attaching evidence allows reduction and marks certificationStatus pending.
+        let reduced = store.transition(TransitionInput {
+            label: "reduce-with-evidence",
+            from: .Some("v1"),
+            to: "v2",
+            summary: "simplified with test",
+            evidence: ["true"],
+            complexity_files: ["src/app.blood"],
+        }, id, cwd, .Some(2_002u64))?
+        assert reduced.head.value.certification_status == .Some(.Pending)
+        assert store.get()?.complexity.decision_points == 1u64
+        assert store.get()?.complexity.last_net_delta == -1i64
+    }
+}
+
+test "StateStore verify certifies with typed evidence issues single-use bound certificate and revokes on violation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("state-ver")
+        let cwd = "/ws-state-ver"
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.write("${cwd}/marker.txt", std.bytes.of_str("ready"))?
+
+        let store = StateStore.open("/mesh-state-ver")?
+        let id = test_identity()
+
+        // No head and no typed evidence fails closed.
+        let empty_rep = store.verify(VerifyInput {
+            cwd: cwd.clone(),
+            identity: id.clone(),
+            now_ms: .Some(3_000u64),
+        })?
+        assert !empty_rep.certified && empty_rep.violated
+
+        let tr = store.transition(TransitionInput {
+            label: "check-marker",
+            to: "checked",
+            summary: "marker exists",
+        }, id, cwd, .Some(3_001u64))?
+
+        let rep = store.verify(VerifyInput {
+            cwd: cwd.clone(),
+            identity: id.clone(),
+            typed_evidence: [.FileContains { path: "marker.txt", literal: "ready" }],
+            workspace_digest: .Some("sha256:ws1"),
+            invocation_id: "inv-state",
+            certificate_ttl_ms: 10_000u64,
+            now_ms: .Some(3_002u64),
+        })?
+        assert rep.certified && !rep.violated
+        assert rep.certificate is .Some(dc) && dc.current
+        assert rep.bound_certificate.is_some()
+        let snap = store.get()?
+        assert snap.current_certificate.is_some()
+
+        // Consume the bound certificate once, then verify replay fails.
+        if rep.bound_certificate is .Some(bc) {
+            let raw = std.Redacted.expose(bc.token).to_owned()
+            let consumed = pi_bloodmode.state.verify.consume_certificate(
+                store.mesh.state_path(),
+                pi_bloodmode.state.verify.STATE_CERTIFICATE_PREFIX,
+                pi_bloodmode.state.verify.ConsumeCertificateInput {
+                    token: std.Redacted.new(raw.clone()),
+                    expected_subject_id: tr.event.id.clone(),
+                    expected_invocation_id: "inv-state",
+                    expected_workspace_digest: "sha256:ws1",
+                    expected_head_version: tr.head.version,
+                    expected_head_transition_id: .Some(tr.event.id.clone()),
+                    expected_head_to: .Some("checked"),
+                    expected_generation: 0u64,
+                    now_ms: 3_005u64,
+                },
+                id.id,
+                id.name,
+            )?
+            assert consumed.status == .Consumed
+            let replayed = try {
+                let _ = pi_bloodmode.state.verify.consume_certificate(
+                    store.mesh.state_path(),
+                    pi_bloodmode.state.verify.STATE_CERTIFICATE_PREFIX,
+                    pi_bloodmode.state.verify.ConsumeCertificateInput {
+                        token: std.Redacted.new(raw),
+                        expected_subject_id: tr.event.id.clone(),
+                        expected_invocation_id: "inv-state",
+                        expected_workspace_digest: "sha256:ws1",
+                        expected_head_version: tr.head.version,
+                        expected_head_transition_id: .Some(tr.event.id.clone()),
+                        expected_head_to: .Some("checked"),
+                        expected_generation: 0u64,
+                        now_ms: 3_006u64,
+                    },
+                    id.id,
+                    id.name,
+                )?
+                false
+            } catch { pi_bloodmode.state.verify.CertificateError.NotActive { .. } => true, _ => ? }
+            assert replayed
+        }
+
+        // Subsequent failed verification revokes current certificate.
+        std.sys.Fs.write("${cwd}/marker.txt", std.bytes.of_str("broken"))?
+        let fail_rep = store.verify(VerifyInput {
+            cwd: cwd.clone(),
+            identity: id.clone(),
+            typed_evidence: [.FileContains { path: "marker.txt", literal: "ready" }],
+            now_ms: .Some(3_010u64),
+        })?
+        assert !fail_rep.certified && fail_rep.violated
+        assert store.get()?.current_certificate.is_none()
+    }
+}
+
+test "StateStore rejects transition over uncommitted pending head and retains committed head past event window" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("ret-host")
+        let cwd = "/ws-state-ret"
+        std.sys.Fs.make_dir_all(cwd)?
+        let id = test_identity()
+
+        // Uncommitted pending head blocks both get_head() and new transitions.
+        let s_pending = StateStore.open("/mesh-state-pending")?
+        let _ = pi_bloodmode.state.head.advance_pending_head(
+            s_pending.mesh.state_path(),
+            pi_bloodmode.state.head.StateHeadValue {
+                protocol_version: pi_bloodmode.state.head.DURABLE_HEAD_PROTOCOL_VERSION,
+                commit_proof: .Some(pi_bloodmode.state.head.HeadCommitProof { version: 1u64, status: .Pending }),
+                transition_sequence: .Some(1u64),
+                label: "ghost",
+                to: "ghost-state",
+                summary: "uncommitted proposal",
+                transition_id: "ghost-tid",
+                ts_ms: 5_000u64,
+            },
+            .None,
+            false,
+            0u64,
+            id.id,
+            id.name,
+            5_000u64,
+        )?
+        assert s_pending.get_head()?.is_none()
+        let blocked = try {
+            let _ = s_pending.transition(TransitionInput {
+                label: "next",
+                to: "after",
+                summary: "should be rejected over uncommitted head",
+            }, id, cwd, .Some(5_001u64))?
+            false
+        } catch { StateError.UncommittedHead => true, _ => ? }
+        assert blocked
+
+        // Committed Protocol-v2 head survives after event window rolls past max_read_events=4.
+        let cfg = pi_bloodmode.mesh.MeshStoreConfig { max_read_events: 4u64 }
+        let s_ret = StateStore.open("/mesh-state-ret", cfg)?
+        let tr = s_ret.transition(TransitionInput {
+            label: "durable",
+            to: "kept",
+            summary: "must survive retention",
+        }, id, cwd, .Some(6_000u64))?
+        for i in 0u64..6u64 {
+            let _ = s_ret.mesh.publish(pi_bloodmode.mesh.events.PublishInput {
+                topic: pi_bloodmode.state.head.STATE_TOPIC,
+                kind: "retention.noise",
+                from: id.clone(),
+                data_json: .Some("{\"i\":${i}}"),
+                now_ms: .Some(6_001u64 + i),
+            })?
+        }
+        let head_after = s_ret.get_head()?
+        assert head_after is .Some(h) && h.value.transition_id == tr.event.id && h.value.to == "kept"
+        let hist_after = s_ret.history(HistoryFilter {})?
+        assert hist_after.transitions.len() == 1u64
+        assert hist_after.transitions[0].transition_id == tr.event.id
+    }
+}
+
+test "StateStore goal and check_goal verify shell checks and emit state.goal.met" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-state-goal-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let mesh_root = std.path.join(root, "mesh")
+        let store = StateStore.open(mesh_root)?
+        let id = test_identity()
+
+        let no_goal = try {
+            let _ = store.check_goal(root, id, 5_000u64, .Some(4_000u64))?
+            false
+        } catch { StateError.NoGoalSet => true, _ => ? }
+        assert no_goal
+
+        let g1 = store.goal("exit 0", .Some("must succeed"), id, .Some(4_001u64))?
+        assert g1.check == "exit 0"
+        let pass = store.check_goal(root, id, 5_000u64, .Some(4_002u64))?
+        assert pass.passed && pass.exit_code == .Some(0i64)
+
+        let _ = store.goal("exit 2", .None, id, .Some(4_003u64))?
+        let fail_res = store.check_goal(root, id, 5_000u64, .Some(4_004u64))?
+        assert !fail_res.passed && fail_res.exit_code == .Some(2i64)
+
+        let events = store.mesh.read_events(pi_bloodmode.mesh.events.ReadEventsInput {
+            topic: .Some(pi_bloodmode.state.head.STATE_TOPIC),
+            limit: 50u64,
+        })?
+        let met_count: u64 = 0u64
+        for i in 0u64..events.events.len() {
+            if events.events[i].kind == "state.goal.met" {
+                met_count += 1u64
+            }
+        }
+        assert met_count == 1u64
+    }
+}

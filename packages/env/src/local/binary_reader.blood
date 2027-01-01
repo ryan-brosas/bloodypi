@@ -1,0 +1,353 @@
+// Local file metadata and bounded positional readers (`BinaryReader`, `TextLineReader`, `DirReader`).
+namespace pi_env.local.binary_reader
+
+/// Portable file metadata matching upstream `FileInfo`.
+@derive(std.Eq, std.Show)
+pub struct FileInfo {
+    pub name: str,
+    pub path: str,
+    pub kind: pi_env.list_files.FileKind,
+    pub size: u64,
+    pub mtime_ms: i64,
+}
+
+/// One decoded line from `TextLineReader`, recording whether it ended with `\n`.
+@derive(std.Eq, std.Show)
+pub struct TextLine {
+    pub text: str,
+    pub terminated: bool,
+}
+
+/// One page of directory entries yielded by `DirReader.next`.
+@derive(std.Eq, std.Show)
+pub struct DirPage {
+    pub entries: Vec<FileInfo>,
+    pub done: bool,
+}
+
+/// Positional reader pinned to one open regular file descriptor (survives path renames).
+pub linear struct BinaryReader {
+    priv fd: std.os.Fd,
+    pub path: str,
+}
+
+/// Streaming LF text-line reader with explicit byte offsets and BOM-safe UTF-8 decoding.
+pub linear struct TextLineReader {
+    priv fd: std.os.Fd,
+    pub path: str,
+    priv decoder: pi_env.local.decode.StreamDecoder,
+    priv offset: u64,
+    priv buffered: str,
+    priv ended: bool,
+}
+
+/// Paginated directory reader skipping entries that vanish between enumeration and `lstat`.
+pub struct DirReader {
+    pub path: str,
+    priv names: Vec<str>,
+    priv cursor: u64,
+    priv closed: bool,
+}
+
+const BINARY_READ_CHUNK: u64 = 1_048_576u64
+const LINE_READ_CHUNK: u64 = 65_536u64
+
+/// Convert a host `std.sys.Stat` for `path` into `FileInfo`, failing `Invalid` for unsupported file kinds.
+pub fn file_info_from_stat(path: str, st: std.sys.Stat) -> FileInfo fails { pi_env.errors.EnvError } {
+    let kind = match st.kind {
+        .File => pi_env.list_files.FileKind.File,
+        .Dir => pi_env.list_files.FileKind.Directory,
+        .Symlink => pi_env.list_files.FileKind.Symlink,
+        .Other => fail pi_env.errors.EnvError.Invalid { path: path.clone(), message: "Unsupported file type" },
+    }
+    let name = basename_of(path)
+    FileInfo {
+        name: move name,
+        path: path.clone(),
+        kind: kind,
+        size: st.len,
+        mtime_ms: st.modified.ns / 1_000_000i64,
+    }
+}
+
+/// Open a regular file at `path` for bounded positional reads; rejects directories and (with `no_follow`) symlinks.
+pub fn BinaryReader.open(
+    path: str,
+    no_follow: bool = false,
+) -> BinaryReader needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    let how = if no_follow {
+        std.sys.OpenHow.ReadNonBlockNoFollow
+    } else {
+        std.sys.OpenHow.ReadNonBlock
+    }
+    let fd = try {
+        std.sys.Fs.open(path, how)?
+    } catch {
+        err => {
+            if no_follow && is_symlink_error(err) {
+                fail pi_env.errors.EnvError.Invalid {
+                    path: path.clone(),
+                    message: "Refusing to follow a symbolic link",
+                }
+            }
+            fail pi_env.errors.EnvError.from_io(err)
+        }
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            fail pi_env.errors.EnvError.from_io(err)
+        }
+    }
+    if st.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        if st.kind == .Dir {
+            fail pi_env.errors.EnvError.IsDirectory { path: path.clone() }
+        }
+        fail pi_env.errors.EnvError.Invalid { path: path.clone(), message: "Not a regular file" }
+    }
+    BinaryReader { fd: move fd, path: path.clone() }
+}
+
+/// Return `fstat` metadata of the opened file descriptor.
+pub fn BinaryReader.info(r: BinaryReader) -> FileInfo needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    let st = try {
+        std.sys.Fs.stat_fd(r.fd)?
+    } catch {
+        err => fail pi_env.errors.EnvError.from_io(err)
+    }
+    file_info_from_stat(r.path, st)?
+}
+
+/// Read up to `length` bytes starting at `offset` in bounded chunks (`<= 1 MiB` per syscall).
+pub fn BinaryReader.read(
+    r: BinaryReader,
+    offset: u64,
+    length: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    if length == 0u64 {
+        return []
+    }
+    let out = std.bytes.Bytes.new()
+    let total: u64 = 0u64
+    while total < length {
+        let rem = length - total
+        let want = if rem < BINARY_READ_CHUNK { rem } else { BINARY_READ_CHUNK }
+        let n = try {
+            std.sys.Fs.read_at(r.fd, offset + total, want, mut out)?
+        } catch {
+            err => fail pi_env.errors.EnvError.from_io(err)
+        }
+        if n == 0u64 {
+            break
+        }
+        total += n
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Scan lines `[start_line, end_line)` over the opened file in bounded 64 KiB chunks.
+pub fn BinaryReader.scan_lines(
+    r: BinaryReader,
+    start_line: u64,
+    end_line: Option<u64> = .None,
+) -> pi_env.local.line_scan.LineScan needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    let scanner = pi_env.local.line_scan.LineScanner.new(start_line, end_line)?
+    let chunk = std.bytes.Bytes.with_capacity(LINE_READ_CHUNK)
+    let pos: u64 = 0u64
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Fs.read_at(r.fd, pos, LINE_READ_CHUNK, mut chunk)?
+        } catch {
+            err => fail pi_env.errors.EnvError.from_io(err)
+        }
+        if n == 0u64 {
+            return scanner.finish()
+        }
+        scanner.push(chunk.view_of())
+        pos += n
+    }
+}
+
+/// Close the underlying file descriptor.
+pub fn BinaryReader.close(move r: BinaryReader) needs { std.sys.Fs } {
+    let BinaryReader { fd, path: _ } = move r
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Open `path` for streaming LF text-line reading.
+pub fn TextLineReader.open(path: str) -> TextLineReader needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        err => fail pi_env.errors.EnvError.from_io(err)
+    }
+    TextLineReader {
+        fd: move fd,
+        path: path.clone(),
+        decoder: pi_env.local.decode.StreamDecoder.new(),
+        offset: 0u64,
+        buffered: "",
+        ended: false,
+    }
+}
+
+/// Read the next LF-delimited line from `r`, returning `.None` at EOF.
+pub fn TextLineReader.read_line(
+    mut r: TextLineReader,
+) -> Option<TextLine> needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    let newline = find_lf(r.buffered, 0u64)
+    let buf = std.bytes.Bytes.with_capacity(LINE_READ_CHUNK)
+    while newline.is_none() && !r.ended {
+        buf.clear()
+        let n = try {
+            std.sys.Fs.read_at(r.fd, r.offset, LINE_READ_CHUNK, mut buf)?
+        } catch {
+            err => fail pi_env.errors.EnvError.from_io(err)
+        }
+        r.offset += n
+        if n == 0u64 {
+            r.ended = true
+            let tail = r.decoder.finish()
+            let base_len = r.buffered.len()
+            if !tail.is_empty() {
+                if find_lf(tail, 0u64) is .Some(found) {
+                    newline = .Some(base_len + found)
+                }
+                r.buffered.push(tail)
+            }
+        } else {
+            let text = r.decoder.decode(buf.view_of())
+            let base_len = r.buffered.len()
+            if !text.is_empty() {
+                if find_lf(text, 0u64) is .Some(found) {
+                    newline = .Some(base_len + found)
+                }
+                r.buffered.push(text)
+            }
+        }
+    }
+    if newline is .Some(idx) {
+        let line = r.buffered[0u64..idx].clone()
+        r.buffered = r.buffered[idx + 1u64..r.buffered.len()].clone()
+        return .Some(TextLine { text: move line, terminated: true })
+    }
+    if r.buffered.is_empty() {
+        return .None
+    }
+    let last = std.mem.replace(mut r.buffered, "")
+    .Some(TextLine { text: move last, terminated: false })
+}
+
+/// Close the underlying descriptor of `r`.
+pub fn TextLineReader.close(move r: TextLineReader) needs { std.sys.Fs } {
+    let TextLineReader { fd, path: _, decoder: _, offset: _, buffered: _, ended: _ } = move r
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Open a paginated directory reader for `path`.
+pub fn DirReader.open(path: str) -> DirReader needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => fail pi_env.errors.EnvError.from_io(err)
+    }
+    if st.kind != .Dir {
+        fail pi_env.errors.EnvError.NotDirectory { path: path.clone() }
+    }
+    let listed = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        err => fail pi_env.errors.EnvError.from_io(err)
+    }
+    let names = Vec.with_capacity<str>(listed.len())
+    for i in 0u64..listed.len() {
+        names.push(listed[i].name.clone())
+    }
+    DirReader {
+        path: path.clone(),
+        names: move names,
+        cursor: 0u64,
+        closed: false,
+    }
+}
+
+/// Read up to `max_entries` entries from `r`, skipping entries removed before `lstat` or of unsupported kind.
+pub fn DirReader.next(
+    mut r: DirReader,
+    max_entries: u64,
+) -> DirPage needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    if r.closed {
+        fail pi_env.errors.EnvError.Invalid { path: r.path.clone(), message: "Directory reader is closed" }
+    }
+    if max_entries == 0u64 {
+        fail pi_env.errors.EnvError.Invalid { path: r.path.clone(), message: "max_entries must be positive" }
+    }
+    let entries: Vec<FileInfo> = []
+    while r.cursor < r.names.len() && entries.len() < max_entries {
+        let name = r.names[r.cursor]
+        r.cursor += 1u64
+        let full = std.path.join(r.path, name)
+        let st_opt = try {
+            Option<std.sys.Stat>.Some(std.sys.Fs.lstat(full)?)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None
+            err => fail pi_env.errors.EnvError.from_io(err)
+        }
+        if st_opt is .Some(st) {
+            let info_opt = try {
+                Option<FileInfo>.Some(file_info_from_stat(full, st)?)
+            } catch {
+                pi_env.errors.EnvError.Invalid { .. } => .None
+                err => fail err
+            }
+            if info_opt is .Some(info) {
+                entries.push(move info)
+            }
+        }
+    }
+    DirPage {
+        entries: move entries,
+        done: r.cursor >= r.names.len(),
+    }
+}
+
+/// Mark `r` closed; subsequent calls to `next` fail with `EnvError.Invalid`.
+pub fn DirReader.close(mut r: DirReader) {
+    r.closed = true
+    r.names.clear()
+}
+
+fn find_lf(s: str, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == 0x0Au8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn basename_of(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && (path.byte(end - 1u64) == 47u8 || path.byte(end - 1u64) == 92u8) {
+        end -= 1u64
+    }
+    let start: u64 = 0u64
+    for i in 0u64..end {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+        }
+    }
+    path[start..end].clone()
+}
+
+fn is_symlink_error(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } => code == 40 || code == 62 || code == 31,
+        _ => false,
+    }
+}

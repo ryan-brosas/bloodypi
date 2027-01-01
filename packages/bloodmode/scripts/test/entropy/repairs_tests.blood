@@ -1,0 +1,139 @@
+// Tests for pi_bloodmode.entropy.repairs classification, safety refusals, promotion, and catalog-digest invalidation.
+namespace pi_bloodmode.entropy.repairs
+
+priv fn parse_json(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+test "classify_rejection and promote_repair strictly refuse effect failures and guest syntax errors" {
+    let table = RepairTable.new("digest-1")
+
+    // Effect failures: bash, edit miss, ENOENT, runtime errors -> Effect, never promoted.
+    let c_bash = classify_rejection("bash", true, "exit code 1", .None, .None)
+    assert c_bash is .Some(cb) && cb.stage == .Effect && cb.candidate.is_none()
+    if c_bash is .Some(cb) { assert promote_repair(mut table, cb).is_none() }
+
+    let c_edit = classify_rejection("edit", true, "Could not find the exact text in src/a.blood", .None, .None)
+    assert c_edit is .Some(ce) && ce.stage == .Effect && ce.candidate.is_none()
+    if c_edit is .Some(ce) { assert promote_repair(mut table, ce).is_none() }
+
+    let c_enoent = classify_rejection("demo.op", true, "ENOENT: no such file or directory", .None, .None)
+    assert c_enoent is .Some(cn) && cn.stage == .Effect && cn.candidate.is_none()
+
+    // Guest syntax errors -> GuestSyntax, never promoted.
+    let c_syn = classify_rejection("fabric_exec", true, "SyntaxError: unexpected symbol near '='", .None, .None)
+    assert c_syn is .Some(cs) && cs.stage == .GuestSyntax && cs.candidate.is_none()
+    if c_syn is .Some(cs) { assert promote_repair(mut table, cs).is_none() }
+
+    // Even if a caller hand-crafts a candidate attached to Effect or GuestSyntax, promote_repair MUST refuse it!
+    let forged_effect = RepairClassification {
+        stage: .Effect,
+        fingerprint: "effect:forged",
+        candidate: .Some(RepairRule { kind: .ExtraKeyAlias, target_ref: "memory.expand", from_name: "sessionId", to_name: "session" }),
+    }
+    assert promote_repair(mut table, forged_effect).is_none()
+    let forged_syntax = RepairClassification {
+        stage: .GuestSyntax,
+        fingerprint: "syntax:forged",
+        candidate: .Some(RepairRule { kind: .UnknownActionAlias, target_ref: "memory", from_name: "search", to_name: "recall" }),
+    }
+    assert promote_repair(mut table, forged_syntax).is_none()
+    assert table.repairs.is_empty()
+    assert table.effect_dropped == 3u64
+    assert table.syntax_dropped == 2u64
+}
+
+test "extra-key and unknown-action aliases promote safely, apply with schema verification, and invalidate on digest change" {
+    let digest = catalog_digest(["memory", "mesh"], ["read"])
+    let table = RepairTable.new(digest)
+
+    // Extra-key alias: memory.expand sessionId -> session.
+    let key_cls = classify_rejection(
+        "fabric_exec",
+        true,
+        "Invalid arguments for memory.expand: /sessionId: must not have additional properties",
+        .Some(["session", "limit"]),
+        .None,
+    )
+    assert key_cls is .Some(kc) && kc.stage == .InvocationArgs && kc.candidate.is_some()
+    if key_cls is .Some(kc) {
+        let promoted = promote_repair(mut table, kc)
+        assert promoted is .Some(r) && r.kind == .ExtraKeyAlias && r.from_name == "sessionId" && r.to_name == "session"
+    }
+
+    let schema = parse_json("{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"session\"],\"properties\":{\"session\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}")
+    let (repaired, changed) = apply_repairs(mut table, "memory.expand", parse_json("{\"sessionId\":\"s-1\"}"), schema)
+    assert changed
+    assert repaired.get_view("session") is .Some(v) && v.as_str() == .Some("s-1")
+    assert repaired.get_view("sessionId").is_none()
+
+    // Competing canonical key refuses entire repair transaction.
+    let (_, conflict_changed) = apply_repairs(mut table, "memory.expand", parse_json("{\"session\":\"canon\",\"sessionId\":\"alias\"}"), schema)
+    assert !conflict_changed
+
+    // Unknown-action alias: memory.search -> memory.recall; ambiguous mesh.fetch stays unpromoted.
+    let act_cls = classify_rejection(
+        "fabric_exec",
+        true,
+        "Unknown Fabric action: memory.search",
+        .None,
+        .Some(["recall", "expand", "sessions"]),
+    )
+    assert act_cls is .Some(ac) && ac.stage == .InvocationUnknownAction && ac.candidate.is_some()
+    if act_cls is .Some(ac) {
+        assert promote_repair(mut table, ac) is .Some(r) && r.kind == .UnknownActionAlias && r.to_name == "recall"
+    }
+    assert apply_repairs_to_action(mut table, "memory", "search", ["recall", "expand", "sessions"]) == .Some("recall")
+
+    // Ambiguous mesh.fetch between get and read produces suggestions only, never a repair candidate.
+    let amb_cls = classify_rejection(
+        "fabric_exec",
+        true,
+        "Unknown Fabric action: mesh.fetch",
+        .None,
+        .Some(["get", "read", "put"]),
+    )
+    assert amb_cls is .Some(am) && am.candidate.is_none()
+
+    // Catalog digest invalidation clears stored repairs.
+    let new_digest = catalog_digest(["memory", "mesh", "state"], ["read"])
+    assert new_digest != digest
+    assert invalidate_if_digest_changed(mut table, new_digest)
+    assert table.repairs.is_empty()
+    assert table.catalog_digest == new_digest
+}
+
+test "repair table atomic persistence handles missing, digest replacement, and refuses corrupt overwrite" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bm-repairs-store-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let digest_a = catalog_digest(["memory"], [])
+        let digest_b = catalog_digest(["memory", "mesh"], [])
+
+        // Missing file starts fresh.
+        let initial = load_repair_table(dir.path(), digest_a)
+        assert initial is .Ok(t) && t.repairs.is_empty()
+
+        let t1 = RepairTable.new(digest_a)
+        let _ = promote_repair(mut t1, RepairClassification {
+            stage: .InvocationUnknownAction,
+            fingerprint: "unknown:memory.search",
+            candidate: .Some(RepairRule { kind: .UnknownActionAlias, target_ref: "memory", from_name: "search", to_name: "recall" }),
+        })
+        assert save_repair_table(dir.path(), t1).is_ok()
+
+        // Reload same digest preserves repair.
+        let loaded_a = load_repair_table(dir.path(), digest_a)
+        assert loaded_a is .Ok(ta) && ta.repairs.len() == 1u64
+
+        // Different digest cleanly starts fresh without error.
+        let loaded_b = load_repair_table(dir.path(), digest_b)
+        assert loaded_b is .Ok(tb) && tb.repairs.is_empty() && tb.catalog_digest == digest_b
+
+        // Corrupt JSON surfaces Err and refuses silent overwrite.
+        std.sys.write_text(std.path.join(dir.path(), "current.json"), "{broken")?
+        assert load_repair_table(dir.path(), digest_a).is_err()
+        assert save_repair_table(dir.path(), t1).is_err()
+    }
+}

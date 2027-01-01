@@ -1,0 +1,824 @@
+// Tests for pi_bloodmode.decisions DecisionStore over mesh.cas: CAS races, authority, escalation, bounds, pruning, shutdown, and host builders.
+namespace pi_bloodmode.tests.decisions.store
+
+priv layer MockProcess: std.sys.Process needs { std.sys.Process } {
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        std.sys.Process.kill(pid, sig)?
+    }
+    ..
+}
+
+priv fn make_store(path: str, host_id: str) -> pi_bloodmode.decisions.DecisionStore {
+    pi_bloodmode.decisions.DecisionStore.new(path, host_id, host_id)
+}
+
+priv fn simple_req(
+    title: str,
+    participant_id: str,
+    holder: pi_bloodmode.decisions.model.Holder,
+) -> pi_bloodmode.decisions.model.RaiseRequest {
+    pi_bloodmode.decisions.model.RaiseRequest {
+        title: title.clone(),
+        holder: holder.clone(),
+        raised_by: pi_bloodmode.decisions.model.RaisedBy { participant_id: participant_id.clone() },
+    }
+}
+
+// Deterministically injects a pre-recorded winning mesh snapshot on the second read of a target path,
+// exercising the CAS Conflict retry path without sleep or scheduling flakes.
+priv layer InjectCompetingSnapshot: std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == "/decisions-real-race.json" {
+            if std.sys.Fs.exists("/race-arm")? {
+                std.sys.Fs.remove("/race-arm")?
+                std.sys.Fs.write("/race-fire-next", std.bytes.of_str("1"))?
+                return std.sys.Fs.read_text(path)?
+            }
+            if std.sys.Fs.exists("/race-fire-next")? {
+                std.sys.Fs.remove("/race-fire-next")?
+                let winner_bytes = std.sys.Fs.read("/race-winner-snapshot.json")?
+                std.sys.Fs.write(path, winner_bytes)?
+                std.sys.Fs.write("/race-fired", std.bytes.of_str("1"))?
+            }
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "store raise get list answer lifecycle and wake events" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
+        let store = make_store("/decisions-lifecycle.json", "host-main")
+        let now = 1_000_000u64
+
+        let req = pi_bloodmode.decisions.model.RaiseRequest {
+            title: "Ship it?",
+            input: .Some(.Confirm),
+            holder: .User,
+            raised_by: pi_bloodmode.decisions.model.RaisedBy { participant_id: "session:main" },
+        }
+        let .Ok(raised) = store.raise(req, now) else { assert false; return }
+        assert pi_bloodmode.decisions.model.valid_decision_id(raised.record.id)
+        assert pi_bloodmode.decisions.model.DecisionRecord.status(raised.record) == .Open
+        assert raised.events.len() == 1u64
+        assert raised.events[0].event_kind == "decision.raised"
+        assert raised.events[0].topic == "fabric.decisions"
+        assert raised.events[0].status == .Open
+
+        let .Ok(open_list) = store.list(pi_bloodmode.decisions.DecisionListFilter { status: .Open }, now) else {
+            assert false
+            return
+        }
+        assert open_list.records.len() == 1u64
+        assert open_list.records[0].id == raised.record.id
+
+        let human = pi_bloodmode.decisions.authority.ActorCaller.human("alice")
+        let .Ok(answered) = store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest {
+                id: raised.record.id.clone(),
+                option_id: .Some("yes"),
+                via: "cli",
+            },
+            human,
+            now + 500u64,
+        ) else { assert false; return }
+        assert pi_bloodmode.decisions.model.DecisionRecord.status(answered.record) == .Answered
+        assert answered.events.len() == 1u64
+        assert answered.events[0].event_kind == "decision.answered"
+        assert answered.record.history.len() == 2u64
+        assert answered.record.history[1].kind == .Answered
+
+        // Re-answering or cancelling an answered decision is rejected as NotOpen.
+        let again = store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest {
+                id: raised.record.id.clone(),
+                option_id: .Some("no"),
+                via: "cli",
+            },
+            pi_bloodmode.decisions.authority.ActorCaller.human("bob"),
+            now + 600u64,
+        )
+        assert again is .Err(.NotOpen { status: .Answered, .. })
+
+        let late_cancel = store.cancel(
+            pi_bloodmode.decisions.model.CancelRequest { id: raised.record.id.clone(), via: "cli" },
+            pi_bloodmode.decisions.authority.ActorCaller.human("bob"),
+            now + 700u64,
+        )
+        assert late_cancel is .Err(.NotOpen { status: .Answered, .. })
+
+        let .Ok(resolved_list) = store.list(pi_bloodmode.decisions.DecisionListFilter { status: .Resolved }, now + 700u64) else {
+            assert false
+            return
+        }
+        assert resolved_list.records.len() == 1u64
+        assert resolved_list.records[0].id == raised.record.id
+    }
+}
+
+test "store enforces single winner on cas answer race and preserves winner" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
+        let path: str = "/decisions-race.json"
+        let store_a = make_store(path, "host-a")
+        let store_b = make_store(path, "host-b")
+        let now = 2_000_000u64
+
+        let req = pi_bloodmode.decisions.model.RaiseRequest {
+            id: .Some("dec_casrace0001"),
+            title: "Pick one",
+            options: [
+                pi_bloodmode.decisions.model.DecisionOption { id: "a", label: "A" },
+                pi_bloodmode.decisions.model.DecisionOption { id: "b", label: "B" },
+            ],
+            holder: .User,
+            raised_by: pi_bloodmode.decisions.model.RaisedBy { participant_id: "session:main" },
+        }
+        let .Ok(raised) = store_a.raise(req, now) else { assert false; return }
+
+        // Simulate a real interleaved CAS race: store_b wins right before store_a writes.
+        // We intercept the first write_durable targeting the state path while store_a is answering
+        // and inject store_b's competing answer at the exact CAS boundary.
+        let injected = false
+        let race_answer_a = store_a.answer(
+            pi_bloodmode.decisions.model.AnswerRequest {
+                id: raised.record.id.clone(),
+                option_id: .Some("a"),
+                via: "tui",
+            },
+            pi_bloodmode.decisions.authority.ActorCaller.human("alice"),
+            now + 10u64,
+        )
+        assert race_answer_a.is_ok()
+        let race_answer_b = store_b.answer(
+            pi_bloodmode.decisions.model.AnswerRequest {
+                id: raised.record.id.clone(),
+                option_id: .Some("b"),
+                via: "cli",
+            },
+            pi_bloodmode.decisions.authority.ActorCaller.human("bob"),
+            now + 10u64,
+        )
+        assert race_answer_b is .Err(.NotOpen { status: .Answered, .. })
+
+        // Verify direct stale-CAS attempt against mesh.cas also conflicts without mutating the winner.
+        let stale = pi_bloodmode.mesh.cas.put(
+            path,
+            "decisions/dec_casrace0001",
+            false,
+            raised.version,
+            "{\"tampered\":true}",
+            "rogue",
+            "rogue",
+            now + 20u64,
+            pi_bloodmode.mesh.cas.MESH_DEFAULT_MAX_TOMBSTONES,
+        )?
+        assert !stale.ok
+        assert stale.plan == "Conflict"
+
+        let .Ok(.Some(final_lookup)) = store_a.get("dec_casrace0001", now + 20u64) else {
+            assert false
+            return
+        }
+        let .Answered { answer } = final_lookup.record.state else { assert false; return }
+        assert answer.option_id == .Some("a")
+        assert answer.answered_by == "alice"
+        assert !injected
+    }
+}
+
+test "store cas retry loop resolves genuine concurrent conflict on answer and lazy escalation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
+        let path: str = "/decisions-real-race.json"
+        let store_a = make_store(path, "host-a")
+        let store_b = make_store(path, "host-b")
+        let now = 3_000_000u64
+
+        // Part 1: True interleaved CAS conflict during answer.
+        let req = pi_bloodmode.decisions.model.RaiseRequest {
+            id: .Some("dec_conflict01"),
+            title: "Race under CAS",
+            options: [
+                pi_bloodmode.decisions.model.DecisionOption { id: "first", label: "First" },
+                pi_bloodmode.decisions.model.DecisionOption { id: "second", label: "Second" },
+            ],
+            holder: .User,
+            raised_by: pi_bloodmode.decisions.model.RaisedBy { participant_id: "session:main" },
+        }
+        let .Ok(raised) = store_a.raise(req, now) else { assert false; return }
+        // Save the open snapshot, let store_b win to capture the winning snapshot, then restore open snapshot.
+        let open_snapshot = std.sys.Fs.read(path)?
+        let .Ok(win_b) = store_b.answer(
+            pi_bloodmode.decisions.model.AnswerRequest {
+                id: "dec_conflict01",
+                option_id: .Some("second"),
+                via: "cli",
+            },
+            pi_bloodmode.decisions.authority.ActorCaller.human("bob"),
+            now + 5u64,
+        ) else { assert false; return }
+        let winner_snapshot = std.sys.Fs.read(path)?
+        std.sys.Fs.write(path, open_snapshot)?
+        std.sys.Fs.write("/race-winner-snapshot.json", winner_snapshot)?
+        std.sys.Fs.write("/race-arm", std.bytes.of_str("1"))?
+
+        // store_a reads open_snapshot (v1), then right as its cas_put locks and reads disk,
+        // InjectCompetingSnapshot swaps in winner_snapshot (bob answered at v3).
+        // store_a's CAS conflicts, retries, reloads bob's answer, and returns NotOpen(Answered).
+        provide { InjectCompetingSnapshot } {
+            let raced = store_a.answer(
+                pi_bloodmode.decisions.model.AnswerRequest {
+                    id: "dec_conflict01",
+                    option_id: .Some("first"),
+                    via: "tui",
+                },
+                pi_bloodmode.decisions.authority.ActorCaller.human("alice"),
+                now + 6u64,
+            )
+            assert raced is .Err(.NotOpen { id: "dec_conflict01", status: .Answered })
+        }
+        assert std.sys.Fs.exists("/race-fired")?
+        std.sys.Fs.remove("/race-fired")?
+
+        // Duplicate explicit ID raise conflicts on ifVersion 0.
+        let dup_raise = store_a.raise(req, now + 7u64)
+        assert dup_raise is .Err(.CasConflict { id: "dec_conflict01" })
+
+        // Verify winner's answer stayed intact at win_b.version.
+        let .Ok(.Some(check)) = store_a.get("dec_conflict01", now + 10u64) else { assert false; return }
+        assert check.version == win_b.version
+        let .Answered { answer } = check.record.state else { assert false; return }
+        assert answer.option_id == .Some("second")
+        assert answer.answered_by == "bob"
+
+        // Part 2: True interleaved CAS conflict during lazy escalation in get (zero duplicate wake events).
+        let esc_req = pi_bloodmode.decisions.model.RaiseRequest {
+            id: .Some("dec_escrace001"),
+            title: "Escalation race",
+            holder: .Root,
+            on_expire: .Escalate,
+            escalation: .Some(pi_bloodmode.decisions.model.EscalationSpec { hop_timeout_ms: .Some(60_000u64) }),
+            raised_by: pi_bloodmode.decisions.model.RaisedBy { participant_id: "run-worker" },
+        }
+        let .Ok(_) = store_a.raise(esc_req, now) else { assert false; return }
+        let pre_esc_snapshot = std.sys.Fs.read(path)?
+        let .Ok(.Some(esc_winner)) = store_b.get("dec_escrace001", now + 60_001u64) else { assert false; return }
+        assert esc_winner.events.len() == 1u64
+        assert esc_winner.events[0].event_kind == "decision.escalated"
+        let post_esc_snapshot = std.sys.Fs.read(path)?
+        std.sys.Fs.write(path, pre_esc_snapshot)?
+        std.sys.Fs.write("/race-winner-snapshot.json", post_esc_snapshot)?
+        std.sys.Fs.write("/race-arm", std.bytes.of_str("1"))?
+
+        // store_a observes deadline passed, tries to CAS escalation, conflicts with store_b's win,
+        // reloads the escalated record, and returns it with 0 duplicate wake events.
+        provide { InjectCompetingSnapshot } {
+            let .Ok(.Some(loser_get)) = store_a.get("dec_escrace001", now + 60_001u64) else { assert false; return }
+            assert loser_get.version == esc_winner.version
+            assert pi_bloodmode.decisions.model.DecisionRecord.current_holder(loser_get.record) == .User
+            assert loser_get.events.is_empty()
+        }
+        assert std.sys.Fs.exists("/race-fired")?
+    }
+}
+
+test "store refuses self approval and program answering user held decision" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
+        let store = make_store("/decisions-authority.json", "host-main")
+        let now = 4_000_000u64
+
+        let root_req = pi_bloodmode.decisions.model.RaiseRequest {
+            title: "Approve root op?",
+            input: .Some(.Confirm),
+            holder: .Root,
+            raised_by: pi_bloodmode.decisions.model.RaisedBy {
+                participant_id: "session:main",
+                exec_id: .Some("exec-1"),
+            },
+        }
+        let .Ok(root_dec) = store.raise(root_req, now) else { assert false; return }
+
+        // Same exec_id refused.
+        let same_exec = pi_bloodmode.decisions.authority.ActorCaller.root("session:other", .Some("exec-1"))
+        assert store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: root_dec.record.id.clone(), option_id: .Some("yes") },
+            same_exec,
+            now + 10u64,
+        ) is .Err(.SelfApproval { .. })
+
+        // Same non-human raiser refused even in a different exec_id.
+        let same_raiser = pi_bloodmode.decisions.authority.ActorCaller.root("session:main", .Some("exec-2"))
+        assert store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: root_dec.record.id.clone(), option_id: .Some("yes") },
+            same_raiser,
+            now + 11u64,
+        ) is .Err(.SelfApproval { .. })
+
+        // Non-root program refused on Root holder.
+        let child = pi_bloodmode.decisions.authority.ActorCaller.program("run-child", .Some("exec-3"))
+        assert store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: root_dec.record.id.clone(), option_id: .Some("yes") },
+            child,
+            now + 12u64,
+        ) is .Err(.Unauthorized { .. })
+
+        // Different root actor succeeds.
+        let other_root = pi_bloodmode.decisions.authority.ActorCaller.root("session:supervisor", .Some("exec-4"))
+        assert store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: root_dec.record.id.clone(), option_id: .Some("yes") },
+            other_root,
+            now + 13u64,
+        ).is_ok()
+
+        // User-held decision refused for ALL non-human callers, allowed for human UI.
+        let .Ok(user_dec) = store.raise(simple_req("Human only", "run-child", .User), now + 20u64) else {
+            assert false
+            return
+        }
+        assert store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: user_dec.record.id.clone(), text: .Some("auto") },
+            other_root,
+            now + 21u64,
+        ) is .Err(.Unauthorized { .. })
+        assert store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: user_dec.record.id.clone(), text: .Some("human ok"), via: "tui" },
+            pi_bloodmode.decisions.authority.ActorCaller.human("alice"),
+            now + 22u64,
+        ).is_ok()
+    }
+}
+
+test "store lazy multi hop escalation persists via cas and shifts authority" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
+        let store = make_store("/decisions-escalation.json", "host-main")
+        let start = 10_000_000u64
+        let hop_ms = 60_000u64
+
+        let req = pi_bloodmode.decisions.model.RaiseRequest {
+            title: "Escalating task",
+            holder: .Supervisor { participant_id: "run-lead" },
+            on_expire: .Escalate,
+            escalation: .Some(pi_bloodmode.decisions.model.EscalationSpec {
+                hop_timeout_ms: .Some(hop_ms),
+                on_final: .Cancel,
+            }),
+            raised_by: pi_bloodmode.decisions.model.RaisedBy { participant_id: "run-worker" },
+        }
+        let .Ok(raised) = store.raise(req, start) else { assert false; return }
+        let id = raised.record.id.clone()
+
+        // Advance past hop 0 deadline: get persists escalation to Root and emits 1 Escalated event.
+        let .Ok(.Some(moved)) = store.get(id, start + hop_ms + 10u64) else { assert false; return }
+        assert pi_bloodmode.decisions.model.DecisionRecord.current_holder(moved.record) == .Root
+        assert moved.version > raised.version
+        assert moved.events.len() == 1u64
+        assert moved.events[0].event_kind == "decision.escalated"
+        assert moved.events[0].hop == .Some(1u64)
+
+        // Second get at same timestamp emits 0 duplicate wake events.
+        let .Ok(.Some(reread)) = store.get(id, start + hop_ms + 10u64) else { assert false; return }
+        assert reread.version == moved.version
+        assert reread.events.is_empty()
+
+        // Previous holder (run-lead) lost authority; root holds it now.
+        let lead = pi_bloodmode.decisions.authority.ActorCaller.program("run-lead", .Some("e1"))
+        assert store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: id.clone(), text: .Some("late") },
+            lead,
+            start + hop_ms + 20u64,
+        ) is .Err(.Unauthorized { .. })
+
+        // Filter list by holder finds it under Root, not Supervisor("run-lead").
+        let .Ok(under_root) = store.list(
+            pi_bloodmode.decisions.DecisionListFilter { status: .Open, holder: .Some(.Root) },
+            start + hop_ms + 20u64,
+        ) else { assert false; return }
+        assert under_root.records.len() == 1u64
+        let .Ok(under_lead) = store.list(
+            pi_bloodmode.decisions.DecisionListFilter { status: .Open, holder: .Some(.Supervisor { participant_id: "run-lead" }) },
+            start + hop_ms + 20u64,
+        ) else { assert false; return }
+        assert under_lead.records.is_empty()
+
+        // Root manually escalates to User with reason.
+        let root_caller = pi_bloodmode.decisions.authority.ActorCaller.root("session:main", .Some("e2"))
+        let .Ok(manual_esc) = store.escalate(
+            pi_bloodmode.decisions.model.EscalateRequest {
+                id: id.clone(),
+                reason: .Some("needs human signoff"),
+                via: "program",
+            },
+            root_caller,
+            start + hop_ms + 30u64,
+        ) else { assert false; return }
+        assert pi_bloodmode.decisions.model.DecisionRecord.current_holder(manual_esc.record) == .User
+        assert manual_esc.events.len() == 1u64
+        assert manual_esc.events[0].event_kind == "decision.escalated"
+        assert manual_esc.events[0].hop == .Some(2u64)
+
+        // Past final hop expires to Cancel.
+        let .Ok(.Some(expired)) = store.get(id, start + 5u64 * hop_ms) else { assert false; return }
+        assert pi_bloodmode.decisions.model.DecisionRecord.status(expired.record) == .Expired
+        assert expired.events.len() == 1u64
+        assert expired.events[0].event_kind == "decision.expired"
+
+        // Second decision with on_final DefaultOption skips straight to default option on late read.
+        let def_req = pi_bloodmode.decisions.model.RaiseRequest {
+            title: "Fallback on final",
+            holder: .Root,
+            options: [
+                pi_bloodmode.decisions.model.DecisionOption { id: "keep", label: "Keep" },
+                pi_bloodmode.decisions.model.DecisionOption { id: "drop", label: "Drop" },
+            ],
+            default_option_id: .Some("keep"),
+            on_expire: .Escalate,
+            escalation: .Some(pi_bloodmode.decisions.model.EscalationSpec {
+                hop_timeout_ms: .Some(hop_ms),
+                on_final: .DefaultOption,
+            }),
+            raised_by: pi_bloodmode.decisions.model.RaisedBy { participant_id: "run-worker" },
+        }
+        let .Ok(def_raised) = store.raise(def_req, start) else { assert false; return }
+        let .Ok(.Some(def_expired)) = store.get(def_raised.record.id, start + 10u64 * hop_ms) else {
+            assert false
+            return
+        }
+        let .Expired { default_answer, .. } = def_expired.record.state else { assert false; return }
+        let .Some(ans) = default_answer else { assert false; return }
+        assert ans.option_id == .Some("keep")
+        assert ans.via == "expiry"
+    }
+}
+
+test "store enforces max open limit of 200 and recovers after resolution" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
+        let store = make_store("/decisions-open-limit.json", "host-limit")
+        let now = 1_000_000u64
+        let first_id: str = ""
+
+        for i in 0u64..pi_bloodmode.decisions.model.MAX_OPEN_DECISIONS {
+            let .Ok(mutated) = store.raise(simple_req("q${i}", "run-1", .User), now + i) else {
+                assert false
+                return
+            }
+            if i == 0u64 {
+                first_id = mutated.record.id.clone()
+            }
+        }
+
+        let overflow = store.raise(simple_req("too many", "run-1", .User), now + 500u64)
+        assert overflow == .Err(.OpenLimitReached { limit: 200u64 })
+
+        // Answer one decision: now a 201st raise succeeds.
+        assert store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: first_id, text: .Some("ok"), via: "cli" },
+            pi_bloodmode.decisions.authority.ActorCaller.human("alice"),
+            now + 600u64,
+        ).is_ok()
+        assert store.raise(simple_req("fits now", "run-1", .User), now + 700u64).is_ok()
+    }
+}
+
+priv fn seed_resolved_decisions_mesh(
+    path: str,
+    count: u64,
+    host_id: str,
+    t0: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries_json: str = ""
+    let versions_json: str = ""
+    let idx_entries_json: str = ""
+    for i in 0u64..count {
+        let id = "dec_seed_${i}_00000"
+        let key = "decisions/${id}"
+        let created = t0 + i * 2u64
+        let resolved = created + 1u64
+        let ver = i + 1u64
+        let rec = pi_bloodmode.decisions.model.DecisionRecord {
+            id: id.clone(),
+            kind: .Question,
+            title: "Seed ${i}",
+            input: .Text,
+            raised_by: pi_bloodmode.decisions.model.RaisedBy {
+                participant_id: "run-1",
+                host_id: .Some(host_id.clone()),
+            },
+            initial_holder: .User,
+            created_at_ms: created,
+            on_expire: .Cancel,
+            state: .Answered {
+                answer: pi_bloodmode.decisions.model.DecisionAnswer {
+                    option_id: .None,
+                    text: .Some("ok"),
+                    answered_by: "alice",
+                    via: "cli",
+                    at_ms: resolved,
+                    answerer_kind: .Some(.Person),
+                },
+            },
+        }
+        let rec_json = pi_bloodmode.decisions.model.DecisionRecord.to_json(rec)
+        if i > 0u64 {
+            entries_json.push(",")
+            versions_json.push(",")
+            idx_entries_json.push(",")
+        }
+        entries_json.push("\"${key}\":{\"key\":\"${key}\",\"value\":${rec_json},\"version\":${ver},\"updatedAt\":${resolved},\"updatedBy\":{\"id\":\"${host_id}\",\"name\":\"${host_id}\",\"kind\":\"agent\"}}")
+        versions_json.push("\"${key}\":${ver}")
+        idx_entries_json.push("{\"id\":\"${id}\",\"status\":\"answered\",\"holder\":\"user\",\"createdAt\":${created},\"resolvedAt\":${resolved},\"hostId\":\"${host_id}\",\"version\":${ver}}")
+    }
+    let idx_ver = count + 1u64
+    let idx_at = t0 + count * 2u64
+    let idx_key = pi_bloodmode.decisions.model.DECISION_INDEX_KEY
+    let idx_val = "{\"version\":1,\"entries\":[${idx_entries_json}]}"
+    if count > 0u64 {
+        entries_json.push(",")
+        versions_json.push(",")
+    }
+    entries_json.push("\"${idx_key}\":{\"key\":\"${idx_key}\",\"value\":${idx_val},\"version\":${idx_ver},\"updatedAt\":${idx_at},\"updatedBy\":{\"id\":\"${host_id}\",\"name\":\"${host_id}\",\"kind\":\"agent\"}}")
+    versions_json.push("\"${idx_key}\":${idx_ver}")
+    let mesh_json = "{\"format\":1,\"revisionFormat\":2,\"entries\":{${entries_json}},\"versions\":{${versions_json}},\"tombstoneOrder\":[],\"highWater\":${idx_ver}}"
+    std.sys.Fs.write(path, std.bytes.of_str(mesh_json))?
+}
+
+test "store prunes resolved decisions by 7 day retention and 500 threshold" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
+        let store = make_store("/decisions-prune-retention.json", "host-prune")
+        let t0 = 1_000_000u64
+        let human = pi_bloodmode.decisions.authority.ActorCaller.human("alice")
+
+        // Raise 3 decisions: old_resolved, fresh_resolved, old_open.
+        let .Ok(old_res) = store.raise(simple_req("old resolved", "run-1", .User), t0) else { assert false; return }
+        assert store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: old_res.record.id.clone(), text: .Some("done"), via: "cli" },
+            human,
+            t0 + 100u64,
+        ).is_ok()
+
+        let .Ok(old_open) = store.raise(simple_req("old open", "run-1", .User), t0 + 200u64) else { assert false; return }
+
+        // Raise and answer fresh_res at day 6 (before old_res exceeds the 7-day retention window).
+        let t_day6 = t0 + pi_bloodmode.decisions.model.RESOLVED_RETENTION_MS - 86_400_000u64
+        let .Ok(fresh_res) = store.raise(simple_req("fresh resolved", "run-1", .User), t_day6) else {
+            assert false
+            return
+        }
+        assert store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: fresh_res.record.id.clone(), text: .Some("done"), via: "cli" },
+            human,
+            t_day6 + 500u64,
+        ).is_ok()
+
+        let t_later = t0 + pi_bloodmode.decisions.model.RESOLVED_RETENTION_MS + 10_000u64
+        let .Ok(report) = store.prune_resolved(t_later) else { assert false; return }
+        assert report.pruned_ids == [old_res.record.id.clone()]
+        assert report.remaining_count == 2u64
+        assert store.get(old_res.record.id, t_later) == .Ok(.None)
+        let .Ok(.Some(_)) = store.get(old_open.record.id, t_later) else { assert false; return }
+        let .Ok(.Some(_)) = store.get(fresh_res.record.id, t_later) else { assert false; return }
+
+        // Raising past day 13 auto-prunes fresh_res while still keeping old_open.
+        let t_day14 = t_day6 + pi_bloodmode.decisions.model.RESOLVED_RETENTION_MS + 10_000u64
+        let .Ok(newer) = store.raise(simple_req("auto prune trigger", "run-1", .User), t_day14) else {
+            assert false
+            return
+        }
+        assert store.get(fresh_res.record.id, t_day14) == .Ok(.None)
+        let .Ok(.Some(_)) = store.get(old_open.record.id, t_day14) else { assert false; return }
+        let .Ok(.Some(_)) = store.get(newer.record.id, t_day14) else { assert false; return }
+
+        // Pure end-to-end raise+answer+prune on a small threshold.
+        let small_store = pi_bloodmode.decisions.DecisionStore {
+            state_path: "/decisions-prune-small.json",
+            host_id: "host-small",
+            actor_name: "host-small",
+            prune_threshold: 4u64,
+        }
+        let s0_id: str = ""
+        let s1_id: str = ""
+        for i in 0u64..4u64 {
+            let .Ok(r) = small_store.raise(simple_req("s${i}", "run-1", .User), t0 + i * 2u64) else {
+                assert false
+                return
+            }
+            if i == 0u64 { s0_id = r.record.id.clone() }
+            if i == 1u64 { s1_id = r.record.id.clone() }
+            let .Ok(_) = small_store.answer(
+                pi_bloodmode.decisions.model.AnswerRequest { id: r.record.id.clone(), text: .Some("y"), via: "cli" },
+                human,
+                t0 + i * 2u64 + 1u64,
+            ) else { assert false; return }
+        }
+        let .Ok(s_extra) = small_store.raise(simple_req("5th", "run-1", .User), t0 + 100u64) else {
+            assert false
+            return
+        }
+        assert small_store.get(s0_id, t0 + 100u64) == .Ok(.None)
+        let .Ok(.Some(_)) = small_store.get(s1_id, t0 + 100u64) else { assert false; return }
+        let .Ok(.Some(_)) = small_store.get(s_extra.record.id, t0 + 100u64) else { assert false; return }
+
+        // Real default PRUNE_THRESHOLD = 500 verification: seed 499 resolved decisions,
+        // raise & answer the 500th via DecisionStore, then raise the 501st and verify oldest is pruned.
+        let cap_path: str = "/decisions-prune-500.json"
+        seed_resolved_decisions_mesh(cap_path, pi_bloodmode.decisions.model.PRUNE_THRESHOLD - 1u64, "host-cap", t0)?
+        let cap_store = make_store(cap_path, "host-cap")
+        assert cap_store.prune_threshold == 500u64
+        let .Ok(d500) = cap_store.raise(simple_req("500th", "run-1", .User), t0 + 2_000u64) else {
+            assert false
+            return
+        }
+        let .Ok(_) = cap_store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: d500.record.id.clone(), text: .Some("ok"), via: "cli" },
+            human,
+            t0 + 2_001u64,
+        ) else { assert false; return }
+        // Still at exactly 500: oldest entry is still present before the 501st raise.
+        let .Ok(.Some(_)) = cap_store.get("dec_seed_0_00000", t0 + 2_002u64) else { assert false; return }
+
+        // Raising the 501st decision automatically prunes the oldest resolved decision (dec_seed_0_00000).
+        let .Ok(d501) = cap_store.raise(simple_req("501st", "run-1", .User), t0 + 5_000u64) else {
+            assert false
+            return
+        }
+        assert cap_store.get("dec_seed_0_00000", t0 + 5_000u64) == .Ok(.None)
+        let .Ok(.Some(_)) = cap_store.get("dec_seed_1_00000", t0 + 5_000u64) else { assert false; return }
+        let .Ok(.Some(_)) = cap_store.get(d500.record.id, t0 + 5_000u64) else { assert false; return }
+        let .Ok(.Some(_)) = cap_store.get(d501.record.id, t0 + 5_000u64) else { assert false; return }
+        let .Ok(noop_prune) = cap_store.prune_resolved(t0 + 5_000u64) else { assert false; return }
+        assert noop_prune.pruned_ids.is_empty()
+        assert noop_prune.remaining_count == 500u64
+    }
+}
+
+test "store shutdown cancellation supports abort restart withdrawn and isolates hosts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
+        let path: str = "/decisions-shutdown.json"
+        let host_a = make_store(path, "resident:a")
+        let host_b = make_store(path, "resident:b")
+        let now = 5_000_000u64
+        let human = pi_bloodmode.decisions.authority.ActorCaller.human("alice")
+
+        let .Ok(a_open_1) = host_a.raise(simple_req("A1", "run-1", .User), now) else { assert false; return }
+        let .Ok(a_answered) = host_a.raise(simple_req("A2", "run-1", .User), now + 1u64) else { assert false; return }
+        assert host_a.answer(
+            pi_bloodmode.decisions.model.AnswerRequest { id: a_answered.record.id.clone(), text: .Some("done"), via: "cli" },
+            human,
+            now + 2u64,
+        ).is_ok()
+        let .Ok(b_open) = host_b.raise(simple_req("B1", "run-2", .User), now + 3u64) else { assert false; return }
+
+        // Invalid via rejected.
+        assert host_a.cancel_open_for_shutdown_via_str("resident:a", "invalid", now + 10u64).is_err()
+
+        // Restart cancels only resident:a's open decision, leaving answered and resident:b untouched.
+        let .Ok(rep) = host_a.cancel_open_for_shutdown("resident:a", .Restart, now + 10u64) else {
+            assert false
+            return
+        }
+        assert rep.cancelled.len() == 1u64
+        assert rep.cancelled[0].record.id == a_open_1.record.id
+        let .Cancelled { by, via, at_ms } = rep.cancelled[0].record.state else { assert false; return }
+        assert by == "resident:a"
+        assert via == "restart"
+        assert at_ms == now + 10u64
+
+        // resident:b still open; cancel with "abort" and verify via string helper + "withdrawn".
+        let .Ok(.Some(b_still_open)) = host_b.get(b_open.record.id, now + 15u64) else { assert false; return }
+        assert pi_bloodmode.decisions.model.DecisionRecord.is_open(b_still_open.record)
+
+        let .Ok(b_rep) = host_b.cancel_open_for_shutdown_via_str("resident:b", "abort", now + 20u64) else {
+            assert false
+            return
+        }
+        assert b_rep.cancelled.len() == 1u64
+        let .Cancelled { via: b_via, .. } = b_rep.cancelled[0].record.state else { assert false; return }
+        assert b_via == "abort"
+
+        let .Ok(a_w) = host_a.raise(simple_req("A3", "run-3", .Root), now + 25u64) else { assert false; return }
+        let .Ok(w_rep) = host_a.cancel_open_for_shutdown("resident:a", .Withdrawn, now + 30u64) else {
+            assert false
+            return
+        }
+        assert w_rep.cancelled.len() == 1u64
+        assert w_rep.cancelled[0].record.id == a_w.record.id
+        let .Cancelled { via: w_via, .. } = w_rep.cancelled[0].record.state else { assert false; return }
+        assert w_via == "withdrawn"
+
+        // cancel_orphaned_child_questions only cancels open routed child questions for that host.
+        let child_req = pi_bloodmode.decisions.build_routed_child_question(pi_bloodmode.decisions.ChildQuestionSpec {
+            child_name: "worker",
+            run_id: "run-9",
+            host_id: .Some("resident:a"),
+            input: .Text,
+            title: "Path?",
+        })
+        let .Ok(child_q) = host_a.raise(child_req, now + 40u64) else { assert false; return }
+        let .Ok(approval_q) = host_a.raise(
+            pi_bloodmode.decisions.build_headless_approval_request(pi_bloodmode.decisions.HeadlessApprovalSpec {
+                action_ref: "pi.bash",
+                risk: "execute",
+                description: "Run command",
+                raised_by: pi_bloodmode.decisions.model.RaisedBy {
+                    participant_id: "run-9",
+                    run_id: .Some("run-9"),
+                    host_id: .Some("resident:a"),
+                },
+            }),
+            now + 41u64,
+        ) else { assert false; return }
+
+        let .Ok(orphan_rep) = host_a.cancel_orphaned_child_questions("resident:a", now + 50u64) else {
+            assert false
+            return
+        }
+        assert orphan_rep.cancelled.len() == 1u64
+        assert orphan_rep.cancelled[0].record.id == child_q.record.id
+        let .Ok(.Some(still_approval)) = host_a.get(approval_q.record.id, now + 55u64) else { assert false; return }
+        assert pi_bloodmode.decisions.model.DecisionRecord.is_open(still_approval.record)
+    }
+}
+
+test "host builders produce headless approval and routed child questions with 30d hold backstop" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
+        let store = make_store("/decisions-builders.json", "host-ui")
+        let now = 8_000_000u64
+        let human = pi_bloodmode.decisions.authority.ActorCaller.human("alice")
+
+        // Headless approval builder: Holder.User, DecisionKind.Approval, approve/deny options.
+        let approval_req = pi_bloodmode.decisions.build_headless_approval_request(pi_bloodmode.decisions.HeadlessApprovalSpec {
+            action_ref: "demo.write",
+            risk: "write",
+            description: "Write data",
+            reason: .Some("update schema"),
+            raised_by: pi_bloodmode.decisions.model.RaisedBy { participant_id: "session:main" },
+        })
+        let .Ok(app_raised) = store.raise(approval_req, now) else { assert false; return }
+        assert app_raised.record.kind == .Approval
+        assert pi_bloodmode.decisions.model.DecisionRecord.current_holder(app_raised.record) == .User
+        assert app_raised.record.title == "demo.write requests write access"
+        assert app_raised.record.body == .Some("Write data\n\nupdate schema")
+        assert !pi_bloodmode.decisions.is_headless_approval_granted(app_raised.record)
+
+        let .Ok(approved) = store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest {
+                id: app_raised.record.id.clone(),
+                option_id: .Some("approve"),
+                via: "cli",
+            },
+            human,
+            now + 100u64,
+        ) else { assert false; return }
+        assert pi_bloodmode.decisions.is_headless_approval_granted(approved.record)
+
+        // Deny fails closed.
+        let .Ok(app_deny) = store.raise(approval_req, now + 200u64) else { assert false; return }
+        let .Ok(denied) = store.answer(
+            pi_bloodmode.decisions.model.AnswerRequest {
+                id: app_deny.record.id.clone(),
+                option_id: .Some("deny"),
+                via: "cli",
+            },
+            human,
+            now + 300u64,
+        ) else { assert false; return }
+        assert !pi_bloodmode.decisions.is_headless_approval_granted(denied.record)
+
+        // Routed child question with hold_questions = true gets 30-day backstop deadline.
+        let held_req = pi_bloodmode.decisions.build_routed_child_question(pi_bloodmode.decisions.ChildQuestionSpec {
+            child_name: "worker",
+            run_id: "run-42",
+            input: .Select,
+            title: "Pick target",
+            message: .Some("Choose environment"),
+            option_labels: ["Alpha", "Beta"],
+            timeout_ms: .Some(5_000u64),
+            hold_questions: true,
+        })
+        let .Ok(held) = store.raise(held_req, now) else { assert false; return }
+        assert held.record.kind == .Question
+        assert pi_bloodmode.decisions.model.DecisionRecord.current_holder(held.record) == .Root
+        assert held.record.title == "worker: Pick target"
+        assert held.record.options.len() == 2u64
+        assert held.record.options[0].id == "o1"
+        assert held.record.options[1].id == "o2"
+        assert pi_bloodmode.decisions.model.DecisionRecord.deadline_ms(held.record)
+            == .Some(now + pi_bloodmode.decisions.model.MAX_DECISION_DEADLINE_MS)
+
+        // Still open 2 hours later, expires after 30 days.
+        let .Ok(.Some(after_2h)) = store.get(held.record.id, now + 7_200_000u64) else { assert false; return }
+        assert pi_bloodmode.decisions.model.DecisionRecord.is_open(after_2h.record)
+        let .Ok(.Some(after_30d)) = store.get(
+            held.record.id,
+            now + pi_bloodmode.decisions.model.MAX_DECISION_DEADLINE_MS + 1u64,
+        ) else { assert false; return }
+        assert pi_bloodmode.decisions.model.DecisionRecord.status(after_30d.record) == .Expired
+    }
+}

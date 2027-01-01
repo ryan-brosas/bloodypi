@@ -1,0 +1,585 @@
+// Scoped external mesh publish grants with SHA-256 token hashing, std.Redacted secrets, and verified admission.
+namespace pi_bloodmode.mesh.grants
+
+pub const MESH_GRANT_TOKEN_ENV: str = "PI_FABRIC_MESH_TOKEN"
+pub const MESH_GRANT_MIN_TTL_MS: u64 = 60_000u64
+pub const MESH_GRANT_MAX_TTL_MS: u64 = 2_592_000_000u64
+pub const MESH_GRANT_MIN_USES: u64 = 1u64
+pub const MESH_GRANT_MAX_USES: u64 = 10_000u64
+pub const MESH_MAX_EXTERNAL_PAYLOAD_BYTES: u64 = 65_536u64
+pub const MESH_MAX_ACTIVE_GRANTS: u64 = 1_000u64
+pub const MESH_MAX_GRANT_FILE_BYTES: u64 = 4_194_304u64
+
+@derive(Eq, Show)
+pub struct MeshGrant {
+    pub grant_id: str,
+    pub topic: str,
+    pub kind: Option<str> = .None,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub uses: u64,
+    pub max_uses: u64,
+    pub created_by: pi_bloodmode.mesh.events.MessageSender,
+}
+
+pub struct CreateGrantInput {
+    pub topic: str,
+    pub kind: Option<str> = .None,
+    pub ttl_ms: u64,
+    pub uses: u64 = 1u64,
+    pub created_by: pi_bloodmode.mesh.events.MessageSender,
+    pub now_ms: Option<u64> = .None,
+}
+
+pub struct CreatedGrant {
+    pub grant: MeshGrant,
+    pub token: std.Redacted<str>,
+}
+
+pub struct GrantPublishInput {
+    pub token: std.Redacted<str>,
+    pub topic: Option<str> = .None,
+    pub kind: Option<str> = .None,
+    pub data_json: Option<str> = .None,
+    pub now_ms: Option<u64> = .None,
+}
+
+@derive(Eq)
+pub enum GrantConsumeResult {
+    Consumed {
+        event: pi_bloodmode.mesh.events.MeshEvent,
+        grant: MeshGrant,
+    },
+    Rejected {
+        plan: pi_bloodmode.verified.grants.GrantPlan,
+        reason: str,
+    },
+}
+
+@derive(Eq, Show)
+pub enum MeshGrantError {
+    InvalidTtlMs { ttl_ms: u64, min_ms: u64, max_ms: u64 },
+    InvalidUses { uses: u64, min_uses: u64, max_uses: u64 },
+    InvalidTopic { topic: str },
+    ReservedTopic { topic: str },
+    InvalidKind { kind: str },
+    InvalidGrantId { grant_id: str },
+    PayloadTooLarge { bytes: u64, limit: u64 },
+    InvalidPayloadJson { reason: str },
+    TooManyActiveGrants { limit: u64 },
+    DamagedGrantFile { reason: str },
+    EventError { error: pi_bloodmode.mesh.events.MeshEventError },
+    Io { kind: std.sys.IoKind, path: str },
+    RandomFailed { errno: i32 },
+}
+
+priv struct GrantRecord {
+    grant: MeshGrant,
+    token_hash_hex: str,
+    max_event_bytes: u64,
+}
+
+pub fn create_grant(
+    mesh_root: str,
+    cfg: pi_bloodmode.mesh.events.EventLogConfig,
+    input: CreateGrantInput,
+) -> CreatedGrant
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { MeshGrantError } {
+    if input.ttl_ms < MESH_GRANT_MIN_TTL_MS || input.ttl_ms > MESH_GRANT_MAX_TTL_MS {
+        fail .InvalidTtlMs { ttl_ms: input.ttl_ms, min_ms: MESH_GRANT_MIN_TTL_MS, max_ms: MESH_GRANT_MAX_TTL_MS }
+    }
+    if input.uses < MESH_GRANT_MIN_USES || input.uses > MESH_GRANT_MAX_USES {
+        fail .InvalidUses { uses: input.uses, min_uses: MESH_GRANT_MIN_USES, max_uses: MESH_GRANT_MAX_USES }
+    }
+    if !pi_bloodmode.mesh.events.is_valid_topic(input.topic) {
+        fail .InvalidTopic { topic: input.topic.clone() }
+    }
+    if pi_bloodmode.mesh.events.is_reserved_topic(input.topic) {
+        fail .ReservedTopic { topic: input.topic.clone() }
+    }
+    if input.kind is .Some(k) {
+        if !pi_bloodmode.mesh.events.is_valid_kind(k) {
+            fail .InvalidKind { kind: k.clone() }
+        }
+    }
+    let now = resolve_now_ms(input.now_ms)
+    let raw_bytes = try { std.sys.Random.bytes(32u64)? } catch {
+        std.os.Errno { code } => fail .RandomFailed { errno: code },
+    }
+    let raw_token = std.enc.base64_str(raw_bytes.view_of(), std.enc.Base64.UrlNoPad)
+    let token_hash_hex = hash_token_hex(raw_token)
+    let redacted = std.Redacted.new(move raw_token)
+    let grant_id = generate_uuid()?
+    let expires_at_ms = if now > pi_bloodmode.verified.VERIFIED_NAT_MAX - input.ttl_ms {
+        pi_bloodmode.verified.VERIFIED_NAT_MAX
+    } else {
+        now + input.ttl_ms
+    }
+    let grant = MeshGrant {
+        grant_id: move grant_id,
+        topic: input.topic.clone(),
+        kind: input.kind.clone(),
+        created_at_ms: now,
+        expires_at_ms: expires_at_ms,
+        uses: input.uses,
+        max_uses: input.uses,
+        created_by: input.created_by.clone(),
+    }
+    let record = GrantRecord {
+        grant: grant.clone(),
+        token_hash_hex: move token_hash_hex,
+        max_event_bytes: cfg.max_event_bytes,
+    }
+    let lock_path = pi_bloodmode.mesh.lock.lock_path_for_root(mesh_root)
+    let lopts = pi_bloodmode.mesh.events.lock_options_for(cfg)
+    try {
+        pi_bloodmode.mesh.lock.with_lock(lock_path, lopts) { =>
+            let existing = read_grants_strict(mesh_root)?
+            let active = Vec.new<GrantRecord>()
+            for i in 0u64..existing.len() {
+                if existing[i].grant.expires_at_ms > now {
+                    active.push(existing[i].clone())
+                }
+            }
+            if active.len() >= MESH_MAX_ACTIVE_GRANTS {
+                fail .TooManyActiveGrants { limit: MESH_MAX_ACTIVE_GRANTS }
+            }
+            active.push(record.clone())
+            write_grants_file(mesh_root, active, cfg.durability)?
+        }?
+    } catch {
+        std.sys.IoError { kind: ik, path } => fail .Io { kind: ik, path: path },
+        err => fail err,
+    }
+    CreatedGrant { grant: move grant, token: move redacted }
+}
+
+pub fn list_grants(mesh_root: str, now_ms: Option<u64>) -> Vec<MeshGrant>
+    needs { std.sys.Fs, std.sys.Clock } fails { MeshGrantError } {
+    let now = resolve_now_ms(now_ms)
+    let records = read_grants_strict(mesh_root)?
+    let out = Vec.new<MeshGrant>()
+    for i in 0u64..records.len() {
+        let g = records[i].grant
+        if g.expires_at_ms > now {
+            out.push(g.clone())
+        }
+    }
+    sort_grants_in_place(mut out)
+    out
+}
+
+pub fn revoke_grant(
+    mesh_root: str,
+    cfg: pi_bloodmode.mesh.events.EventLogConfig,
+    grant_id: str,
+    now_ms: Option<u64>,
+) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+    fails { MeshGrantError } {
+    if !is_valid_grant_id(grant_id) {
+        fail .InvalidGrantId { grant_id: grant_id.clone() }
+    }
+    let now = resolve_now_ms(now_ms)
+    let lock_path = pi_bloodmode.mesh.lock.lock_path_for_root(mesh_root)
+    let lopts = pi_bloodmode.mesh.events.lock_options_for(cfg)
+    try {
+        pi_bloodmode.mesh.lock.with_lock(lock_path, lopts) { =>
+            let existing = read_grants_strict(mesh_root)?
+            let kept = Vec.new<GrantRecord>()
+            let revoked = false
+            for i in 0u64..existing.len() {
+                let rec = existing[i]
+                if rec.grant.grant_id == grant_id {
+                    revoked = true
+                } else if rec.grant.expires_at_ms > now {
+                    kept.push(rec.clone())
+                }
+            }
+            if kept.len() != existing.len() {
+                write_grants_file(mesh_root, kept, cfg.durability)?
+            }
+            revoked
+        }?
+    } catch {
+        std.sys.IoError { kind: ik, path } => fail .Io { kind: ik, path: path },
+        err => fail err,
+    }
+}
+
+pub fn publish_with_grant(
+    mesh_root: str,
+    cfg: pi_bloodmode.mesh.events.EventLogConfig,
+    input: GrantPublishInput,
+) -> GrantConsumeResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { MeshGrantError } {
+    if input.kind is .Some(k) {
+        if !pi_bloodmode.mesh.events.is_valid_kind(k) {
+            fail .InvalidKind { kind: k.clone() }
+        }
+    }
+    let canonical_data: Option<str> = match input.data_json {
+        .Some(raw) => {
+            let parsed = try { std.json.Value.parse(raw)? } catch {
+                std.json.Bad { .. } => fail .InvalidPayloadJson { reason: "external mesh data must be valid JSON" },
+            }
+            let encoded = std.json.Value.encode(parsed)
+            if encoded.len() > MESH_MAX_EXTERNAL_PAYLOAD_BYTES {
+                fail .PayloadTooLarge { bytes: encoded.len(), limit: MESH_MAX_EXTERNAL_PAYLOAD_BYTES }
+            }
+            .Some(move encoded)
+        },
+        .None => .None,
+    }
+    let presented_str = std.Redacted.expose(input.token).to_owned()
+    let token_format_ok = is_valid_token_format(presented_str)
+    let presented_digest = std.crypto.sha256(std.bytes.of_str(presented_str).view_of())
+    let now = resolve_now_ms(input.now_ms)
+    let lock_path = pi_bloodmode.mesh.lock.lock_path_for_root(mesh_root)
+    let lopts = pi_bloodmode.mesh.events.lock_options_for(cfg)
+    try {
+        pi_bloodmode.mesh.lock.with_lock(lock_path, lopts) { =>
+            let records = read_grants_strict(mesh_root)?
+            // Compare every stored hash in constant time without short-circuiting on match position.
+            let matched_idx: Option<u64> = .None
+            for i in 0u64..records.len() {
+                if try { std.enc.hex_decode_vec(records[i].token_hash_hex)? } is .Ok(stored_bytes) {
+                    if std.crypto.ct_eq(presented_digest, stored_bytes.view_of()) && matched_idx.is_none() {
+                        matched_idx = .Some(i)
+                    }
+                }
+            }
+            let interner = pi_bloodmode.verified.Interner.new(0u64)
+            let has_match = matched_idx.is_some()
+            let g_expires = match matched_idx {
+                .Some(idx) => records[idx].grant.expires_at_ms,
+                .None => 0u64,
+            }
+            let g_uses = match matched_idx {
+                .Some(idx) => records[idx].grant.uses,
+                .None => 0u64,
+            }
+            let g_topic = match matched_idx {
+                .Some(idx) => records[idx].grant.topic.clone(),
+                .None => "",
+            }
+            let (g_has_kind, g_kind) = match matched_idx {
+                .Some(idx) => match records[idx].grant.kind {
+                    .Some(k) => (true, k.clone()),
+                    .None => (false, ""),
+                },
+                .None => (false, ""),
+            }
+            let (has_req_topic, req_topic) = match input.topic {
+                .Some(t) => (true, t.clone()),
+                .None => (false, ""),
+            }
+            let (has_req_kind, req_kind) = match input.kind {
+                .Some(k) => (true, k.clone()),
+                .None => (false, ""),
+            }
+            let outcome = pi_bloodmode.verified.grants.mesh_grant_take(pi_bloodmode.verified.grants.GrantCheckInput {
+                authenticated: has_match && token_format_ok,
+                now: now,
+                expires_at: g_expires,
+                uses: g_uses,
+                topic: interner.id(g_topic),
+                requested_topic: interner.id(req_topic),
+                has_topic: has_req_topic,
+                kind: interner.id(g_kind),
+                has_kind: g_has_kind,
+                requested_kind: interner.id(req_kind),
+                has_requested_kind: has_req_kind,
+                external_kind: interner.id("external"),
+            })
+            match outcome.plan {
+                .Invalid => return .Rejected {
+                    plan: .Invalid,
+                    reason: "Fabric mesh grant token is not valid or was revoked",
+                },
+                .Expired => return .Rejected {
+                    plan: .Expired,
+                    reason: "Fabric mesh grant has expired",
+                },
+                .Exhausted => return .Rejected {
+                    plan: .Exhausted,
+                    reason: "Fabric mesh grant has no uses left",
+                },
+                .Topic => return .Rejected {
+                    plan: .Topic,
+                    reason: "Fabric mesh grant does not cover requested topic",
+                },
+                .Kind => return .Rejected {
+                    plan: .Kind,
+                    reason: "Fabric mesh grant does not cover requested kind",
+                },
+                .Consume => (),
+            }
+            let .Some(idx) = matched_idx else {
+                return .Rejected { plan: .Invalid, reason: "Fabric mesh grant token is not valid or was revoked" }
+            }
+            let accepted = records[idx].clone()
+            let resolved_topic = interner.name(outcome.topic) ?? accepted.grant.topic.clone()
+            let resolved_kind = interner.name(outcome.kind) ?? "external"
+            // Release due schedules best-effort before appending the external event.
+            let _ = pi_bloodmode.mesh.events.materialize_due_locked_best_effort(mesh_root, cfg, now)
+            let event = try {
+                pi_bloodmode.mesh.events.append_locked(mesh_root, cfg, pi_bloodmode.mesh.events.InternalAppendInput {
+                    id: .None,
+                    topic: move resolved_topic,
+                    kind: move resolved_kind,
+                    from: pi_bloodmode.mesh.events.MessageSender {
+                        id: "external:${accepted.grant.grant_id}",
+                        name: "external",
+                        kind: .External,
+                        session_id: .None,
+                    },
+                    to: .None,
+                    text: .None,
+                    data_json: canonical_data.clone(),
+                    origin: .External,
+                    untrusted: true,
+                    grant_id: .Some(accepted.grant.grant_id.clone()),
+                    scheduled: .None,
+                    scope_sender: .None,
+                    trigger_turn: .None,
+                    max_event_bytes: .Some(accepted.max_event_bytes),
+                    now_ms: .Some(now),
+                })?
+            } catch {
+                ev_err => fail .EventError { error: ev_err },
+            }
+            let updated_grant = accepted.grant.clone()
+            updated_grant.uses = outcome.uses
+            records[idx] = GrantRecord {
+                grant: updated_grant.clone(),
+                token_hash_hex: accepted.token_hash_hex.clone(),
+                max_event_bytes: accepted.max_event_bytes,
+            }
+            write_grants_file(mesh_root, records, cfg.durability)?
+            .Consumed { event: move event, grant: move updated_grant }
+        }?
+    } catch {
+        std.sys.IoError { kind: ik, path } => fail .Io { kind: ik, path: path },
+        err => fail err,
+    }
+}
+
+pub fn hash_token_hex(token: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(token).view_of()))
+}
+
+pub fn is_valid_token_format(token: str) -> bool {
+    if token.len() != 43u64 {
+        return false
+    }
+    for i in 0u64..43u64 {
+        let b = token.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_grant_id(grant_id: str) -> bool {
+    if grant_id.is_empty() || grant_id.len() > 64u64 {
+        return false
+    }
+    for i in 0u64..grant_id.len() {
+        let b = grant_id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn grants_path(mesh_root: str) -> str {
+    std.path.join(mesh_root, "grants.json")
+}
+
+priv fn resolve_now_ms(explicit: Option<u64>) -> u64 needs { std.sys.Clock } {
+    if explicit is .Some(ms) {
+        return ms
+    }
+    let wall = pi_bloodmode.mesh.lock.now_wall_ms()
+    if wall <= 0i64 { 0u64 } else { wall.to_u64() }
+}
+
+priv fn generate_uuid() -> str needs { std.sys.Random } fails { MeshGrantError } {
+    let u = try { std.Uuid.v4()? } catch {
+        std.os.Errno { code } => fail .RandomFailed { errno: code },
+    }
+    u.text()
+}
+
+priv fn json_string(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn read_grants_strict(mesh_root: str) -> Vec<GrantRecord>
+    needs { std.sys.Fs } fails { MeshGrantError } {
+    let gpath = grants_path(mesh_root)
+    let st = try { std.sys.Fs.stat(gpath)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        std.sys.IoError { kind: ik, path } => fail .Io { kind: ik, path: path },
+    }
+    if st.len > MESH_MAX_GRANT_FILE_BYTES {
+        fail .DamagedGrantFile { reason: "grants.json exceeds maximum size" }
+    }
+    let text = try { std.sys.Fs.read_text(gpath)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        std.sys.IoError { kind: ik, path } => fail .Io { kind: ik, path: path },
+        std.Malformed { .. } => fail .DamagedGrantFile { reason: "invalid UTF-8 in grants.json" },
+    }
+    let root = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail .DamagedGrantFile { reason: "invalid JSON in grants.json" },
+    }
+    if !(root is .Object { .. }) {
+        fail .DamagedGrantFile { reason: "grants.json root must be an object" }
+    }
+    if field_u64(root, "format") != .Some(1u64) {
+        fail .DamagedGrantFile { reason: "unsupported grants.json format" }
+    }
+    let .Some(list_node) = root.get_view("grants") else {
+        fail .DamagedGrantFile { reason: "missing grants array" }
+    }
+    let .List { items } = list_node else {
+        fail .DamagedGrantFile { reason: "grants field must be an array" }
+    }
+    let out = Vec.new<GrantRecord>()
+    for i in 0u64..items.len() {
+        let .Some(rec) = decode_grant_record(items.get(i).clone()) else {
+            fail .DamagedGrantFile { reason: "invalid grant record" }
+        }
+        out.push(move rec)
+    }
+    out
+}
+
+priv fn write_grants_file(
+    mesh_root: str,
+    records: Vec<GrantRecord>,
+    durability: pi_bloodmode.config.MeshDurability,
+) needs { std.sys.Fs } fails { MeshGrantError } {
+    let out: str = "{\"format\":1,\"grants\":["
+    for i in 0u64..records.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(encode_grant_record(records[i]))
+    }
+    out.push("]}\n")
+    if out.len() > MESH_MAX_GRANT_FILE_BYTES {
+        fail .DamagedGrantFile { reason: "grants.json exceeds maximum size" }
+    }
+    try {
+        pi_bloodmode.mesh.lock.write_text_atomic(grants_path(mesh_root), out, durability)?
+    } catch {
+        std.sys.IoError { kind: ik, path } => fail .Io { kind: ik, path: path },
+    }
+}
+
+priv fn encode_grant_record(rec: GrantRecord) -> str {
+    let g = rec.grant
+    let out: str = "{\"grantId\":"
+    out.push(json_string(g.grant_id))
+    out.push(",\"topic\":")
+    out.push(json_string(g.topic))
+    if g.kind is .Some(k) {
+        out.push(",\"kind\":")
+        out.push(json_string(k))
+    }
+    out.push(",\"createdAt\":")
+    std.text.push_u64(mut out, g.created_at_ms)
+    out.push(",\"expiresAt\":")
+    std.text.push_u64(mut out, g.expires_at_ms)
+    out.push(",\"uses\":")
+    std.text.push_u64(mut out, g.uses)
+    out.push(",\"maxUses\":")
+    std.text.push_u64(mut out, g.max_uses)
+    out.push(",\"createdBy\":")
+    out.push(pi_bloodmode.mesh.events.encode_sender_json(g.created_by))
+    out.push(",\"hash\":")
+    out.push(json_string(rec.token_hash_hex))
+    out.push(",\"maxEventBytes\":")
+    std.text.push_u64(mut out, rec.max_event_bytes)
+    out.push("}")
+    out
+}
+
+priv fn decode_grant_record(node: std.json.Value) -> Option<GrantRecord> {
+    if !(node is .Object { .. }) { return .None }
+    let .Some(grant_id) = field_str(node, "grantId") else { return .None }
+    let .Some(topic) = field_str(node, "topic") else { return .None }
+    let .Some(hash) = field_str(node, "hash") else { return .None }
+    if !pi_bloodmode.storage.is_sha256_hex(hash) { return .None }
+    let .Some(created_at_ms) = field_u64(node, "createdAt") else { return .None }
+    let .Some(expires_at_ms) = field_u64(node, "expiresAt") else { return .None }
+    let .Some(uses) = field_u64(node, "uses") else { return .None }
+    let .Some(max_uses) = field_u64(node, "maxUses") else { return .None }
+    let .Some(max_event_bytes) = field_u64(node, "maxEventBytes") else { return .None }
+    let .Some(by_node) = node.get_view("createdBy") else { return .None }
+    let .Some(created_by) = pi_bloodmode.mesh.events.decode_sender_value(by_node.to_owned()) else { return .None }
+    let kind: Option<str> = match node.get_view("kind") {
+        .Some(kv) => match kv.as_str() {
+            .Some(s) => .Some(move s),
+            .None => return .None,
+        },
+        .None => .None,
+    }
+    .Some(GrantRecord {
+        grant: MeshGrant {
+            grant_id: move grant_id,
+            topic: move topic,
+            kind: move kind,
+            created_at_ms: created_at_ms,
+            expires_at_ms: expires_at_ms,
+            uses: uses,
+            max_uses: max_uses,
+            created_by: move created_by,
+        },
+        token_hash_hex: move hash,
+        max_event_bytes: max_event_bytes,
+    })
+}
+
+priv fn compare_grants(a: MeshGrant, b: MeshGrant) -> Ordering {
+    if a.created_at_ms < b.created_at_ms { return .Less }
+    if a.created_at_ms > b.created_at_ms { return .Greater }
+    pi_bloodmode.storage.compare_code_units(a.grant_id, b.grant_id)
+}
+
+priv fn sort_grants_in_place(mut xs: Vec<MeshGrant>) {
+    let i = 1u64
+    while i < xs.len() {
+        let cur = xs[i].clone()
+        let j = i
+        while j > 0u64 && compare_grants(xs[j - 1u64], cur) == .Greater {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = move cur
+        i += 1u64
+    }
+}
+
+priv fn field_str(node: std.json.Value, key: str) -> Option<str> {
+    match node.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn field_u64(node: std.json.Value, key: str) -> Option<u64> {
+    match node.get_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}

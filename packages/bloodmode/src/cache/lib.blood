@@ -1,0 +1,334 @@
+// Prompt-cache usage observation, hit/miss/read/write token counters, and idle warming eligibility policy.
+namespace pi_bloodmode.cache
+
+pub const CACHE_OBSERVATION_LIMIT: u64 = 256u64
+pub const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS: f64 = 0.05
+
+@derive(Show)
+pub struct CacheSample {
+    pub entry_id: str,
+    pub observed_at_ms: i64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub total_input_tokens: u64,
+    pub cache_read_share: f64,
+    pub reported_cost_usd: Option<f64> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CacheCounters {
+    pub requests: u64 = 0u64,
+    pub hits: u64 = 0u64,
+    pub misses: u64 = 0u64,
+    pub input_tokens: u64 = 0u64,
+    pub cache_read_tokens: u64 = 0u64,
+    pub cache_write_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+}
+
+@derive(Copy, Show)
+pub struct CacheMaintenanceTotals {
+    pub requests: u64 = 0u64,
+    pub tokens: u64 = 0u64,
+    pub reported_cost_usd: f64 = 0.0,
+    pub unknown_cost_requests: u64 = 0u64,
+    pub unknown_token_requests: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct CacheObservationWindow {
+    pub entries: u64 = 0u64,
+    pub limit: u64 = CACHE_OBSERVATION_LIMIT,
+    pub truncated: bool = false,
+    pub stopped_at: Option<str> = .None,
+}
+
+pub struct CacheObservation {
+    pub last_request: Option<CacheSample> = .None,
+    pub last_refresh: Option<CacheSample> = .None,
+    pub counters: CacheCounters = CacheCounters {},
+    pub maintenance: CacheMaintenanceTotals = CacheMaintenanceTotals {},
+    pub window: CacheObservationWindow = CacheObservationWindow {},
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CacheHistoryEntryKind {
+    AssistantMessage,
+    CacheWarmUsage,
+    Compaction,
+    BranchSummary,
+    ModelChange,
+    ThinkingLevelChange,
+    ContextEdit,
+    SystemMessage,
+    Other,
+}
+
+pub struct CacheHistoryEntry {
+    pub id: str,
+    pub parent_id: Option<str> = .None,
+    pub kind: CacheHistoryEntryKind,
+    pub provider: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub observed_at_ms: i64 = 0i64,
+    pub usage_known: bool = false,
+    pub input_tokens: u64 = 0u64,
+    pub cache_read_tokens: u64 = 0u64,
+    pub cache_write_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub reported_cost_usd: Option<f64> = .None,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WarmingEligibilityReason {
+    Eligible,
+    AlreadyWarming,
+    SessionClosed,
+    TurnInterrupted,
+    ProviderError,
+    AbandonedBranch,
+    UiMonitorOnly,
+    NoWakeableBackgroundWork,
+    ContinuationCertain,
+    InsufficientSavings,
+}
+
+@derive(Copy, Show)
+pub struct WarmingEligibilityInput {
+    pub already_warming: bool = false,
+    pub session_closed: bool = false,
+    pub turn_interrupted: bool = false,
+    pub provider_error: bool = false,
+    pub abandoned_branch: bool = false,
+    pub has_wake_spilled_task: bool = false,
+    pub has_ui_only_monitor: bool = false,
+    pub continuation_probability: f64 = 0.25,
+    pub miss_cost_usd: f64 = 0.0,
+    pub warm_cost_usd: f64 = 0.0,
+    pub min_expected_savings_usd: f64 = CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WarmingEligibilityDecision {
+    pub eligible: bool,
+    pub reason: WarmingEligibilityReason,
+}
+
+/// Constructs a prompt-cache sample from known token counters.
+/// Unknown or zero-input usage returns `.None` rather than reporting a 0% miss.
+pub fn build_cache_sample(
+    entry_id: str,
+    observed_at_ms: i64,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    output_tokens: u64,
+    reported_cost_usd: Option<f64> = .None,
+) -> Option<CacheSample> {
+    let .Some(s1) = pi_bloodmode.verified.checked_add_nat(input_tokens, cache_read_tokens) else { return .None }
+    let .Some(total_input) = pi_bloodmode.verified.checked_add_nat(s1, cache_write_tokens) else { return .None }
+    if total_input == 0u64 {
+        return .None
+    }
+    if pi_bloodmode.verified.checked_add_nat(total_input, output_tokens).is_none() {
+        return .None
+    }
+    let clean_cost: Option<f64> = match reported_cost_usd {
+        .Some(c) if is_valid_nonneg_price(c) => .Some(c),
+        _ => .None,
+    }
+    let share = cache_read_tokens.to_f64() / total_input.to_f64()
+    .Some(CacheSample {
+        entry_id: entry_id.clone(),
+        observed_at_ms: observed_at_ms,
+        input_tokens: input_tokens,
+        cache_read_tokens: cache_read_tokens,
+        cache_write_tokens: cache_write_tokens,
+        output_tokens: output_tokens,
+        total_input_tokens: total_input,
+        cache_read_share: share,
+        reported_cost_usd: clean_cost,
+    })
+}
+
+/// Bounded active-branch walk observing prompt-cache usage for `(target_provider, target_model)`.
+/// Never scans session files or abandoned branches.
+pub fn observe_prompt_cache(
+    entries_by_id: Map<str, CacheHistoryEntry>,
+    leaf_id: Option<str>,
+    target_provider: str,
+    target_model: str,
+    limit: u64 = CACHE_OBSERVATION_LIMIT,
+) -> CacheObservation {
+    let effective_limit = if limit == 0u64 { CACHE_OBSERVATION_LIMIT } else { limit }
+    let result = CacheObservation {
+        window: CacheObservationWindow {
+            entries: 0u64,
+            limit: effective_limit,
+            truncated: false,
+            stopped_at: .None,
+        },
+    }
+    let .Some(start_id) = leaf_id else {
+        result.window.stopped_at = .Some("history-unavailable")
+        return result
+    }
+    let seen = Set.new<str>()
+    let current_id: Option<str> = .Some(start_id.clone())
+    while result.window.entries < effective_limit {
+        let .Some(cid) = current_id else { break }
+        if seen.contains(cid) {
+            result.window.stopped_at = .Some("invalid-history")
+            break
+        }
+        let .Some(entry) = entries_by_id.lookup(cid) else {
+            result.window.stopped_at = .Some("missing-parent")
+            break
+        }
+        let _ = seen.insert(cid.clone())
+        result.window.entries += 1u64
+        if boundary_stop_label(entry.kind) is .Some(label) {
+            result.window.stopped_at = .Some(label)
+            break
+        }
+        let model_matches = entry.provider == .Some(target_provider.clone())
+            && entry.model == .Some(target_model.clone())
+        if entry.kind == .AssistantMessage && model_matches && entry.usage_known {
+            if build_cache_sample(
+                entry.id,
+                entry.observed_at_ms,
+                entry.input_tokens,
+                entry.cache_read_tokens,
+                entry.cache_write_tokens,
+                entry.output_tokens,
+                entry.reported_cost_usd,
+            ) is .Some(sample) {
+                record_request_sample(mut result.counters, sample)
+                if result.last_request.is_none() {
+                    result.last_request = .Some(move sample)
+                }
+            }
+        } else if entry.kind == .CacheWarmUsage && model_matches {
+            result.maintenance.requests += 1u64
+            if entry.usage_known {
+                if build_cache_sample(
+                    entry.id,
+                    entry.observed_at_ms,
+                    entry.input_tokens,
+                    entry.cache_read_tokens,
+                    entry.cache_write_tokens,
+                    entry.output_tokens,
+                    entry.reported_cost_usd,
+                ) is .Some(sample) {
+                    if result.last_refresh.is_none() {
+                        result.last_refresh = .Some(move sample)
+                    }
+                }
+                let tok_sum = checked_four_sum(
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    entry.cache_read_tokens,
+                    entry.cache_write_tokens,
+                )
+                match tok_sum {
+                    .Some(t) => match pi_bloodmode.verified.checked_add_nat(result.maintenance.tokens, t) {
+                        .Some(next_total) => result.maintenance.tokens = next_total,
+                        .None => result.maintenance.unknown_token_requests += 1u64,
+                    },
+                    .None => result.maintenance.unknown_token_requests += 1u64,
+                }
+            } else {
+                result.maintenance.unknown_token_requests += 1u64
+            }
+            match entry.reported_cost_usd {
+                .Some(c) if is_valid_nonneg_price(c) && is_valid_nonneg_price(result.maintenance.reported_cost_usd + c) => {
+                    result.maintenance.reported_cost_usd = result.maintenance.reported_cost_usd + c
+                },
+                _ => result.maintenance.unknown_cost_requests += 1u64,
+            }
+        }
+        current_id = entry.parent_id.clone()
+    }
+    if current_id.is_some() && result.window.stopped_at.is_none() {
+        result.window.truncated = true
+    }
+    result
+}
+
+/// Evaluates whether an idle prompt-cache refresh upgrade is eligible.
+/// Explicitly excludes UI-only monitors, interrupted turns, provider errors,
+/// abandoned branches, and refreshes below the minimum expected savings floor.
+pub fn evaluate_idle_warming_eligibility(input: WarmingEligibilityInput) -> WarmingEligibilityDecision {
+    if input.already_warming {
+        return WarmingEligibilityDecision { eligible: false, reason: .AlreadyWarming }
+    }
+    if input.session_closed {
+        return WarmingEligibilityDecision { eligible: false, reason: .SessionClosed }
+    }
+    if input.turn_interrupted {
+        return WarmingEligibilityDecision { eligible: false, reason: .TurnInterrupted }
+    }
+    if input.provider_error {
+        return WarmingEligibilityDecision { eligible: false, reason: .ProviderError }
+    }
+    if input.abandoned_branch {
+        return WarmingEligibilityDecision { eligible: false, reason: .AbandonedBranch }
+    }
+    if !input.has_wake_spilled_task {
+        let reason: WarmingEligibilityReason = if input.has_ui_only_monitor {
+            .UiMonitorOnly
+        } else {
+            .NoWakeableBackgroundWork
+        }
+        return WarmingEligibilityDecision { eligible: false, reason: reason }
+    }
+    if !(input.continuation_probability < 1.0) {
+        return WarmingEligibilityDecision { eligible: false, reason: .ContinuationCertain }
+    }
+    let savings = input.miss_cost_usd - input.warm_cost_usd
+    if !is_finite_f64(savings) || savings < input.min_expected_savings_usd {
+        return WarmingEligibilityDecision { eligible: false, reason: .InsufficientSavings }
+    }
+    WarmingEligibilityDecision { eligible: true, reason: .Eligible }
+}
+
+priv fn boundary_stop_label(kind: CacheHistoryEntryKind) -> Option<str> {
+    match kind {
+        .Compaction => .Some("compaction"),
+        .BranchSummary => .Some("branch_summary"),
+        .ModelChange => .Some("model_change"),
+        .ThinkingLevelChange => .Some("thinking_level_change"),
+        .ContextEdit => .Some("context_edit"),
+        .SystemMessage => .Some("message"),
+        .AssistantMessage | .CacheWarmUsage | .Other => .None,
+    }
+}
+
+priv fn record_request_sample(mut counters: CacheCounters, sample: CacheSample) {
+    counters.requests += 1u64
+    if sample.cache_read_tokens > 0u64 {
+        counters.hits += 1u64
+    } else {
+        counters.misses += 1u64
+    }
+    counters.input_tokens = pi_bloodmode.verified.saturating_add_nat(counters.input_tokens, sample.input_tokens)
+    counters.cache_read_tokens = pi_bloodmode.verified.saturating_add_nat(counters.cache_read_tokens, sample.cache_read_tokens)
+    counters.cache_write_tokens = pi_bloodmode.verified.saturating_add_nat(counters.cache_write_tokens, sample.cache_write_tokens)
+    counters.output_tokens = pi_bloodmode.verified.saturating_add_nat(counters.output_tokens, sample.output_tokens)
+}
+
+priv fn checked_four_sum(a: u64, b: u64, c: u64, d: u64) -> Option<u64> {
+    let .Some(s1) = pi_bloodmode.verified.checked_add_nat(a, b) else { return .None }
+    let .Some(s2) = pi_bloodmode.verified.checked_add_nat(s1, c) else { return .None }
+    pi_bloodmode.verified.checked_add_nat(s2, d)
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    v == v && (v - v) == 0.0
+}
+
+priv fn is_valid_nonneg_price(v: f64) -> bool {
+    is_finite_f64(v) && v >= 0.0
+}

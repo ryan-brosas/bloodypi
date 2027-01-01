@@ -1,0 +1,357 @@
+// AI telemetry schema (pi.ai.request, pi.ai.poll, stream events, duration/token/cost metrics) and request observer.
+namespace pi_ai.telemetry
+
+pub const AI_TELEMETRY_SCHEMA_NAME: str = "pi.ai"
+pub const AI_TELEMETRY_SCHEMA_VERSION: u64 = 1u64
+
+pub const SPAN_AI_REQUEST: str = "pi.ai.request"
+pub const SPAN_AI_POLL: str = "pi.ai.poll"
+pub const EVENT_FIRST_CHUNK: str = "pi.ai.first_chunk"
+pub const EVENT_BLOCK: str = "pi.ai.block"
+
+pub const METRIC_REQUEST_DURATION: str = "pi.ai.request.duration"
+pub const METRIC_FIRST_CHUNK_DURATION: str = "pi.ai.first_chunk.duration"
+pub const METRIC_TOKENS: str = "pi.ai.tokens"
+pub const METRIC_COST: str = "pi.ai.cost"
+
+pub const ERROR_MESSAGE_MAX_CHARS: u64 = 500u64
+
+/// Builds the serializable Pi AI telemetry schema (`pi.ai.request`, `pi.ai.poll`, block/first-chunk events,
+/// and request duration, TTFT, token, and cost metrics) over the upstream 8-file `pi_telemetry` core.
+pub fn ai_telemetry_schema() -> pi_telemetry.TelemetrySchemaDefinition {
+    let spans: Map<str, pi_telemetry.TelemetrySpanDefinition> = Map.new()
+    spans.insert(SPAN_AI_REQUEST.clone(), build_request_span_def("One logical model request, including authentication and provider setup."))
+    spans.insert(SPAN_AI_POLL.clone(), build_request_span_def("One deferred-response poll, not the deferred request's lifetime."))
+
+    let dur_attrs: Map<str, pi_telemetry.metrics.TelemetryMetricAttributeDefinition> = Map.new()
+    dur_attrs.insert("provider", provider_metric_attr())
+    dur_attrs.insert("model", model_metric_attr())
+    dur_attrs.insert("stop", stop_metric_attr(true))
+
+    let ttft_attrs: Map<str, pi_telemetry.metrics.TelemetryMetricAttributeDefinition> = Map.new()
+    ttft_attrs.insert("provider", provider_metric_attr())
+    ttft_attrs.insert("model", model_metric_attr())
+
+    let tok_attrs: Map<str, pi_telemetry.metrics.TelemetryMetricAttributeDefinition> = Map.new()
+    tok_attrs.insert("provider", provider_metric_attr())
+    tok_attrs.insert("model", model_metric_attr())
+    tok_attrs.insert("kind", pi_telemetry.metrics.TelemetryMetricAttributeDefinition {
+        description: "Token usage category.",
+        cardinality: .Some(.Low),
+        kind: .Str { values: .Some(["input", "output", "cache_read", "cache_write"]) },
+        required: true,
+    })
+
+    let cost_attrs: Map<str, pi_telemetry.metrics.TelemetryMetricAttributeDefinition> = Map.new()
+    cost_attrs.insert("provider", provider_metric_attr())
+    cost_attrs.insert("model", model_metric_attr())
+
+    let metrics: Map<str, pi_telemetry.metrics.TelemetryMetricDefinition> = Map.new()
+    metrics.insert(METRIC_REQUEST_DURATION.clone(), pi_telemetry.metrics.TelemetryMetricDefinition {
+        kind: .Histogram,
+        description: "Logical request or poll duration.",
+        unit: .Some("ms"),
+        attributes: move dur_attrs,
+    })
+    metrics.insert(METRIC_FIRST_CHUNK_DURATION.clone(), pi_telemetry.metrics.TelemetryMetricDefinition {
+        kind: .Histogram,
+        description: "Time to the first normalized stream event.",
+        unit: .Some("ms"),
+        attributes: move ttft_attrs,
+    })
+    metrics.insert(METRIC_TOKENS.clone(), pi_telemetry.metrics.TelemetryMetricDefinition {
+        kind: .Counter,
+        description: "Reported model token usage; pending and deferred polls are excluded.",
+        unit: .Some("token"),
+        attributes: move tok_attrs,
+    })
+    metrics.insert(METRIC_COST.clone(), pi_telemetry.metrics.TelemetryMetricDefinition {
+        kind: .Counter,
+        description: "Reported model cost; pending and deferred polls are excluded.",
+        unit: .Some("USD"),
+        attributes: move cost_attrs,
+    })
+
+    pi_telemetry.define_telemetry_schema(pi_telemetry.TelemetrySchemaDefinition {
+        version: AI_TELEMETRY_SCHEMA_VERSION,
+        spans: move spans,
+        metrics: move metrics,
+    })
+}
+
+/// Validates `ai_telemetry_schema()` at construction time via `create_typed_span_starter` and `create_typed_metrics`.
+pub fn validate_ai_telemetry_schema() -> Result<(), str> {
+    let schema = ai_telemetry_schema()
+    let span_res: Result<pi_telemetry.TypedSpanStarter, pi_telemetry.DuplicateSpanNameError> =
+        try pi_telemetry.create_typed_span_starter(pi_telemetry.TelemetryContextHandle.root(), [schema])
+    if span_res is .Err(e) {
+        return .Err("duplicate span name: ${e.name}")
+    }
+    let schema2 = ai_telemetry_schema()
+    let metric_res: Result<pi_telemetry.metrics.TypedTelemetryMetrics, pi_telemetry.metrics.TypedMetricsError> =
+        try pi_telemetry.metrics.create_typed_metrics([schema2])
+    if metric_res is .Err(e) {
+        return .Err(match e {
+            .DuplicateMetricName { name } => "duplicate metric name: ${name}",
+            .HighCardinalityAttribute { metric, attribute } => "high-cardinality metric attr: ${metric}.${attribute}",
+            .UnknownMetric { name } => "unknown metric: ${name}",
+            .WrongMetricKind { name, .. } => "wrong metric kind: ${name}",
+        })
+    }
+    .Ok(())
+}
+
+/// Options for starting a `RequestObserver` span.
+pub struct ObserveRequestOptions {
+    pub provider: str,
+    pub api: str,
+    pub model: str,
+    pub reasoning: Option<str> = .None,
+    pub poll: bool = false,
+    pub parent: pi_telemetry.TelemetryContextHandle = pi_telemetry.TelemetryContextHandle.root(),
+}
+
+/// Observes a model request or poll lifecycle, emitting span events and metrics via `pi_telemetry.Telemetry`.
+pub struct RequestObserver {
+    pub span: pi_telemetry.TelemetryContextHandle,
+    priv provider: str,
+    priv model: str,
+    priv poll: bool,
+    priv started_ns: u64,
+    priv saw_first_chunk: bool = false,
+    priv finished: bool = false,
+    priv tool_chars: Map<u64, u64> = Map.new(),
+}
+
+pub fn RequestObserver.start(
+    opts: ObserveRequestOptions,
+) -> RequestObserver needs { pi_telemetry.Telemetry, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    let attrs: Map<str, pi_telemetry.AttributeValue> = Map.new()
+    attrs.insert("provider", .Str(opts.provider.clone()))
+    attrs.insert("api", .Str(opts.api.clone()))
+    attrs.insert("model", .Str(opts.model.clone()))
+    if opts.reasoning is .Some(r) {
+        if !r.is_empty() { attrs.insert("reasoning", .Str(r.clone())) }
+    }
+    let span_name = if opts.poll { SPAN_AI_POLL } else { SPAN_AI_REQUEST }
+    let span = pi_telemetry.Telemetry.open_span(opts.parent, pi_telemetry.SpanOptions {
+        name: span_name,
+        attributes: move attrs,
+    })
+    RequestObserver {
+        span: move span,
+        provider: opts.provider.clone(),
+        model: opts.model.clone(),
+        poll: opts.poll,
+        started_ns: started_ns,
+    }
+}
+
+/// Records `pi.ai.first_chunk`, TTFT histogram, and completed block size events (never content).
+pub fn RequestObserver.on_event(
+    mut obs: RequestObserver,
+    event: pi_ai.types.MessageUpdateDelta,
+) needs { pi_telemetry.Telemetry, std.sys.Clock } {
+    if !obs.saw_first_chunk {
+        obs.saw_first_chunk = true
+        pi_telemetry.Telemetry.add_event(obs.span, EVENT_FIRST_CHUNK, Map.new())
+        let ttft_ms = elapsed_ms(obs.started_ns, std.sys.Clock.now())
+        pi_telemetry.Telemetry.record_histogram(
+            METRIC_FIRST_CHUNK_DURATION,
+            .Some("Time to the first normalized stream event."),
+            .Some("ms"),
+            .None,
+            ttft_ms,
+            base_metric_attrs(obs.provider, obs.model),
+            .Some(obs.span.clone_handle()),
+        )
+    }
+
+    match event {
+        .ToolCallDelta { content_index, delta } => {
+            let prev = obs.tool_chars.lookup(content_index) ?? 0u64
+            obs.tool_chars.insert(content_index, prev + delta.len())
+        },
+        .TextEnd { content_index, content } => emit_block_event(obs.span, "text", content_index, content.len(), .None),
+        .ThinkingEnd { content_index, content } => emit_block_event(obs.span, "thinking", content_index, content.len(), .None),
+        .ToolCallEnd { content_index, tool_call } => {
+            let chars = obs.tool_chars.remove(content_index) ?? 0u64
+            let tool_name: Option<str> = match tool_call { .ToolCall { name, .. } => .Some(name.clone()), _ => .None }
+            emit_block_event(obs.span, "tool_call", content_index, chars, tool_name)
+        },
+        _ => (),
+    }
+}
+
+/// Finalizes the request span with usage/cost attributes, error status (bounded to 500 chars), and metrics.
+pub fn RequestObserver.on_result(
+    mut obs: RequestObserver,
+    message: Option<pi_ai.types.Message>,
+) needs { pi_telemetry.Telemetry, std.sys.Clock } {
+    if obs.finished { return }
+    obs.finished = true
+    let failed = false
+    let err_detail: Option<pi_telemetry.SpanError> = .None
+
+    if message is .Some(msg) {
+        let stop_reason = msg.stop_reason ?? pi_ai.types.StopReason.Stop
+        let stop_str = pi_ai.types.stop_reason_to_str(stop_reason)
+        let usage = msg.usage ?? pi_ai.types.Usage {}
+
+        let end_attrs: Map<str, pi_telemetry.AttributeValue> = Map.new()
+        end_attrs.insert("stop", .Str(stop_str.clone()))
+        end_attrs.insert("usage.input", .Num(usage.input.to_f64()))
+        end_attrs.insert("usage.output", .Num(usage.output.to_f64()))
+        end_attrs.insert("usage.cache_read", .Num(usage.cache_read.to_f64()))
+        end_attrs.insert("usage.cache_write", .Num(usage.cache_write.to_f64()))
+        end_attrs.insert("cost.total", .Num(usage.cost.total))
+        if msg.response_id is .Some(rid) {
+            if !rid.is_empty() { end_attrs.insert("response.id", .Str(rid.clone())) }
+        }
+        pi_telemetry.Telemetry.set_attributes(obs.span, end_attrs)
+
+        if stop_reason == .Error {
+            let err_msg = pi_ai.utils.text.owned_slice(msg.error_message ?? "", 0u64, ERROR_MESSAGE_MAX_CHARS)
+            failed = true
+            err_detail = .Some(pi_telemetry.SpanError { name: "provider_error", message: move err_msg })
+            pi_telemetry.Telemetry.set_status(obs.span, .Error { error: pi_telemetry.clone_opt_span_error(err_detail) })
+        }
+
+        let duration_ms = elapsed_ms(obs.started_ns, std.sys.Clock.now())
+        let dur_attrs = base_metric_attrs(obs.provider, obs.model)
+        dur_attrs.insert("stop", .Str(move stop_str))
+        pi_telemetry.Telemetry.record_histogram(
+            METRIC_REQUEST_DURATION,
+            .Some("Logical request or poll duration."),
+            .Some("ms"),
+            .None,
+            duration_ms,
+            dur_attrs,
+            .Some(obs.span.clone_handle()),
+        )
+
+        let record_usage = !obs.poll || (stop_reason != .Pending && stop_reason != .Deferred)
+        if record_usage {
+            record_token_counter(obs.provider, obs.model, "input", usage.input)
+            record_token_counter(obs.provider, obs.model, "output", usage.output)
+            record_token_counter(obs.provider, obs.model, "cache_read", usage.cache_read)
+            record_token_counter(obs.provider, obs.model, "cache_write", usage.cache_write)
+            pi_telemetry.Telemetry.record_counter(
+                METRIC_COST,
+                .Some("Reported model cost; pending and deferred polls are excluded."),
+                .Some("USD"),
+                usage.cost.total,
+                base_metric_attrs(obs.provider, obs.model),
+            )
+        }
+    }
+
+    pi_telemetry.Telemetry.settle_span(obs.span, failed, err_detail)
+}
+
+priv fn provider_metric_attr() -> pi_telemetry.metrics.TelemetryMetricAttributeDefinition {
+    pi_telemetry.metrics.TelemetryMetricAttributeDefinition {
+        description: "Provider identifier.",
+        cardinality: .Some(.Low),
+        kind: .Str {},
+        required: true,
+    }
+}
+
+priv fn model_metric_attr() -> pi_telemetry.metrics.TelemetryMetricAttributeDefinition {
+    pi_telemetry.metrics.TelemetryMetricAttributeDefinition {
+        description: "Requested model identifier.",
+        cardinality: .Some(.Low),
+        kind: .Str {},
+        required: true,
+    }
+}
+
+priv fn stop_metric_attr(required: bool) -> pi_telemetry.metrics.TelemetryMetricAttributeDefinition {
+    pi_telemetry.metrics.TelemetryMetricAttributeDefinition {
+        description: "Normalized stop reason.",
+        cardinality: .Some(.Low),
+        kind: .Str { values: .Some(["pending", "stop", "length", "toolUse", "error", "aborted", "deferred"]) },
+        required: required,
+    }
+}
+
+priv fn attr_def(description: str, cardinality: pi_telemetry.TelemetryCardinality, move kind: pi_telemetry.TelemetryAttributeValues) -> pi_telemetry.TelemetryAttributeDefinition {
+    pi_telemetry.TelemetryAttributeDefinition { description: description.clone(), cardinality: .Some(cardinality), kind: move kind }
+}
+
+priv fn build_request_span_def(description: str) -> pi_telemetry.TelemetrySpanDefinition {
+    let start_attrs: Map<str, pi_telemetry.TelemetryStartAttributeDefinition> = Map.new()
+    start_attrs.insert("provider", pi_telemetry.TelemetryStartAttributeDefinition { attribute: attr_def("Provider identifier.", .Low, .Str {}), required: true })
+    start_attrs.insert("api", pi_telemetry.TelemetryStartAttributeDefinition { attribute: attr_def("API identifier.", .Low, .Str {}), required: true })
+    start_attrs.insert("model", pi_telemetry.TelemetryStartAttributeDefinition { attribute: attr_def("Requested model identifier.", .Low, .Str {}), required: true })
+    start_attrs.insert("reasoning", pi_telemetry.TelemetryStartAttributeDefinition { attribute: attr_def("Scalar requested reasoning level.", .Low, .Str {}), required: false })
+
+    let end_attrs: Map<str, pi_telemetry.TelemetryAttributeDefinition> = Map.new()
+    end_attrs.insert("stop", attr_def("Normalized stop reason.", .Low, .Str { values: .Some(["pending", "stop", "length", "toolUse", "error", "aborted", "deferred"]) }))
+    end_attrs.insert("usage.input", attr_def("Uncached input tokens.", .Low, .Num {}))
+    end_attrs.insert("usage.output", attr_def("Output tokens.", .Low, .Num {}))
+    end_attrs.insert("usage.cache_read", attr_def("Cache-read tokens.", .Low, .Num {}))
+    end_attrs.insert("usage.cache_write", attr_def("Cache-write tokens.", .Low, .Num {}))
+    end_attrs.insert("cost.total", attr_def("Total request cost in USD.", .Low, .Num {}))
+    end_attrs.insert("response.id", attr_def("Provider response identifier.", .High, .Str {}))
+
+    let block_attrs: Map<str, pi_telemetry.TelemetryEventAttributeDefinition> = Map.new()
+    block_attrs.insert("type", pi_telemetry.TelemetryEventAttributeDefinition { attribute: attr_def("Block kind.", .Low, .Str { values: .Some(["text", "thinking", "tool_call"]) }), required: true })
+    block_attrs.insert("index", pi_telemetry.TelemetryEventAttributeDefinition { attribute: attr_def("Content block index.", .Low, .Num {}), required: true })
+    block_attrs.insert("chars", pi_telemetry.TelemetryEventAttributeDefinition { attribute: attr_def("Character count.", .Low, .Num {}), required: true })
+    block_attrs.insert("tool", pi_telemetry.TelemetryEventAttributeDefinition { attribute: attr_def("Tool name, for tool-call blocks only.", .Low, .Str {}), required: false })
+
+    let events: Map<str, pi_telemetry.TelemetryEventDefinition> = Map.new()
+    events.insert(EVENT_FIRST_CHUNK.clone(), pi_telemetry.TelemetryEventDefinition { description: "First normalized stream event delivered." })
+    events.insert(EVENT_BLOCK.clone(), pi_telemetry.TelemetryEventDefinition { description: "A completed content block; content is never recorded.", attributes: move block_attrs })
+
+    pi_telemetry.TelemetrySpanDefinition {
+        description: description.clone(),
+        parents: .Any,
+        start_attributes: move start_attrs,
+        end_attributes: move end_attrs,
+        events: move events,
+        status: pi_telemetry.TelemetrySpanStatusRule { error_when: "stop reason is error" },
+    }
+}
+
+priv fn base_metric_attrs(provider: str, model: str) -> Map<str, pi_telemetry.AttributeValue> {
+    let attrs: Map<str, pi_telemetry.AttributeValue> = Map.new()
+    attrs.insert("provider", .Str(provider.clone()))
+    attrs.insert("model", .Str(model.clone()))
+    attrs
+}
+
+priv fn record_token_counter(provider: str, model: str, kind: str, count: u64) needs { pi_telemetry.Telemetry } {
+    let attrs = base_metric_attrs(provider, model)
+    attrs.insert("kind", .Str(kind.clone()))
+    pi_telemetry.Telemetry.record_counter(
+        METRIC_TOKENS,
+        .Some("Reported model token usage; pending and deferred polls are excluded."),
+        .Some("token"),
+        count.to_f64(),
+        attrs,
+    )
+}
+
+priv fn emit_block_event(
+    span: pi_telemetry.TelemetryContextHandle,
+    block_type: str,
+    index: u64,
+    chars: u64,
+    tool_name: Option<str>,
+) needs { pi_telemetry.Telemetry } {
+    let attrs: Map<str, pi_telemetry.AttributeValue> = Map.new()
+    attrs.insert("type", .Str(block_type.clone()))
+    attrs.insert("index", .Num(index.to_f64()))
+    attrs.insert("chars", .Num(chars.to_f64()))
+    if tool_name is .Some(name) { attrs.insert("tool", .Str(name.clone())) }
+    pi_telemetry.Telemetry.add_event(span, EVENT_BLOCK, attrs)
+}
+
+priv fn elapsed_ms(started_ns: u64, now_ns: u64) -> f64 {
+    if now_ns <= started_ns { return 0.0 }
+    (now_ns - started_ns).to_f64() / 1_000_000.0
+}

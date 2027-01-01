@@ -1,0 +1,271 @@
+// Tests for pi_bloodmode.mesh: MeshStore facade, reserved guest namespace prefixes, and cas.list_keys.
+namespace pi_bloodmode.mesh
+
+priv fn sender() -> pi_bloodmode.mesh.events.MessageSender {
+    pi_bloodmode.mesh.events.MessageSender {
+        id: "actor:1",
+        name: "worker",
+        kind: .Actor,
+        session_id: .None,
+    }
+}
+
+test "reserved guest prefixes block guest put and delete while allowing internal writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("store-host")
+        let store = MeshStore.open("/mesh-reserved")?
+        let reserved: Vec<str> = [
+            "decisions/dec_12345678",
+            "state/head",
+            "schema/tx-1",
+            "topology/participants/p1",
+            "control/cmd-1",
+            "actors/worker-1",
+            "sessions/s-1",
+            "residency/host-1",
+        ]
+        for key in reserved {
+            assert is_reserved_guest_key(key)
+            let gp = store.put_guest(PutKvInput {
+                key: key.clone(),
+                value_json: "{\"v\":1}",
+                actor_id: "guest",
+                actor_name: "guest",
+                now_ms: .Some(100u64),
+            })?
+            assert !gp.ok && gp.plan == "ReservedKey"
+            let gd = store.delete_guest(DeleteKvInput { key: key.clone() })?
+            assert !gd.ok && gd.plan == "ReservedKey"
+
+            // Trusted internal subsystem writes succeed on every reserved prefix.
+            let ip = store.put_internal(PutKvInput {
+                key: key.clone(),
+                value_json: "{\"trusted\":true}",
+                actor_id: "host",
+                actor_name: "host",
+                now_ms: .Some(100u64),
+            })?
+            assert ip.ok && ip.plan == "PutNext"
+            assert store.get_internal(key)?.is_some()
+        }
+
+        // Residency keys are private host state: blocked from guest get and filtered from guest list.
+        assert is_private_guest_key("residency/host-1")
+        let private_refused = try {
+            let _ = store.get_guest("residency/host-1")?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            _ => ?,
+        }
+        assert private_refused
+        let guest_listed = store.list_guest("", 100u64)?
+        for entry in guest_listed {
+            assert !is_private_guest_key(entry.key)
+        }
+        assert guest_listed.len() == 7u64
+        assert store.list_internal("")?.len() == 8u64
+
+        // Guest can still delete and write normal public keys, while reserved delete stays blocked.
+        assert !is_reserved_guest_key("notes/item-1")
+        assert !is_reserved_guest_key("decisions_public")
+        assert !is_reserved_guest_key("stateful/key")
+        let pub_put = store.put_guest(PutKvInput {
+            key: "notes/item-1",
+            value_json: "{\"msg\":\"hello\"}",
+            if_version: .Some(0u64),
+            actor_id: "guest",
+            actor_name: "guest",
+            now_ms: .Some(101u64),
+        })?
+        assert pub_put.ok && pub_put.version == 9u64
+        let pub_got = store.get_guest("notes/item-1")?
+        assert pub_got.is_some()
+        let pub_del = store.delete_guest(DeleteKvInput { key: "notes/item-1", if_version: .Some(9u64) })?
+        assert pub_del.ok && pub_del.plan == "DeleteNext"
+
+        // Internal delete succeeds on reserved key.
+        let int_del = store.delete_internal(DeleteKvInput { key: "control/cmd-1" })?
+        assert int_del.ok && int_del.plan == "DeleteNext"
+    }
+}
+
+test "cas list_keys sorts lexicographically filters by prefix and validates invalid prefixes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("store-host")
+        let path = "/list-state.json"
+        assert pi_bloodmode.mesh.cas.list_keys(path, "")?.is_empty()
+        assert pi_bloodmode.mesh.cas.put(path, "z/1", true, 0u64, "1", "a", "A", 1u64, 100u64)?.ok
+        assert pi_bloodmode.mesh.cas.put(path, "a/2", true, 0u64, "2", "a", "A", 2u64, 100u64)?.ok
+        assert pi_bloodmode.mesh.cas.put(path, "a/1", true, 0u64, "3", "a", "A", 3u64, 100u64)?.ok
+        assert pi_bloodmode.mesh.cas.put(path, "b/1", true, 0u64, "4", "a", "A", 4u64, 100u64)?.ok
+
+        let all = pi_bloodmode.mesh.cas.list_keys(path, "")?
+        assert all.len() == 4u64
+        assert all[0].key == "a/1"
+        assert all[1].key == "a/2"
+        assert all[2].key == "b/1"
+        assert all[3].key == "z/1"
+
+        let only_a = pi_bloodmode.mesh.cas.list_keys(path, "a/")?
+        assert only_a.len() == 2u64
+        assert only_a[0].key == "a/1"
+        assert only_a[1].key == "a/2"
+
+        assert pi_bloodmode.mesh.cas.list_keys(path, "missing/")?.is_empty()
+
+        let bad_prefix = try {
+            let _ = pi_bloodmode.mesh.cas.list_keys(path, "__proto__")?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            _ => ?,
+        }
+        assert bad_prefix
+    }
+}
+
+test "mesh store facade ties kv events schedules grants and reserved topic guards together" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set_hostname("store-host")
+        let cfg = pi_bloodmode.config.MeshConfig { durability: .Fsync }
+        let store = MeshStore.from_mesh_config("/mesh-facade", cfg)
+        let _ = MeshStore.open(store.root, store.config)?
+
+        // Guest publish and schedule reject reserved host topics.
+        let guest_pub_refused = try {
+            let _ = store.publish_guest(pi_bloodmode.mesh.events.PublishInput {
+                topic: "fabric.control.halt",
+                from: sender(),
+                now_ms: .Some(1_000u64),
+            })?
+            false
+        } catch {
+            pi_bloodmode.mesh.events.MeshEventError.ReservedTopic { .. } => true,
+            _ => ?,
+        }
+        assert guest_pub_refused
+
+        let guest_sched_refused = try {
+            let _ = store.schedule_guest(pi_bloodmode.mesh.events.ScheduleInput {
+                topic: "fabric.participant.lifecycle",
+                from: sender(),
+                when: .AfterMs { ms: 1_000u64 },
+                now_ms: .Some(1_000u64),
+            })?
+            false
+        } catch {
+            pi_bloodmode.mesh.events.MeshEventError.ReservedTopic { .. } => true,
+            _ => ?,
+        }
+        assert guest_sched_refused
+
+        // Internal publish + schedule + external grant all share monotonic sequences on one mesh root.
+        let e1 = store.publish(pi_bloodmode.mesh.events.PublishInput {
+            topic: "work",
+            from: sender(),
+            text: .Some("start"),
+            now_ms: .Some(1_000u64),
+        })?
+        let _ = store.schedule_guest(pi_bloodmode.mesh.events.ScheduleInput {
+            topic: "work",
+            from: sender(),
+            text: .Some("timer"),
+            when: .AfterMs { ms: 500u64 },
+            key: .Some("k1"),
+            now_ms: .Some(1_000u64),
+        })?
+        let granted = store.create_grant(pi_bloodmode.mesh.grants.CreateGrantInput {
+            topic: "work",
+            kind: .Some("webhook"),
+            ttl_ms: 60_000u64,
+            uses: 1u64,
+            created_by: sender(),
+            now_ms: .Some(1_000u64),
+        })?
+        let consumed = store.publish_with_grant(pi_bloodmode.mesh.grants.GrantPublishInput {
+            token: move granted.token,
+            data_json: .Some("{\"done\":true}"),
+            now_ms: .Some(2_000u64),
+        })?
+        assert consumed is .Consumed { .. }
+
+        // Timer (due at 1500) materialized ahead of external post (at 2000).
+        let page = store.read_events(pi_bloodmode.mesh.events.ReadEventsInput {
+            topic: .Some("work"),
+            now_ms: .Some(2_000u64),
+        })?
+        assert page.events.len() == 3u64
+        assert page.events[0].id == e1.id && page.events[0].seq == 1u64
+        assert page.events[1].text == .Some("timer") && page.events[1].seq == 2u64
+        assert page.events[2].origin == .External && page.events[2].seq == 3u64
+        assert store.latest_sequence() == 3u64
+    }
+}
+
+test "mesh store durable fsync kv events schedules and grants on real host filesystem" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-mesh-real-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "mesh")
+        let store = MeshStore.open(root, MeshStoreConfig { durability: .Fsync })?
+
+        assert store.put_guest(PutKvInput {
+            key: "decisions/d1",
+            value_json: "1",
+            actor_id: "guest",
+            actor_name: "guest",
+        })?.plan == "ReservedKey"
+        assert store.put_internal(PutKvInput {
+            key: "decisions/d1",
+            value_json: "{\"status\":\"open\"}",
+            actor_id: "host",
+            actor_name: "host",
+        })?.ok
+        assert store.list_internal("decisions/")?.len() == 1u64
+
+        let _ = store.publish(pi_bloodmode.mesh.events.PublishInput {
+            topic: "deploy",
+            from: sender(),
+            text: .Some("live-fs"),
+            now_ms: .Some(10_000u64),
+        })?
+        let _ = store.schedule(pi_bloodmode.mesh.events.ScheduleInput {
+            topic: "deploy",
+            from: sender(),
+            text: .Some("scheduled-fs"),
+            when: .AfterMs { ms: 500u64 },
+            key: .Some("k-real"),
+            now_ms: .Some(10_000u64),
+        })?
+        let created = store.create_grant(pi_bloodmode.mesh.grants.CreateGrantInput {
+            topic: "deploy",
+            kind: .Some("hook"),
+            ttl_ms: 60_000u64,
+            uses: 1u64,
+            created_by: sender(),
+            now_ms: .Some(10_000u64),
+        })?
+        let raw_tok = std.Redacted.expose(created.token).to_owned()
+        let grants_stat = std.sys.Fs.stat(store.grants_path())?
+        assert (grants_stat.mode & 511u16) == 384u16
+        assert !std.sys.Fs.read_text(store.grants_path())?.contains(raw_tok)
+
+        let posted = store.publish_with_grant(pi_bloodmode.mesh.grants.GrantPublishInput {
+            token: move created.token,
+            data_json: .Some("{\"host\":true}"),
+            now_ms: .Some(11_000u64),
+        })?
+        assert posted is .Consumed { .. }
+
+        let page = store.read_events(pi_bloodmode.mesh.events.ReadEventsInput {
+            topic: .Some("deploy"),
+            now_ms: .Some(11_000u64),
+        })?
+        assert page.events.len() == 3u64
+        assert page.events[0].text == .Some("live-fs")
+        assert page.events[1].text == .Some("scheduled-fs")
+        assert page.events[2].origin == .External
+        assert !std.sys.Fs.exists(store.lock_path())?
+    }
+}

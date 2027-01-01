@@ -1,0 +1,964 @@
+// Single authoritative ActionRegistry and ActionDispatcher service orchestrating resolution, policy, authority, repairs, normalization, schema validation, approval, binding lifecycle, dispatch, and Trace V1 recording.
+namespace pi_bloodmode.registry
+
+pub const DEFAULT_ACTION_LIST_LIMIT: u64 = 100u64
+pub const MAX_ACTION_LIST_LIMIT: u64 = 1_000u64
+pub const MAX_VALIDATION_MESSAGE_CHARS: u64 = 2_000u64
+
+pub fn action_list_limit(limit: u64) -> u64 {
+    if limit == 0u64 {
+        DEFAULT_ACTION_LIST_LIMIT
+    } else {
+        std.num.clamp(limit, 1u64, MAX_ACTION_LIST_LIMIT)
+    }
+}
+
+// ============================================================================
+// ActionDispatcher effect service
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ActionDispatchContext {
+    pub action_ref: str,
+    pub provider: str,
+    pub action_name: str,
+    pub binding_id: str,
+    pub generation: u64,
+    pub nested_tool_call_id: str,
+    pub parent_tool_call_id: Option<str> = .None,
+    pub cwd: str = "",
+    pub scope: Option<pi_bloodmode.protocol.scope.PrincipalScope> = .None,
+}
+
+@derive(Eq, Show)
+pub enum ActionDispatchResult {
+    Ok {
+        result_json: str,
+        truncated: bool = false,
+    },
+    Err {
+        message: str,
+        outcome: pi_bloodmode.audit.ExecutionOutcome = .Failed,
+    },
+}
+
+/// Shareable effect service executing a validated, approved provider action.
+pub shareable service ActionDispatcher default NullActionDispatcher {
+    fn dispatch(ref_str: str, args_json: str, ctx: ActionDispatchContext) -> ActionDispatchResult
+}
+
+/// Fail-closed default dispatcher rejecting execution when no runtime handler is provided.
+pub layer NullActionDispatcher: ActionDispatcher {
+    fn dispatch(ref_str: str, _args_json: str, _ctx: ActionDispatchContext) -> ActionDispatchResult {
+        .Err {
+            message: "no ActionDispatcher attached for ${ref_str}",
+            outcome: .Failed,
+        }
+    }
+}
+
+// ============================================================================
+// ActionRegistry types
+// ============================================================================
+
+pub struct ResolvedAction {
+    pub descriptor: pi_bloodmode.protocol.ActionDescriptor,
+    pub ref_str: str,
+    pub provider: str,
+    pub binding_id: str,
+    pub generation: u64,
+    pub descriptor_hash: str,
+    pub repaired_from: Option<str> = .None,
+}
+
+pub struct ListActionsOptions {
+    pub provider: Option<str> = .None,
+    pub namespace_tag: Option<str> = .None,
+    pub query: Option<str> = .None,
+    pub limit: u64 = DEFAULT_ACTION_LIST_LIMIT,
+    pub authority: Option<pi_bloodmode.registry.authority.AuthorityHandle> = .None,
+}
+
+pub struct InvokeContext {
+    pub parent_tool_call_id: Option<str> = .None,
+    pub cwd: str = "",
+    pub now_ms: u64 = 0u64,
+    pub interactive: bool = true,
+    pub authority: Option<pi_bloodmode.registry.authority.AuthorityHandle> = .None,
+    pub scope: Option<pi_bloodmode.protocol.scope.PrincipalScope> = .None,
+    pub scope_requirement: Option<pi_bloodmode.registry.authority.ScopeCheck> = .None,
+    pub max_result_chars: u64 = pi_bloodmode.config.DEFAULT_NESTED_RESULT_CHARS,
+    pub enable_repairs: bool = true,
+    pub enable_normal_form: bool = true,
+    pub caller: pi_bloodmode.registry.approval.PolicyCaller = .Program,
+    pub brokered_network: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct InvokeSuccess {
+    pub action_ref: str,
+    pub canonical_args_json: str,
+    pub result_json: str,
+    pub truncated: bool = false,
+    pub repaired_from: Option<str> = .None,
+    pub normalization: Option<pi_bloodmode.entropy.normal_form.NormalFormWitness> = .None,
+    pub trace_sequence: u64,
+    pub nested_tool_call_id: str,
+}
+
+@derive(Eq, Show)
+pub struct InvokeFailure {
+    pub action_ref: str,
+    pub stage: pi_bloodmode.audit.FailureStage,
+    pub outcome: pi_bloodmode.audit.ExecutionOutcome,
+    pub message: str,
+    pub trace_sequence: u64,
+    pub permission_record_id: Option<str> = .None,
+}
+
+/// Authoritative Fabric action registry unifying providers, bindings, authorities, host policy,
+/// repair tables, normal-form plans, schema validation, approvals, dispatch, and Trace V1 recording.
+pub struct ActionRegistry {
+    pub bindings: pi_bloodmode.registry.bindings.ProviderBindings,
+    pub tickets: pi_bloodmode.registry.bindings.ProviderTicketTable,
+    pub authorities: pi_bloodmode.registry.authority.CapabilityAuthorityStore,
+    pub host_policy: pi_bloodmode.registry.policy.HostPolicy,
+    pub approval: pi_bloodmode.registry.approval.ApprovalController,
+    pub trace: pi_bloodmode.audit.trace.FabricTraceRecorder,
+    pub repair_table: Option<pi_bloodmode.entropy.repairs.RepairTable> = .None,
+    pub normal_form_plans: Map<str, pi_bloodmode.entropy.normal_form.NormalFormPlan> = Map.new(),
+    priv actions_by_ref: Map<str, pi_bloodmode.protocol.ActionDescriptor> = Map.new(),
+    priv actions_by_provider: Map<str, Vec<str>> = Map.new(),
+    priv unavailable: Map<str, str> = Map.new(),
+    priv next_call_seq: u64 = 1u64,
+    priv closed: bool = false,
+}
+
+pub fn ActionRegistry.new(approval_cfg: pi_bloodmode.config.ApprovalConfig) -> ActionRegistry {
+    ActionRegistry {
+        bindings: pi_bloodmode.registry.bindings.ProviderBindings.new(),
+        tickets: pi_bloodmode.registry.bindings.ProviderTicketTable.new(),
+        authorities: pi_bloodmode.registry.authority.CapabilityAuthorityStore.new(),
+        host_policy: pi_bloodmode.registry.policy.HostPolicy.new(),
+        approval: pi_bloodmode.registry.approval.ApprovalController.new(approval_cfg),
+        trace: pi_bloodmode.audit.trace.FabricTraceRecorder.new(),
+    }
+}
+
+pub fn ActionRegistry.default() -> ActionRegistry {
+    ActionRegistry.new(pi_bloodmode.config.ApprovalConfig {})
+}
+
+// ============================================================================
+// Registration & lifecycle management
+// ============================================================================
+
+pub fn ActionRegistry.register_provider(
+    mut reg: ActionRegistry,
+    name: str,
+    description: str,
+    opts: pi_bloodmode.registry.bindings.MountOptions,
+) -> Result<pi_bloodmode.registry.bindings.ProviderBindingRecord, str> {
+    if reg.closed {
+        return .Err("Fabric registry is closed")
+    }
+    let rec = reg.bindings.mount(name, description, opts)?
+    let _ = reg.unavailable.remove(name)
+    if !reg.actions_by_provider.contains(name) {
+        reg.actions_by_provider.insert(name.clone(), [])
+    }
+    .Ok(rec)
+}
+
+pub fn ActionRegistry.activate_provider_bindings(
+    mut reg: ActionRegistry,
+    binding_ids: [str],
+) -> Result<Vec<str>, str> {
+    if reg.closed {
+        return .Err("Fabric registry is closed")
+    }
+    reg.bindings.activate(binding_ids)
+}
+
+pub fn ActionRegistry.mark_unavailable(
+    mut reg: ActionRegistry,
+    name: str,
+    reason: str,
+) -> Result<(), str> {
+    if !pi_bloodmode.protocol.is_valid_provider_name(name) {
+        return .Err("invalid Fabric provider name: ${name}")
+    }
+    if reg.bindings.has(name) {
+        return .Err("Cannot mark a registered Fabric provider unavailable: ${name}")
+    }
+    reg.unavailable.insert(name.clone(), reason.clone())
+    .Ok(())
+}
+
+pub fn ActionRegistry.unregister_provider(
+    mut reg: ActionRegistry,
+    name: str,
+    opts: pi_bloodmode.registry.bindings.UnregisterOptions,
+) -> Result<Option<pi_bloodmode.registry.bindings.ProviderBindingRecord>, str> {
+    reg.bindings.unregister(name, opts)
+}
+
+/// Revokes the active binding for `name`, its pending write tickets, and any capability authorities pinning it.
+pub fn ActionRegistry.revoke_provider(mut reg: ActionRegistry, name: str) -> Result<bool, str> {
+    let .Some(cur) = reg.bindings.current(name) else {
+        return .Ok(false)
+    }
+    let closing = reg.bindings.revoke(cur.id)?
+    let _ = reg.tickets.revoke_for_binding(cur.id)
+    let _ = reg.authorities.revoke_provider_binding(cur.id)
+    .Ok(closing)
+}
+
+pub fn ActionRegistry.register_action(
+    mut reg: ActionRegistry,
+    desc: pi_bloodmode.protocol.ActionDescriptor,
+) -> Result<str, str> {
+    if reg.closed {
+        return .Err("Fabric registry is closed")
+    }
+    let validated_ref = pi_bloodmode.protocol.ActionRef.new(desc.action_ref.provider, desc.action_ref.action)?
+    let provider = validated_ref.provider.clone()
+    let action_name = validated_ref.action.clone()
+    if reg.bindings.current(provider).is_none() && reg.bindings.staged(provider).is_none() {
+        return .Err("Cannot register action '${provider}.${action_name}': provider '${provider}' is not mounted")
+    }
+    let ref_str = pi_bloodmode.protocol.ActionRef.format(validated_ref)
+    reg.actions_by_ref.insert(ref_str.clone(), clone_descriptor(desc))
+    let names = reg.actions_by_provider.lookup(provider) ?? []
+    if !names.contains(action_name) {
+        names.push(action_name)
+    }
+    reg.actions_by_provider.insert(provider.clone(), move names)
+    reg.bindings.notify_catalog_changed(provider)
+    .Ok(ref_str)
+}
+
+pub fn ActionRegistry.apply_host_policy(
+    mut reg: ActionRegistry,
+    spec: pi_bloodmode.registry.policy.HostPolicySpec,
+) -> pi_bloodmode.registry.policy.HostPolicyReply {
+    reg.host_policy.apply(spec)
+}
+
+pub fn ActionRegistry.set_repair_table(
+    mut reg: ActionRegistry,
+    table: Option<pi_bloodmode.entropy.repairs.RepairTable>,
+) {
+    reg.repair_table = table.clone()
+}
+
+pub fn ActionRegistry.set_normal_form_plan(
+    mut reg: ActionRegistry,
+    plan: pi_bloodmode.entropy.normal_form.NormalFormPlan,
+) {
+    reg.normal_form_plans.insert(plan.ref_name.clone(), plan.clone())
+}
+
+/// Statically derives and installs normal-form plans for all registered actions with eligible strict schemas.
+pub fn ActionRegistry.compile_normal_forms(mut reg: ActionRegistry) -> u64 {
+    let keys = reg.actions_by_ref.keys_view()
+    let refs: Vec<str> = []
+    for i in 0u64..keys.len() { refs.push(keys[i].clone()) }
+    pi_bloodmode.storage.sort_strings_in_place(mut refs)
+    let count = 0u64
+    for r in refs {
+        if reg.actions_by_ref.lookup(r) is .Some(desc) {
+            if pi_bloodmode.entropy.normal_form.derive_normal_form_plan(r, desc.input_schema) is .Some(plan) {
+                reg.normal_form_plans.insert(r.clone(), plan)
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+/// Issues a closed-world capability view pinning exact `(provider_binding_id, generation, descriptor_hash)` tuples.
+pub fn ActionRegistry.issue_capability_view(
+    mut reg: ActionRegistry,
+    view_id: str,
+    required_refs: [str],
+    scope: Option<pi_bloodmode.protocol.scope.PrincipalScope>,
+) -> Result<pi_bloodmode.registry.authority.AuthorityHandle, str> {
+    if reg.closed {
+        return .Err("Fabric registry is closed")
+    }
+    let views: Vec<pi_bloodmode.protocol.capability.CapabilityBindingView> = []
+    for i in 0u64..required_refs.len() {
+        let resolved = reg.resolve(required_refs[i], .None, false)?
+        views.push(pi_bloodmode.protocol.capability.CapabilityBindingView {
+            action_ref: resolved.ref_str.clone(),
+            provider: resolved.provider.clone(),
+            provider_binding_id: resolved.binding_id.clone(),
+            generation: resolved.generation,
+            descriptor_hash: resolved.descriptor_hash.clone(),
+        })
+    }
+    reg.authorities.issue(view_id, views.view_of(), scope)
+}
+
+pub fn ActionRegistry.derive_capability_view(
+    mut reg: ActionRegistry,
+    parent: pi_bloodmode.registry.authority.AuthorityHandle,
+    view_id: str,
+    required_refs: [str],
+    child_scope_grants: Option<Vec<pi_bloodmode.protocol.scope.ScopeGrant>>,
+) -> Result<pi_bloodmode.registry.authority.AuthorityHandle, str> {
+    if reg.closed {
+        return .Err("Fabric registry is closed")
+    }
+    let views: Vec<pi_bloodmode.protocol.capability.CapabilityBindingView> = []
+    for i in 0u64..required_refs.len() {
+        let resolved = reg.resolve(required_refs[i], .Some(parent), false)?
+        views.push(pi_bloodmode.protocol.capability.CapabilityBindingView {
+            action_ref: resolved.ref_str.clone(),
+            provider: resolved.provider.clone(),
+            provider_binding_id: resolved.binding_id.clone(),
+            generation: resolved.generation,
+            descriptor_hash: resolved.descriptor_hash.clone(),
+        })
+    }
+    reg.authorities.derive(parent, view_id, views.view_of(), child_scope_grants)
+}
+
+pub fn ActionRegistry.release_capability_view(
+    mut reg: ActionRegistry,
+    handle: pi_bloodmode.registry.authority.AuthorityHandle,
+) {
+    reg.authorities.release(handle)
+}
+
+pub fn ActionRegistry.close(mut reg: ActionRegistry) {
+    reg.closed = true
+    reg.authorities.close()
+    let closing = reg.bindings.close_all([])
+    for id in closing {
+        let _ = reg.tickets.revoke_for_binding(id)
+        let _ = reg.bindings.complete_close(id)
+    }
+}
+
+pub fn ActionRegistry.seal_trace(
+    mut reg: ActionRegistry,
+    outcome: pi_bloodmode.audit.ExecutionOutcome,
+    phases: Vec<str>,
+    safe_error: Option<str>,
+) -> pi_bloodmode.audit.trace.FabricExecutionTraceV1 {
+    let recorder = std.mem.replace(mut reg.trace, pi_bloodmode.audit.trace.FabricTraceRecorder.new())
+    pi_bloodmode.audit.trace.seal_trace_v1(mut recorder, outcome, phases, safe_error)
+}
+
+// ============================================================================
+// Resolution & Listing
+// ============================================================================
+
+/// Resolves `raw_ref` (`provider.action`) enforcing host policy, capability authority, binding inspection,
+/// and optional unpinned action-name repair (re-checking host policy on repaired names).
+pub fn ActionRegistry.resolve(
+    mut reg: ActionRegistry,
+    raw_ref: str,
+    authority: Option<pi_bloodmode.registry.authority.AuthorityHandle>,
+    allow_repair: bool,
+) -> Result<ResolvedAction, str> {
+    if reg.closed {
+        return .Err("Fabric registry is closed")
+    }
+    let parsed = pi_bloodmode.protocol.ActionRef.parse(raw_ref)?
+    let provider = parsed.provider.clone()
+    let action_name = parsed.action.clone()
+
+    // Seal and enforce host policy on the written ref before consulting providers or repairs.
+    if reg.host_policy.ref_denial(provider, action_name) is .Some(denial) {
+        return .Err(denial)
+    }
+
+    if authority is .Some(handle) {
+        let pinned = reg.authorities.use_action(handle, raw_ref, .None)?
+        let .Some(binding) = reg.bindings.binding(pinned.provider_binding_id) else {
+            return .Err("Fabric capability binding is no longer available: ${raw_ref} (${pinned.provider_binding_id})")
+        }
+        if binding.name != provider || binding.generation != pinned.generation || pinned.provider != provider {
+            return .Err("Fabric capability binding generation mismatch: ${raw_ref}")
+        }
+        let .Some(desc) = reg.actions_by_ref.lookup(raw_ref) else {
+            return .Err("Unknown Fabric action: ${raw_ref}")
+        }
+        let live_hash = pi_bloodmode.protocol.capability.compute_action_descriptor_hash(desc)
+        if live_hash != pinned.descriptor_hash {
+            return .Err("Fabric capability descriptor changed: ${raw_ref}")
+        }
+        return .Ok(ResolvedAction {
+            descriptor: desc,
+            ref_str: raw_ref.clone(),
+            provider: move provider,
+            binding_id: binding.id.clone(),
+            generation: binding.generation,
+            descriptor_hash: move live_hash,
+            repaired_from: .None,
+        })
+    }
+
+    let .Some(binding) = reg.bindings.current(provider) else {
+        if reg.unavailable.lookup(provider) is .Some(reason) {
+            return .Err("Fabric provider \"${provider}\" is unavailable: ${reason}")
+        }
+        return .Err("Unknown Fabric provider: ${provider}")
+    }
+    if !binding.can_inspect() {
+        return .Err("Fabric provider authority revoked or unavailable: ${provider}")
+    }
+
+    if reg.actions_by_ref.lookup(raw_ref) is .Some(desc) {
+        let hash = pi_bloodmode.protocol.capability.compute_action_descriptor_hash(desc)
+        return .Ok(ResolvedAction {
+            descriptor: desc,
+            ref_str: raw_ref.clone(),
+            provider: move provider,
+            binding_id: binding.id.clone(),
+            generation: binding.generation,
+            descriptor_hash: move hash,
+            repaired_from: .None,
+        })
+    }
+
+    if allow_repair {
+        let declared = reg.actions_by_provider.lookup(provider) ?? []
+        let repaired_name: Option<str> = .None
+        if std.mem.replace(mut reg.repair_table, .None) is .Some(tbl) {
+            let candidate = pi_bloodmode.entropy.repairs.apply_repairs_to_action(
+                mut tbl,
+                provider,
+                action_name,
+                declared,
+            )
+            reg.repair_table = .Some(move tbl)
+            repaired_name = candidate
+        }
+        if repaired_name.is_none() {
+            let (live_repaired, _) = pi_bloodmode.entropy.repairs.repair_action_name(declared, action_name)
+            repaired_name = live_repaired
+        }
+        if repaired_name is .Some(canonical_action) {
+            // Re-check host policy after name repair so a benign spelling cannot reach a denied canonical action.
+            if reg.host_policy.ref_denial(provider, canonical_action) is .Some(denial) {
+                return .Err(denial)
+            }
+            let canonical_ref = "${provider}.${canonical_action}"
+            if reg.actions_by_ref.lookup(canonical_ref) is .Some(desc) {
+                let hash = pi_bloodmode.protocol.capability.compute_action_descriptor_hash(desc)
+                return .Ok(ResolvedAction {
+                    descriptor: desc,
+                    ref_str: move canonical_ref,
+                    provider: move provider,
+                    binding_id: binding.id.clone(),
+                    generation: binding.generation,
+                    descriptor_hash: move hash,
+                    repaired_from: .Some(action_name),
+                })
+            }
+        }
+    }
+
+    .Err("Unknown Fabric action: ${raw_ref}")
+}
+
+/// Lists visible, policy-admitted actions (scoped to `opts.authority` when supplied) up to `action_list_limit`.
+pub fn ActionRegistry.list_actions(
+    mut reg: ActionRegistry,
+    opts: ListActionsOptions,
+) -> Vec<ResolvedAction> {
+    if reg.closed {
+        return []
+    }
+    let limit = action_list_limit(opts.limit)
+    let query_lower: Option<str> = match opts.query {
+        .Some(q) if !q.trim().is_empty() => .Some(std.text.ascii_lower_str(q.trim())),
+        _ => .None,
+    }
+    let results: Vec<ResolvedAction> = []
+
+    if opts.authority is .Some(handle) {
+        let pinned = reg.authorities.bindings(handle)
+        for bv in pinned {
+            if results.len() >= limit { break }
+            if opts.provider is .Some(p) && bv.provider != p { continue }
+            let action_name = action_name_from_ref(bv.action_ref)
+            if reg.host_policy.ref_denial(bv.provider, action_name).is_some() { continue }
+            let .Some(binding) = reg.bindings.binding(bv.provider_binding_id) else { continue }
+            let .Some(desc) = reg.actions_by_ref.lookup(bv.action_ref) else { continue }
+            if !matches_list_filters(desc, opts.namespace_tag, query_lower) { continue }
+            let hash = pi_bloodmode.protocol.capability.compute_action_descriptor_hash(desc)
+            if hash != bv.descriptor_hash { continue }
+            results.push(ResolvedAction {
+                descriptor: desc,
+                ref_str: bv.action_ref.clone(),
+                provider: bv.provider.clone(),
+                binding_id: binding.id.clone(),
+                generation: binding.generation,
+                descriptor_hash: move hash,
+                repaired_from: .None,
+            })
+        }
+        return results
+    }
+
+    let providers: Vec<str> = match opts.provider {
+        .Some(p) => if reg.bindings.has(p) {
+            let one: Vec<str> = [p.clone()]
+            one
+        } else {
+            Vec.new<str>()
+        },
+        .None => reg.bindings.active_names(),
+    }
+    for provider in providers {
+        if results.len() >= limit { break }
+        if reg.host_policy.provider_hidden(provider) { continue }
+        let .Some(binding) = reg.bindings.current(provider) else { continue }
+        if !binding.can_inspect() { continue }
+        let names = reg.actions_by_provider.lookup(provider) ?? []
+        let sorted_names = names.clone()
+        pi_bloodmode.storage.sort_strings_in_place(mut sorted_names)
+        for action_name in sorted_names {
+            if results.len() >= limit { break }
+            if reg.host_policy.ref_denial(provider, action_name).is_some() { continue }
+            let ref_str = "${provider}.${action_name}"
+            let .Some(desc) = reg.actions_by_ref.lookup(ref_str) else { continue }
+            if !matches_list_filters(desc, opts.namespace_tag, query_lower) { continue }
+            let hash = pi_bloodmode.protocol.capability.compute_action_descriptor_hash(desc)
+            results.push(ResolvedAction {
+                descriptor: desc,
+                ref_str: move ref_str,
+                provider: provider.clone(),
+                binding_id: binding.id.clone(),
+                generation: binding.generation,
+                descriptor_hash: move hash,
+                repaired_from: .None,
+            })
+        }
+    }
+    results
+}
+
+// ============================================================================
+// End-to-End Invocation Pipeline
+// ============================================================================
+
+/// Executes an action through the full registry pipeline using a fresh uncancelled token.
+pub fn ActionRegistry.invoke(
+    mut reg: ActionRegistry,
+    raw_ref: str,
+    args_json: str,
+    ctx: InvokeContext,
+) -> Result<InvokeSuccess, InvokeFailure> needs {
+    ActionDispatcher,
+    pi_bloodmode.registry.approval.ApprovalBridge,
+    pi_bloodmode.registry.approval.ActionPolicyHookService,
+    std.tasks.Tasks,
+} {
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    reg.invoke_with_cancel(raw_ref, args_json, ctx, cancel_src.token())
+}
+
+/// Executes an action through the full authoritative pipeline:
+/// resolve -> host_policy/capability_authority/scope -> optional repair table -> optional normal_form
+/// (+ verified.policy.use_normalized) -> pi_schema validation -> approval -> binding_lifecycle
+/// retain/begin/ticket/dispatch/end/release -> Trace V1 entry.
+pub fn ActionRegistry.invoke_with_cancel(
+    mut reg: ActionRegistry,
+    raw_ref: str,
+    args_json: str,
+    ctx: InvokeContext,
+    cancel: std.tasks.CancelToken,
+) -> Result<InvokeSuccess, InvokeFailure> needs {
+    ActionDispatcher,
+    pi_bloodmode.registry.approval.ApprovalBridge,
+    pi_bloodmode.registry.approval.ActionPolicyHookService,
+    std.tasks.Tasks,
+} {
+    let trimmed = args_json.trim()
+    let parsed_args: Result<std.json.Value, str> = if trimmed.is_empty() {
+        .Ok(.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() })
+    } else {
+        match try { std.json.Value.parse(trimmed)? } {
+            .Ok(v) if v.is_object() => .Ok(v),
+            .Ok(_) => .Err("Arguments for ${raw_ref} must be a JSON object"),
+            .Err(_) => .Err("Malformed JSON arguments for ${raw_ref}"),
+        }
+    }
+
+    let initial_trace_args = match parsed_args {
+        .Ok(v) => v.clone(),
+        .Err(_) => std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+    }
+    let trace_seq = reg.trace.issue_call(raw_ref, initial_trace_args)
+
+    if cancel.is_cancelled() {
+        return fail_trace(mut reg, trace_seq, raw_ref, .Resolve, .Aborted, "Invocation cancelled", true, .None)
+    }
+
+    let working_args = match parsed_args {
+        .Ok(v) => v,
+        .Err(err) => return fail_trace(mut reg, trace_seq, raw_ref, .Prepare, .Failed, err, true, .None),
+    }
+
+    // Stage 1: Resolve + HostPolicy + CapabilityAuthority
+    let allow_repair = ctx.enable_repairs && ctx.authority.is_none()
+    let resolved = match reg.resolve(raw_ref, ctx.authority, allow_repair) {
+        .Ok(r) => r,
+        .Err(err) => return fail_trace(mut reg, trace_seq, raw_ref, .Resolve, .Failed, err, true, .None),
+    }
+    reg.trace.resolved(trace_seq, resolved.provider, resolved.descriptor.name)
+
+    // Stage 1b: Fail-closed PrincipalScope authorization (from authority or explicit invocation scope)
+    let active_scope: Option<pi_bloodmode.protocol.scope.PrincipalScope> = match ctx.authority {
+        .Some(handle) => match reg.authorities.scope_of(handle) {
+            .Some(sc) => .Some(sc),
+            .None => ctx.scope.clone(),
+        },
+        .None => ctx.scope.clone(),
+    }
+    if active_scope is .Some(sc) {
+        let check = ctx.scope_requirement ?? pi_bloodmode.registry.authority.ScopeCheck {
+            resource: pi_bloodmode.registry.authority.action_scope_resource(resolved.provider, resolved.descriptor.name),
+            action: pi_bloodmode.registry.authority.risk_to_scope_action(resolved.descriptor.risk),
+        }
+        if pi_bloodmode.registry.authority.authorize_scope(sc, check.resource, check.action) is .Err(err) {
+            return fail_trace(mut reg, trace_seq, resolved.ref_str, .Guard, .Failed, err, true, .None)
+        }
+    }
+
+    // Stage 2: Optional RepairTable (entropy.repairs)
+    if ctx.enable_repairs {
+        if std.mem.replace(mut reg.repair_table, .None) is .Some(tbl) {
+            let (repaired_args, repaired) = pi_bloodmode.entropy.repairs.apply_repairs_to_args(
+                mut tbl,
+                resolved.ref_str,
+                working_args,
+                resolved.descriptor.input_schema,
+            )
+            reg.repair_table = .Some(move tbl)
+            if repaired {
+                working_args = repaired_args
+            }
+        }
+    }
+
+    // Stage 3: Optional NormalForm (entropy.normal_form + verified.policy.use_normalized)
+    let witness: Option<pi_bloodmode.entropy.normal_form.NormalFormWitness> = .None
+    if ctx.enable_normal_form {
+        if reg.normal_form_plans.lookup(resolved.ref_str) is .Some(plan) {
+            let was_canonical = schema_accepts_value(resolved.descriptor.input_schema, working_args)
+            let proven = pi_bloodmode.entropy.normal_form.proves_normal_form_plan(plan, resolved.descriptor.input_schema)
+            let nf_res = pi_bloodmode.entropy.normal_form.apply_normal_form_plan(
+                resolved.ref_str,
+                resolved.descriptor.input_schema,
+                working_args,
+                .Some(plan),
+            )
+            let valid_after = schema_accepts_value(resolved.descriptor.input_schema, nf_res.args)
+            let adopt = pi_bloodmode.verified.policy.use_normalized(
+                pi_bloodmode.verified.policy.UseNormalizedInput {
+                    canonical: was_canonical,
+                    plan: proven,
+                    changed: nf_res.changed,
+                    accepted: valid_after,
+                },
+            )
+            if adopt {
+                working_args = nf_res.args
+                witness = nf_res.witness
+                if witness is .Some(w) {
+                    reg.trace.normalized(trace_seq, w)
+                }
+            }
+        }
+    }
+    reg.trace.prepared(trace_seq, working_args)
+
+    // Stage 4: pi_schema validation
+    if validate_args_schema(resolved.descriptor.input_schema, working_args) is .Err(schema_err) {
+        let msg = "Invalid arguments for ${resolved.ref_str}: ${schema_err}"
+        return fail_trace(mut reg, trace_seq, resolved.ref_str, .Validate, .Failed, msg, true, .None)
+    }
+    let canonical_args_json = pi_bloodmode.storage.stable_json_encode(working_args)
+
+    // Stage 5: Approval (ApprovalController)
+    let eval_input = pi_bloodmode.registry.approval.ApprovalEvalInput {
+        action_ref: resolved.ref_str.clone(),
+        provider: resolved.provider.clone(),
+        action_name: resolved.descriptor.name.clone(),
+        risk: resolved.descriptor.risk,
+        description: resolved.descriptor.description.clone(),
+        descriptor_hash: resolved.descriptor_hash.clone(),
+        args_json: canonical_args_json.clone(),
+        cwd: ctx.cwd.clone(),
+        now_ms: ctx.now_ms,
+        interactive: ctx.interactive,
+        caller: ctx.caller,
+        brokered_network: ctx.brokered_network,
+    }
+    match reg.approval.approve(eval_input, cancel) {
+        .Allowed { .. } => (),
+        .Denied { reason, permission_record_id } => {
+            return fail_trace(mut reg, trace_seq, resolved.ref_str, .Approve, .Failed, reason, true, permission_record_id)
+        },
+        .Cancelled { reason } => {
+            return fail_trace(mut reg, trace_seq, resolved.ref_str, .Approve, .Aborted, reason, true, .None)
+        },
+    }
+
+    // Stage 6: Binding lifecycle retain -> begin -> single-use ticket -> dispatch -> end -> release
+    let retain_guard = match reg.bindings.retain([resolved.binding_id.clone()], false) {
+        .Ok(g) => g,
+        .Err(err) => return fail_trace(mut reg, trace_seq, resolved.ref_str, .Invoke, .Failed, err, true, .None),
+    }
+    let inv_guard = match reg.bindings.begin_invocation(resolved.binding_id, false) {
+        .Ok(g) => g,
+        .Err(err) => {
+            let _ = reg.bindings.release(mut retain_guard)
+            return fail_trace(mut reg, trace_seq, resolved.ref_str, .Invoke, .Failed, err, true, .None)
+        },
+    }
+
+    let op_key = pi_bloodmode.registry.bindings.build_operation_key(
+        resolved.binding_id,
+        resolved.generation,
+        "invoke",
+        resolved.ref_str,
+    )
+    let ticket_id = reg.tickets.issue(pi_bloodmode.registry.bindings.ProviderTicketSpec {
+        binding_id: resolved.binding_id.clone(),
+        grant_key: op_key.clone(),
+        expected_revision: resolved.descriptor_hash.clone(),
+        payload_json: canonical_args_json.clone(),
+    })
+    let stopped = cancel.is_cancelled() || reg.bindings.binding(resolved.binding_id).is_none()
+    let ticket_payload = match reg.tickets.take(ticket_id, op_key, resolved.descriptor_hash, stopped) {
+        .Write { payload_json, .. } => payload_json,
+        .Denied { reason } => {
+            let _ = reg.bindings.end_invocation(mut inv_guard)
+            let _ = reg.bindings.release(mut retain_guard)
+            return fail_trace(mut reg, trace_seq, resolved.ref_str, .Invoke, .Failed, reason, true, .None)
+        },
+    }
+
+    let call_seq = reg.next_call_seq
+    reg.next_call_seq += 1u64
+    let nested_tool_call_id = "${pi_bloodmode.protocol.FABRIC_NESTED_TOOL_CALL_ID_PREFIX}${call_seq}"
+    let dispatch_ctx = ActionDispatchContext {
+        action_ref: resolved.ref_str.clone(),
+        provider: resolved.provider.clone(),
+        action_name: resolved.descriptor.name.clone(),
+        binding_id: resolved.binding_id.clone(),
+        generation: resolved.generation,
+        nested_tool_call_id: nested_tool_call_id.clone(),
+        parent_tool_call_id: ctx.parent_tool_call_id.clone(),
+        cwd: ctx.cwd.clone(),
+        scope: active_scope.clone(),
+    }
+
+    let dispatch_res = ActionDispatcher.dispatch(resolved.ref_str, ticket_payload, dispatch_ctx)
+
+    // Always unwind binding lifecycle accounting after dispatch settles.
+    let _ = reg.bindings.end_invocation(mut inv_guard)
+    let _ = reg.bindings.release(mut retain_guard)
+
+    // Stage 7: Record Trace V1 outcome and return bounded result
+    match move dispatch_res {
+        .Ok { result_json, truncated } => {
+            let (bounded_json, did_clip) = clip_result_json(result_json, ctx.max_result_chars)
+            let effective_truncated = truncated || did_clip
+            let trace_val: Option<std.json.Value> = match try { std.json.Value.parse(bounded_json)? } {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+            reg.trace.succeed(trace_seq, trace_val, effective_truncated)
+            if cancel.is_cancelled() {
+                return .Err(InvokeFailure {
+                    action_ref: resolved.ref_str,
+                    stage: .Invoke,
+                    outcome: .Aborted,
+                    message: "Invocation cancelled after dispatch",
+                    trace_sequence: trace_seq,
+                })
+            }
+            .Ok(InvokeSuccess {
+                action_ref: resolved.ref_str,
+                canonical_args_json: move canonical_args_json,
+                result_json: move bounded_json,
+                truncated: effective_truncated,
+                repaired_from: resolved.repaired_from,
+                normalization: move witness,
+                trace_sequence: trace_seq,
+                nested_tool_call_id: move nested_tool_call_id,
+            })
+        },
+        .Err { message, outcome } => {
+            fail_trace(mut reg, trace_seq, resolved.ref_str, .Invoke, outcome, message, false, .None)
+        },
+    }
+}
+
+priv fn fail_trace(
+    mut reg: ActionRegistry,
+    trace_seq: u64,
+    action_ref: str,
+    stage: pi_bloodmode.audit.FailureStage,
+    outcome: pi_bloodmode.audit.ExecutionOutcome,
+    message: str,
+    cause_safe: bool,
+    permission_record_id: Option<str>,
+) -> Result<InvokeSuccess, InvokeFailure> {
+    reg.trace.fail(trace_seq, pi_bloodmode.audit.trace.TraceFailureOptions {
+        stage,
+        error_message: .Some(message.clone()),
+        cause_safe,
+        outcome,
+    })
+    .Err(InvokeFailure {
+        action_ref: action_ref.clone(),
+        stage,
+        outcome,
+        message: message.clone(),
+        trace_sequence: trace_seq,
+        permission_record_id: permission_record_id.clone(),
+    })
+}
+
+priv fn schema_accepts_value(schema: std.json.Value, value: std.json.Value) -> bool {
+    if !schema.is_object() {
+        return false
+    }
+    match pi_schema.compiler.compile_raw_value(schema, pi_schema.compiler.CompileOptions {}) {
+        .Ok(compiled) => compiled.check(value),
+        .Err(_) => false,
+    }
+}
+
+priv fn validate_args_schema(schema: std.json.Value, value: std.json.Value) -> Result<(), str> {
+    let compiled = match pi_schema.compiler.compile_raw_value(schema, pi_schema.compiler.CompileOptions {}) {
+        .Ok(c) => c,
+        .Err(err) => return .Err("Schema compiler failed: ${err}"),
+    }
+    match compiled.validate(value) {
+        .Ok { .. } => .Ok(()),
+        .Err { errors } => {
+            let parts: Vec<str> = []
+            let limit = std.num.min(errors.len(), 5u64)
+            for i in 0u64..limit {
+                parts.push(pi_schema.explain.format_error_pointer(errors[i]))
+            }
+            for extra in unexpected_extra_keys(schema, value) {
+                parts.push("/${extra}: must not have additional properties")
+            }
+            let joined = if parts.is_empty() {
+                "Schema validation failed"
+            } else {
+                std.text.join(parts, "; ")
+            }
+            .Err(clip_text(joined, MAX_VALIDATION_MESSAGE_CHARS))
+        },
+    }
+}
+
+priv fn unexpected_extra_keys(schema: std.json.Value, value: std.json.Value) -> Vec<str> {
+    if !schema.is_object() || !value.is_object() { return [] }
+    if schema.get_view("type") is .Some(tv) {
+        if tv.as_str() != .Some("object") { return [] }
+    } else { return [] }
+    if schema.get_view("additionalProperties") is .Some(av) {
+        if av.as_bool() != .Some(false) { return [] }
+    } else { return [] }
+    if schema.get_view("patternProperties").is_some() { return [] }
+    let .Some(props_v) = schema.get_view("properties") else { return [] }
+    let props = props_v.to_owned()
+    if !props.is_object() { return [] }
+    let out: Vec<str> = []
+    match value {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k = keys.get(i)
+                if props.get_view(k).is_none() && out.len() < 5u64 {
+                    out.push(k.clone())
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn clip_result_json(result_json: str, max_chars: u64) -> (str, bool) {
+    if max_chars == 0u64 || result_json.len() <= max_chars {
+        return (result_json.clone(), false)
+    }
+    let cut = std.text.floor_char_boundary(result_json, max_chars)
+    (result_json[0u64..cut].clone(), true)
+}
+
+priv fn clip_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = std.text.floor_char_boundary(s, max_bytes)
+    s[0u64..cut].clone()
+}
+
+priv fn action_name_from_ref(ref_str: str) -> str {
+    match try ref_str.find(".") {
+        .Ok(dot) if dot + 1u64 < ref_str.len() => ref_str[dot + 1u64..ref_str.len()].clone(),
+        _ => ref_str.clone(),
+    }
+}
+
+priv fn matches_list_filters(
+    desc: pi_bloodmode.protocol.ActionDescriptor,
+    namespace_tag: Option<str>,
+    query_lower: Option<str>,
+) -> bool {
+    if namespace_tag is .Some(want_ns) {
+        if desc.namespace_tag != .Some(want_ns.clone()) {
+            return false
+        }
+    }
+    if query_lower is .Some(q) {
+        let haystack = std.text.ascii_lower_str("${pi_bloodmode.protocol.ActionDescriptor.ref_str(desc)} ${desc.description}")
+        if !haystack.contains(q) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clone_descriptor(
+    d: pi_bloodmode.protocol.ActionDescriptor,
+) -> pi_bloodmode.protocol.ActionDescriptor {
+    let eff: Option<pi_bloodmode.protocol.ActionEffect> = match d.effect {
+        .Some(e) => .Some(pi_bloodmode.protocol.ActionEffect {
+            kind: e.kind,
+            footprint: e.footprint,
+            resources: e.resources.clone(),
+            ordering: e.ordering,
+        }),
+        .None => .None,
+    }
+    pi_bloodmode.protocol.ActionDescriptor {
+        action_ref: pi_bloodmode.protocol.ActionRef {
+            provider: d.action_ref.provider.clone(),
+            action: d.action_ref.action.clone(),
+        },
+        name: d.name.clone(),
+        description: d.description.clone(),
+        input_schema: d.input_schema.clone(),
+        output_schema: d.output_schema.clone(),
+        risk: d.risk,
+        footprint: d.footprint,
+        namespace_tag: d.namespace_tag.clone(),
+        effect: move eff,
+        annotations: d.annotations,
+    }
+}

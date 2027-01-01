@@ -1,0 +1,628 @@
+// Kept-PTY replay ring buffer and remote daemon terminal lifecycle (`pty`, `ptyAttach`, `ptyList`, `ptyClose`).
+namespace pi_env.terminal
+
+/// Default kept-PTY replay capacity (4 MiB), matching upstream `holder.rs` `RING_BYTES`.
+pub const DEFAULT_REPLAY_MAX_BYTES: u64 = 4_194_304u64
+/// Maximum terminal input payload sent in a single `ptyWrite` frame (1 MiB).
+pub const TERMINAL_WRITE_CHUNK: u64 = 1_048_576u64
+
+/// Replay slice aligned to absolute stream offsets, mirroring upstream `TerminalAttached`.
+@derive(std.Eq, std.Show)
+pub struct ReplaySlice {
+    pub from: u64,
+    pub skipped: u64,
+    pub end: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// Bounded circular byte buffer retaining up to `max_bytes` trailing terminal output bytes.
+@derive(std.Eq, std.Show)
+pub struct TerminalReplayBuffer {
+    max_bytes: u64,
+    ring: Vec<u8>,
+    head: u64,
+    len: u64,
+    total: u64,
+}
+
+/// Options enabling kept-PTY mode under a daemon holder scoped to `scope`.
+@derive(std.Eq, std.Show)
+pub struct TerminalKeep {
+    pub scope: str,
+    pub tag: Option<std.json.Value> = .None,
+}
+
+/// Launch options for `open_terminal`.
+@derive(std.Eq, std.Show)
+pub struct TerminalOptions {
+    pub cwd: str,
+    pub argv: Option<Vec<str>> = .None,
+    pub env: Vec<(str, str)> = [],
+    pub inherit_env: Option<bool> = .None,
+    pub cols: u16,
+    pub rows: u16,
+    pub keep: Option<TerminalKeep> = .None,
+}
+
+/// Attachment replay position returned by `attach_terminal`.
+@derive(Copy, std.Eq, std.Show)
+pub struct TerminalAttached {
+    pub from: u64,
+    pub skipped: u64,
+    pub end: u64,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Options for attaching to an existing kept terminal via `attach_terminal`.
+@derive(std.Eq, std.Show)
+pub struct AttachTerminalOptions {
+    pub scope: str,
+    pub id: str,
+    pub from: u64 = 0u64,
+}
+
+/// Metadata for a kept terminal returned by `list_terminals` (`ptyList`).
+@derive(std.Eq, std.Show)
+pub struct KeptTerminal {
+    pub id: str,
+    pub pid: u32,
+    pub tag: std.json.Value,
+    pub cols: u16,
+    pub rows: u16,
+    pub started_at: i64,
+    pub end: u64,
+    pub exit_code: Option<i32>,
+}
+
+/// Foreground process-group state reported by `RemoteTerminal.foreground` (`ptyForeground`).
+@derive(std.Eq, std.Show)
+pub enum TerminalForeground {
+    Program,
+    Job { pid: u32, name: Option<str> },
+    Unknown,
+}
+
+/// Streaming output or exit event yielded by a `RemoteTerminal`.
+@derive(std.Eq, std.Show)
+pub enum RemoteTerminalEvent {
+    Data { bytes: Vec<u8>, offset: u64 },
+    Exited { exit_code: i32 },
+}
+
+/// Live handle to an unkept or kept remote pseudo-terminal running in a pi-env daemon.
+@derive(std.Eq, std.Show)
+pub struct RemoteTerminal {
+    pub pid: u32,
+    pub request_id: u32,
+    pub session: u64,
+    pub kept: Option<str> = .None,
+    pub scope: Option<str> = .None,
+    pub attached: Option<TerminalAttached> = .None,
+    priv counted_offset: u64 = 0u64,
+    pub exited_code: Option<i32> = .None,
+}
+
+/// Create an empty `TerminalReplayBuffer` retaining at most `max_bytes` trailing bytes.
+pub fn TerminalReplayBuffer.new(max_bytes: u64 = DEFAULT_REPLAY_MAX_BYTES) -> TerminalReplayBuffer {
+    TerminalReplayBuffer {
+        max_bytes: max_bytes,
+        ring: [],
+        head: 0u64,
+        len: 0u64,
+        total: 0u64,
+    }
+}
+
+/// Append `data` to `buf`, overwriting the oldest bytes once retained length exceeds `max_bytes`.
+pub fn TerminalReplayBuffer.push(mut buf: TerminalReplayBuffer, data: [u8]) {
+    let n = data.len()
+    if n == 0u64 {
+        return
+    }
+    buf.total += n
+
+    if buf.max_bytes == 0u64 {
+        buf.ring.clear()
+        buf.head = 0u64
+        buf.len = 0u64
+        return
+    }
+
+    if n >= buf.max_bytes {
+        let tail_start = n - buf.max_bytes
+        buf.ring.resize_u8(buf.max_bytes, 0u8)
+        buf.ring.copy_from_slice(0u64, data, tail_start, buf.max_bytes)
+        buf.head = 0u64
+        buf.len = buf.max_bytes
+        return
+    }
+
+    let cur_len = buf.ring.len()
+    if cur_len < buf.max_bytes {
+        let free = buf.max_bytes - cur_len
+        let append_n = if n <= free { n } else { free }
+        buf.ring.resize_u8(cur_len + append_n, 0u8)
+        buf.ring.copy_from_slice(cur_len, data, 0u64, append_n)
+        buf.len = cur_len + append_n
+
+        let overflow = n - append_n
+        if overflow > 0u64 {
+            // `overflow < n < max_bytes`, so overwriting from offset 0 never wraps past the end.
+            buf.ring.copy_from_slice(0u64, data, append_n, overflow)
+            buf.head = overflow
+        }
+        return
+    }
+
+    let tail_space = buf.max_bytes - buf.head
+    let first = if n <= tail_space { n } else { tail_space }
+    buf.ring.copy_from_slice(buf.head, data, 0u64, first)
+    if first < n {
+        buf.ring.copy_from_slice(0u64, data, first, n - first)
+    }
+    buf.head = (buf.head + n) % buf.max_bytes
+}
+
+/// Append UTF-8 text bytes to `buf`.
+pub fn TerminalReplayBuffer.push_str(mut buf: TerminalReplayBuffer, text: str) {
+    let raw = std.bytes.of_str(text)
+    buf.push(raw.view_of())
+}
+
+/// Return a contiguous copy of all currently retained bytes in chronological order.
+pub fn TerminalReplayBuffer.snapshot(buf: TerminalReplayBuffer) -> Vec<u8> {
+    if buf.len == 0u64 {
+        return []
+    }
+    let out = Vec.zeroed_u8(buf.len)
+    if buf.head == 0u64 {
+        out.copy_from_slice(0u64, buf.ring.view_of(), 0u64, buf.len)
+        return out
+    }
+    let first = buf.max_bytes - buf.head
+    out.copy_from_slice(0u64, buf.ring.view_of(), buf.head, first)
+    out.copy_from_slice(first, buf.ring.view_of(), 0u64, buf.head)
+    out
+}
+
+/// Replay kept output starting from absolute byte offset `requested_offset`.
+pub fn TerminalReplayBuffer.snapshot_from(buf: TerminalReplayBuffer, requested_offset: u64) -> ReplaySlice {
+    let start = buf.dropped_bytes()
+    let end = buf.total
+    if requested_offset >= end {
+        return ReplaySlice {
+            from: end,
+            skipped: 0u64,
+            end: end,
+            bytes: [],
+        }
+    }
+    let effective_from = if requested_offset <= start { start } else { requested_offset }
+    let skipped = effective_from - requested_offset
+    let skip_in_buf = effective_from - start
+    let take_len = buf.len - skip_in_buf
+    let slice = Vec.zeroed_u8(take_len)
+    if take_len > 0u64 {
+        if buf.head == 0u64 {
+            slice.copy_from_slice(0u64, buf.ring.view_of(), skip_in_buf, take_len)
+        } else {
+            let phys_start = (buf.head + skip_in_buf) % buf.max_bytes
+            let tail_avail = buf.max_bytes - phys_start
+            let first = if take_len <= tail_avail { take_len } else { tail_avail }
+            slice.copy_from_slice(0u64, buf.ring.view_of(), phys_start, first)
+            if first < take_len {
+                slice.copy_from_slice(first, buf.ring.view_of(), 0u64, take_len - first)
+            }
+        }
+    }
+    ReplaySlice {
+        from: effective_from,
+        skipped: skipped,
+        end: end,
+        bytes: move slice,
+    }
+}
+
+/// Total number of bytes pushed into `buf` since creation or last `clear`.
+pub fn TerminalReplayBuffer.total_bytes(buf: TerminalReplayBuffer) -> u64 {
+    buf.total
+}
+
+/// Number of earliest bytes evicted due to capacity wrap (equals oldest kept stream offset).
+pub fn TerminalReplayBuffer.dropped_bytes(buf: TerminalReplayBuffer) -> u64 {
+    buf.total - buf.len
+}
+
+/// Number of bytes currently retained in `buf`.
+pub fn TerminalReplayBuffer.retained_bytes(buf: TerminalReplayBuffer) -> u64 {
+    buf.len
+}
+
+/// Configured byte capacity of `buf`.
+pub fn TerminalReplayBuffer.max_bytes(buf: TerminalReplayBuffer) -> u64 {
+    buf.max_bytes
+}
+
+/// Reset retained bytes and stream counters to zero while keeping the configured capacity.
+pub fn TerminalReplayBuffer.clear(mut buf: TerminalReplayBuffer) {
+    buf.ring.clear()
+    buf.head = 0u64
+    buf.len = 0u64
+    buf.total = 0u64
+}
+
+/// Open a new pseudo-terminal (`pty` wire op) on `conn`, optionally kept under a holder (`keep`).
+pub fn open_terminal(
+    mut conn: pi_env.connection.Connection,
+    opts: TerminalOptions,
+    timeout_ms: u64 = 10_000u64,
+) -> RemoteTerminal needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    if opts.keep.is_some() {
+        require_kept(mut conn)?
+    } else {
+        require_terminals(mut conn)?
+    }
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("cwd", std.json.Value.Str { value: opts.cwd.clone() })
+    if opts.argv is .Some(argv) {
+        let items = std.buf.new<std.json.Value>()
+        for i in 0u64..argv.len() {
+            items.push(std.json.Value.Str { value: argv[i].clone() })
+        }
+        obj.push("argv", std.json.Value.List { items: move items })
+    }
+    if !opts.env.is_empty() {
+        let env_obj = std.json.ObjectBuilder {
+            keys: std.buf.new<str>(),
+            values: std.buf.new<std.json.Value>(),
+        }
+        for i in 0u64..opts.env.len() {
+            let (k, v) = opts.env[i]
+            env_obj.push(k, std.json.Value.Str { value: v.clone() })
+        }
+        obj.push("env", env_obj.finish())
+    }
+    if opts.inherit_env is .Some(ie) {
+        obj.push("inheritEnv", std.json.Value.Bool { value: ie })
+    }
+    obj.push("cols", std.json.Value.from_u64(opts.cols.to_u64()))
+    obj.push("rows", std.json.Value.from_u64(opts.rows.to_u64()))
+    let scope_opt: Option<str> = .None
+    if opts.keep is .Some(keep) {
+        scope_opt = .Some(keep.scope.clone())
+        let k_obj = std.json.ObjectBuilder {
+            keys: std.buf.new<str>(),
+            values: std.buf.new<std.json.Value>(),
+        }
+        k_obj.push("scope", std.json.Value.Str { value: keep.scope.clone() })
+        if keep.tag is .Some(tag) {
+            k_obj.push("tag", tag)
+        }
+        obj.push("keep", k_obj.finish())
+    }
+    follow_terminal(mut conn, "pty", obj.finish(), scope_opt, .None, timeout_ms)?
+}
+
+/// Attach to an existing kept terminal (`ptyAttach` wire op) starting from byte offset `opts.from`.
+pub fn attach_terminal(
+    mut conn: pi_env.connection.Connection,
+    opts: AttachTerminalOptions,
+    timeout_ms: u64 = 10_000u64,
+) -> RemoteTerminal needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    require_kept(mut conn)?
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("scope", std.json.Value.Str { value: opts.scope.clone() })
+    obj.push("id", std.json.Value.Str { value: opts.id.clone() })
+    obj.push("from", std.json.Value.from_u64(opts.from))
+    follow_terminal(mut conn, "ptyAttach", obj.finish(), .Some(opts.scope.clone()), .Some(opts.id.clone()), timeout_ms)?
+}
+
+/// List all kept terminals in `scope` (`ptyList` wire op), oldest first.
+pub fn list_terminals(
+    mut conn: pi_env.connection.Connection,
+    scope: str,
+) -> Vec<KeptTerminal> needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    require_kept(mut conn)?
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("scope", std.json.Value.Str { value: scope.clone() })
+    let reply = conn.request("ptyList", obj.finish())?
+    let out: Vec<KeptTerminal> = []
+    if reply.json.get_view("terminals") is .Some(list_v) {
+        if list_v.to_owned() is .List { items } {
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let tag = match item.get_view("tag") {
+                    .Some(t) => t.to_owned(),
+                    .None => std.json.Value.Null,
+                }
+                let exit_code: Option<i32> = match item.get_view("exitCode") {
+                    .Some(v) => match v.as_i64() {
+                        .Some(c) => .Some(c.to_i32()),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                out.push(KeptTerminal {
+                    id: pi_env.connection.json_opt_str(item, "id") ?? "",
+                    pid: (pi_env.connection.json_opt_u64(item, "pid") ?? 0u64).to_u32(),
+                    tag: move tag,
+                    cols: (pi_env.connection.json_opt_u64(item, "cols") ?? 80u64).to_u16(),
+                    rows: (pi_env.connection.json_opt_u64(item, "rows") ?? 24u64).to_u16(),
+                    started_at: pi_env.connection.json_opt_i64(item, "startedAt") ?? 0i64,
+                    end: pi_env.connection.json_opt_u64(item, "end") ?? 0u64,
+                    exit_code: exit_code,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Kill a kept terminal's program and remove its holder (`ptyClose` wire op).
+pub fn close_terminal(
+    mut conn: pi_env.connection.Connection,
+    scope: str,
+    id: str,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    require_kept(mut conn)?
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("scope", std.json.Value.Str { value: scope.clone() })
+    obj.push("id", std.json.Value.Str { value: id.clone() })
+    let _ = conn.request("ptyClose", obj.finish())?
+}
+
+/// Write input bytes to `term` in 1 MiB chunks (`ptyWrite`), ignoring post-exit errors.
+pub fn RemoteTerminal.write(
+    term: RemoteTerminal,
+    mut conn: pi_env.connection.Connection,
+    data: [u8],
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let offset: u64 = 0u64
+    while offset < data.len() {
+        let end = if offset + TERMINAL_WRITE_CHUNK < data.len() {
+            offset + TERMINAL_WRITE_CHUNK
+        } else {
+            data.len()
+        }
+        let chunk = Vec.with_capacity<u8>(end - offset)
+        for i in offset..end {
+            chunk.push(data[i])
+        }
+        let obj = std.json.ObjectBuilder {
+            keys: std.buf.new<str>(),
+            values: std.buf.new<std.json.Value>(),
+        }
+        obj.push("target", std.json.Value.from_u64(term.request_id.to_u64()))
+        let _ = try {
+            let _ = conn.request("ptyWrite", obj.finish(), pi_env.connection.RequestOptions {
+                payload: move chunk,
+                session: .Some(term.session),
+                timeout_ms: .Some(5_000u64),
+            })?
+            true
+        } catch {
+            pi_env.connection.RemoteError { .. } => false
+        }
+        offset = end
+    }
+}
+
+/// Write UTF-8 text input to `term`.
+pub fn RemoteTerminal.write_str(
+    term: RemoteTerminal,
+    mut conn: pi_env.connection.Connection,
+    text: str,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(text)
+    term.write(mut conn, raw.view_of())
+}
+
+/// Resize `term` to `cols` x `rows` (`ptyResize`).
+pub fn RemoteTerminal.resize(
+    term: RemoteTerminal,
+    mut conn: pi_env.connection.Connection,
+    cols: u16,
+    rows: u16,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("target", std.json.Value.from_u64(term.request_id.to_u64()))
+    obj.push("cols", std.json.Value.from_u64(cols.to_u64()))
+    obj.push("rows", std.json.Value.from_u64(rows.to_u64()))
+    let _ = try {
+        let _ = conn.request("ptyResize", obj.finish(), pi_env.connection.RequestOptions {
+            session: .Some(term.session),
+            timeout_ms: .Some(5_000u64),
+        })?
+        true
+    } catch {
+        pi_env.connection.RemoteError { .. } => false
+    }
+}
+
+/// Query what process group is currently in the foreground of `term` (`ptyForeground`).
+pub fn RemoteTerminal.foreground(
+    term: RemoteTerminal,
+    mut conn: pi_env.connection.Connection,
+) -> TerminalForeground needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    obj.push("target", std.json.Value.from_u64(term.request_id.to_u64()))
+    let reply = conn.request("ptyForeground", obj.finish(), pi_env.connection.RequestOptions {
+        session: .Some(term.session),
+    })?
+    let kind = pi_env.connection.json_opt_str(reply.json, "kind") ?? "unknown"
+    match kind {
+        "program" => .Program,
+        "job" => {
+            let pid = (pi_env.connection.json_opt_u64(reply.json, "pid") ?? 0u64).to_u32()
+            let name: Option<str> = match pi_env.connection.json_opt_str(reply.json, "name") {
+                .Some(n) => if n.is_empty() { .None } else { .Some(move n) },
+                .None => .None,
+            }
+            .Job { pid: pid, name: move name }
+        }
+        _ => .Unknown,
+    }
+}
+
+/// Detach from a kept terminal (program keeps running) or kill an unkept terminal.
+pub fn RemoteTerminal.detach(
+    term: RemoteTerminal,
+    mut conn: pi_env.connection.Connection,
+) {
+    conn.cancel(term.request_id, term.session)
+}
+
+/// Kill `term` permanently: calls `ptyClose` for kept terminals, or cancels an unkept terminal.
+pub fn RemoteTerminal.close(
+    term: RemoteTerminal,
+    mut conn: pi_env.connection.Connection,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match (term.scope, term.kept) {
+        (.Some(scope), .Some(id)) => {
+            let _ = try {
+                close_terminal(mut conn, scope, id)?
+                true
+            } catch {
+                pi_env.connection.RemoteError { .. } => false
+            }
+        }
+        _ => conn.cancel(term.request_id, term.session),
+    }
+}
+
+/// Poll the next output chunk (with absolute stream offset) or exit event from `term`.
+pub fn RemoteTerminal.next_event(
+    mut term: RemoteTerminal,
+    mut conn: pi_env.connection.Connection,
+    timeout_ms: u64,
+) -> Option<RemoteTerminalEvent> needs { std.sys.Clock } fails { pi_env.connection.RemoteError } {
+    if term.exited_code is .Some(code) {
+        return .Some(.Exited { exit_code: code })
+    }
+    let next = conn.wait_next_event(term.request_id, timeout_ms)?
+    match move next {
+        .Event(frame) => {
+            let kind = pi_env.connection.json_opt_str(frame.json, "kind") ?? ""
+            if kind == "output" {
+                let offset = pi_env.connection.json_opt_u64(frame.json, "offset") ?? term.counted_offset
+                term.counted_offset = offset + frame.payload.len()
+                return .Some(.Data { bytes: move frame.payload, offset: offset })
+            }
+            .None
+        }
+        .Done(reply) => {
+            let code = (pi_env.connection.json_opt_i64(reply.json, "exitCode") ?? 0i64).to_i32()
+            term.exited_code = .Some(code)
+            .Some(.Exited { exit_code: code })
+        }
+        .Timeout => .None,
+    }
+}
+
+fn require_terminals(mut conn: pi_env.connection.Connection) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    let info = conn.info()?
+    if info.os == "windows" && !info.has_feature("pty") {
+        fail pi_env.connection.RemoteError.not_supported(
+            "The pi-env daemon cannot run terminals on Windows; update it",
+        )
+    }
+}
+
+fn require_kept(mut conn: pi_env.connection.Connection) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    let info = conn.info()?
+    if !info.has_feature("keptPty") {
+        fail pi_env.connection.RemoteError.not_supported(
+            "The pi-env daemon cannot keep terminals; update it",
+        )
+    }
+}
+
+fn follow_terminal(
+    mut conn: pi_env.connection.Connection,
+    op: str,
+    json: std.json.Value,
+    scope: Option<str>,
+    fallback_id: Option<str>,
+    timeout_ms: u64,
+) -> RemoteTerminal needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.connection.RemoteError } {
+    let handle = conn.start_request(op, json)?
+    let waited: u64 = 0u64
+    loop {
+        let rem = if timeout_ms > waited { timeout_ms - waited } else { 1u64 }
+        let slice = pi_env.connection.poll_step_ms(rem)
+        let ev = conn.wait_next_event(handle.id, slice)?
+        match move ev {
+            .Event(frame) => {
+                let kind = pi_env.connection.json_opt_str(frame.json, "kind") ?? ""
+                if kind == "started" || kind == "attached" {
+                    let pid = (pi_env.connection.json_opt_u64(frame.json, "pid") ?? 0u64).to_u32()
+                    let kept_id = match pi_env.connection.json_opt_str(frame.json, "kept") {
+                        .Some(k) => Option<str>.Some(move k),
+                        .None => fallback_id.clone(),
+                    }
+                    let attached: Option<TerminalAttached> = if kind == "attached" {
+                        .Some(TerminalAttached {
+                            from: pi_env.connection.json_opt_u64(frame.json, "from") ?? 0u64,
+                            skipped: pi_env.connection.json_opt_u64(frame.json, "skipped") ?? 0u64,
+                            end: pi_env.connection.json_opt_u64(frame.json, "end") ?? 0u64,
+                            cols: (pi_env.connection.json_opt_u64(frame.json, "cols") ?? 80u64).to_u16(),
+                            rows: (pi_env.connection.json_opt_u64(frame.json, "rows") ?? 24u64).to_u16(),
+                        })
+                    } else {
+                        .None
+                    }
+                    let start_offset = match attached {
+                        .Some(a) => a.from,
+                        .None => 0u64,
+                    }
+                    return RemoteTerminal {
+                        pid: pid,
+                        request_id: handle.id,
+                        session: handle.session,
+                        kept: if scope.is_some() { move kept_id } else { .None },
+                        scope: scope.clone(),
+                        attached: attached,
+                        counted_offset: start_offset,
+                    }
+                }
+            }
+            .Done(reply) => {
+                let code = (pi_env.connection.json_opt_i64(reply.json, "exitCode") ?? 0i64).to_i32()
+                return RemoteTerminal {
+                    pid: 0u32,
+                    request_id: handle.id,
+                    session: handle.session,
+                    kept: if scope.is_some() { fallback_id.clone() } else { .None },
+                    scope: scope.clone(),
+                    exited_code: .Some(code),
+                }
+            }
+            .Timeout => {
+                waited += slice
+                if waited >= timeout_ms {
+                    conn.cancel(handle.id, handle.session)
+                    fail pi_env.connection.RemoteError.with_code("timeout", "terminal did not start in time")
+                }
+            }
+        }
+    }
+}

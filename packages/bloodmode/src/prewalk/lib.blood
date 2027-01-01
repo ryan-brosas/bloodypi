@@ -1,0 +1,413 @@
+// PrewalkController orchestrating arming, plan-gated mutation claims, workspace drift fallback, model-switch handoff, and return settlement.
+namespace pi_bloodmode.prewalk
+
+@derive(Eq, Show)
+pub struct ArmPrewalkInput {
+    pub session_id: str,
+    pub executor_model: str,
+    pub return_model: Option<str> = .None,
+    pub mode: pi_bloodmode.prewalk.handoff.PrewalkMode = .InPlace,
+    pub task: Option<str> = .None,
+    pub always_rearm: bool = false,
+    pub require_plan: bool = true,
+    pub compact_on_return: bool = true,
+    pub detect_shell_writes: bool = true,
+    pub cwd: Option<str> = .None,
+    pub now_ms: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct PrewalkStatusSnapshot {
+    pub phase: pi_bloodmode.prewalk.handoff.PrewalkPhase,
+    pub session_id: Option<str> = .None,
+    pub mode: Option<pi_bloodmode.prewalk.handoff.PrewalkMode> = .None,
+    pub executor_model: Option<str> = .None,
+    pub return_model: Option<str> = .None,
+    pub task: Option<str> = .None,
+    pub require_plan: bool = false,
+    pub plan_ready: bool = false,
+    pub plan_reminders_sent: u64 = 0u64,
+    pub claim_seq: u64 = 0u64,
+    pub always_rearm: bool = false,
+    pub borrowed: Option<pi_bloodmode.prewalk.handoff.BorrowedMainModel> = .None,
+    pub claimed_readiness: Option<pi_bloodmode.prewalk.handoff.PrewalkReadiness> = .None,
+}
+
+/// Manages the full prewalk handoff lifecycle (`Idle -> Armed -> PlanPending -> HandedOff -> Returned`).
+pub struct PrewalkController {
+    priv phase: pi_bloodmode.prewalk.handoff.PrewalkPhase = .Idle,
+    priv session_id: Option<str> = .None,
+    priv mode: pi_bloodmode.prewalk.handoff.PrewalkMode = .InPlace,
+    priv executor_model: Option<str> = .None,
+    priv return_model: Option<str> = .None,
+    priv task: Option<str> = .None,
+    priv armed_at_ms: u64 = 0u64,
+    priv always_rearm: bool = false,
+    priv require_plan: bool = false,
+    priv compact_on_return: bool = true,
+    priv detect_shell_writes: bool = true,
+    priv plan: Option<pi_bloodmode.prewalk.handoff.PrewalkPlan> = .None,
+    priv plan_reminders_sent: u64 = 0u64,
+    priv claimed_readiness: Option<pi_bloodmode.prewalk.handoff.PrewalkReadiness> = .None,
+    priv borrowed: Option<pi_bloodmode.prewalk.handoff.BorrowedMainModel> = .None,
+    priv claim_seq_by_session: Map<str, u64>,
+    pub drift: pi_bloodmode.prewalk.drift.PrewalkDriftTracker,
+}
+
+pub fn PrewalkController.new() -> PrewalkController {
+    PrewalkController.with_max_tracked_files(pi_bloodmode.prewalk.drift.DEFAULT_MAX_TRACKED_FILES)
+}
+
+pub fn PrewalkController.with_max_tracked_files(max_tracked_files: u64) -> PrewalkController {
+    PrewalkController {
+        claim_seq_by_session: Map.new<str, u64>(),
+        drift: pi_bloodmode.prewalk.drift.PrewalkDriftTracker.new(max_tracked_files),
+    }
+}
+
+/// Arms prewalk for `input.session_id`, capturing a drift baseline when `detect_shell_writes` and `cwd` are set.
+pub fn PrewalkController.arm(
+    mut ctrl: PrewalkController,
+    input: ArmPrewalkInput,
+) -> Result<PrewalkStatusSnapshot, str> needs { std.sys.Fs } {
+    let sid = input.session_id.trim()
+    if sid.is_empty() {
+        return .Err("Prewalk requires a non-empty session_id")
+    }
+    let exec_model = input.executor_model.trim()
+    if !pi_bloodmode.prewalk.handoff.is_valid_model_key(exec_model) {
+        return .Err("Prewalk requires a provider/model executor target")
+    }
+    let ret_model: Option<str> = match input.return_model {
+        .Some(rm) => {
+            let trimmed = rm.trim()
+            if !pi_bloodmode.prewalk.handoff.is_valid_model_key(trimmed) {
+                return .Err("Prewalk return_model must be a provider/model target")
+            }
+            .Some(move trimmed)
+        },
+        .None => .None,
+    }
+    ctrl.phase = .Armed
+    ctrl.session_id = .Some(sid.clone())
+    ctrl.mode = input.mode
+    ctrl.executor_model = .Some(move exec_model)
+    ctrl.return_model = move ret_model
+    ctrl.task = normalize_task(input.task)
+    ctrl.armed_at_ms = input.now_ms
+    ctrl.always_rearm = input.always_rearm
+    ctrl.require_plan = input.require_plan
+    ctrl.compact_on_return = input.compact_on_return
+    ctrl.detect_shell_writes = input.detect_shell_writes
+    ctrl.plan = .None
+    ctrl.plan_reminders_sent = 0u64
+    ctrl.claimed_readiness = .None
+
+    if ctrl.detect_shell_writes {
+        if input.cwd is .Some(dir) {
+            let _ = ctrl.drift.capture_baseline(sid, dir)
+        }
+    }
+    .Ok(ctrl.status())
+}
+
+pub fn PrewalkController.status(ctrl: PrewalkController) -> PrewalkStatusSnapshot {
+    let seq = match ctrl.session_id {
+        .Some(sid) => ctrl.claim_seq_by_session.lookup(sid) ?? 0u64,
+        .None => 0u64,
+    }
+    let mode_opt: Option<pi_bloodmode.prewalk.handoff.PrewalkMode> = match ctrl.phase {
+        .Idle => .None,
+        _ => .Some(ctrl.mode),
+    }
+    PrewalkStatusSnapshot {
+        phase: ctrl.phase,
+        session_id: ctrl.session_id.clone(),
+        mode: mode_opt,
+        executor_model: ctrl.executor_model.clone(),
+        return_model: ctrl.return_model.clone(),
+        task: ctrl.task.clone(),
+        require_plan: ctrl.require_plan,
+        plan_ready: ctrl.plan.is_some(),
+        plan_reminders_sent: ctrl.plan_reminders_sent,
+        claim_seq: seq,
+        always_rearm: ctrl.always_rearm,
+        borrowed: ctrl.borrowed.clone(),
+        claimed_readiness: ctrl.claimed_readiness.clone(),
+    }
+}
+
+/// Records a validated prewalk plan while `Armed` or `PlanPending`.
+pub fn PrewalkController.submit_plan(
+    mut ctrl: PrewalkController,
+    session_id: str,
+    plan: pi_bloodmode.prewalk.handoff.PrewalkPlan,
+) -> Result<pi_bloodmode.prewalk.handoff.PrewalkPlan, str> {
+    if ctrl.session_id != .Some(session_id.clone()) {
+        return .Err("Prewalk is not armed for session '${session_id}'")
+    }
+    if ctrl.phase != .Armed && ctrl.phase != .PlanPending {
+        return .Err("Cannot submit prewalk plan in phase '${pi_bloodmode.prewalk.handoff.PrewalkPhase.as_str(ctrl.phase)}'")
+    }
+    let validated = pi_bloodmode.prewalk.handoff.validate_prewalk_plan(plan)?
+    ctrl.plan = .Some(validated.clone())
+    ctrl.phase = .Armed
+    .Ok(move validated)
+}
+
+/// Processes a mutating call or drift trigger against the plan gate and handoff state machine.
+pub fn PrewalkController.record_mutation(
+    mut ctrl: PrewalkController,
+    session_id: str,
+    trigger: pi_bloodmode.prewalk.handoff.MutationTrigger,
+) -> Result<pi_bloodmode.prewalk.handoff.PrewalkTransition, str> {
+    if ctrl.session_id != .Some(session_id.clone()) {
+        return .Ok(.Ignored)
+    }
+    if ctrl.phase != .Armed && ctrl.phase != .PlanPending {
+        return .Ok(.Ignored)
+    }
+    if !pi_bloodmode.prewalk.handoff.is_prewalk_trigger_ref(trigger.ref_name) {
+        return .Ok(.Ignored)
+    }
+    let .Some(exec_model) = ctrl.executor_model else {
+        return .Err("Prewalk armed without executor model")
+    }
+
+    // Plan gate: withhold handoff up to MAX_PREWALK_PLAN_REMINDERS (2), then fail open unplanned.
+    if ctrl.require_plan && ctrl.plan.is_none() {
+        if ctrl.plan_reminders_sent < pi_bloodmode.prewalk.handoff.MAX_PREWALK_PLAN_REMINDERS {
+            ctrl.plan_reminders_sent += 1u64
+            ctrl.phase = .PlanPending
+            let remaining = pi_bloodmode.prewalk.handoff.MAX_PREWALK_PLAN_REMINDERS - ctrl.plan_reminders_sent
+            let prompt = pi_bloodmode.prewalk.handoff.prewalk_plan_reminder_prompt(
+                exec_model,
+                ctrl.plan_reminders_sent,
+            )
+            return .Ok(.PlanReminder {
+                reminder_number: ctrl.plan_reminders_sent,
+                remaining_reminders: remaining,
+                prompt: move prompt,
+                trigger_ref: trigger.ref_name.clone(),
+            })
+        }
+    }
+
+    let readiness = match ctrl.plan {
+        .Some(p) => pi_bloodmode.prewalk.handoff.PrewalkReadiness.Planned { plan: p.clone() },
+        .None => if ctrl.require_plan {
+            pi_bloodmode.prewalk.handoff.PrewalkReadiness.Unplanned { reminders: ctrl.plan_reminders_sent }
+        } else {
+            pi_bloodmode.prewalk.handoff.PrewalkReadiness.Disabled
+        },
+    }
+
+    let next_seq = (ctrl.claim_seq_by_session.lookup(session_id) ?? 0u64) + 1u64
+    ctrl.claim_seq_by_session.insert(session_id.clone(), next_seq)
+    ctrl.claimed_readiness = .Some(readiness.clone())
+    ctrl.phase = .HandedOff
+
+    let switch_action = match ctrl.mode {
+        .InPlace => {
+            let ret = match ctrl.return_model {
+                .Some(rm) => rm.clone(),
+                .None => exec_model.clone(),
+            }
+            ctrl.borrowed = .Some(pi_bloodmode.prewalk.handoff.BorrowedMainModel {
+                return_model: ret.clone(),
+                executor_model: exec_model.clone(),
+            })
+            pi_bloodmode.prewalk.handoff.ModelSwitchAction.SwitchToExecutor {
+                from_model: move ret,
+                to_model: exec_model.clone(),
+            }
+        },
+        .Trajectory => pi_bloodmode.prewalk.handoff.ModelSwitchAction.NoSwitch,
+    }
+
+    .Ok(.HandoffClaimed {
+        seq: next_seq,
+        mode: ctrl.mode,
+        executor_model: exec_model.clone(),
+        readiness: move readiness,
+        trigger_ref: trigger.ref_name.clone(),
+        trigger_files: trigger.files.clone(),
+        switch_action: move switch_action,
+    })
+}
+
+/// Evaluates shell-induced workspace drift and routes any detected changes through `record_mutation`.
+pub fn PrewalkController.check_drift(
+    mut ctrl: PrewalkController,
+    session_id: str,
+    cwd: str,
+    now_ms: u64,
+) -> Result<Option<pi_bloodmode.prewalk.handoff.PrewalkTransition>, str> needs { std.sys.Fs } {
+    if !ctrl.detect_shell_writes || ctrl.session_id != .Some(session_id.clone()) {
+        return .Ok(.None)
+    }
+    if ctrl.phase != .Armed && ctrl.phase != .PlanPending {
+        return .Ok(.None)
+    }
+    let .Some(fs_drift) = ctrl.drift.evaluate(session_id, cwd) else {
+        return .Ok(.None)
+    }
+    let transition = ctrl.record_mutation(
+        session_id,
+        pi_bloodmode.prewalk.handoff.MutationTrigger {
+            ref_name: pi_bloodmode.prewalk.handoff.PREWALK_FS_DRIFT_REF,
+            files: move fs_drift.files,
+            occurred_at_ms: now_ms,
+        },
+    )?
+    .Ok(.Some(move transition))
+}
+
+@derive(Eq, Show)
+pub struct CompleteReturnInput {
+    pub session_id: str,
+    pub model_restored: bool = true,
+    pub has_existing_pending_compaction: bool = false,
+    pub now_ms: u64 = 0u64,
+}
+
+/// Completes a `HandedOff` cycle, planning return compaction + Main model restoration.
+/// If an in-place model restore fails (`model_restored == false`), disarms to `Idle` while
+/// preserving `borrowed` so restart/reload recovery can still restore Main.
+pub fn PrewalkController.complete_return(
+    mut ctrl: PrewalkController,
+    input: CompleteReturnInput,
+) -> Result<pi_bloodmode.prewalk.handoff.PrewalkTransition, str> {
+    if ctrl.session_id != .Some(input.session_id.clone()) {
+        return .Err("Prewalk is not active for session '${input.session_id}'")
+    }
+    if ctrl.phase != .HandedOff {
+        return .Err("Cannot complete prewalk return from phase '${pi_bloodmode.prewalk.handoff.PrewalkPhase.as_str(ctrl.phase)}'")
+    }
+    let exec_model = match ctrl.executor_model {
+        .Some(em) => em.clone(),
+        .None => "",
+    }
+    let fallback_return = match ctrl.return_model {
+        .Some(rm) => rm.clone(),
+        .None => exec_model.clone(),
+    }
+    let borrowed = match ctrl.borrowed {
+        .Some(b) => b.clone(),
+        .None => pi_bloodmode.prewalk.handoff.BorrowedMainModel {
+            return_model: move fallback_return,
+            executor_model: exec_model.clone(),
+        },
+    }
+
+    let (switch_action, compaction) = match ctrl.mode {
+        .InPlace => {
+            let comp = pi_bloodmode.prewalk.handoff.plan_return_compaction(
+                pi_bloodmode.prewalk.handoff.ReturnCompactionInput {
+                    borrowed: borrowed.clone(),
+                    compact_on_return: ctrl.compact_on_return,
+                    has_existing_pending_compaction: input.has_existing_pending_compaction,
+                },
+            )
+            if !input.model_restored {
+                // Failed return is NOT completion: disarm without re-arming while preserving borrowed.
+                ctrl.phase = .Idle
+                ctrl.plan = .None
+                ctrl.plan_reminders_sent = 0u64
+                ctrl.claimed_readiness = .None
+                ctrl.task = .None
+                return .Err("Prewalk could not restore Main to ${borrowed.return_model}; borrowed model retained for recovery")
+            }
+            (
+                pi_bloodmode.prewalk.handoff.ModelSwitchAction.RestoreMain {
+                    from_model: borrowed.executor_model.clone(),
+                    to_model: borrowed.return_model.clone(),
+                },
+                move comp,
+            )
+        },
+        .Trajectory => (
+            pi_bloodmode.prewalk.handoff.ModelSwitchAction.NoSwitch,
+            pi_bloodmode.prewalk.handoff.plan_return_compaction(
+                pi_bloodmode.prewalk.handoff.ReturnCompactionInput {
+                    borrowed: borrowed.clone(),
+                    compact_on_return: false,
+                    has_existing_pending_compaction: input.has_existing_pending_compaction,
+                },
+            ),
+        ),
+    }
+
+    ctrl.borrowed = .None
+    ctrl.plan = .None
+    ctrl.plan_reminders_sent = 0u64
+    ctrl.claimed_readiness = .None
+    ctrl.task = .None
+
+    let rearmed = ctrl.always_rearm
+    if rearmed {
+        ctrl.phase = .Armed
+        ctrl.armed_at_ms = input.now_ms
+    } else {
+        ctrl.phase = .Returned
+    }
+    .Ok(.ReturnedToMain {
+        switch_action: move switch_action,
+        compaction: move compaction,
+        rearmed: rearmed,
+    })
+}
+
+/// Cancels an active arm/handoff back to `Idle` while preserving any unreturned `borrowed` Main tuple.
+pub fn PrewalkController.cancel(mut ctrl: PrewalkController) {
+    if ctrl.session_id is .Some(sid) {
+        ctrl.drift.drop_session(sid)
+    }
+    ctrl.phase = .Idle
+    ctrl.require_plan = false
+    ctrl.plan = .None
+    ctrl.plan_reminders_sent = 0u64
+    ctrl.claimed_readiness = .None
+    ctrl.task = .None
+    ctrl.always_rearm = false
+}
+
+/// Refunds one reminder slot if delivering the plan checkpoint message failed.
+pub fn PrewalkController.reopen_plan_reminder(mut ctrl: PrewalkController) {
+    if ctrl.plan_reminders_sent > 0u64 {
+        ctrl.plan_reminders_sent -= 1u64
+    }
+}
+
+pub fn PrewalkController.clear_borrowed(mut ctrl: PrewalkController) {
+    ctrl.borrowed = .None
+}
+
+/// Adopts a persisted borrowed Main tuple after process restart when no live handoff owns it.
+pub fn PrewalkController.hydrate_borrowed(
+    mut ctrl: PrewalkController,
+    borrowed: pi_bloodmode.prewalk.handoff.BorrowedMainModel,
+) -> bool {
+    if ctrl.borrowed.is_some() || ctrl.phase == .HandedOff {
+        return false
+    }
+    if !pi_bloodmode.prewalk.handoff.is_valid_model_key(borrowed.return_model)
+        || !pi_bloodmode.prewalk.handoff.is_valid_model_key(borrowed.executor_model)
+        || borrowed.return_model == borrowed.executor_model {
+        return false
+    }
+    ctrl.borrowed = .Some(borrowed.clone())
+    true
+}
+
+priv fn normalize_task(raw: Option<str>) -> Option<str> {
+    let .Some(t) = raw else { return .None }
+    let trimmed = t.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed.len() > 20_000u64 {
+        let cut = trimmed.floor_char_boundary(20_000u64)
+        .Some(trimmed[0u64..cut].clone())
+    } else {
+        .Some(move trimmed)
+    }
+}

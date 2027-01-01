@@ -1,0 +1,299 @@
+// Bounded filesystem stat manifest tracker for detecting shell-induced workspace drift during armed prewalk.
+namespace pi_bloodmode.prewalk.drift
+
+pub const DEFAULT_MAX_TRACKED_FILES: u64 = 200_000u64
+pub const MAX_REPORT_FILES: u64 = 100u64
+pub const MAX_HASH_FILES_PER_EVAL: u64 = 256u64
+pub const HASH_MAX_BYTES: u64 = 16_777_216u64
+
+@derive(Eq, Show)
+pub struct FileStatEntry {
+    pub path: str,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub content_hash: Option<str> = .None,
+}
+
+pub struct DriftManifest {
+    pub root: str,
+    pub files: Map<str, FileStatEntry>,
+    pub overflow: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct PrewalkFsDrift {
+    pub files: Vec<str>,
+    pub truncated: u64,
+    pub added: u64,
+    pub modified: u64,
+    pub deleted: u64,
+    pub unchanged: u64,
+}
+
+/// Captures bounded per-session stat manifests to detect shell-induced workspace drift.
+pub struct PrewalkDriftTracker {
+    pub max_tracked_files: u64 = DEFAULT_MAX_TRACKED_FILES,
+    priv baselines: Map<str, DriftManifest>,
+}
+
+pub fn PrewalkDriftTracker.new(max_tracked_files: u64 = DEFAULT_MAX_TRACKED_FILES) -> PrewalkDriftTracker {
+    let cap = if max_tracked_files == 0u64 { DEFAULT_MAX_TRACKED_FILES } else { max_tracked_files }
+    PrewalkDriftTracker {
+        max_tracked_files: cap,
+        baselines: Map.new<str, DriftManifest>(),
+    }
+}
+
+/// Returns true for directories or state paths excluded from drift detection (`.git`, `node_modules`,
+/// `.bloodypi`, `.pi/fabric`).
+pub fn is_ignored_drift_path(relative_path: str) -> bool {
+    let p = relative_path.replace("\\", "/")
+    if p == ".git" || p.starts_with(".git/")
+        || p == "node_modules" || p.starts_with("node_modules/")
+        || p == ".bloodypi" || p.starts_with(".bloodypi/")
+        || p == ".pi/fabric" || p.starts_with(".pi/fabric/") {
+        return true
+    }
+    p.contains("/.git/") || p.ends_with("/.git")
+        || p.contains("/node_modules/") || p.ends_with("/node_modules")
+        || p.contains("/.bloodypi/") || p.ends_with("/.bloodypi")
+        || p.contains("/.pi/fabric/") || p.ends_with("/.pi/fabric")
+}
+
+/// Captures a bounded regular-file stat manifest (`path`, `size`, `mtime_ns`) under `root`.
+/// Symlinks and non-regular files are skipped to prevent link cycles and special-file stalls.
+pub fn capture_manifest(root: str, max_tracked_files: u64) -> Result<DriftManifest, str>
+    needs { std.sys.Fs } {
+    if root.trim().is_empty() {
+        return .Err("drift manifest root cannot be empty")
+    }
+    let norm_root = match try { std.sys.Fs.resolve(root)? } {
+        .Ok(r) => std.path.normalize(r),
+        .Err(_) => std.path.normalize(root),
+    }
+    let cap = if max_tracked_files == 0u64 { DEFAULT_MAX_TRACKED_FILES } else { max_tracked_files }
+    let files = Map.new<str, FileStatEntry>()
+    let pending_dirs: Vec<(str, str)> = [(norm_root.clone(), "")]
+    let root_listed = false
+
+    while !pending_dirs.is_empty() {
+        let last_idx = pending_dirs.len() - 1u64
+        let (abs_dir, rel_dir) = pending_dirs[last_idx].clone()
+        pending_dirs = pending_dirs.slice(0u64, last_idx)
+
+        let entries = match try { std.sys.Fs.list(abs_dir)? } {
+            .Ok(es) => {
+                root_listed = true
+                es
+            },
+            .Err(_) => {
+                if !root_listed && rel_dir.is_empty() {
+                    return .Err("prewalk drift cannot list root directory: ${norm_root}")
+                }
+                continue
+            },
+        }
+
+        for i in 0u64..entries.len() {
+            let entry = entries[i]
+            let rel_path = if rel_dir.is_empty() {
+                entry.name.clone()
+            } else {
+                "${rel_dir}/${entry.name}"
+            }
+            if is_ignored_drift_path(rel_path) {
+                continue
+            }
+            let abs_path = std.path.join(abs_dir, entry.name)
+            match entry.kind {
+                .Dir => {
+                    pending_dirs.push((move abs_path, move rel_path))
+                },
+                .File => {
+                    let .Ok(st) = try { std.sys.Fs.lstat(abs_path)? } else { continue }
+                    if st.kind != .File { continue }
+                    if files.len() >= cap {
+                        return .Ok(DriftManifest {
+                            root: move norm_root,
+                            files: Map.new<str, FileStatEntry>(),
+                            overflow: true,
+                        })
+                    }
+                    files.insert(rel_path.clone(), FileStatEntry {
+                        path: move rel_path,
+                        size: st.len,
+                        mtime_ns: st.modified.ns,
+                        content_hash: .None,
+                    })
+                },
+                .Symlink | .Other => {},
+            }
+        }
+    }
+
+    .Ok(DriftManifest {
+        root: move norm_root,
+        files: move files,
+        overflow: false,
+    })
+}
+
+/// Captures and stores the initial drift baseline for `session_id`.
+/// Drops any prior baseline if the workspace cannot be listed.
+pub fn PrewalkDriftTracker.capture_baseline(
+    mut tracker: PrewalkDriftTracker,
+    session_id: str,
+    cwd: str,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    match capture_manifest(cwd, tracker.max_tracked_files) {
+        .Ok(manifest) => {
+            let count = manifest.files.len()
+            tracker.baselines.insert(session_id.clone(), move manifest)
+            .Ok(count)
+        },
+        .Err(err) => {
+            let _ = tracker.baselines.remove(session_id)
+            .Err(move err)
+        },
+    }
+}
+
+pub fn PrewalkDriftTracker.has_baseline(tracker: PrewalkDriftTracker, session_id: str) -> bool {
+    tracker.baselines.contains(session_id)
+}
+
+pub fn PrewalkDriftTracker.drop_session(mut tracker: PrewalkDriftTracker, session_id: str) {
+    let _ = tracker.baselines.remove(session_id)
+}
+
+pub fn PrewalkDriftTracker.clear(mut tracker: PrewalkDriftTracker) {
+    tracker.baselines = Map.new<str, DriftManifest>()
+}
+
+/// Diffs the workspace against `session_id`'s stored baseline and advances the baseline.
+/// Stat-modified files are content-hashed (bounded by `MAX_HASH_FILES_PER_EVAL` / `HASH_MAX_BYTES`)
+/// so repeated mtime-only churn (formatters, `touch`) is filtered into `unchanged`.
+pub fn PrewalkDriftTracker.evaluate(
+    mut tracker: PrewalkDriftTracker,
+    session_id: str,
+    cwd: str,
+) -> Option<PrewalkFsDrift> needs { std.sys.Fs } {
+    let .Ok(current) = capture_manifest(cwd, tracker.max_tracked_files) else {
+        // Keep prior baseline on transient scan failure.
+        return .None
+    }
+    let .Some(baseline) = tracker.baselines.lookup(session_id) else {
+        tracker.baselines.insert(session_id.clone(), move current)
+        return .None
+    }
+    if baseline.root != current.root || baseline.overflow || current.overflow {
+        tracker.baselines.insert(session_id.clone(), move current)
+        return .None
+    }
+    // Empty current manifest against a populated baseline indicates scan collapse, not mass deletion.
+    if current.files.len() == 0u64 && baseline.files.len() > 0u64 {
+        tracker.baselines.insert(session_id.clone(), move current)
+        return .None
+    }
+
+    let drifted: Vec<str> = []
+    let added = 0u64
+    let modified = 0u64
+    let deleted = 0u64
+    let unchanged = 0u64
+    let hash_budget = MAX_HASH_FILES_PER_EVAL
+    let next_files = Map.new<str, FileStatEntry>()
+
+    let cur_keys = current.files.keys_view()
+    for i in 0u64..cur_keys.len() {
+        let rel = cur_keys[i].clone()
+        let .Some(now_entry) = current.files.lookup(rel) else { continue }
+        match baseline.files.lookup(rel) {
+            .None => {
+                added += 1u64
+                drifted.push(rel.clone())
+                next_files.insert(move rel, move now_entry)
+            },
+            .Some(before) => {
+                if before.size == now_entry.size && before.mtime_ns == now_entry.mtime_ns {
+                    // Carry forward any learned content hash across clean windows.
+                    let carried = FileStatEntry {
+                        path: now_entry.path.clone(),
+                        size: now_entry.size,
+                        mtime_ns: now_entry.mtime_ns,
+                        content_hash: before.content_hash.clone(),
+                    }
+                    next_files.insert(move rel, move carried)
+                } else {
+                    // Stat changed: verify content hash within budget.
+                    let hashed: Option<str> = if hash_budget > 0u64
+                        && now_entry.size <= HASH_MAX_BYTES
+                        && before.size <= HASH_MAX_BYTES {
+                        hash_budget -= 1u64
+                        hash_file_bounded(std.path.join(current.root, rel), HASH_MAX_BYTES)
+                    } else {
+                        .None
+                    }
+                    let updated = FileStatEntry {
+                        path: now_entry.path.clone(),
+                        size: now_entry.size,
+                        mtime_ns: now_entry.mtime_ns,
+                        content_hash: hashed.clone(),
+                    }
+                    next_files.insert(rel.clone(), move updated)
+                    if hashed is .Some(h) && before.content_hash == .Some(h.clone()) {
+                        unchanged += 1u64
+                    } else {
+                        modified += 1u64
+                        drifted.push(move rel)
+                    }
+                }
+            },
+        }
+    }
+
+    let base_keys = baseline.files.keys_view()
+    for i in 0u64..base_keys.len() {
+        let rel = base_keys[i].clone()
+        if !current.files.contains(rel) {
+            deleted += 1u64
+            drifted.push(move rel)
+        }
+    }
+
+    tracker.baselines.insert(session_id.clone(), DriftManifest {
+        root: current.root.clone(),
+        files: move next_files,
+        overflow: false,
+    })
+
+    if drifted.is_empty() {
+        return .None
+    }
+    pi_bloodmode.storage.sort_strings_in_place(mut drifted)
+    let shown = if drifted.len() > MAX_REPORT_FILES {
+        drifted.slice(0u64, MAX_REPORT_FILES)
+    } else {
+        drifted.clone()
+    }
+    let truncated = if drifted.len() > shown.len() {
+        drifted.len() - shown.len()
+    } else {
+        0u64
+    }
+    .Some(PrewalkFsDrift {
+        files: move shown,
+        truncated: truncated,
+        added: added,
+        modified: modified,
+        deleted: deleted,
+        unchanged: unchanged,
+    })
+}
+
+priv fn hash_file_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(bytes) = try { std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)? } else {
+        return .None
+    }
+    .Some(pi_bloodmode.storage.sha256_hex(bytes.view_of()))
+}

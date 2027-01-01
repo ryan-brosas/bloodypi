@@ -1,0 +1,152 @@
+// Tests for WorktreeManager lifecycle planning, dirty/committed retention policy, and /proc/self/mountinfo bind-mount guard.
+namespace pi_bloodmode.actors.worktree
+
+test "worktree paths normalize safely under <repo>/.bloodypi/worktrees/<id> and reject traversal or .git" {
+    assert worktree_path_for("/repo/proj", "agent-1", .None) == .Ok("/repo/proj/.bloodypi/worktrees/agent-1")
+    assert worktree_path_for("/repo/proj", "../escape", .None) is .Err(_)
+    assert normalize_worktree_root(".git/worktrees") is .Err(_)
+    assert normalize_worktree_root("/abs/path") is .Err(_)
+    assert normalize_worktree_root("foo/../bar") is .Err(_)
+
+    assert render_branch_name(.None, "Fix Parser!", "abcdef123456") == .Ok("bloodypi/fix-parser-abcdef12")
+    assert render_branch_name(.Some("bad-{unknown}"), "a", "123") is .Err(_)
+}
+
+test "mountinfo parser unescapes octal sequences and guard blocks mounts inside or sourced from worktree" {
+    assert unescape_mountinfo_field("/mnt/my\\040dir/wt\\134x") == "/mnt/my dir/wt\\x"
+
+    let sample_mountinfo = """
+        22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+        45 22 8:17 / /mnt/hdd2 rw,relatime shared:20 - ext4 /dev/sdb1 rw
+        88 45 8:17 /projects/repo/.bloodypi/worktrees/wt-bind /var/lib/docker/containers/c1/work rw,relatime - ext4 /dev/sdb1 rw
+        99 45 0:42 / /mnt/hdd2/projects/repo/.bloodypi/worktrees/wt-sub/mounted-data rw,relatime - tmpfs tmpfs rw
+        100 45 0:43 / /mnt/hdd2/projects/repo/.bloodypi/worktrees/wt-exact rw,relatime - tmpfs tmpfs rw
+    """
+
+    // Normal worktree on /mnt/hdd2 partition (parent mount has root="/") is SAFE!
+    assert check_mount_safe_against(
+        "/mnt/hdd2/projects/repo/.bloodypi/worktrees/wt-clean",
+        sample_mountinfo,
+        [],
+    ) == .Safe
+
+    // Worktree containing a submount is BLOCKED!
+    assert check_mount_safe_against(
+        "/mnt/hdd2/projects/repo/.bloodypi/worktrees/wt-sub",
+        sample_mountinfo,
+        [],
+    ) is .BlockedMount { mount_point, .. } && mount_point == "/mnt/hdd2/projects/repo/.bloodypi/worktrees/wt-sub/mounted-data"
+
+    // Worktree that IS itself a mount point is BLOCKED!
+    assert check_mount_safe_against(
+        "/mnt/hdd2/projects/repo/.bloodypi/worktrees/wt-exact",
+        sample_mountinfo,
+        [],
+    ) is .BlockedMount { .. }
+
+    // Worktree bind-mounted out to another location (dev 8:17 + root /projects/repo/...) is BLOCKED!
+    assert check_mount_safe_against(
+        "/mnt/hdd2/projects/repo/.bloodypi/worktrees/wt-bind",
+        sample_mountinfo,
+        [],
+    ) is .BlockedMount { .. }
+
+    // Overlapping Docker bind mount (including WSL2 /run/desktop/mnt/host/c translation) is BLOCKED, bare "/" ignored.
+    assert check_mount_safe_against(
+        "/mnt/c/repo/.bloodypi/worktrees/wt-docker",
+        "",
+        ["/run/desktop/mnt/host/c/repo"],
+    ) is .BlockedMount { .. }
+    assert check_mount_safe_against(
+        "/mnt/hdd2/projects/repo/.bloodypi/worktrees/wt-clean",
+        sample_mountinfo,
+        ["/"],
+    ) == .Safe
+}
+
+test "worktree manager enforces retention policies, symlink safety, and live mount guard" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-wt-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path().clone()
+
+        let mgr = WorktreeManager.new(DEFAULT_WORKTREE_ROOT, .OnSettle)
+        let .Ok(plan) = mgr.plan_create(
+            "w1",
+            repo,
+            "Refactor",
+            .Some("abc1234"),
+            .None,
+            .None,
+            .Some(.OnSettle),
+            1_000u64,
+        ) else {
+            assert false
+            return
+        }
+        assert plan.lease.path == std.path.join(repo, ".bloodypi/worktrees/w1")
+            && plan.lease.branch == "bloodypi/refactor-w1"
+            && plan.exclude_entry == ".bloodypi/worktrees/"
+
+        // Clean worktree on settle is safe to remove (using live /proc/self/mountinfo on Linux).
+        let clean_snap = WorktreeStateSnapshot {
+            exists: true,
+            current_branch: .Some("bloodypi/refactor-w1"),
+            head_ref: .Some("abc1234"),
+            dirty_files: 0u64,
+            untracked_files: 0u64,
+            commits_ahead: 0u64,
+        }
+        assert mgr.plan_retention("w1", clean_snap, .OnSettle, .None, []) is .Ok(.Remove { delete_branch: true })
+
+        // Dirty worktree is RETAINED on settle!
+        let dirty_snap = WorktreeStateSnapshot {
+            exists: true,
+            current_branch: .Some("bloodypi/refactor-w1"),
+            head_ref: .Some("abc1234"),
+            dirty_files: 2u64,
+            untracked_files: 0u64,
+            commits_ahead: 0u64,
+        }
+        assert mgr.plan_retention("w1", dirty_snap, .OnSettle, .Some(""), []) is .Ok(.Retain { .. })
+
+        // Committed worktree (commits ahead of base) is RETAINED on settle and close!
+        let committed_snap = WorktreeStateSnapshot {
+            exists: true,
+            current_branch: .Some("bloodypi/refactor-w1"),
+            head_ref: .Some("def5678"),
+            dirty_files: 0u64,
+            untracked_files: 0u64,
+            commits_ahead: 1u64,
+        }
+        assert mgr.plan_retention("w1", committed_snap, .OnSettle, .Some(""), []) is .Ok(.Retain { .. })
+        assert mgr.plan_retention("w1", committed_snap, .OnClose, .Some(""), []) is .Ok(.Retain { .. })
+
+        // Active mount inside worktree blocks removal even when clean and forced!
+        let blocked_mountinfo = "100 1 0:42 / ${plan.lease.path}/sub rw - tmpfs tmpfs rw\n"
+        assert mgr.plan_retention(
+            "w1",
+            clean_snap,
+            .Explicit { force: true, delete_branch: true },
+            .Some(blocked_mountinfo),
+            [],
+        ) is .Ok(.BlockedMount { .. })
+
+        // Symlink ancestor in worktree path is refused at plan_create time!
+        let outside = std.path.join(repo, "outside-target")
+        std.sys.Fs.make_dir_all(outside)?
+        let sym_parent = std.path.join(repo, "symroot")
+        let ln_args: Vec<str> = ["-s", outside, sym_parent]
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "/bin/ln",
+            args: ln_args,
+            cwd: "",
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 0u64,
+            raw_win_args: .None,
+        })?
+        assert mgr.plan_create("w-sym", repo, "Symlink", .Some("abc"), .Some("symroot"), .None, .None, 2_000u64) is .Err(_)
+    }
+}

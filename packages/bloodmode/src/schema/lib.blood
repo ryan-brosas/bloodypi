@@ -1,0 +1,1268 @@
+// Opt-in Schema enforce controller, transaction state machine, CAS single-use certificates, drift guards, and enforce-mode policy.
+namespace pi_bloodmode.schema
+
+pub const SCHEMA_TOPIC: str = "fabric.schema"
+pub const WORKSPACE_KEY: str = "schema/workspace"
+pub const HYPOTHESIS_PREFIX: str = "schema/hypothesis/"
+pub const CERTIFICATE_PREFIX: str = "schema/certificate/"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SchemaTxState {
+    Hypothesized,
+    Verified,
+    Committed,
+    RolledBack,
+    Quarantined,
+    Aborted,
+}
+
+@derive(Eq, Show)
+pub enum AuthorizeDecision {
+    Allowed,
+    AuditWouldBlock { reason: str },
+}
+
+@derive(Eq, Show)
+pub struct StateHeadBinding {
+    pub transition_id: str,
+    pub version: u64,
+    pub to: str,
+}
+
+@derive(Eq, Show)
+pub struct HypothesisSummary {
+    pub id: str,
+    pub label: str,
+    pub state: SchemaTxState,
+    pub generation: u64,
+    pub updated_at_ms: u64,
+}
+
+@derive(Eq, Show)
+pub struct SchemaStatus {
+    pub mode: pi_bloodmode.config.SchemaMode,
+    pub certificate_ttl_ms: u64,
+    pub max_files: u64,
+    pub max_bytes: u64,
+    pub trusted_commands: Vec<str>,
+    pub generation: u64,
+    pub last_outcome: Option<SchemaTxState> = .None,
+    pub hypotheses: Vec<HypothesisSummary>,
+}
+
+pub struct HypothesizeInput {
+    pub label: str,
+    pub summary: str,
+    pub evidence: Vec<pi_bloodmode.state.verify.EvidenceSpec>,
+    pub complexity_reduction: bool = false,
+    pub invocation_id: str,
+    pub now_ms: Option<u64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct HypothesizeResult {
+    pub hypothesis_id: str,
+    pub state: SchemaTxState,
+    pub head_binding: Option<StateHeadBinding> = .None,
+    pub fingerprint: str,
+    pub generation: u64,
+}
+
+pub struct VerifyHypothesisInput {
+    pub hypothesis_id: str,
+    pub invocation_id: str,
+    pub cancelled: bool = false,
+    pub now_ms: Option<u64> = .None,
+}
+
+pub struct VerifyHypothesisResult {
+    pub verified: bool,
+    pub hypothesis_id: str,
+    pub state: SchemaTxState,
+    pub certificate: Option<pi_bloodmode.state.verify.VerificationCertificate> = .None,
+    pub results: Vec<pi_bloodmode.state.verify.EvidenceResult> = [],
+    pub reason: Option<str> = .None,
+    pub issued_at_ms: Option<u64> = .None,
+    pub expires_at_ms: Option<u64> = .None,
+}
+
+pub struct CommitInput {
+    pub hypothesis_id: str,
+    pub certificate: std.Redacted<str>,
+    pub operations: Vec<pi_bloodmode.schema.transaction.FileOperation>,
+    pub postconditions: Vec<pi_bloodmode.state.verify.EvidenceSpec>,
+    pub invocation_id: str,
+    pub cancelled: bool = false,
+    pub now_ms: Option<u64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct CommitResult {
+    pub outcome: SchemaTxState,
+    pub transaction_id: str,
+    pub generation: u64,
+    pub paths: Vec<str> = [],
+    pub postconditions: Vec<pi_bloodmode.state.verify.EvidenceResult> = [],
+    pub complexity_reduction_certified: bool = false,
+    pub error: Option<str> = .None,
+    pub rollback_error: Option<str> = .None,
+}
+
+pub struct AbortInput {
+    pub hypothesis_id: str,
+    pub certificate: Option<std.Redacted<str>> = .None,
+    pub invocation_id: str,
+    pub now_ms: Option<u64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct AbortResult {
+    pub hypothesis_id: str,
+    pub state: SchemaTxState,
+}
+
+@derive(Eq, Show)
+pub enum SchemaError {
+    BlockedInEnforceMode { ref_str: str, reason: str },
+    InvalidInput { reason: str },
+    UnknownHypothesis { hypothesis_id: str },
+    InvalidStateTransition { expected: str, actual: SchemaTxState },
+    InvocationMismatch,
+    CertificateRejected { error: pi_bloodmode.state.verify.CertificateError },
+    WorkspaceDrift { reason: str },
+    Fingerprint { error: pi_bloodmode.schema.fingerprint.FingerprintError },
+    Transaction { error: pi_bloodmode.schema.transaction.TransactionError },
+    CasConflict { plan: str },
+    MalformedRecord { reason: str },
+    State { error: pi_bloodmode.state.StateError },
+    Event { error: pi_bloodmode.mesh.events.MeshEventError },
+    RandomFailed { errno: i32 },
+    Io { kind: std.sys.IoKind, path: str },
+}
+
+pub struct SchemaController {
+    pub cwd: str,
+    pub config: pi_bloodmode.config.SchemaConfig,
+    pub mesh: pi_bloodmode.mesh.MeshStore,
+    pub identity: pi_bloodmode.mesh.events.MessageSender,
+    pub state: Option<pi_bloodmode.state.StateStore> = .None,
+}
+
+priv struct LocalFailure {
+    reason: str,
+}
+
+priv struct HypothesisRecord {
+    id: str,
+    label: str,
+    summary: str,
+    evidence: Vec<pi_bloodmode.state.verify.EvidenceSpec>,
+    complexity_reduction: bool,
+    invocation_id: str,
+    head_binding: Option<StateHeadBinding>,
+    fingerprint: str,
+    generation: u64,
+    state: SchemaTxState,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+}
+
+priv struct WorkspaceRecord {
+    generation: u64,
+    last_outcome: Option<SchemaTxState>,
+    last_transaction_id: Option<str>,
+    updated_at_ms: u64,
+}
+
+pub fn SchemaTxState.as_str(s: SchemaTxState) -> str {
+    match s {
+        .Hypothesized => "hypothesized",
+        .Verified => "verified",
+        .Committed => "committed",
+        .RolledBack => "rolled_back",
+        .Quarantined => "quarantined",
+        .Aborted => "aborted",
+    }
+}
+
+/// Pure enforce-mode allowlist matching upstream `schemaRefAllowedInEnforce`: permits only
+/// read-only host queries and `schema.{status,hypothesize,verify,commit,abort}`; refuses all
+/// mutations, actors, agents, MCP, external providers, and synthetic top-level tools.
+pub fn is_action_allowed_in_enforce_mode(ref_str: str) -> bool {
+    match ref_str {
+        "pi.read"
+        | "pi.grep"
+        | "pi.find"
+        | "pi.ls"
+        | "memory.recall"
+        | "memory.expand"
+        | "memory.outline"
+        | "memory.sessions"
+        | "state.get"
+        | "state.history"
+        | "state.complexity"
+        | "mesh.self"
+        | "mesh.read"
+        | "mesh.members"
+        | "mesh.get"
+        | "mesh.list"
+        | "decisions.list"
+        | "programs.list"
+        | "programs.get"
+        | "mesh.scheduled"
+        | "mesh.grants"
+        | "compact.status"
+        | "compact.pressure"
+        | "cache.status"
+        | "thinking.status"
+        | "components.list"
+        | "components.describe"
+        | "components.status"
+        | "components.graph"
+        | "schema.status"
+        | "schema.hypothesize"
+        | "schema.verify"
+        | "schema.commit"
+        | "schema.abort" => true,
+        _ => false,
+    }
+}
+
+pub fn SchemaController.new(
+    cwd: str,
+    config: pi_bloodmode.config.SchemaConfig,
+    mesh: pi_bloodmode.mesh.MeshStore,
+    identity: pi_bloodmode.mesh.events.MessageSender,
+    state: Option<pi_bloodmode.state.StateStore> = .None,
+) -> SchemaController
+    needs { std.sys.Fs } fails { SchemaError } {
+    let real_cwd = try { std.sys.Fs.resolve(cwd)? } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+    }
+    let ctrl = SchemaController {
+        cwd: move real_cwd,
+        config: clamp_schema_config(config),
+        mesh: mesh.clone(),
+        identity: identity.clone(),
+        state: state.clone(),
+    }
+    ctrl.recover_journals()?
+    ctrl
+}
+
+pub fn SchemaController.journal_root(c: SchemaController) -> str {
+    std.path.join(c.mesh.root, "schema-transactions")
+}
+
+pub fn SchemaController.authorize(
+    c: SchemaController,
+    ref_str: str,
+    invocation_id: str,
+    now_ms: Option<u64> = .None,
+) -> AuthorizeDecision
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { SchemaError } {
+    if c.config.mode == .Off || is_action_allowed_in_enforce_mode(ref_str) {
+        return .Allowed
+    }
+    let mode_name = pi_bloodmode.config.SchemaMode.as_str(c.config.mode)
+    let reason = "Schema ${mode_name} policy would block ${ref_str}: protected workspace mutations and external effects must use schema.commit"
+    let ts = resolve_now_ms(now_ms)
+    let payload = "{\"ref\":${json_str(ref_str)},\"parentToolCallId\":${json_str(invocation_id)},\"message\":${json_str(reason)}}"
+    if c.config.mode == .Audit {
+        let _ = publish_best_effort(c, "would_block", payload, ts)
+        return .AuditWouldBlock { reason: move reason }
+    }
+    let _ = publish_best_effort(c, "blocked", payload, ts)
+    fail .BlockedInEnforceMode { ref_str: ref_str.clone(), reason: move reason }
+}
+
+pub fn SchemaController.status(
+    c: SchemaController,
+    invocation_id: Option<str> = .None,
+) -> SchemaStatus
+    needs { std.sys.Fs } fails { SchemaError } {
+    let ws = read_workspace_record(c)?
+    let (generation, last_outcome): (u64, Option<SchemaTxState>) = match ws {
+        .Some((rec, _)) => (rec.generation, rec.last_outcome),
+        .None => (0u64, .None),
+    }
+    let entries = try { c.mesh.list_internal(HYPOTHESIS_PREFIX)? } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+        std.Malformed { .. } => fail .MalformedRecord { reason: "corrupt CAS store" },
+    }
+    let hypotheses = Vec.new<HypothesisSummary>()
+    for i in 0u64..entries.len() {
+        if (try decode_hypothesis_json(entries[i].value)) is .Ok(rec) {
+            if invocation_id is .Some(inv) {
+                if rec.invocation_id != inv { continue }
+            }
+            hypotheses.push(HypothesisSummary {
+                id: rec.id,
+                label: rec.label,
+                state: rec.state,
+                generation: rec.generation,
+                updated_at_ms: rec.updated_at_ms,
+            })
+        }
+    }
+    let cmd_names = Vec.new<str>()
+    let kv = c.config.trusted_commands.keys_view()
+    for i in 0u64..kv.len() { cmd_names.push(kv[i].clone()) }
+    pi_bloodmode.storage.sort_strings_in_place(mut cmd_names)
+
+    SchemaStatus {
+        mode: c.config.mode,
+        certificate_ttl_ms: c.config.certificate_ttl_ms,
+        max_files: c.config.max_files,
+        max_bytes: c.config.max_bytes,
+        trusted_commands: move cmd_names,
+        generation: generation,
+        last_outcome: last_outcome,
+        hypotheses: move hypotheses,
+    }
+}
+
+pub fn SchemaController.hypothesize(
+    c: SchemaController,
+    input: HypothesizeInput,
+) -> HypothesizeResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { SchemaError } {
+    if input.label.trim().is_empty() || input.summary.trim().is_empty() {
+        fail .InvalidInput { reason: "Schema hypothesis label and summary must not be empty" }
+    }
+    if input.evidence.is_empty() {
+        fail .InvalidInput { reason: "Schema hypothesis requires nonempty typed evidence" }
+    }
+    if input.evidence.len() > c.config.max_files {
+        fail .InvalidInput { reason: "Schema hypothesis exceeds ${c.config.max_files} evidence items" }
+    }
+    let snapshot = snapshot_cwd(c)?
+    let generation = current_generation(c)?
+    let head_binding = current_head_binding(c)?
+    let now = resolve_now_ms(input.now_ms)
+    let id = generate_uuid()?
+
+    let record = HypothesisRecord {
+        id: id.clone(),
+        label: input.label.clone(),
+        summary: input.summary.clone(),
+        evidence: input.evidence.clone(),
+        complexity_reduction: input.complexity_reduction,
+        invocation_id: input.invocation_id.clone(),
+        head_binding: head_binding.clone(),
+        fingerprint: snapshot.digest.clone(),
+        generation: generation,
+        state: .Hypothesized,
+        created_at_ms: now,
+        updated_at_ms: now,
+    }
+    let encoded = encode_hypothesis_json(record)
+    if encoded.len() > c.config.max_bytes {
+        fail .InvalidInput { reason: "Schema hypothesis exceeds ${c.config.max_bytes} bytes" }
+    }
+    let _ = try {
+        c.mesh.publish(pi_bloodmode.mesh.events.PublishInput {
+            topic: SCHEMA_TOPIC,
+            kind: "hypothesized",
+            from: c.identity.clone(),
+            data_json: .Some(encoded.clone()),
+            now_ms: .Some(now),
+        })?
+    } catch {
+        err => fail .Event { error: err },
+    }
+    let key = "${HYPOTHESIS_PREFIX}${id}"
+    let outcome = cas_put(c, key, .Some(0u64), encoded, now)?
+    if !outcome.ok {
+        fail .CasConflict { plan: outcome.plan }
+    }
+    HypothesizeResult {
+        hypothesis_id: move id,
+        state: .Hypothesized,
+        head_binding: move head_binding,
+        fingerprint: move snapshot.digest,
+        generation: generation,
+    }
+}
+
+pub fn SchemaController.verify(
+    c: SchemaController,
+    input: VerifyHypothesisInput,
+) -> VerifyHypothesisResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { SchemaError } {
+    let (record, entry_version) = require_hypothesis(c, input.hypothesis_id)?
+    if record.invocation_id != input.invocation_id {
+        fail .InvocationMismatch
+    }
+    if record.state != .Hypothesized {
+        fail .InvalidStateTransition { expected: "hypothesized", actual: record.state }
+    }
+    let now = resolve_now_ms(input.now_ms)
+    if record.evidence.is_empty() {
+        return failed_verification(c, record, [], "missing evidence", now)
+    }
+
+    let before_res: Result<pi_bloodmode.schema.fingerprint.WorkspaceFingerprint, SchemaError> = try {
+        Result<pi_bloodmode.schema.fingerprint.WorkspaceFingerprint, SchemaError>.Ok(snapshot_cwd(c)?)
+    } catch {
+        err => Result<pi_bloodmode.schema.fingerprint.WorkspaceFingerprint, SchemaError>.Err(err),
+    }
+    let before = match move before_res {
+        .Ok(snap) => snap,
+        .Err(_) => return failed_verification(c, record, [], "workspace snapshot failed", now),
+    }
+    let cur_head = current_head_binding(c)?
+    if cur_head != record.head_binding {
+        return failed_verification(c, record, [], "state head changed since hypothesis", now)
+    }
+    if current_generation(c)? != record.generation {
+        return failed_verification(c, record, [], "workspace generation changed since hypothesis", now)
+    }
+    if before.digest != record.fingerprint {
+        return failed_verification(c, record, [], "workspace fingerprint changed since hypothesis", now)
+    }
+
+    let results = pi_bloodmode.state.verify.evaluate_evidence(
+        c.cwd,
+        record.evidence,
+        c.config.trusted_commands,
+        input.cancelled,
+    )
+    let after_res: Result<pi_bloodmode.schema.fingerprint.WorkspaceFingerprint, SchemaError> = try {
+        Result<pi_bloodmode.schema.fingerprint.WorkspaceFingerprint, SchemaError>.Ok(snapshot_cwd(c)?)
+    } catch {
+        err => Result<pi_bloodmode.schema.fingerprint.WorkspaceFingerprint, SchemaError>.Err(err),
+    }
+    let after = match move after_res {
+        .Ok(snap) => snap,
+        .Err(_) => return failed_verification(c, record, results, "post-evidence snapshot failed", now),
+    }
+    if before.digest != after.digest {
+        return failed_verification(c, record, results, "workspace fingerprint changed while evidence ran", now)
+    }
+    if !all_confirmed(results) {
+        return failed_verification(c, record, results, "one or more evidence items were not confirmed", now)
+    }
+
+    let evidence_digest = pi_bloodmode.state.verify.compute_evidence_digest(record.evidence)
+    let result_digest = pi_bloodmode.state.verify.compute_result_digest(results)
+    let (head_ver, head_tid, head_to): (u64, Option<str>, Option<str>) = match record.head_binding {
+        .Some(hb) => (hb.version, .Some(hb.transition_id.clone()), .Some(hb.to.clone())),
+        .None => (0u64, .None, .None),
+    }
+    let cert = try {
+        pi_bloodmode.state.verify.issue_certificate(
+            c.mesh.state_path(),
+            CERTIFICATE_PREFIX,
+            pi_bloodmode.state.verify.IssueCertificateInput {
+                subject_id: record.id.clone(),
+                invocation_id: input.invocation_id.clone(),
+                workspace_digest: record.fingerprint.clone(),
+                head_version: head_ver,
+                head_transition_id: move head_tid,
+                head_to: move head_to,
+                generation: record.generation,
+                evidence_digest: move evidence_digest,
+                result_digest: move result_digest,
+                issued_at_ms: now,
+                ttl_ms: c.config.certificate_ttl_ms,
+            },
+            c.identity.id,
+            c.identity.name,
+            c.mesh.config.max_state_tombstones,
+            c.mesh.config.max_state_bytes,
+        )?
+    } catch {
+        err => fail .CertificateRejected { error: err },
+    }
+
+    let updated = record.clone()
+    updated.state = .Verified
+    updated.updated_at_ms = now
+    let hyp_key = "${HYPOTHESIS_PREFIX}${record.id}"
+    let hyp_put = cas_put(c, hyp_key, .Some(entry_version), encode_hypothesis_json(updated), now)?
+    if !hyp_put.ok {
+        // Abort the newly issued certificate if the hypothesis CAS lost to a concurrent update.
+        let _ = abort_cert_best_effort(c, cert.token_hash, now)
+        fail .CasConflict { plan: hyp_put.plan }
+    }
+
+    let verified_event = "{\"hypothesisId\":${json_str(record.id)},\"tokenHash\":${json_str(cert.token_hash)},\"fingerprint\":${json_str(record.fingerprint)},\"generation\":${record.generation},\"issuedAt\":${cert.issued_at_ms},\"expiresAt\":${cert.expires_at_ms}}"
+    let _ = publish_best_effort(c, "verified", verified_event, now)
+
+    let issued_at = cert.issued_at_ms
+    let expires_at = cert.expires_at_ms
+    VerifyHypothesisResult {
+        verified: true,
+        hypothesis_id: record.id.clone(),
+        state: .Verified,
+        certificate: .Some(move cert),
+        results: move results,
+        reason: .None,
+        issued_at_ms: .Some(issued_at),
+        expires_at_ms: .Some(expires_at),
+    }
+}
+
+pub fn SchemaController.commit(
+    c: SchemaController,
+    input: CommitInput,
+) -> CommitResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { SchemaError } {
+    if input.operations.is_empty() {
+        fail .InvalidInput { reason: "Schema commit requires at least one file operation" }
+    }
+    if input.postconditions.is_empty() {
+        fail .InvalidInput { reason: "Schema commit requires nonempty typed postconditions" }
+    }
+    if input.operations.len() > c.config.max_files {
+        fail .InvalidInput { reason: "Schema transaction exceeds ${c.config.max_files} operations" }
+    }
+    if input.postconditions.len() > c.config.max_files {
+        fail .InvalidInput { reason: "Schema transaction exceeds ${c.config.max_files} postconditions" }
+    }
+
+    let jroot = c.journal_root()
+    try {
+        pi_bloodmode.mesh.lock.ensure_dir_durable(jroot, c.mesh.config.durability)?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+    }
+    let commit_lock = std.path.join(jroot, ".commit.lock")
+    try {
+        pi_bloodmode.mesh.lock.with_lock(commit_lock, c.mesh.lock_options()) { =>
+            commit_locked(c, input)?
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+        err => fail err,
+    }
+}
+
+pub fn SchemaController.abort(
+    c: SchemaController,
+    input: AbortInput,
+) -> AbortResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { SchemaError } {
+    let (record, entry_version) = require_hypothesis(c, input.hypothesis_id)?
+    if record.invocation_id != input.invocation_id {
+        fail .InvocationMismatch
+    }
+    if record.state == .Committed {
+        fail .InvalidStateTransition { expected: "non-committed", actual: record.state }
+    }
+    let now = resolve_now_ms(input.now_ms)
+    if input.certificate is .Some(cert_tok) {
+        let _ = try {
+            pi_bloodmode.state.verify.transition_certificate_status(
+                c.mesh.state_path(),
+                CERTIFICATE_PREFIX,
+                cert_tok,
+                .Some(input.invocation_id.clone()),
+                .Aborted,
+                c.identity.id,
+                c.identity.name,
+                now,
+                c.mesh.config.max_state_tombstones,
+                c.mesh.config.max_state_bytes,
+            )?
+        } catch {
+            err => fail .CertificateRejected { error: err },
+        }
+    }
+    let updated = record.clone()
+    updated.state = .Aborted
+    updated.updated_at_ms = now
+    let outcome = cas_put(
+        c,
+        "${HYPOTHESIS_PREFIX}${record.id}",
+        .Some(entry_version),
+        encode_hypothesis_json(updated),
+        now,
+    )?
+    if !outcome.ok {
+        fail .CasConflict { plan: outcome.plan }
+    }
+    let payload = "{\"hypothesisId\":${json_str(record.id)},\"parentToolCallId\":${json_str(input.invocation_id)}}"
+    let _ = publish_best_effort(c, "aborted", payload, now)
+    AbortResult { hypothesis_id: record.id.clone(), state: .Aborted }
+}
+
+/// Recovers any incomplete `applying` crash journals in `schema-transactions/` before new commits run.
+pub fn SchemaController.recover_journals(c: SchemaController)
+    needs { std.sys.Fs } fails { SchemaError } {
+    let jroot = c.journal_root()
+    try {
+        pi_bloodmode.mesh.lock.ensure_dir_durable(jroot, c.mesh.config.durability)?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+    }
+    let entries = try { std.sys.Fs.list(jroot)? } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+    }
+    let ws = read_workspace_record(c)?
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".json") { continue }
+        let jpath = std.path.join(jroot, name)
+        let .Ok(journal) = try pi_bloodmode.schema.transaction.read_journal(jpath) else {
+            continue
+        }
+        if journal.status != .Applying { continue }
+        let already_committed = match ws {
+            .Some((wrec, _)) => wrec.last_outcome == .Some(.Committed) && wrec.last_transaction_id == .Some(journal.id.clone()),
+            .None => false,
+        }
+        if already_committed {
+            let done_j = journal.clone()
+            done_j.status = .Committed
+            let _ = write_journal_best_effort(jpath, done_j, c.mesh.config.durability)
+            continue
+        }
+        let report = pi_bloodmode.schema.transaction.restore_before_images(c.cwd, journal.before)
+        let recovered = journal.clone()
+        match report.outcome {
+            .Restored => {
+                recovered.status = .RolledBack
+                recovered.error = .Some("recovered incomplete transaction")
+            },
+            .Quarantined => {
+                recovered.status = .Quarantined
+                recovered.error = .Some("crash recovery failed: ${std.text.join(report.errors, "; ")}")
+            },
+        }
+        let _ = write_journal_best_effort(jpath, recovered, c.mesh.config.durability)
+    }
+}
+
+priv fn commit_locked(c: SchemaController, input: CommitInput) -> CommitResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { SchemaError } {
+    let now = resolve_now_ms(input.now_ms)
+    let (hypothesis, hyp_version) = require_hypothesis(c, input.hypothesis_id)?
+    let baseline = snapshot_cwd(c)?
+    let generation = current_generation(c)?
+    let cur_head = current_head_binding(c)?
+    let (head_ver, head_tid, head_to): (u64, Option<str>, Option<str>) = match cur_head {
+        .Some(hb) => (hb.version, .Some(hb.transition_id.clone()), .Some(hb.to.clone())),
+        .None => (0u64, .None, .None),
+    }
+
+    // Validate all 8 facts via verified.policy.{consume,certificate_accepted} BEFORE capturing files
+    // or consuming the certificate so stale fingerprints/expired tokens/wrong invocations fail early.
+    let raw_tok = std.Redacted.expose(input.certificate).to_owned()
+    let check_input = pi_bloodmode.state.verify.ConsumeCertificateInput {
+        token: std.Redacted.new(raw_tok.clone()),
+        expected_subject_id: input.hypothesis_id.clone(),
+        expected_invocation_id: input.invocation_id.clone(),
+        expected_workspace_digest: baseline.digest.clone(),
+        expected_head_version: head_ver,
+        expected_head_transition_id: head_tid.clone(),
+        expected_head_to: head_to.clone(),
+        expected_generation: generation,
+        subject_is_verified: hypothesis.state == .Verified,
+        now_ms: now,
+    }
+    let _ = try {
+        pi_bloodmode.state.verify.validate_certificate(
+            c.mesh.state_path(),
+            CERTIFICATE_PREFIX,
+            check_input,
+            c.mesh.config.max_state_bytes,
+        )?
+    } catch {
+        pi_bloodmode.state.verify.CertificateError.WorkspaceDrift => fail .WorkspaceDrift {
+            reason: "Schema workspace fingerprint changed between verify and commit",
+        },
+        err => fail .CertificateRejected { error: err },
+    }
+
+    // Capture bounded before-images BEFORE consuming the certificate so path/symlink escapes and
+    // size-limit rejections leave the certificate unconsumed.
+    let captured = try {
+        pi_bloodmode.schema.transaction.capture_before_images(
+            c.cwd,
+            input.operations,
+            c.config.max_files,
+            c.config.max_bytes,
+        )?
+    } catch {
+        err => fail .Transaction { error: err },
+    }
+
+    let tx_id = generate_uuid()?
+    let journal_path = std.path.join(c.journal_root(), "${tx_id}.json")
+    let journal = pi_bloodmode.schema.transaction.TransactionJournal {
+        format: 1u64,
+        id: tx_id.clone(),
+        status: .Prepared,
+        before: captured.before.clone(),
+        created_at_ms: now,
+        error: .None,
+    }
+    try {
+        pi_bloodmode.schema.transaction.write_journal(journal_path, journal, c.mesh.config.durability)?
+    } catch {
+        err => fail .Transaction { error: err },
+    }
+
+    // Single-use atomic CAS certificate consumption via verified.policy.{consume,certificate_accepted}.
+    let consumed_cert = try {
+        pi_bloodmode.state.verify.consume_certificate(
+            c.mesh.state_path(),
+            CERTIFICATE_PREFIX,
+            pi_bloodmode.state.verify.ConsumeCertificateInput {
+                token: std.Redacted.new(move raw_tok),
+                expected_subject_id: input.hypothesis_id.clone(),
+                expected_invocation_id: input.invocation_id.clone(),
+                expected_workspace_digest: baseline.digest.clone(),
+                expected_head_version: head_ver,
+                expected_head_transition_id: move head_tid,
+                expected_head_to: move head_to,
+                expected_generation: generation,
+                subject_is_verified: hypothesis.state == .Verified,
+                now_ms: now,
+            },
+            c.identity.id,
+            c.identity.name,
+            c.mesh.config.max_state_tombstones,
+            c.mesh.config.max_state_bytes,
+        )?
+    } catch {
+        pi_bloodmode.state.verify.CertificateError.WorkspaceDrift => fail .WorkspaceDrift {
+            reason: "Schema workspace fingerprint changed while consuming certificate",
+        },
+        err => fail .CertificateRejected { error: err },
+    }
+
+    // From this point onward the certificate is consumed; any failure must roll back before-images.
+    let apply_res: Result<(Vec<pi_bloodmode.state.verify.EvidenceResult>, u64), str> = try {
+        journal.status = .Applying
+        try {
+            pi_bloodmode.schema.transaction.write_journal(journal_path, journal, c.mesh.config.durability)?
+        } catch {
+            _ => fail LocalFailure { reason: "failed writing applying journal" },
+        }
+
+        let after_consume = try { snapshot_cwd(c)? } catch {
+            _ => fail LocalFailure { reason: "post-consume workspace snapshot failed" },
+        }
+        if after_consume.digest != consumed_cert.workspace_digest {
+            fail LocalFailure { reason: "Schema workspace drifted while consuming the certificate" }
+        }
+
+        try {
+            pi_bloodmode.schema.transaction.apply_operations(c.cwd, input.operations)?
+        } catch {
+            pi_bloodmode.schema.transaction.TransactionError.PreconditionFailed { path, reason } => fail LocalFailure { reason: "precondition failed (${path}): ${reason}" },
+            pi_bloodmode.schema.transaction.TransactionError.EditMatchError { path, reason } => fail LocalFailure { reason: "edit failed (${path}): ${reason}" },
+            pi_bloodmode.schema.transaction.TransactionError.PathInvalid { reason } => fail LocalFailure { reason: reason },
+            _ => fail LocalFailure { reason: "failed applying file operations" },
+        }
+
+        let applied_snap = try { snapshot_cwd(c)? } catch {
+            _ => fail LocalFailure { reason: "post-apply workspace snapshot failed" },
+        }
+        try {
+            pi_bloodmode.schema.transaction.check_no_outside_drift(baseline, applied_snap, captured.declared_paths)?
+        } catch {
+            pi_bloodmode.schema.transaction.TransactionError.OutsideDrift { path } => fail LocalFailure { reason: "undeclared workspace drift: ${path}" },
+            _ => fail LocalFailure { reason: "undeclared workspace drift" },
+        }
+
+        let post_results = pi_bloodmode.state.verify.evaluate_evidence(
+            c.cwd,
+            input.postconditions,
+            c.config.trusted_commands,
+            input.cancelled,
+        )
+        let after_post = try { snapshot_cwd(c)? } catch {
+            _ => fail LocalFailure { reason: "post-postcondition workspace snapshot failed" },
+        }
+        if applied_snap.digest != after_post.digest {
+            fail LocalFailure { reason: "Schema workspace changed while postconditions ran" }
+        }
+        if !all_confirmed(post_results) {
+            fail LocalFailure { reason: "Schema commit postconditions were not all confirmed" }
+        }
+
+        let ws_entry = try { read_workspace_record(c)? } catch {
+            _ => fail LocalFailure { reason: "failed reading schema/workspace record" },
+        }
+        let ws_ver = match ws_entry {
+            .Some((_, v)) => v,
+            .None => 0u64,
+        }
+        let next_gen = consumed_cert.generation + 1u64
+        let next_ws = WorkspaceRecord {
+            generation: next_gen,
+            last_outcome: .Some(.Committed),
+            last_transaction_id: .Some(tx_id.clone()),
+            updated_at_ms: now,
+        }
+        let ws_put = try {
+            cas_put(c, WORKSPACE_KEY, .Some(ws_ver), encode_workspace_json(next_ws), now)?
+        } catch {
+            _ => fail LocalFailure { reason: "failed persisting schema/workspace commit generation" },
+        }
+        if !ws_put.ok {
+            fail LocalFailure { reason: "CAS ${ws_put.plan} advancing schema/workspace generation" }
+        }
+        Result<(Vec<pi_bloodmode.state.verify.EvidenceResult>, u64), str>.Ok((move post_results, next_gen))
+    } catch {
+        LocalFailure { reason } => Result<(Vec<pi_bloodmode.state.verify.EvidenceResult>, u64), str>.Err(move reason),
+    }
+
+    match move apply_res {
+        .Ok((post_results, next_gen)) => {
+            journal.status = .Committed
+            let _ = write_journal_best_effort(journal_path, journal, c.mesh.config.durability)
+
+            if c.state is .Some(st_store) {
+                let from_opt: Option<str> = match cur_head {
+                    .Some(hb) => .Some(hb.to.clone()),
+                    .None => .None,
+                }
+                let _ = record_commit_transition_best_effort(
+                    st_store,
+                    pi_bloodmode.state.TransitionInput {
+                        label: "schema:${hypothesis.label}",
+                        from: move from_opt,
+                        to: "schema-commit-${next_gen}",
+                        summary: hypothesis.summary.clone(),
+                    },
+                    c.identity,
+                    c.cwd,
+                    now,
+                )
+            }
+
+            let updated_hyp = hypothesis.clone()
+            updated_hyp.state = .Committed
+            updated_hyp.updated_at_ms = now
+            let _ = cas_put_best_effort(
+                c,
+                "${HYPOTHESIS_PREFIX}${hypothesis.id}",
+                .Some(hyp_version),
+                encode_hypothesis_json(updated_hyp),
+                now,
+            )
+
+            let commit_ev = "{\"transactionId\":${json_str(tx_id)},\"hypothesisId\":${json_str(hypothesis.id)},\"generation\":${next_gen}}"
+            let _ = publish_best_effort(c, "committed", commit_ev, now)
+
+            CommitResult {
+                outcome: .Committed,
+                transaction_id: move tx_id,
+                generation: next_gen,
+                paths: move captured.sorted_paths,
+                postconditions: move post_results,
+                complexity_reduction_certified: hypothesis.complexity_reduction,
+                error: .None,
+                rollback_error: .None,
+            }
+        },
+        .Err(err_msg) => {
+            let report = pi_bloodmode.schema.transaction.restore_before_images(c.cwd, captured.before)
+            let (final_state, jstatus, rollback_err_opt): (SchemaTxState, pi_bloodmode.schema.transaction.JournalStatus, Option<str>) = match report.outcome {
+                .Restored => (SchemaTxState.RolledBack, pi_bloodmode.schema.transaction.JournalStatus.RolledBack, .None),
+                .Quarantined => (
+                    SchemaTxState.Quarantined,
+                    pi_bloodmode.schema.transaction.JournalStatus.Quarantined,
+                    .Some(std.text.join(report.errors, "; ")),
+                ),
+            }
+            journal.status = jstatus
+            journal.error = match rollback_err_opt {
+                .Some(re) => .Some("${err_msg}; rollback failed: ${re}"),
+                .None => .Some(err_msg.clone()),
+            }
+            let _ = write_journal_best_effort(journal_path, journal, c.mesh.config.durability)
+
+            // Record failed outcome durably in schema/workspace and hypothesis.
+            let ws_entry: Option<(WorkspaceRecord, u64)> = match try read_workspace_record(c) {
+                .Ok(opt) => opt,
+                .Err(_) => .None,
+            }
+            let (ws_gen, ws_ver) = match ws_entry {
+                .Some((wrec, v)) => (wrec.generation, v),
+                .None => (0u64, 0u64),
+            }
+            let failed_ws = WorkspaceRecord {
+                generation: ws_gen,
+                last_outcome: .Some(final_state),
+                last_transaction_id: .Some(tx_id.clone()),
+                updated_at_ms: now,
+            }
+            let _ = cas_put_best_effort(c, WORKSPACE_KEY, .Some(ws_ver), encode_workspace_json(failed_ws), now)
+
+            let updated_hyp = hypothesis.clone()
+            updated_hyp.state = final_state
+            updated_hyp.updated_at_ms = now
+            let _ = cas_put_best_effort(
+                c,
+                "${HYPOTHESIS_PREFIX}${hypothesis.id}",
+                .Some(hyp_version),
+                encode_hypothesis_json(updated_hyp),
+                now,
+            )
+
+            let ev_kind = SchemaTxState.as_str(final_state)
+            let ev_json = "{\"transactionId\":${json_str(tx_id)},\"error\":${json_str(err_msg)}}"
+            let _ = publish_best_effort(c, ev_kind, ev_json, now)
+
+            CommitResult {
+                outcome: final_state,
+                transaction_id: move tx_id,
+                generation: ws_gen,
+                paths: move captured.sorted_paths,
+                postconditions: [],
+                complexity_reduction_certified: false,
+                error: .Some(move err_msg),
+                rollback_error: move rollback_err_opt,
+            }
+        },
+    }
+}
+
+priv fn failed_verification(
+    c: SchemaController,
+    record: HypothesisRecord,
+    results: Vec<pi_bloodmode.state.verify.EvidenceResult>,
+    reason: str,
+    now_ms: u64,
+) -> VerifyHypothesisResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let payload = "{\"hypothesisId\":${json_str(record.id)},\"reason\":${json_str(reason)}}"
+    let _ = publish_best_effort(c, "verification_failed", payload, now_ms)
+    VerifyHypothesisResult {
+        verified: false,
+        hypothesis_id: record.id.clone(),
+        state: record.state,
+        certificate: .None,
+        results: results.clone(),
+        reason: .Some(reason.clone()),
+        issued_at_ms: .None,
+        expires_at_ms: .None,
+    }
+}
+
+priv fn snapshot_cwd(c: SchemaController) -> pi_bloodmode.schema.fingerprint.WorkspaceFingerprint
+    needs { std.sys.Fs } fails { SchemaError } {
+    let bounds = pi_bloodmode.schema.fingerprint.FingerprintBounds {
+        max_files: c.config.max_files,
+        max_bytes: c.config.max_bytes,
+        excluded_roots: [c.mesh.root.clone()],
+    }
+    try {
+        pi_bloodmode.schema.fingerprint.fingerprint_workspace(c.cwd, bounds)?
+    } catch {
+        err => fail .Fingerprint { error: err },
+    }
+}
+
+priv fn current_head_binding(c: SchemaController) -> Option<StateHeadBinding>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { SchemaError } {
+    let .Some(st_store) = c.state else { return .None }
+    let head_opt = try { st_store.get_head()? } catch {
+        err => fail .State { error: err },
+    }
+    match head_opt {
+        .Some(h) => .Some(StateHeadBinding {
+            transition_id: h.value.transition_id,
+            version: h.version,
+            to: h.value.to,
+        }),
+        .None => .None,
+    }
+}
+
+priv fn current_generation(c: SchemaController) -> u64
+    needs { std.sys.Fs } fails { SchemaError } {
+    match read_workspace_record(c)? {
+        .Some((rec, _)) => rec.generation,
+        .None => 0u64,
+    }
+}
+
+priv fn read_workspace_record(c: SchemaController) -> Option<(WorkspaceRecord, u64)>
+    needs { std.sys.Fs } fails { SchemaError } {
+    let entry_opt = try { c.mesh.get_internal(WORKSPACE_KEY)? } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+        std.Malformed { .. } => fail .MalformedRecord { reason: "corrupt CAS store" },
+    }
+    let .Some(entry) = entry_opt else { return .None }
+    let rec = decode_workspace_json(entry.value)?
+    .Some((move rec, entry.version))
+}
+
+priv fn require_hypothesis(c: SchemaController, hypothesis_id: str) -> (HypothesisRecord, u64)
+    needs { std.sys.Fs } fails { SchemaError } {
+    let entry_opt = try { c.mesh.get_internal("${HYPOTHESIS_PREFIX}${hypothesis_id}")? } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+        std.Malformed { .. } => fail .MalformedRecord { reason: "corrupt CAS store" },
+    }
+    let .Some(entry) = entry_opt else {
+        fail .UnknownHypothesis { hypothesis_id: hypothesis_id.clone() }
+    }
+    let rec = decode_hypothesis_json(entry.value)?
+    (move rec, entry.version)
+}
+
+priv fn cas_put(
+    c: SchemaController,
+    key: str,
+    if_version: Option<u64>,
+    value_json: str,
+    now_ms: u64,
+) -> pi_bloodmode.mesh.cas.CasOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { SchemaError } {
+    try {
+        c.mesh.put_internal(pi_bloodmode.mesh.PutKvInput {
+            key: key.clone(),
+            value_json: value_json.clone(),
+            if_version: if_version,
+            actor_id: c.identity.id.clone(),
+            actor_name: c.identity.name.clone(),
+            now_ms: .Some(now_ms),
+        })?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind: kind, path: path },
+        std.Malformed { .. } => fail .MalformedRecord { reason: "corrupt CAS store" },
+        std.json.Bad { .. } => fail .MalformedRecord { reason: "invalid JSON payload" },
+    }
+}
+
+priv fn publish_best_effort(c: SchemaController, kind: str, data_json: str, now_ms: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random } {
+    (try c.mesh.publish(pi_bloodmode.mesh.events.PublishInput {
+        topic: SCHEMA_TOPIC,
+        kind: kind.clone(),
+        from: c.identity.clone(),
+        data_json: .Some(data_json.clone()),
+        now_ms: .Some(now_ms),
+    })).is_ok()
+}
+
+priv fn write_journal_best_effort(
+    journal_path: str,
+    journal: pi_bloodmode.schema.transaction.TransactionJournal,
+    durability: pi_bloodmode.config.MeshDurability,
+) -> bool
+    needs { std.sys.Fs } {
+    (try pi_bloodmode.schema.transaction.write_journal(journal_path, journal, durability)).is_ok()
+}
+
+priv fn cas_put_best_effort(
+    c: SchemaController,
+    key: str,
+    if_version: Option<u64>,
+    value_json: str,
+    now_ms: u64,
+) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    (try cas_put(c, key, if_version, value_json, now_ms)).is_ok()
+}
+
+priv fn abort_cert_best_effort(c: SchemaController, token_hash: str, now_ms: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    (try pi_bloodmode.state.verify.transition_certificate_by_hash(
+        c.mesh.state_path(),
+        CERTIFICATE_PREFIX,
+        token_hash,
+        .None,
+        .Aborted,
+        c.identity.id,
+        c.identity.name,
+        now_ms,
+        c.mesh.config.max_state_tombstones,
+        c.mesh.config.max_state_bytes,
+    )).is_ok()
+}
+
+priv fn record_commit_transition_best_effort(
+    st_store: pi_bloodmode.state.StateStore,
+    input: pi_bloodmode.state.TransitionInput,
+    identity: pi_bloodmode.mesh.events.MessageSender,
+    cwd: str,
+    now_ms: u64,
+) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random } {
+    (try st_store.transition(input, identity, cwd, .Some(now_ms))).is_ok()
+}
+
+priv fn all_confirmed(results: Vec<pi_bloodmode.state.verify.EvidenceResult>) -> bool {
+    if results.is_empty() { return false }
+    for i in 0u64..results.len() {
+        if results[i].status != .Confirmed { return false }
+    }
+    true
+}
+
+priv fn clamp_schema_config(cfg: pi_bloodmode.config.SchemaConfig) -> pi_bloodmode.config.SchemaConfig {
+    let out = cfg.clone()
+    out.certificate_ttl_ms = std.num.clamp(out.certificate_ttl_ms, 1_000u64, 600_000u64)
+    out.max_files = std.num.clamp(
+        out.max_files,
+        pi_bloodmode.schema.fingerprint.MIN_MAX_FILES,
+        pi_bloodmode.schema.fingerprint.MAX_MAX_FILES,
+    )
+    out.max_bytes = std.num.clamp(
+        out.max_bytes,
+        pi_bloodmode.schema.fingerprint.MIN_MAX_BYTES,
+        pi_bloodmode.schema.fingerprint.MAX_MAX_BYTES,
+    )
+    out
+}
+
+priv fn generate_uuid() -> str needs { std.sys.Random } fails { SchemaError } {
+    let u = try { std.Uuid.v4()? } catch {
+        std.os.Errno { code } => fail .RandomFailed { errno: code },
+    }
+    u.text()
+}
+
+priv fn resolve_now_ms(explicit: Option<u64>) -> u64 needs { std.sys.Clock } {
+    if explicit is .Some(ms) { return ms }
+    let wall = pi_bloodmode.mesh.lock.now_wall_ms()
+    if wall <= 0i64 { 0u64 } else { wall.to_u64() }
+}
+
+priv fn encode_hypothesis_json(h: HypothesisRecord) -> str {
+    let out: str = "{\"id\":${json_str(h.id)},\"label\":${json_str(h.label)},\"summary\":${json_str(h.summary)},\"evidence\":["
+    for i in 0u64..h.evidence.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(pi_bloodmode.state.verify.encode_evidence_spec_json(h.evidence[i]))
+    }
+    out.push("],\"complexityReduction\":${if h.complexity_reduction { "true" } else { "false" }},\"parentToolCallId\":${json_str(h.invocation_id)},\"state\":")
+    match h.head_binding {
+        .Some(hb) => out.push("{\"transitionId\":${json_str(hb.transition_id)},\"version\":${hb.version},\"to\":${json_str(hb.to)}}"),
+        .None => out.push("null"),
+    }
+    out.push(",\"fingerprint\":${json_str(h.fingerprint)},\"generation\":${h.generation},\"status\":${json_str(SchemaTxState.as_str(h.state))},\"createdAt\":${h.created_at_ms},\"updatedAt\":${h.updated_at_ms}}")
+    out
+}
+
+priv fn decode_hypothesis_json(raw: str) -> HypothesisRecord fails { SchemaError } {
+    let node = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => fail .MalformedRecord { reason: "invalid hypothesis JSON" },
+    }
+    if !(node is .Object { .. }) {
+        fail .MalformedRecord { reason: "hypothesis must be an object" }
+    }
+    let .Some(id) = field_str(node, "id") else { fail .MalformedRecord { reason: "missing id" } }
+    let .Some(label) = field_str(node, "label") else { fail .MalformedRecord { reason: "missing label" } }
+    let .Some(summary) = field_str(node, "summary") else { fail .MalformedRecord { reason: "missing summary" } }
+    let .Some(invocation_id) = field_str(node, "parentToolCallId") else { fail .MalformedRecord { reason: "missing parentToolCallId" } }
+    let .Some(fingerprint) = field_str(node, "fingerprint") else { fail .MalformedRecord { reason: "missing fingerprint" } }
+    let .Some(generation) = field_u64(node, "generation") else { fail .MalformedRecord { reason: "missing generation" } }
+    let .Some(status_str) = field_str(node, "status") else { fail .MalformedRecord { reason: "missing status" } }
+    let state = decode_tx_state(status_str)?
+    let .Some(ev_node) = node.get_view("evidence") else { fail .MalformedRecord { reason: "missing evidence" } }
+    let .List { items } = ev_node else { fail .MalformedRecord { reason: "evidence must be array" } }
+    let evidence = Vec.new<pi_bloodmode.state.verify.EvidenceSpec>()
+    for i in 0u64..items.len() {
+        let .Some(spec) = pi_bloodmode.state.verify.decode_evidence_spec_value(items.get(i).clone()) else {
+            fail .MalformedRecord { reason: "invalid evidence spec" }
+        }
+        evidence.push(move spec)
+    }
+    let head_binding: Option<StateHeadBinding> = match node.get_view("state") {
+        .Some(sv) => match (field_str(sv.to_owned(), "transitionId"), field_u64(sv.to_owned(), "version"), field_str(sv.to_owned(), "to")) {
+            (.Some(tid), .Some(ver), .Some(to)) => .Some(StateHeadBinding { transition_id: move tid, version: ver, to: move to }),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    HypothesisRecord {
+        id: move id,
+        label: move label,
+        summary: move summary,
+        evidence: move evidence,
+        complexity_reduction: field_bool(node, "complexityReduction") ?? false,
+        invocation_id: move invocation_id,
+        head_binding: move head_binding,
+        fingerprint: move fingerprint,
+        generation: generation,
+        state: state,
+        created_at_ms: field_u64(node, "createdAt") ?? 0u64,
+        updated_at_ms: field_u64(node, "updatedAt") ?? 0u64,
+    }
+}
+
+priv fn encode_workspace_json(w: WorkspaceRecord) -> str {
+    let out: str = "{\"generation\":${w.generation}"
+    if w.last_outcome is .Some(lo) {
+        out.push(",\"lastOutcome\":${json_str(SchemaTxState.as_str(lo))}")
+    }
+    if w.last_transaction_id is .Some(tid) {
+        out.push(",\"lastTransactionId\":${json_str(tid)}")
+    }
+    out.push(",\"updatedAt\":${w.updated_at_ms}}")
+    out
+}
+
+priv fn decode_workspace_json(raw: str) -> WorkspaceRecord fails { SchemaError } {
+    let node = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => fail .MalformedRecord { reason: "invalid workspace record JSON" },
+    }
+    if !(node is .Object { .. }) {
+        fail .MalformedRecord { reason: "workspace record must be an object" }
+    }
+    let .Some(generation) = field_u64(node, "generation") else {
+        fail .MalformedRecord { reason: "workspace record missing generation" }
+    }
+    let last_outcome: Option<SchemaTxState> = match field_str(node, "lastOutcome") {
+        .Some(s) => .Some(decode_tx_state(s)?),
+        .None => .None,
+    }
+    WorkspaceRecord {
+        generation: generation,
+        last_outcome: last_outcome,
+        last_transaction_id: field_str(node, "lastTransactionId"),
+        updated_at_ms: field_u64(node, "updatedAt") ?? 0u64,
+    }
+}
+
+priv fn decode_tx_state(raw: str) -> SchemaTxState fails { SchemaError } {
+    match raw {
+        "hypothesized" | "active" => SchemaTxState.Hypothesized,
+        "verified" => SchemaTxState.Verified,
+        "committed" => SchemaTxState.Committed,
+        "rolled_back" => SchemaTxState.RolledBack,
+        "quarantined" => SchemaTxState.Quarantined,
+        "aborted" | "abandoned" => SchemaTxState.Aborted,
+        _ => fail .MalformedRecord { reason: "unknown schema state: ${raw}" },
+    }
+}
+
+priv fn json_str(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn field_str(node: std.json.Value, key: str) -> Option<str> {
+    match node.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn field_u64(node: std.json.Value, key: str) -> Option<u64> {
+    match node.get_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn field_bool(node: std.json.Value, key: str) -> Option<bool> {
+    match node.get_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}

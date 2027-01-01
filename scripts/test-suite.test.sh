@@ -21,8 +21,8 @@ for suite in all coding-agent durable chord other ci-core ci-coding-agent ci-res
     echo "$suite $count"
 done
 
-# Every AI, agent, MCP and TUI test must also be runnable through its test-only batch.
-for package in ai agent mcp tui; do
+# Every workspace package's tests must live in its test-only scripts/test batch (runtime-only src/).
+for package in schema telemetry env ai mcp agent tui durable chord jobs repomap bloodmode review evals; do
     blood test "packages/$package/scripts/test" --list > "$tmp/$package.out"
     sed -n 's/ (depth 0, Direct)$//p' "$tmp/$package.out" | sort > "$tmp/$package"
     grep "^pi_${package}\." "$tmp/all" > "$tmp/$package-workspace"

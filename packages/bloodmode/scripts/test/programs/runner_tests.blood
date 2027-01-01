@@ -1,0 +1,466 @@
+// Tests for pi_bloodmode.programs.runner covering nested budget/depth-16 cap, cycle rejection, promotion and pi_schema input validation, transient host code, and strict scope attenuation.
+namespace pi_bloodmode.tests.programs.runner_tests
+
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0u64..count {
+        out.push(ch)
+    }
+    out
+}
+
+priv fn make_parent_scope() -> Result<pi_bloodmode.protocol.scope.PrincipalScope, str> {
+    pi_bloodmode.protocol.scope.normalize_scope(
+        "user:alice",
+        [
+            pi_bloodmode.protocol.scope.ScopeGrant {
+                resource: "fs:/repo/**",
+                actions: [.Read, .Write],
+            },
+            pi_bloodmode.protocol.scope.ScopeGrant {
+                resource: "mesh:jobs/*",
+                actions: [.Read],
+            },
+        ],
+        .None,
+        .None,
+    )
+}
+
+test "runner enforces pi_schema input validation, null default, and 64 KiB input cap" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = pi_bloodmode.programs.ProgramStore.new("/repo/.pi/fabric/programs")
+        let .Ok(schema) = try {
+            std.json.Value.parse(
+                "{\"type\":\"object\",\"required\":[\"n\"],\"additionalProperties\":false,\"properties\":{\"n\":{\"type\":\"integer\",\"minimum\":1},\"tag\":{\"type\":\"string\"}}}",
+            )?
+        } else { assert false; return }
+
+        let .Ok(saved) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "echo",
+            kernel: .Some("lua"),
+            code: "return input.n * 2",
+            input_schema: .Some(schema),
+        }) else { assert false; return }
+
+        let guard = pi_bloodmode.programs.runner.ProgramRunGuard.for_model(
+            pi_bloodmode.programs.runner.ProgramRunPolicy { expected_kernel: .Some("lua") },
+            .None,
+        )
+
+        // Valid input passes pi_schema and enters depth 1.
+        let .Ok(run) = guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "echo" },
+            input_json: .Some("{\"n\":21,\"tag\":\"ok\"}"),
+        }) else { assert false; return }
+        assert run.program_ref == saved.record.full_ref()
+        assert run.label == saved.record.short_ref()
+        assert run.invoked_by == "model"
+        assert !run.is_transient_host_code
+        assert run.depth == 1u64
+        assert run.run_sequence == 1u64
+        assert guard.active_depth() == 1u64
+        assert guard.exit() is .Ok(_)
+        assert guard.active_depth() == 0u64
+
+        // Wrong property type fails pi_schema validation without mutating guard state.
+        let .Err(bad_type) = guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "echo" },
+            input_json: .Some("{\"n\":\"not-an-int\"}"),
+        }) else { assert false; return }
+        assert bad_type.contains("Invalid input for program echo@")
+        assert guard.active_depth() == 0u64
+        assert guard.total_runs == 1u64
+
+        // Minimum violation and unknown additional property both fail pi_schema.
+        assert guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "echo" },
+            input_json: .Some("{\"n\":0}"),
+        }) is .Err(_)
+        assert guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "echo" },
+            input_json: .Some("{\"n\":2,\"extra\":true}"),
+        }) is .Err(_)
+
+        // Missing input (.None) is validated as JSON null and rejected by object schema.
+        assert guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "echo" },
+            input_json: .None,
+        }) is .Err(_)
+
+        // Invalid JSON fails cleanly.
+        assert guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "echo" },
+            input_json: .Some("{broken"),
+        }) is .Err(_)
+
+        // 64 KiB boundary: exact 65_536 bytes accepted on schema-less program, 65_537 rejected.
+        let .Ok(_) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "any-in",
+            kernel: .Some("lua"),
+            code: "return input",
+        }) else { assert false; return }
+
+        let exact_payload = "\"${repeat_char("x", pi_bloodmode.programs.MAX_PROGRAM_INPUT_BYTES - 2u64)}\""
+        assert exact_payload.len() == pi_bloodmode.programs.MAX_PROGRAM_INPUT_BYTES
+        let .Ok(_) = guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "any-in" },
+            input_json: .Some(exact_payload),
+        }) else { assert false; return }
+        assert guard.exit() is .Ok(_)
+
+        let over_payload = "\"${repeat_char("x", pi_bloodmode.programs.MAX_PROGRAM_INPUT_BYTES - 1u64)}\""
+        assert over_payload.len() == pi_bloodmode.programs.MAX_PROGRAM_INPUT_BYTES + 1u64
+        let .Err(over_err) = guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "any-in" },
+            input_json: .Some(over_payload),
+        }) else { assert false; return }
+        assert over_err.contains("exceeds 65536 bytes")
+    }
+}
+
+test "runner enforces require_promoted, refuses retired programs, kernel mismatches, and tampered disk files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/repo/.pi/fabric/programs"
+        let store = pi_bloodmode.programs.ProgramStore.new(root)
+        let .Ok(cand) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "deploy",
+            kernel: .Some("lua"),
+            code: "return 'v1'",
+        }) else { assert false; return }
+        let .Ok(_) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "py-only",
+            kernel: .Some("python"),
+            code: "return 1",
+        }) else { assert false; return }
+
+        // Policy-level require_promoted refuses candidate even if request sets require_promoted: false.
+        let strict_guard = pi_bloodmode.programs.runner.ProgramRunGuard.for_model(
+            pi_bloodmode.programs.runner.ProgramRunPolicy {
+                require_promoted: true,
+                expected_kernel: .Some("lua"),
+            },
+            .None,
+        )
+        assert strict_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "deploy", require_promoted: false },
+        }) is .Err(_)
+
+        // Request-level require_promoted also refuses candidate on permissive policy.
+        let normal_guard = pi_bloodmode.programs.runner.ProgramRunGuard.for_model(
+            pi_bloodmode.programs.runner.ProgramRunPolicy { expected_kernel: .Some("lua") },
+            .None,
+        )
+        assert normal_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "deploy", require_promoted: true },
+        }) is .Err(_)
+
+        // Kernel mismatch is refused.
+        let .Err(kern_err) = normal_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "py-only" },
+        }) else { assert false; return }
+        assert kern_err.contains("python program")
+
+        // After human promotion, strict_guard allows it.
+        let .Ok(_) = store.promote("deploy", true) else { assert false; return }
+        let .Ok(prom_run) = strict_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "deploy" },
+        }) else { assert false; return }
+        assert prom_run.digest == cand.record.digest
+        assert strict_guard.exit() is .Ok(_)
+
+        // Retiring refuses execution even by full digest.
+        let .Ok(_) = store.retire(cand.record.digest, true) else { assert false; return }
+        let .Err(ret_err) = normal_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: cand.record.digest.clone() },
+        }) else { assert false; return }
+        assert ret_err.contains("is retired")
+
+        // Re-promote then tamper file on disk -> runner refuses to execute.
+        let .Ok(_) = store.promote(cand.record.digest, true) else { assert false; return }
+        let rec_path = "${root}/${cand.record.digest}.json"
+        let orig = std.sys.Fs.read_text(rec_path)?
+        std.sys.write_text(rec_path, orig.replace("return 'v1'", "return 'pwned'"))?
+        let .Err(tamper_err) = strict_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "deploy" },
+        }) else { assert false; return }
+        assert tamper_err.contains("does not match its content digest")
+    }
+}
+
+test "runner enforces MAX_NESTED_PROGRAM_RUNS = 16 depth/budget cap and detects direct and indirect cycles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = pi_bloodmode.programs.ProgramStore.new("/repo/.pi/fabric/programs")
+        for i in 0u64..18u64 {
+            let .Ok(_) = store.save(pi_bloodmode.programs.SaveProgramInput {
+                name: "step-${i}",
+                code: "return ${i}",
+            }) else { assert false; return }
+        }
+
+        // 1. Policy attempts to widen cap to 99 -> clamped to MAX_NESTED_PROGRAM_RUNS (16).
+        let deep_guard = pi_bloodmode.programs.runner.ProgramRunGuard.for_model(
+            pi_bloodmode.programs.runner.ProgramRunPolicy {
+                max_nested_runs: 99u64,
+                max_depth: 99u64,
+            },
+            .None,
+        )
+        assert deep_guard.policy.max_nested_runs == 16u64
+        assert deep_guard.policy.max_depth == 16u64
+
+        for i in 0u64..16u64 {
+            let .Ok(r) = deep_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+                source: .SavedRef { ref_str: "step-${i}" },
+            }) else { assert false; return }
+            assert r.depth == i + 1u64
+            assert r.run_sequence == i + 1u64
+        }
+        assert deep_guard.active_depth() == 16u64
+        assert deep_guard.remaining_budget() == 0u64
+
+        // 17th nested run is rejected.
+        assert deep_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "step-16" },
+        }) is .Err(_)
+
+        // Unwinding all 16 frames still leaves total_runs == 16 (budget exhausted for outer execution).
+        for _ in 0u64..16u64 {
+            assert deep_guard.exit() is .Ok(_)
+        }
+        assert deep_guard.active_depth() == 0u64
+        assert deep_guard.exit() is .Err(_)
+        let .Err(budget_err) = deep_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "step-17" },
+        }) else { assert false; return }
+        assert budget_err.contains("budget exhausted")
+
+        // 2. Direct (A -> A) and indirect (A -> B -> A) cycle rejection; sequential A then A succeeds.
+        let cycle_guard = pi_bloodmode.programs.runner.ProgramRunGuard.for_model(
+            pi_bloodmode.programs.runner.ProgramRunPolicy {},
+            .None,
+        )
+        assert cycle_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "step-0" },
+        }) is .Ok(_)
+        // Direct cycle A -> A refused.
+        let .Err(direct_err) = cycle_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "step-0" },
+        }) else { assert false; return }
+        assert direct_err.contains("Cyclic")
+        // Enter B, then indirect cycle A -> B -> A refused.
+        assert cycle_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "step-1" },
+        }) is .Ok(_)
+        let .Err(indirect_err) = cycle_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "step-0" },
+        }) else { assert false; return }
+        assert indirect_err.contains("Cyclic")
+        assert cycle_guard.exit() is .Ok(_)
+        assert cycle_guard.exit() is .Ok(_)
+        // After exiting A, invoking A sequentially again is NOT a cycle and succeeds.
+        assert cycle_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "step-0" },
+        }) is .Ok(_)
+        assert cycle_guard.exit() is .Ok(_)
+
+        // 3. Even with reject_cycles: false, recursive self-calls cap at 16.
+        let rec_guard = pi_bloodmode.programs.runner.ProgramRunGuard.for_model(
+            pi_bloodmode.programs.runner.ProgramRunPolicy { reject_cycles: false },
+            .None,
+        )
+        for _ in 0u64..16u64 {
+            assert rec_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+                source: .SavedRef { ref_str: "step-0" },
+            }) is .Ok(_)
+        }
+        assert rec_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "step-0" },
+        }) is .Err(_)
+    }
+}
+
+test "transient host code resolves to caller-code:<sha256> with invoked_by host and never writes store" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/host-only/.pi/fabric/programs"
+        let store = pi_bloodmode.programs.ProgramStore.new(root)
+        let code = "return { who = input.who }"
+        let expected_hash = pi_bloodmode.programs.digest.sha256_hex(code)
+        let expected_ref = "caller-code:${expected_hash}"
+
+        let host_guard = pi_bloodmode.programs.runner.ProgramRunGuard.for_host(
+            pi_bloodmode.programs.runner.ProgramRunPolicy { expected_kernel: .Some("lua") },
+            .None,
+        )
+        let .Ok(run) = host_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .HostCode { code: code.clone(), kernel: .Some("lua") },
+            input_json: .Some("{\"who\":\"pi-stack\"}"),
+        }) else { assert false; return }
+
+        assert run.program_ref == expected_ref
+        assert run.label == "caller-code:${expected_hash[0u64..12u64]}"
+        assert run.digest == expected_hash
+        assert run.name.is_none()
+        assert run.invoked_by == "host"
+        assert run.invoker == .Host
+        assert run.is_transient_host_code
+        assert run.code == code
+        assert run.input_json == "{\"who\":\"pi-stack\"}"
+        assert host_guard.exit() is .Ok(_)
+
+        // Transient host code must NEVER create or touch the on-disk program store.
+        assert !std.sys.Fs.exists(root)?
+
+        // Model invoker is strictly refused from running HostCode OR replaying caller-code:<sha256> as a SavedRef.
+        let model_guard = pi_bloodmode.programs.runner.ProgramRunGuard.for_model(
+            pi_bloodmode.programs.runner.ProgramRunPolicy {},
+            .None,
+        )
+        let .Err(model_host_err) = model_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .HostCode { code: code.clone() },
+        }) else { assert false; return }
+        assert model_host_err.contains("only be invoked by the host")
+
+        assert model_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: expected_ref },
+        }) is .Err(_)
+
+        // Host invoker running a saved ref attributes invoked_by == "host" and is_transient_host_code == false.
+        let .Ok(saved_host) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "host-saved",
+            kernel: .Some("lua"),
+            code: "return 7",
+        }) else { assert false; return }
+        let .Ok(host_saved_run) = host_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "host-saved" },
+        }) else { assert false; return }
+        assert host_saved_run.program_ref == saved_host.record.full_ref()
+        assert host_saved_run.invoked_by == "host"
+        assert !host_saved_run.is_transient_host_code
+        assert host_guard.exit() is .Ok(_)
+
+        // Empty code, oversized code, and kernel mismatch are refused for host code.
+        assert host_guard.enter_host_code("   ", .None, .None, .None) is .Err(_)
+        let huge = repeat_char("x", pi_bloodmode.programs.MAX_PROGRAM_CODE_BYTES + 1u64)
+        assert host_guard.enter_host_code(huge, .None, .None, .None) is .Err(_)
+        assert host_guard.enter_host_code(code, .Some("python"), .None, .None) is .Err(_)
+    }
+}
+
+test "runner attenuates child PrincipalScope strictly and refuses every widening attempt across nested frames" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = pi_bloodmode.programs.ProgramStore.new("/repo/.pi/fabric/programs")
+        let .Ok(_) = store.save(pi_bloodmode.programs.SaveProgramInput { name: "outer-p", code: "return 1" }) else { assert false; return }
+        let .Ok(_) = store.save(pi_bloodmode.programs.SaveProgramInput { name: "inner-p", code: "return 2" }) else { assert false; return }
+
+        let .Ok(parent) = make_parent_scope() else { assert false; return }
+        let guard = pi_bloodmode.programs.runner.ProgramRunGuard.for_model(
+            pi_bloodmode.programs.runner.ProgramRunPolicy {},
+            .Some(parent.clone()),
+        )
+
+        // 1. Widening action (.Execute) or widening glob (`/*` -> `/**`) or escaping path is REFUSED.
+        assert guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "outer-p" },
+            requested_grants: .Some([
+                pi_bloodmode.protocol.scope.ScopeGrant { resource: "fs:/repo/src/*", actions: [.Read, .Execute] },
+            ]),
+        }) is .Err(_)
+        assert guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "outer-p" },
+            requested_grants: .Some([
+                pi_bloodmode.protocol.scope.ScopeGrant { resource: "mesh:jobs/**", actions: [.Read] },
+            ]),
+        }) is .Err(_)
+        assert guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "outer-p" },
+            requested_grants: .Some([
+                pi_bloodmode.protocol.scope.ScopeGrant { resource: "fs:/etc/**", actions: [.Read] },
+            ]),
+        }) is .Err(_)
+        assert guard.active_depth() == 0u64
+
+        // 2. Valid attenuation for depth 1: narrows `fs:/repo/**` (Read+Write) to `fs:/repo/src/*` (Read only).
+        let .Ok(run1) = guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "outer-p" },
+            requested_grants: .Some([
+                pi_bloodmode.protocol.scope.ScopeGrant { resource: "fs:/repo/src/*", actions: [.Read] },
+            ]),
+        }) else { assert false; return }
+        let .Some(scope1) = run1.scope else { assert false; return }
+        assert scope1.principal_id == parent.principal_id
+        assert scope1.parent_digest == .Some(parent.digest.clone())
+        assert pi_bloodmode.protocol.scope.scope_covers(parent, scope1) == .Ok(true)
+        assert pi_bloodmode.protocol.scope.scope_covers(scope1, parent) == .Ok(false)
+
+        // 3. Depth 2 inside depth 1 CANNOT re-widen back to depth 0's dropped `Write` or `mesh:jobs/*` grant!
+        assert guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "inner-p" },
+            requested_grants: .Some([
+                pi_bloodmode.protocol.scope.ScopeGrant { resource: "fs:/repo/src/*", actions: [.Write] },
+            ]),
+        }) is .Err(_)
+        assert guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "inner-p" },
+            requested_grants: .Some([
+                pi_bloodmode.protocol.scope.ScopeGrant { resource: "mesh:jobs/build", actions: [.Read] },
+            ]),
+        }) is .Err(_)
+
+        // 4. Depth 2 narrowing further (`fs:/repo/src/main.blood`, Read) succeeds with parent_digest == scope1.digest.
+        let .Ok(run2) = guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "inner-p" },
+            requested_grants: .Some([
+                pi_bloodmode.protocol.scope.ScopeGrant { resource: "fs:/repo/src/main.blood", actions: [.Read] },
+            ]),
+        }) else { assert false; return }
+        let .Some(scope2) = run2.scope else { assert false; return }
+        assert scope2.parent_digest == .Some(scope1.digest.clone())
+        assert pi_bloodmode.protocol.scope.scope_covers(scope1, scope2) == .Ok(true)
+        assert pi_bloodmode.protocol.scope.scope_covers(parent, scope2) == .Ok(true)
+
+        // Unwind depth 2 and depth 1 -> root parent scope is restored.
+        assert guard.exit() is .Ok(_)
+        assert guard.exit() is .Ok(_)
+
+        // Default inheritance (.None requested_grants) derives a child scope covered by parent.
+        let .Ok(run3) = guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "outer-p" },
+            requested_grants: .None,
+        }) else { assert false; return }
+        let .Some(scope3) = run3.scope else { assert false; return }
+        assert scope3.parent_digest == .Some(parent.digest.clone())
+        assert pi_bloodmode.protocol.scope.scope_covers(parent, scope3) == .Ok(true)
+        assert guard.exit() is .Ok(_)
+
+        // Requesting grants without an active caller PrincipalScope fails closed.
+        let unscoped = pi_bloodmode.programs.runner.ProgramRunGuard.for_host(
+            pi_bloodmode.programs.runner.ProgramRunPolicy {},
+            .None,
+        )
+        assert unscoped.enter_host_code(
+            "return 1",
+            .None,
+            .None,
+            .Some([pi_bloodmode.protocol.scope.ScopeGrant { resource: "fs:/repo/**", actions: [.Read] }]),
+        ) is .Err(_)
+
+        // A caller PrincipalScope with a forged digest fails closed even on default inheritance.
+        let forged_parent = pi_bloodmode.protocol.scope.PrincipalScope {
+            version: 1u64,
+            principal_id: parent.principal_id.clone(),
+            issuer: .Host,
+            grants: parent.grants,
+            digest: "0000000000000000000000000000000000000000000000000000000000000000",
+            parent_digest: .None,
+        }
+        let forged_guard = pi_bloodmode.programs.runner.ProgramRunGuard.for_model(
+            pi_bloodmode.programs.runner.ProgramRunPolicy {},
+            .Some(move forged_parent),
+        )
+        assert forged_guard.enter(store, pi_bloodmode.programs.runner.ProgramRunRequest {
+            source: .SavedRef { ref_str: "outer-p" },
+            requested_grants: .None,
+        }) is .Err(_)
+    }
+}

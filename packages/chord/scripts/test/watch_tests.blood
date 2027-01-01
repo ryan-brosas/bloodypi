@@ -1,0 +1,257 @@
+// Unit tests for pi_chord.watch: Watch<T>, NativeWatch<T>, WatchHandle, PendingOps folding, snapshots, and WatchEnd.
+namespace pi_chord.tests.watch
+
+test "watch: immediate snapshot delivery when polled before advances" {
+    let initial = std.json.Value.parse("{\"n\":0,\"text\":\"init\"}")?
+    let w = pi_chord.watch.Watch.new(pi_chord.json.clone_json(initial))
+
+    let snap = w.snapshot()
+    assert snap.seq == 0u64
+    assert pi_chord.data.plain_json_eq(snap.value, initial)
+
+    let .Some(first) = w.poll_json() else {
+        assert false
+        return
+    }
+    match first.event {
+        .Revision(rev) => {
+            assert rev.seq == 0u64
+            assert pi_chord.data.plain_json_eq(rev.value, initial)
+            assert rev.ops.len() == 1u64
+            assert pi_chord.delta.is_replace(rev.ops[0u64])
+        }
+        _ => assert false,
+    }
+    assert w.poll_json() is .None
+}
+
+test "watch: folds multiple advances behind slow consumer and strips abort signal from frame context" {
+    let v0 = std.json.Value.parse("{\"n\":0,\"text\":\"\"}")?
+    let v1 = std.json.Value.parse("{\"n\":1,\"text\":\"\"}")?
+    let v2 = std.json.Value.parse("{\"n\":2,\"text\":\"a\"}")?
+    let v3 = std.json.Value.parse("{\"n\":2,\"text\":\"ab\"}")?
+
+    let key = pi_chord.context.create_context_key("frame")
+    let ctx1 = pi_chord.context.with_str(pi_chord.context.background(), key, "first")
+    let ctx2 = pi_chord.context.with_cancel(
+        pi_chord.context.with_str(pi_chord.context.background(), key, "newest"),
+        .Local,
+        "caller cancelled",
+    )
+
+    let w = pi_chord.watch.Watch.new(pi_chord.json.clone_json(v0))
+    w.start()?
+    w.advance(pi_chord.json.clone_json(v1), [.Set { path: [.Key("n")], value: std.json.Value.from_u64(1u64) }], ctx1)
+    w.advance(
+        pi_chord.json.clone_json(v2),
+        [
+            .Set { path: [.Key("n")], value: std.json.Value.from_u64(2u64) },
+            .Append { path: [.Key("text")], text: "a" },
+        ],
+        ctx1,
+    )
+    w.advance(pi_chord.json.clone_json(v3), [.Append { path: [.Key("text")], text: "b" }], ctx2)
+
+    // Acquisition value stays unchanged until consumer polls.
+    assert pi_chord.data.plain_json_eq(w.value(), v0)
+
+    let .Some(delivery) = w.poll_json() else {
+        assert false
+        return
+    }
+    assert delivery.context.get_str(key) == .Some("newest")
+    assert !delivery.context.is_cancelled()
+
+    match delivery.event {
+        .Revision(rev) => {
+            assert rev.seq == 3u64
+            assert rev.ops.len() == 2u64
+            assert pi_chord.data.plain_json_eq(rev.value, v3)
+            let replica = pi_chord.delta.apply(v0, rev.ops.view_of())?
+            assert pi_chord.data.plain_json_eq(replica, v3)
+        }
+        _ => assert false,
+    }
+    assert pi_chord.data.plain_json_eq(w.value(), v3)
+    assert w.seq() == 3u64
+}
+
+test "watch: slow consumer PendingOps overflow collapses to root Replace" {
+    let v0 = std.json.Value.parse("{\"k\":0}")?
+    let w = pi_chord.watch.Watch.with_limit(pi_chord.json.clone_json(v0), 3u64)
+    let ctx = pi_chord.context.background()
+
+    let v_last = pi_chord.json.clone_json(v0)
+    for i in 1u64..=5u64 {
+        let next = std.json.Value.parse("{\"k\":${i},\"f${i}\":${i}}")?
+        w.advance(
+            pi_chord.json.clone_json(next),
+            [.Set { path: [.Key("f${i}")], value: std.json.Value.from_u64(i) }],
+            ctx,
+        )
+        v_last = move next
+    }
+
+    let .Some(delivery) = w.poll_json() else {
+        assert false
+        return
+    }
+    match delivery.event {
+        .Revision(rev) => {
+            assert rev.ops.len() == 1u64
+            assert pi_chord.delta.is_replace(rev.ops[0u64])
+            let replica = pi_chord.delta.apply(v0, rev.ops.view_of())?
+            assert pi_chord.data.plain_json_eq(replica, v_last)
+        }
+        _ => assert false,
+    }
+}
+
+test "watch: recoverable failure keeps value, next value arrives as Replace, and terminal WatchEnd delivers once" {
+    let v0 = std.json.Value.parse("{\"x\":1}")?
+    let v1 = std.json.Value.parse("{\"x\":2}")?
+    let v2 = std.json.Value.parse("{\"x\":3}")?
+    let ctx = pi_chord.context.background()
+
+    let w = pi_chord.watch.Watch.new(pi_chord.json.clone_json(v0))
+    w.advance(pi_chord.json.clone_json(v1), [.Set { path: [.Key("x")], value: std.json.Value.from_u64(2u64) }], ctx)
+    w.fail(pi_chord.data.errors.unavailable(.Some("busy"), "temporary"), ctx)
+
+    let .Some(fail_deliv) = w.poll_json() else {
+        assert false
+        return
+    }
+    assert fail_deliv.event is .Failed(err) && err.code == .Unavailable
+    // Last delivered value stays at v0.
+    assert pi_chord.data.plain_json_eq(w.value(), v0)
+
+    // Value after failure always arrives as Replace.
+    w.advance_retired(pi_chord.json.clone_json(v2), [.Set { path: [.Key("x")], value: std.json.Value.from_u64(3u64) }], ctx)
+    let .Some(rec_deliv) = w.poll_json() else {
+        assert false
+        return
+    }
+    match rec_deliv.event {
+        .Revision(rev) => {
+            assert rev.retired
+            assert rev.ops.len() == 1u64
+            assert pi_chord.delta.is_replace(rev.ops[0u64])
+            assert pi_chord.data.plain_json_eq(rev.value, v2)
+        }
+        _ => assert false,
+    }
+
+    // end_after_delivery finishes pending frames before delivering End(Closed).
+    w.advance(pi_chord.json.clone_json(v1), [.Set { path: [.Key("x")], value: std.json.Value.from_u64(2u64) }], ctx)
+    w.end_after_delivery()
+    // Advances after end_after_delivery are ignored.
+    w.advance(pi_chord.json.clone_json(v0), [.Replace { value: pi_chord.json.clone_json(v0) }], ctx)
+
+    let seen_rev = false
+    let seen_end = false
+    let drained = w.drain_json { ev, _c =>
+        match ev {
+            .Revision(rev) => {
+                seen_rev = true
+                assert pi_chord.data.plain_json_eq(rev.value, v1)
+            }
+            .End(end) => {
+                seen_end = true
+                assert end == .Closed
+            }
+            _ => assert false,
+        }
+    }
+    assert drained == 2u64
+    assert seen_rev && seen_end
+    assert w.poll_json() is .None
+    assert w.is_closed()
+    assert w.is_detached()
+}
+
+test "watch: terminal WatchEnd variants, WatchHandle, and live CancelToken abort" {
+    let h = pi_chord.watch.WatchHandle.new()
+    assert !h.is_closed()
+    assert h.replace() == .Replaced
+    assert h.is_closed()
+    assert h.end_reason() == .Some(.Replaced)
+    // Subsequent end calls keep the first terminal reason.
+    assert h.close() == .Replaced
+
+    let w_err = pi_chord.watch.Watch.new(std.json.Value.Null)
+    let term = w_err.fail_end(pi_chord.data.errors.released(.Some("ended"), "object gone"))
+    assert term is .Error(e) && e.code == .Released
+    assert w_err.poll_json() is .Some(d) && d.event is .End(.Error(_))
+    assert w_err.poll_json() is .None
+
+    // Double start and post-stop start are rejected.
+    let w_dup = pi_chord.watch.Watch.new(std.json.Value.Null)
+    w_dup.start()?
+    let dup_err = try {
+        w_dup.start()?
+        false
+    } catch {
+        pi_chord.data.errors.ChordError { code, .. } => code == .Invalid,
+    }
+    assert dup_err
+
+    // Live context cancellation aborts the watch.
+    provide { std.tasks.Tasks.Deterministic } {
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let ctx = pi_chord.context.with_cancel_token(pi_chord.context.background(), move cs.token())
+        let w_live = pi_chord.watch.Watch.new(std.json.Value.Null)
+        w_live.observe_context_live(ctx)
+        assert !w_live.is_closed()
+        cs.cancel()
+        w_live.observe_context_live(ctx)
+        assert w_live.is_closed()
+        assert w_live.closed_reason() == .Some(.Aborted)
+        assert w_live.poll_json() is .Some(d) && d.event == .End(.Aborted)
+    }
+}
+
+test "watch: NativeWatch delivers ordered values and collapses past 100 pending values" {
+    let ctx = pi_chord.context.background()
+    let nw = pi_chord.watch.NativeWatch.new("v0")
+
+    // Immediate snapshot on first poll before any advance.
+    assert nw.poll() is .Some(d0) && d0.event == .Value { seq: 0u64, value: "v0" }
+
+    nw.advance("v1", ctx)
+    nw.advance("v2", ctx)
+    assert nw.pending_len() == 2u64
+    assert nw.poll() is .Some(d1) && d1.event == .Value { seq: 1u64, value: "v1" }
+    assert nw.poll() is .Some(d2) && d2.event == .Value { seq: 2u64, value: "v2" }
+    assert nw.value() == "v2"
+
+    // Overflow past MAX_PENDING_NATIVE_VALUES (100) collapses to newest value.
+    for i in 0u64..150u64 {
+        nw.advance("item-${i}", ctx)
+    }
+    assert nw.pending_len() <= pi_chord.watch.MAX_PENDING_NATIVE_VALUES
+
+    // Failure drops pending values and delivers Failed.
+    nw.fail(pi_chord.data.errors.unavailable(.None, "reloading"), ctx)
+    assert nw.poll() is .Some(df) && df.event is .Failed(_)
+    nw.advance("recovered", ctx)
+    nw.end_after_delivery()
+
+    let seen_recovered = false
+    let seen_end = false
+    let n = nw.drain { ev, _c =>
+        match ev {
+            .Value { value, .. } => {
+                seen_recovered = true
+                assert value == "recovered"
+            }
+            .End(end) => {
+                seen_end = true
+                assert end == .Closed
+            }
+            _ => assert false,
+        }
+    }
+    assert n == 2u64
+    assert seen_recovered && seen_end
+}

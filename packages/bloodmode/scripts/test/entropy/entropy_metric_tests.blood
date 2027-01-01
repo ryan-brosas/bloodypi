@@ -1,0 +1,110 @@
+// Tests for pi_bloodmode.entropy Metric v3 calculations and clock-free CompiledSurfaceV2 persistence.
+namespace pi_bloodmode.entropy
+
+priv fn parse_json(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+test "metric v3 computes behavioral_score from invocation rejections only and isolates static_score" {
+    let schema_a = parse_json("{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\"}}}")
+    let surface = EntropySurfaceSnapshot {
+        actions: [EntropySurfaceAction { ref_name: "pi.read", input_schema: schema_a }],
+    }
+    let trace1 = EntropyTraceInput {
+        task_key: .Some("task-1"),
+        model: .Some("anthropic/model-a"),
+        operations: [
+            // Discovery & workflow operations are excluded from action_operations.
+            EntropyOperationInput { ref_name: "fabric.discovery.list", args: parse_json("{}"), outcome: .Succeeded },
+            EntropyOperationInput { ref_name: "fabric.workflow.phase", args: parse_json("{\"name\":\"Init\"}"), outcome: .Succeeded },
+            // 1 validate rejection + 1 invoke (effect) failure + 2 successes = 4 action ops, 1 invocation rejection -> 0.25.
+            EntropyOperationInput { ref_name: "pi.read", args: parse_json("{\"file\":\"a\"}"), outcome: .Failed, failure_stage: .Some(.Validate) },
+            EntropyOperationInput { ref_name: "pi.read", args: parse_json("{\"path\":\"a\"}"), outcome: .Succeeded },
+            EntropyOperationInput { ref_name: "pi.read", args: parse_json("{\"path\":\"missing\"}"), outcome: .Failed, failure_stage: .Some(.Invoke) },
+            EntropyOperationInput { ref_name: "pi.read", args: parse_json("{\"path\":\"b\"}"), outcome: .Succeeded },
+        ],
+    }
+
+    let meter = EntropyMeter.new()
+    meter.set_surface(surface)
+    meter.set_catalog_digest("cat-digest-1")
+    meter.set_repairs([EntropyRepairRowInput { ref_name: "pi.read", from_name: "file", to_name: "path" }])
+    meter.record_trace(trace1)
+    let report = meter.report()
+
+    assert report.metric_version == ENTROPY_METRIC_VERSION
+    assert report.totals.operations == 6u64
+    assert report.totals.discovery_operations == 1u64
+    assert report.totals.workflow_operations == 1u64
+    assert report.totals.action_operations == 4u64
+    assert report.totals.succeeded == 2u64
+    assert report.totals.failed == 2u64
+    assert report.totals.invocation_rejections == 1u64
+    assert report.totals.invocation_rejections_per_1k == 250.0f64
+    assert report.behavioral_score == 0.25f64
+    assert report.score == 0.25f64
+    assert report.navigation_ratio == 0.25f64
+    assert report.lexicon_rows == 1u64
+    // Static score is diagnostic only (0.25 * 1.0 = 0.25) and never added to behavioral score.
+    assert report.static_freedom == 1.0f64
+    assert report.static_score == 0.25f64
+    assert report.churn_rate > 0.0f64
+    assert report.refs.len() == 1u64
+    assert report.refs[0u64].score == 0.25f64
+    assert report.by_model.len() == 1u64
+    assert report.by_model[0u64].model == "anthropic/model-a"
+    assert report.by_model[0u64].behavioral_score == 0.25f64
+
+    // Trend slope calculation.
+    let trend = trend_from_scores([0.5f64, 0.3f64, 0.1f64])
+    assert trend.count == 3u64 && trend.first == .Some(0.5f64) && trend.last == .Some(0.1f64) && trend.slope_per_step < 0.0f64
+}
+
+test "compiled surface v2 is clock-free deterministic, atomic, no-ops on identical bytes, and refuses damaged overwrite" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bm-entropy-v2-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let schema = parse_json("{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"mode\"],\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"fast\",\"slow\"]},\"limit\":{\"type\":\"integer\"}}}")
+        let surface = EntropySurfaceSnapshot {
+            actions: [EntropySurfaceAction { ref_name: "demo.run", input_schema: schema }],
+        }
+        let compiled_a = compile_surface_v2(surface, [], [])
+        let compiled_b = compile_surface_v2(surface, [], [])
+        let json_a = encode_compiled_surface_v2(compiled_a)
+        let json_b = encode_compiled_surface_v2(compiled_b)
+        assert json_a == json_b
+        assert compiled_a.version == COMPILED_SURFACE_VERSION
+        assert compiled_a.normalizations.len() == 1u64
+
+        // First save writes; identical second save is a no-op returning false.
+        let first_save = save_compiled_surface_v2(dir.path(), compiled_a)
+        assert first_save == .Ok(true)
+        let second_save = save_compiled_surface_v2(dir.path(), compiled_b)
+        assert second_save == .Ok(false)
+
+        let loaded = load_compiled_surface_v2(dir.path())
+        assert loaded is .Ok(.Some(s)) && s.normalizations.len() == 1u64
+
+        // V2 decode refuses legacy schema overlays / quarantines.
+        let bad_v2 = "{\"version\":2,\"metricVersion\":3,\"actions\":[{\"ref\":\"x\",\"inputSchema\":{},\"baseSchemaDigest\":\"abc\"}],\"quarantined\":[],\"normalizations\":[],\"applied\":[],\"gate\":{\"passed\":true,\"beforeScore\":0,\"afterScore\":0,\"reasons\":[]},\"evidenceDigest\":\"abc\"}"
+        assert decode_compiled_surface_v2(bad_v2).is_err()
+
+        // Merge drops forged plans while keeping proven plans.
+        let forged_surface = CompiledSurfaceV2 {
+            normalizations: [pi_bloodmode.entropy.normal_form.NormalFormPlan {
+                ref_name: "demo.run",
+                base_schema_digest: "0000000000000000000000000000000000000000000000000000000000000000",
+                rules: [.KeyForm { key: "mode" }],
+            }],
+        }
+        let merged = merge_compiled_surfaces(.None, forged_surface, surface)
+        assert merged.dropped_normalizations == 1u64
+        assert merged.surface.normalizations.is_empty()
+
+        // Corrupt on-disk artifact returns Err and blocks silent overwrite.
+        std.sys.write_text(std.path.join(dir.path(), "compiled.json"), "{corrupt")?
+        assert load_compiled_surface_v2(dir.path()).is_err()
+        assert save_compiled_surface_v2(dir.path(), compiled_a).is_err()
+    }
+}

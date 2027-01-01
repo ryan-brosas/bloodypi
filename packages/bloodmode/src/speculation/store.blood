@@ -1,0 +1,984 @@
+// SpeculationBindingToken, file FreshnessStamp with symlink containment, and take-once SpeculationStore backed by verified.speculation.
+namespace pi_bloodmode.speculation.store
+
+pub const DEFAULT_MAX_CONCURRENT: u64 = 4u64
+pub const MAX_CONCURRENT_CAP: u64 = 32u64
+pub const DEFAULT_MAX_ENTRIES: u64 = 64u64
+pub const MAX_ENTRIES_CAP: u64 = 1_024u64
+pub const DEFAULT_ENTRY_TTL_MS: u64 = 180_000u64
+pub const MAX_ENTRY_TTL_MS: u64 = 1_800_000u64
+priv const MAX_GIT_SEARCH_DEPTH: u64 = 32u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ResultProjection {
+    Fabric,
+    Native,
+}
+
+pub fn ResultProjection.as_str(p: ResultProjection) -> str {
+    match p {
+        .Fabric => "fabric",
+        .Native => "native",
+    }
+}
+
+/// Encodes the exact authority and projection identity bound to a speculative call so
+/// entries cannot cross-serve across native/fabric views, provider generations, capabilities, or scopes.
+pub struct SpeculationBindingToken {
+    pub projection: ResultProjection = .Fabric,
+    pub provider_generation: u64 = 0u64,
+    pub capability_view_digest: std.Redacted<str>,
+    pub principal_scope_digest: std.Redacted<str>,
+    pub binding_id: str = "",
+    pub descriptor_digest: str = "",
+}
+
+pub fn SpeculationBindingToken.new(
+    projection: ResultProjection,
+    provider_generation: u64,
+    capability_view_digest: str,
+    principal_scope_digest: str,
+) -> SpeculationBindingToken {
+    SpeculationBindingToken {
+        projection: projection,
+        provider_generation: provider_generation,
+        capability_view_digest: std.Redacted.new(capability_view_digest.clone()),
+        principal_scope_digest: std.Redacted.new(principal_scope_digest.clone()),
+    }
+}
+
+pub fn SpeculationBindingToken.with_projection(
+    tok: SpeculationBindingToken,
+    projection: ResultProjection,
+) -> SpeculationBindingToken {
+    SpeculationBindingToken {
+        projection: projection,
+        provider_generation: tok.provider_generation,
+        capability_view_digest: std.Redacted.new(tok.capability_view_digest.expose().to_owned()),
+        principal_scope_digest: std.Redacted.new(tok.principal_scope_digest.expose().to_owned()),
+        binding_id: tok.binding_id.clone(),
+        descriptor_digest: tok.descriptor_digest.clone(),
+    }
+}
+
+/// Computes a collision-free SHA-256 digest of all binding token components wrapped in `std.Redacted<str>`.
+pub fn SpeculationBindingToken.digest(tok: SpeculationBindingToken) -> std.Redacted<str> {
+    let items = std.buf.new<std.json.Value>()
+    items.push(.Str { value: ResultProjection.as_str(tok.projection) })
+    items.push(std.json.Value.from_u64(tok.provider_generation))
+    items.push(.Str { value: tok.capability_view_digest.expose().to_owned() })
+    items.push(.Str { value: tok.principal_scope_digest.expose().to_owned() })
+    items.push(.Str { value: tok.binding_id.clone() })
+    items.push(.Str { value: tok.descriptor_digest.clone() })
+    let encoded = std.json.Value.encode(.List { items: items })
+    std.Redacted.new(pi_bloodmode.storage.sha256_hex(std.bytes.of_str(encoded).view_of()))
+}
+
+// ============================================================================
+// File & Git freshness stamps with symlink containment
+// ============================================================================
+
+/// Snapshot of a file's metadata captured at speculation launch and re-checked at serve time.
+@derive(Eq, Show)
+pub struct FreshnessStamp {
+    pub path: str,
+    pub mtime_ns: i64,
+    pub size_bytes: u64,
+    pub exists: bool = true,
+    pub workspace_root: Option<str> = .None,
+    pub inode: u64 = 0u64,
+    pub dev: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub enum EntryFreshness {
+    None,
+    File { stamp: FreshnessStamp },
+    Git { head: FreshnessStamp, index: FreshnessStamp },
+}
+
+/// Captures a `FreshnessStamp` for `target_path`, enforcing symlink containment when `workspace_root` is `.Some`.
+/// Returns `.None` (fail closed) on invalid paths, symlink escapes, or I/O errors other than missing files.
+pub fn capture_file_freshness(
+    target_path: str,
+    workspace_root: Option<str>,
+) -> Option<FreshnessStamp> needs { std.sys.Fs } {
+    if target_path.trim().is_empty() || pi_bloodmode.storage.has_nul_byte(target_path) {
+        return .None
+    }
+    let .Some((abs_path, opt_real_root)) = resolve_contained_path(target_path, workspace_root) else {
+        return .None
+    }
+    match stat_contained_target(abs_path, opt_real_root) {
+        .Present(st) => .Some(FreshnessStamp {
+            path: abs_path,
+            mtime_ns: st.modified.ns,
+            size_bytes: st.len,
+            exists: true,
+            workspace_root: opt_real_root,
+            inode: st.inode,
+            dev: st.dev,
+        }),
+        .Missing => .Some(FreshnessStamp {
+            path: abs_path,
+            mtime_ns: 0i64,
+            size_bytes: 0u64,
+            exists: false,
+            workspace_root: opt_real_root,
+            inode: 0u64,
+            dev: 0u64,
+        }),
+        .Rejected => .None,
+    }
+}
+
+/// Re-stats `stamp.path` (enforcing symlink containment if `stamp.workspace_root` is set) and
+/// confirms `mtime_ns`, `size_bytes`, existence, and file identity have not drifted.
+pub fn check_file_freshness(stamp: FreshnessStamp) -> bool needs { std.sys.Fs } {
+    if stamp.path.trim().is_empty() || pi_bloodmode.storage.has_nul_byte(stamp.path) {
+        return false
+    }
+    let opt_real_root: Option<str> = match stamp.workspace_root {
+        .Some(root) => {
+            let resolved = try { std.sys.Fs.resolve(root)? } catch {
+                std.sys.IoError { .. } => return false,
+            }
+            if !is_path_within_root(resolved, std.path.normalize(stamp.path)) {
+                return false
+            }
+            .Some(move resolved)
+        },
+        .None => .None,
+    }
+    match stat_contained_target(stamp.path, opt_real_root) {
+        .Present(st) => {
+            if !stamp.exists { return false }
+            if st.modified.ns != stamp.mtime_ns || st.len != stamp.size_bytes {
+                return false
+            }
+            if (stamp.inode != 0u64 || stamp.dev != 0u64)
+                && (st.inode != stamp.inode || st.dev != stamp.dev) {
+                return false
+            }
+            true
+        },
+        .Missing => !stamp.exists,
+        .Rejected => false,
+    }
+}
+
+/// Re-stats `stamp.path` while explicitly requiring symlink containment within `workspace_root`.
+pub fn check_file_freshness_in_root(stamp: FreshnessStamp, workspace_root: str) -> bool needs { std.sys.Fs } {
+    let scoped = FreshnessStamp {
+        path: stamp.path.clone(),
+        mtime_ns: stamp.mtime_ns,
+        size_bytes: stamp.size_bytes,
+        exists: stamp.exists,
+        workspace_root: .Some(workspace_root.clone()),
+        inode: stamp.inode,
+        dev: stamp.dev,
+    }
+    check_file_freshness(scoped)
+}
+
+/// Captures an `EntryFreshness` check appropriate for a speculative call (`pi.read`, `tools.read`, safe `pi.bash`).
+pub fn capture_freshness_for_call(
+    ref_str: str,
+    args: std.json.Value,
+    workspace_root: Option<str>,
+) -> Option<EntryFreshness> needs { std.sys.Fs } {
+    if ref_str == "pi.read" || ref_str == "tools.read" {
+        let .Some(path_val) = object_str_field(args, "path") else {
+            return .None
+        }
+        let .Some(stamp) = capture_file_freshness(path_val, workspace_root) else {
+            return .None
+        }
+        return .Some(.File { stamp: move stamp })
+    }
+    if ref_str == "pi.bash" || ref_str == "tools.bash" {
+        let .Some(cmd_str) = object_str_field(args, "command") else {
+            return .None
+        }
+        let .Some(parsed) = pi_bloodmode.speculation.safe_bash.parse_safe_readonly_bash(cmd_str) else {
+            return .None
+        }
+        let base_dir = match object_str_field(args, "cwd") {
+            .Some(sub_cwd) if !sub_cwd.trim().is_empty() => match workspace_root {
+                .Some(root) => if std.path.is_abs(sub_cwd) { sub_cwd.clone() } else { std.path.join(root, sub_cwd) },
+                .None => sub_cwd.clone(),
+            },
+            _ => match workspace_root {
+                .Some(root) => root.clone(),
+                .None => "",
+            },
+        }
+        if parsed.uses_git {
+            if base_dir.is_empty() { return .None }
+            let .Some(git_dir) = resolve_git_dir(base_dir) else { return .None }
+            let .Some(head) = capture_file_freshness(std.path.join(git_dir, "HEAD"), .None) else {
+                return .None
+            }
+            let .Some(index) = capture_file_freshness(std.path.join(git_dir, "index"), .None) else {
+                return .None
+            }
+            return .Some(.Git { head: move head, index: move index })
+        }
+        if parsed.kind == .FsRead {
+            for i in 0u64..parsed.primary_args.len() {
+                let tok = parsed.primary_args[i]
+                if !tok.starts_with("-") && !tok.is_empty() {
+                    if capture_file_freshness(tok, workspace_root) is .Some(stamp) {
+                        return .Some(.File { stamp: move stamp })
+                    }
+                    return .None
+                }
+            }
+        }
+        return .Some(.None)
+    }
+    .Some(.None)
+}
+
+pub fn check_entry_freshness(freshness: EntryFreshness) -> bool needs { std.sys.Fs } {
+    match freshness {
+        .None => true,
+        .File { stamp } => check_file_freshness(stamp),
+        .Git { head, index } => check_file_freshness(head) && check_file_freshness(index),
+    }
+}
+
+priv enum ContainedStat {
+    Present(std.sys.Stat),
+    Missing,
+    Rejected,
+}
+
+priv fn resolve_contained_path(
+    target_path: str,
+    workspace_root: Option<str>,
+) -> Option<(str, Option<str>)> needs { std.sys.Fs } {
+    match workspace_root {
+        .Some(root) => {
+            if root.trim().is_empty() || pi_bloodmode.storage.has_nul_byte(root) {
+                return .None
+            }
+            let real_root = try { std.sys.Fs.resolve(root)? } catch {
+                std.sys.IoError { .. } => return .None,
+            }
+            let lexical = if std.path.is_abs(target_path) {
+                std.path.normalize(target_path)
+            } else {
+                std.path.normalize(std.path.join(real_root, target_path))
+            }
+            if !is_path_within_root(real_root, lexical) {
+                return .None
+            }
+            .Some((move lexical, .Some(move real_root)))
+        },
+        .None => .Some((std.path.normalize(target_path), .None)),
+    }
+}
+
+priv fn stat_contained_target(abs_path: str, opt_real_root: Option<str>) -> ContainedStat needs { std.sys.Fs } {
+    // Check lstat first to inspect symlinks explicitly.
+    let lstat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(abs_path)?)
+    } catch {
+        err => Result<std.sys.Stat, std.sys.IoError>.Err(err),
+    }
+    match lstat_res {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => {
+            // Also verify no parent symlink escaped root when resolving the missing path.
+            if opt_real_root is .Some(real_root) {
+                let resolved_missing = try { std.sys.Fs.resolve(abs_path)? } catch {
+                    std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => {
+                        return .Missing
+                    },
+                    std.sys.IoError { .. } => return .Rejected,
+                }
+                if !is_path_within_root(real_root, resolved_missing) {
+                    return .Rejected
+                }
+            }
+            .Missing
+        },
+        .Err(_) => .Rejected,
+        .Ok(lst) => {
+            // Always verify canonical resolved path stays within root (catches both leaf and parent symlinks).
+            let resolved_res: Result<str, std.sys.IoError> = try {
+                Result<str, std.sys.IoError>.Ok(std.sys.Fs.resolve(abs_path)?)
+            } catch {
+                err => Result<str, std.sys.IoError>.Err(err),
+            }
+            match resolved_res {
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                    // Dangling symlink: reject if lexical target escapes workspace_root.
+                    if lst.kind == .Symlink {
+                        if opt_real_root is .Some(real_root) {
+                            let target = try { std.sys.Fs.read_link(abs_path)? } catch {
+                                std.sys.IoError { .. } => return .Rejected,
+                            }
+                            let parent = try { std.path.parent(abs_path)? } catch {
+                                std.NotFound { .. } => real_root.clone(),
+                            }
+                            let lex_target = if std.path.is_abs(target) {
+                                std.path.normalize(target)
+                            } else {
+                                std.path.normalize(std.path.join(parent, target))
+                            }
+                            if !is_path_within_root(real_root, lex_target) {
+                                return .Rejected
+                            }
+                        }
+                        return .Missing
+                    }
+                    .Rejected
+                },
+                .Err(_) => .Rejected,
+                .Ok(resolved) => {
+                    if opt_real_root is .Some(real_root) {
+                        if !is_path_within_root(real_root, resolved) {
+                            return .Rejected
+                        }
+                    }
+                    // Stat the resolved target (never a symlink) so freshness tracks actual file content.
+                    let target_stat = try { std.sys.Fs.lstat(resolved)? } catch {
+                        std.sys.IoError { kind: .NotFound, .. } => return .Missing,
+                        std.sys.IoError { .. } => return .Rejected,
+                    }
+                    .Present(target_stat)
+                },
+            }
+        },
+    }
+}
+
+priv fn is_path_within_root(root: str, candidate: str) -> bool {
+    let norm_root = strip_trailing_slash(std.path.normalize(root))
+    let norm_cand = strip_trailing_slash(std.path.normalize(candidate))
+    if norm_root == "/" {
+        return norm_cand.starts_with("/")
+    }
+    norm_cand == norm_root || norm_cand.starts_with("${norm_root}/")
+}
+
+priv fn strip_trailing_slash(p: str) -> str {
+    let n = p.len()
+    while n > 1u64 && p.byte(n - 1u64) == '/' {
+        n -= 1u64
+    }
+    p[0u64..n].clone()
+}
+
+priv fn resolve_git_dir(start_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let current = try { std.sys.Fs.resolve(start_dir)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    for _ in 0u64..MAX_GIT_SEARCH_DEPTH {
+        let dot_git = std.path.join(current, ".git")
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+            Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(dot_git)?)
+        } catch {
+            err => Result<std.sys.Stat, std.sys.IoError>.Err(err),
+        }
+        if st_res is .Ok(st) {
+            if st.kind == .Dir {
+                return .Some(move dot_git)
+            }
+            if st.kind == .File {
+                let text_opt: Option<str> = try std.sys.Fs.read_text(dot_git)
+                if text_opt is .Some(text) {
+                    let trimmed = text.trim()
+                    if trimmed.starts_with("gitdir:") {
+                        let rel = trimmed[7u64..trimmed.len()].trim()
+                        if !rel.is_empty() {
+                            let resolved = if std.path.is_abs(rel) {
+                                std.path.normalize(rel)
+                            } else {
+                                std.path.normalize(std.path.join(current, rel))
+                            }
+                            return .Some(move resolved)
+                        }
+                    }
+                }
+            }
+        }
+        let parent = try { std.path.parent(current)? } catch {
+            std.NotFound { .. } => return .None,
+        }
+        if parent == current {
+            return .None
+        }
+        current = parent
+    }
+    .None
+}
+
+// ============================================================================
+// Take-once SpeculationStore backed by pi_bloodmode.verified.speculation
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SpeculationStoreConfig {
+    pub max_concurrent: u64 = DEFAULT_MAX_CONCURRENT,
+    pub max_entries: u64 = DEFAULT_MAX_ENTRIES,
+    pub entry_ttl_ms: u64 = DEFAULT_ENTRY_TTL_MS,
+}
+
+/// Side-channel outputs captured during a speculative execution and replayed when served.
+pub struct SpeculationReplay {
+    pub media_note: Option<str> = .None,
+    pub updated_args_json: Option<str> = .None,
+    pub preview_json: Option<str> = .None,
+    pub terminate: bool = false,
+}
+
+@derive(Eq, Hash, Show)
+pub struct SpeculationMetrics {
+    pub launched: u64 = 0u64,
+    pub hits: u64 = 0u64,
+    pub misses: u64 = 0u64,
+    pub invalidated: u64 = 0u64,
+    pub expired: u64 = 0u64,
+    pub epoch_invalidated: u64 = 0u64,
+    pub freshness_invalidated: u64 = 0u64,
+    pub failed: u64 = 0u64,
+    pub wasted: u64 = 0u64,
+    pub skipped: u64 = 0u64,
+    pub pending: u64 = 0u64,
+    pub epoch: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub enum LaunchOutcome {
+    Admitted { key: str },
+    Skipped,
+    Ended,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MissReason {
+    Absent,
+    Expired,
+    Epoch,
+    Freshness,
+    Failed,
+    Unsettled,
+}
+
+pub enum ServeResult {
+    Hit {
+        result_json: str,
+        replay: SpeculationReplay,
+    },
+    Miss {
+        reason: MissReason,
+    },
+}
+
+@derive(Eq, Show)
+pub struct LaunchFence {
+    pub parent_tool_call_id: str,
+    pub birth_epoch: u64,
+}
+
+priv struct SpeculationEntry {
+    parent_tool_call_id: str,
+    ref_str: str,
+    birth_epoch: u64,
+    created_at_ms: u64,
+    active: bool,
+    settled: bool,
+    aborted: bool,
+    failed: bool,
+    result_json: Option<str>,
+    error_message: Option<str>,
+    freshness: EntryFreshness,
+    replay: SpeculationReplay,
+}
+
+/// Turn-scoped, take-once speculative tool result store driven directly by
+/// `pi_bloodmode.verified.speculation.{speculation_admission,speculation_check,speculation_accounting}`.
+pub struct SpeculationStore {
+    priv max_concurrent: u64,
+    priv max_entries: u64,
+    priv entry_ttl_ms: u64,
+    priv accounting: pi_bloodmode.verified.speculation.SpeculationAccounting,
+    priv entries: Map<str, SpeculationEntry>,
+    priv ended_invocations: Set<str>,
+    priv misses: u64 = 0u64,
+    priv expired: u64 = 0u64,
+}
+
+pub fn SpeculationStore.new(cfg: SpeculationStoreConfig = SpeculationStoreConfig {}) -> SpeculationStore {
+    SpeculationStore {
+        max_concurrent: std.num.clamp(cfg.max_concurrent, 1u64, MAX_CONCURRENT_CAP),
+        max_entries: std.num.clamp(cfg.max_entries, 1u64, MAX_ENTRIES_CAP),
+        entry_ttl_ms: std.num.clamp(cfg.entry_ttl_ms, 1u64, MAX_ENTRY_TTL_MS),
+        accounting: pi_bloodmode.verified.speculation.SpeculationAccounting {},
+        entries: Map.new<str, SpeculationEntry>(),
+        ended_invocations: Set.new<str>(),
+    }
+}
+
+pub fn SpeculationStore.from_config(cfg: pi_bloodmode.config.SpeculationConfig) -> SpeculationStore {
+    SpeculationStore.new(SpeculationStoreConfig {
+        max_concurrent: cfg.max_concurrent,
+        max_entries: cfg.max_entries,
+        entry_ttl_ms: cfg.entry_ttl_ms,
+    })
+}
+
+pub fn SpeculationStore.max_concurrent(store: SpeculationStore) -> u64 {
+    store.max_concurrent
+}
+
+pub fn SpeculationStore.max_entries(store: SpeculationStore) -> u64 {
+    store.max_entries
+}
+
+pub fn SpeculationStore.entry_ttl_ms(store: SpeculationStore) -> u64 {
+    store.entry_ttl_ms
+}
+
+pub fn SpeculationStore.mutation_epoch(store: SpeculationStore) -> u64 {
+    store.accounting.epoch
+}
+
+pub fn SpeculationStore.accounting(store: SpeculationStore) -> pi_bloodmode.verified.speculation.SpeculationAccounting {
+    store.accounting
+}
+
+pub fn SpeculationStore.pending_count(store: SpeculationStore) -> u64 {
+    store.entries.len()
+}
+
+pub fn SpeculationStore.in_flight_count(store: SpeculationStore) -> u64 {
+    let keys = store.entries.keys_view()
+    let count: u64 = 0u64
+    for i in 0u64..keys.len() {
+        if store.entries.lookup(keys[i]) is .Some(entry) {
+            if !entry.settled && !entry.failed && !entry.aborted {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+pub fn SpeculationStore.metrics(store: SpeculationStore) -> SpeculationMetrics {
+    let a = store.accounting
+    SpeculationMetrics {
+        launched: a.launched,
+        hits: a.served,
+        misses: store.misses,
+        invalidated: pi_bloodmode.verified.saturating_add_nat(a.epoch_invalidated, a.freshness_invalidated),
+        expired: store.expired,
+        epoch_invalidated: a.epoch_invalidated,
+        freshness_invalidated: a.freshness_invalidated,
+        failed: a.failed,
+        wasted: a.wasted,
+        skipped: a.skipped,
+        pending: store.entries.len(),
+        epoch: a.epoch,
+    }
+}
+
+/// Computes the canonical store lookup key over `(parent_tool_call_id, ref_str, canonical_args, binding_token)`.
+pub fn speculation_key(
+    parent_tool_call_id: str,
+    ref_str: str,
+    args: std.json.Value,
+    binding: SpeculationBindingToken,
+) -> str {
+    let args_hash = pi_bloodmode.storage.stable_json_hash(args)
+    let tok_digest = SpeculationBindingToken.digest(binding)
+    "${parent_tool_call_id}\n${ref_str}\n${args_hash}\n${tok_digest.expose().to_owned()}"
+}
+
+/// Advances the mutation epoch, invalidating all previously admitted entries.
+pub fn SpeculationStore.bump_epoch(mut store: SpeculationStore) -> u64 {
+    store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .Bump)
+    store.accounting.epoch
+}
+
+/// Advances the mutation epoch whenever a real invocation has a non-`none` effect kind.
+pub fn SpeculationStore.record_effect(
+    mut store: SpeculationStore,
+    effect_kind: pi_bloodmode.protocol.EffectKind,
+) -> bool {
+    if effect_kind == .None {
+        return false
+    }
+    let _ = store.bump_epoch()
+    true
+}
+
+/// Captures an epoch + invocation-end fence across async descriptor/argument preparation.
+pub fn SpeculationStore.capture_launch_fence(
+    store: SpeculationStore,
+    parent_tool_call_id: str,
+) -> LaunchFence {
+    LaunchFence {
+        parent_tool_call_id: parent_tool_call_id.clone(),
+        birth_epoch: store.accounting.epoch,
+    }
+}
+
+pub fn SpeculationStore.is_launch_fence_current(store: SpeculationStore, fence: LaunchFence) -> bool {
+    store.accounting.epoch == fence.birth_epoch
+        && !store.ended_invocations.contains(fence.parent_tool_call_id)
+}
+
+/// Sweeps expired entries using `verified.speculation.speculation_expired`.
+pub fn SpeculationStore.sweep_expired(mut store: SpeculationStore, now_ms: u64) -> u64 {
+    let keys = store.entries.keys_view()
+    let expired_keys: Vec<str> = []
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if store.entries.lookup(k) is .Some(entry) {
+            if pi_bloodmode.verified.speculation.speculation_expired(now_ms, entry.created_at_ms, store.entry_ttl_ms) {
+                expired_keys.push(k.clone())
+            }
+        }
+    }
+    let removed: u64 = 0u64
+    for i in 0u64..expired_keys.len() {
+        if store.entries.remove(expired_keys[i]).is_some() {
+            store.expired = pi_bloodmode.verified.saturating_add_nat(store.expired, 1u64)
+            store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .Wasted)
+            removed += 1u64
+        }
+    }
+    removed
+}
+
+/// Admits and registers an in-flight speculative entry using `verified.speculation.speculation_admission`.
+pub fn SpeculationStore.admit_and_launch(
+    mut store: SpeculationStore,
+    parent_tool_call_id: str,
+    ref_str: str,
+    args: std.json.Value,
+    binding: SpeculationBindingToken,
+    freshness: EntryFreshness,
+    replay: SpeculationReplay,
+    now_ms: u64,
+) -> LaunchOutcome {
+    // An ended invocation neither sweeps nor increments skipped.
+    if store.ended_invocations.contains(parent_tool_call_id) {
+        return .Ended
+    }
+    let _ = store.sweep_expired(now_ms)
+    let in_flight = store.in_flight_count()
+
+    // Check capacity before hashing arguments.
+    let room = pi_bloodmode.verified.speculation.speculation_admission(
+        pi_bloodmode.verified.speculation.SpeculationAdmissionInput {
+            ended: false,
+            duplicate: false,
+            entries: store.entries.len(),
+            in_flight: in_flight,
+            max_entries: store.max_entries,
+            max_concurrent: store.max_concurrent,
+        },
+    )
+    if room == .Ended {
+        return .Ended
+    }
+    if room == .Skip {
+        store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .Skipped)
+        return .Skipped
+    }
+
+    let key = speculation_key(parent_tool_call_id, ref_str, args, binding)
+    let plan = pi_bloodmode.verified.speculation.speculation_admission(
+        pi_bloodmode.verified.speculation.SpeculationAdmissionInput {
+            ended: false,
+            duplicate: store.entries.contains(key),
+            entries: store.entries.len(),
+            in_flight: in_flight,
+            max_entries: store.max_entries,
+            max_concurrent: store.max_concurrent,
+        },
+    )
+    match plan {
+        .Ended => .Ended,
+        .Skip => {
+            store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .Skipped)
+            .Skipped
+        },
+        .Admit => {
+            let entry = SpeculationEntry {
+                parent_tool_call_id: parent_tool_call_id.clone(),
+                ref_str: ref_str.clone(),
+                birth_epoch: store.accounting.epoch,
+                created_at_ms: now_ms,
+                active: true,
+                settled: false,
+                aborted: false,
+                failed: false,
+                result_json: .None,
+                error_message: .None,
+                freshness: freshness.clone(),
+                replay: replay.clone(),
+            }
+            store.entries.insert(key.clone(), move entry)
+            store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .Launched)
+            .Admitted { key: move key }
+        },
+    }
+}
+
+/// Marks an admitted speculative entry settled with a successful result payload.
+pub fn SpeculationStore.complete_entry(
+    mut store: SpeculationStore,
+    key: str,
+    result_json: str,
+    replay: SpeculationReplay = SpeculationReplay {},
+) -> bool {
+    let .Some(entry) = store.entries.lookup(key) else { return false }
+    let updated = SpeculationEntry {
+        parent_tool_call_id: entry.parent_tool_call_id,
+        ref_str: entry.ref_str,
+        birth_epoch: entry.birth_epoch,
+        created_at_ms: entry.created_at_ms,
+        active: entry.active,
+        settled: true,
+        aborted: entry.aborted,
+        failed: false,
+        result_json: .Some(result_json.clone()),
+        error_message: .None,
+        freshness: entry.freshness,
+        replay: replay.clone(),
+    }
+    store.entries.insert(key.clone(), move updated)
+    true
+}
+
+/// Marks an admitted speculative entry settled as failed (serves will degrade to normal execution).
+pub fn SpeculationStore.fail_entry(
+    mut store: SpeculationStore,
+    key: str,
+    error_message: str,
+) -> bool {
+    let .Some(entry) = store.entries.lookup(key) else { return false }
+    let updated = SpeculationEntry {
+        parent_tool_call_id: entry.parent_tool_call_id,
+        ref_str: entry.ref_str,
+        birth_epoch: entry.birth_epoch,
+        created_at_ms: entry.created_at_ms,
+        active: entry.active,
+        settled: true,
+        aborted: entry.aborted,
+        failed: true,
+        result_json: .None,
+        error_message: .Some(error_message.clone()),
+        freshness: entry.freshness,
+        replay: entry.replay,
+    }
+    store.entries.insert(key.clone(), move updated)
+    true
+}
+
+/// Marks an admitted speculative entry aborted so any serve attempt refuses it under `.Epoch`.
+pub fn SpeculationStore.abort_entry(mut store: SpeculationStore, key: str) -> bool {
+    let .Some(entry) = store.entries.lookup(key) else { return false }
+    let updated = SpeculationEntry {
+        parent_tool_call_id: entry.parent_tool_call_id,
+        ref_str: entry.ref_str,
+        birth_epoch: entry.birth_epoch,
+        created_at_ms: entry.created_at_ms,
+        active: entry.active,
+        settled: entry.settled,
+        aborted: true,
+        failed: entry.failed,
+        result_json: entry.result_json,
+        error_message: entry.error_message,
+        freshness: entry.freshness,
+        replay: entry.replay,
+    }
+    store.entries.insert(key.clone(), move updated)
+    true
+}
+
+/// Convenience helper admitting and immediately settling a synchronous speculative result.
+pub fn SpeculationStore.put_ready(
+    mut store: SpeculationStore,
+    parent_tool_call_id: str,
+    ref_str: str,
+    args: std.json.Value,
+    binding: SpeculationBindingToken,
+    result_json: str,
+    freshness: EntryFreshness,
+    replay: SpeculationReplay,
+    now_ms: u64,
+) -> LaunchOutcome {
+    let outcome = store.admit_and_launch(
+        parent_tool_call_id,
+        ref_str,
+        args,
+        binding,
+        freshness,
+        SpeculationReplay {},
+        now_ms,
+    )
+    if outcome is .Admitted { key } {
+        let owned_key = key.clone()
+        let _ = store.complete_entry(owned_key, result_json, replay)
+        return .Admitted { key: move owned_key }
+    }
+    outcome
+}
+
+/// Take-once serve attempt re-checking TTL, mutation epoch, symlink-contained file freshness, and settlement
+/// via `verified.speculation.speculation_check`. Always deletes any matched entry on the first attempt.
+pub fn SpeculationStore.try_take(
+    mut store: SpeculationStore,
+    parent_tool_call_id: str,
+    ref_str: str,
+    args: std.json.Value,
+    binding: SpeculationBindingToken,
+    now_ms: u64,
+) -> ServeResult needs { std.sys.Fs } {
+    let key = speculation_key(parent_tool_call_id, ref_str, args, binding)
+    let .Some(entry) = store.entries.remove(key) else {
+        store.misses = pi_bloodmode.verified.saturating_add_nat(store.misses, 1u64)
+        return .Miss { reason: .Absent }
+    }
+    if entry.parent_tool_call_id != parent_tool_call_id {
+        store.misses = pi_bloodmode.verified.saturating_add_nat(store.misses, 1u64)
+        return .Miss { reason: .Absent }
+    }
+    let taken = pi_bloodmode.verified.policy.consume(entry.active)
+    if !taken.released {
+        store.misses = pi_bloodmode.verified.saturating_add_nat(store.misses, 1u64)
+        return .Miss { reason: .Absent }
+    }
+
+    // First checkpoint: epoch / abort / TTL before performing any filesystem stat.
+    let pre = pi_bloodmode.verified.speculation.speculation_check(
+        pi_bloodmode.verified.speculation.SpeculationCheckInput {
+            settled: entry.settled,
+            aborted: entry.aborted,
+            now: now_ms,
+            created_at: entry.created_at_ms,
+            ttl: store.entry_ttl_ms,
+            birth_epoch: entry.birth_epoch,
+            epoch: store.accounting.epoch,
+            fresh: true,
+            failed: false,
+        },
+    )
+    if pre != .Ready {
+        return record_refusal(mut store, pre)
+    }
+
+    // Second checkpoint: real freshness re-stat + failure status.
+    let is_fresh = check_entry_freshness(entry.freshness)
+    let post = pi_bloodmode.verified.speculation.speculation_check(
+        pi_bloodmode.verified.speculation.SpeculationCheckInput {
+            settled: entry.settled,
+            aborted: entry.aborted,
+            now: now_ms,
+            created_at: entry.created_at_ms,
+            ttl: store.entry_ttl_ms,
+            birth_epoch: entry.birth_epoch,
+            epoch: store.accounting.epoch,
+            fresh: is_fresh,
+            failed: entry.failed,
+        },
+    )
+    if post != .Ready {
+        return record_refusal(mut store, post)
+    }
+    let .Some(payload) = entry.result_json else {
+        store.misses = pi_bloodmode.verified.saturating_add_nat(store.misses, 1u64)
+        store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .Wasted)
+        return .Miss { reason: .Unsettled }
+    }
+    if !entry.settled {
+        store.misses = pi_bloodmode.verified.saturating_add_nat(store.misses, 1u64)
+        store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .Wasted)
+        return .Miss { reason: .Unsettled }
+    }
+
+    store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .Served)
+    .Hit {
+        result_json: move payload,
+        replay: entry.replay,
+    }
+}
+
+/// Drops all remaining unserved entries for `parent_tool_call_id` as wasted and prevents late re-admission.
+pub fn SpeculationStore.on_invocation_end(
+    mut store: SpeculationStore,
+    parent_tool_call_id: str,
+) -> u64 {
+    store.ended_invocations.insert(parent_tool_call_id.clone())
+    let keys = store.entries.keys_view()
+    let drop_keys: Vec<str> = []
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if store.entries.lookup(k) is .Some(entry) {
+            if entry.parent_tool_call_id == parent_tool_call_id {
+                drop_keys.push(k.clone())
+            }
+        }
+    }
+    let wasted: u64 = 0u64
+    for i in 0u64..drop_keys.len() {
+        if store.entries.remove(drop_keys[i]).is_some() {
+            store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .Wasted)
+            wasted += 1u64
+        }
+    }
+    wasted
+}
+
+/// Turn-boundary reset: bumps epoch, drops all retained entries, and clears ended invocation markers.
+pub fn SpeculationStore.reset(mut store: SpeculationStore) {
+    let _ = store.bump_epoch()
+    store.entries = Map.new<str, SpeculationEntry>()
+    store.ended_invocations = Set.new<str>()
+}
+
+priv fn record_refusal(
+    mut store: SpeculationStore,
+    outcome: pi_bloodmode.verified.speculation.SpeculationOutcome,
+) -> ServeResult {
+    store.misses = pi_bloodmode.verified.saturating_add_nat(store.misses, 1u64)
+    match outcome {
+        .Absent => {
+            store.expired = pi_bloodmode.verified.saturating_add_nat(store.expired, 1u64)
+            store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .Wasted)
+            .Miss { reason: .Expired }
+        },
+        .Epoch => {
+            store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .EpochInvalidated)
+            .Miss { reason: .Epoch }
+        },
+        .Freshness => {
+            store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .FreshnessInvalidated)
+            .Miss { reason: .Freshness }
+        },
+        .Failed => {
+            store.accounting = pi_bloodmode.verified.speculation.speculation_accounting(store.accounting, .Failed)
+            .Miss { reason: .Failed }
+        },
+        .Ready => .Miss { reason: .Absent },
+    }
+}
+
+priv fn object_str_field(v: std.json.Value, key: str) -> Option<str> {
+    let .Object { keys, values } = v else { return .None }
+    for i in 0u64..keys.len() {
+        if keys.get(i) == key {
+            if values.get(i) is .Str { value } {
+                return .Some(value.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}

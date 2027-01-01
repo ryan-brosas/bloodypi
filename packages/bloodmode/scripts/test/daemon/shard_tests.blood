@@ -1,0 +1,152 @@
+// Tests for pi_bloodmode.daemon.shard: verified shard routing, pi_durable WAL checkpoints, and 60s idle eviction sweeps.
+namespace pi_bloodmode.tests.daemon.shard_tests
+
+test "shard pool routes deterministically via verified daemon_shard_routing and enforces max_shards bounds" {
+    provide { std.sys.MemFs } {
+        // Values outside 1..=8 are clamped cleanly.
+        assert pi_bloodmode.daemon.shard.clamp_max_shards(0u64) == 1u64
+        assert pi_bloodmode.daemon.shard.clamp_max_shards(4u64) == 4u64
+        assert pi_bloodmode.daemon.shard.clamp_max_shards(99u64) == 8u64
+
+        let pool = pi_bloodmode.daemon.shard.ShardPool.open(pi_bloodmode.daemon.shard.ShardPoolConfig {
+            state_dir: "/state/shards",
+            max_shards: 3u64,
+            soft_limit: 2u64,
+            context_retention_ms: 60_000u64,
+            document_retention_ms: 60_000u64,
+        })?
+        assert pool.open_shard_count() == 1u64
+
+        // First 2 conversations land on Shard 0 (soft_limit = 2).
+        let a1 = match pool.assign_conversation("conv-1", "One", 1_000i64)? {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert a1.shard_id == 0u64
+        assert !a1.opened_new_shard
+
+        let a2 = match pool.assign_conversation("conv-2", "Two", 1_100i64)? {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert a2.shard_id == 0u64
+        assert !a2.opened_new_shard
+
+        // 3rd conversation triggers soft_limit -> verified kernel opens Shard 1.
+        let a3 = match pool.assign_conversation("conv-3", "Three", 1_200i64)? {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert a3.shard_id == 1u64
+        assert a3.opened_new_shard
+        assert pool.open_shard_count() == 2u64
+
+        // 4th conversation picks least-loaded open Shard 1 (count=1 < 2).
+        let a4 = match pool.assign_conversation("conv-4", "Four", 1_300i64)? {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert a4.shard_id == 1u64
+        assert !a4.opened_new_shard
+
+        // 5th conversation opens Shard 2 (both 0 and 1 at soft_limit=2).
+        let a5 = match pool.assign_conversation("conv-5", "Five", 1_400i64)? {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert a5.shard_id == 2u64
+        assert a5.opened_new_shard
+        assert pool.open_shard_count() == 3u64
+
+        // Explicit out-of-range shard request is rejected by daemon_shard_routing.
+        let bad_route = pool.route_new(.Some(3u64))
+        assert bad_route.is_err()
+
+        // Explicit valid shard request routes directly to requested shard.
+        let pinned = match pool.assign_conversation("conv-pin", "Pinned", 1_500i64, .Some(0u64))? {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert pinned.shard_id == 0u64
+
+        // Re-assigning an existing conversation is idempotent and returns its original shard.
+        let dup = match pool.assign_conversation("conv-3", "Three", 1_600i64)? {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert dup.shard_id == 1u64
+        assert dup.durable_conversation_id == a3.durable_conversation_id
+        assert pool.total_conversations() == 6u64
+    }
+}
+
+test "shard pool persists per-shard pi_durable WAL task checkpoints and rehydrates evicted docs" {
+    provide { std.sys.MemFs } {
+        let pool = pi_bloodmode.daemon.shard.ShardPool.open(pi_bloodmode.daemon.shard.ShardPoolConfig {
+            state_dir: "/state/wal-shards",
+            max_shards: 4u64,
+            soft_limit: 1u64,
+            context_retention_ms: 60_000u64,
+            document_retention_ms: 60_000u64,
+        })?
+
+        let c0 = match pool.assign_conversation("sess-a", "Session A", 10_000i64)? {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        let c1 = match pool.assign_conversation("sess-b", "Session B", 10_000i64)? {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert c0.shard_id == 0u64
+        assert c1.shard_id == 1u64
+
+        // Persist a pi_durable TaskRecord checkpoint on Shard 1.
+        let task = pi_durable.tasks.new_task(42u64, "bloodmode.tool", c1.durable_conversation_id, "{\"cmd\":\"test\"}", 10_500i64)
+        pi_durable.tasks.start_task(mut task, 10_500i64)?
+        let ck = pool.checkpoint_task("sess-b", move task, 10_500i64)?
+        assert ck.is_ok()
+
+        let .Some(loaded_task) = pool.load_task("sess-b", 42u64) else { assert false; return }
+        assert loaded_task.kind == "bloodmode.tool"
+        assert loaded_task.status == .Running
+
+        // Fresh WAL replay from shard-1 directory confirms durable disk persistence.
+        let replayed_wal = pi_durable.storage.WalStorage.open(
+            pi_bloodmode.daemon.shard.shard_wal_dir("/state/wal-shards", 1u64),
+            true,
+        )?
+        let .Some(disk_task) = replayed_wal.mem.get_task(42u64) else { assert false; return }
+        assert disk_task.id == 42u64
+        assert disk_task.conversation_id == c1.durable_conversation_id
+
+        // Save durable documents on both shards; mark sess-a active so it stays pinned.
+        let _ = pool.save_document("sess-a", 101u64, "fabric.meta", "{\"pinned\":true}", 10_000i64)?
+        let _ = pool.save_document("sess-b", 202u64, "fabric.meta", "{\"evictable\":true}", 10_000i64)?
+        assert pool.set_conversation_active("sess-a", true, 10_000i64)
+
+        // Sweep at 59_999ms after access -> nothing evicted yet.
+        let early = pool.sweep_idle(69_999i64)
+        assert early.contexts_evicted == 0u64
+        assert early.documents_evicted == 0u64
+        assert pool.has_cached_context("sess-b")
+        assert pool.has_cached_document("sess-b", 202u64)
+
+        // Sweep at +60_000ms -> idle sess-b context & document evicted; active sess-a stays pinned!
+        let swept = pool.sweep_idle(70_500i64)
+        assert swept.contexts_evicted == 1u64
+        assert swept.documents_evicted == 1u64
+        assert pool.has_cached_context("sess-a")
+        assert pool.has_cached_document("sess-a", 101u64)
+        assert !pool.has_cached_context("sess-b")
+        assert !pool.has_cached_document("sess-b", 202u64)
+
+        // Reading evicted document transparently rehydrates it from Shard 1's pi_durable WAL!
+        let rehydrated = match pool.read_document("sess-b", 202u64, 71_000i64)? {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert rehydrated == .Some("{\"evictable\":true}")
+        assert pool.has_cached_document("sess-b", 202u64)
+    }
+}

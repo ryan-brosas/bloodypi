@@ -1,0 +1,471 @@
+// Polling directory snapshots/diffing and streaming daemon `RemoteWatcher` with reconnect/overflow.
+namespace pi_env.watch
+
+/// Initial reconnect backoff for `RemoteWatcher` after connection loss (1 s).
+pub const RECONNECT_FIRST_MS: u64 = 1_000u64
+/// Maximum reconnect backoff for `RemoteWatcher` (30 s).
+pub const RECONNECT_MAX_MS: u64 = 30_000u64
+
+/// Kind of filesystem change detected between two `DirectorySnapshot`s.
+@derive(Copy, std.Eq, std.Show)
+pub enum WatchEventKind {
+    Created,
+    Modified,
+    Deleted,
+}
+
+/// A single relative-path change emitted by `diff_snapshots`.
+@derive(std.Eq, std.Show)
+pub struct WatchEvent {
+    pub path: str,
+    pub kind: WatchEventKind,
+}
+
+/// Metadata fingerprint of a single entry inside a `DirectorySnapshot`.
+@derive(Copy, std.Eq, std.Show)
+pub struct SnapshotEntry {
+    pub kind: pi_env.list_files.FileKind,
+    pub len: u64,
+    pub modified_ns: i64,
+    pub changed_ns: i64,
+    pub inode: u64,
+}
+
+/// Point-in-time snapshot of non-ignored entries beneath `root`.
+@derive(std.Eq, std.Show)
+pub struct DirectorySnapshot {
+    pub root: str,
+    pub entries: Map<str, SnapshotEntry>,
+}
+
+/// Daemon watching backend mode reported by `watch` ready/overflow events.
+@derive(Copy, std.Eq, std.Show)
+pub enum WatchMode {
+    Native,
+    Polling,
+}
+
+/// Exclusion filter for a `WatchTarget`.
+@derive(std.Eq, std.Show)
+pub struct WatchExclude {
+    pub hidden: bool = false,
+    pub names: Vec<str> = [],
+}
+
+/// One path or subtree to watch in a daemon `watch` request.
+@derive(std.Eq, std.Show)
+pub struct WatchTarget {
+    pub path: str,
+    pub recursive: bool = false,
+    pub exclude: WatchExclude = WatchExclude {},
+}
+
+/// Options configuring daemon watching mode, poll interval, and directory cap.
+@derive(Copy, std.Eq, std.Show)
+pub struct RemoteWatchOptions {
+    pub mode: Option<WatchMode> = .None,
+    pub poll_interval_ms: Option<u64> = .None,
+    pub max_directories: Option<u64> = .None,
+}
+
+/// Streaming change reported by `RemoteWatcher`.
+@derive(std.Eq, std.Show)
+pub enum FileChange {
+    Paths { paths: Vec<str> },
+    Overflow,
+    Failed { error: pi_env.errors.EnvError },
+}
+
+/// Active daemon `watch` subscription supporting reconnect with `Overflow` emission on connection loss.
+pub struct RemoteWatcher {
+    pub targets: Vec<WatchTarget>,
+    pub opts: RemoteWatchOptions,
+    pub mode: WatchMode,
+    pub request_id: u32,
+    pub session: u64,
+    pub stopped: bool = false,
+    pub disconnected: bool = false,
+    priv reconnect_delay_ms: u64 = RECONNECT_FIRST_MS,
+    priv queued: Vec<FileChange> = [],
+}
+
+/// Walk `root` and record a metadata snapshot of all non-ignored entries beneath it.
+pub fn snapshot_directory(root: str) -> DirectorySnapshot needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    snapshot_directory_with_options(root, pi_env.list_files.ListFilesOptions {})?
+}
+
+/// Walk `root` using `opts` and record a metadata snapshot of matching entries.
+pub fn snapshot_directory_with_options(
+    root: str,
+    opts: pi_env.list_files.ListFilesOptions,
+) -> DirectorySnapshot needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    let root_stat = try {
+        std.sys.Fs.stat(root)?
+    } catch {
+        err => fail pi_env.errors.EnvError.from_io(err)
+    }
+    if root_stat.kind != .Dir {
+        fail pi_env.errors.EnvError.NotDirectory { path: root.clone() }
+    }
+
+    let listing = pi_env.list_files.list_file_entries_with_options(root, opts)
+    let entries: Map<str, SnapshotEntry> = Map.new()
+    for i in 0..listing.entries.len() {
+        let rel = listing.entries[i].path
+        let full = std.path.join(root, rel)
+        let st_opt = try {
+            Option<std.sys.Stat>.Some(std.sys.Fs.lstat(full)?)
+        } catch {
+            // Entry vanished between walk and lstat; omit it so the next snapshot sees reality.
+            std.sys.IoError { kind: .NotFound, .. } => .None
+            err => fail pi_env.errors.EnvError.from_io(err)
+        }
+        if st_opt is .Some(st) {
+            entries.insert(
+                rel.clone(),
+                SnapshotEntry {
+                    kind: map_kind(st.kind),
+                    len: st.len,
+                    modified_ns: st.modified.ns,
+                    changed_ns: st.changed.ns,
+                    inode: st.inode,
+                },
+            )
+        }
+    }
+
+    DirectorySnapshot {
+        root: root.clone(),
+        entries: move entries,
+    }
+}
+
+/// Compute deterministically sorted `Created`, `Modified`, and `Deleted` events between `prev` and `next`.
+pub fn diff_snapshots(prev: DirectorySnapshot, next: DirectorySnapshot) -> Vec<WatchEvent> {
+    let events: Vec<WatchEvent> = []
+
+    let next_keys = next.entries.keys_view()
+    for i in 0..next_keys.len() {
+        let path = next_keys[i]
+        if next.entries.lookup(path) is .Some(next_entry) {
+            match prev.entries.lookup(path) {
+                .None => events.push(WatchEvent { path: path.clone(), kind: .Created }),
+                .Some(prev_entry) => {
+                    if prev_entry != next_entry {
+                        events.push(WatchEvent { path: path.clone(), kind: .Modified })
+                    }
+                }
+            }
+        }
+    }
+
+    let prev_keys = prev.entries.keys_view()
+    for i in 0..prev_keys.len() {
+        let path = prev_keys[i]
+        if !next.entries.contains(path) {
+            events.push(WatchEvent { path: path.clone(), kind: .Deleted })
+        }
+    }
+
+    events.sort_by(|a, b| compare_events(a, b))
+    events
+}
+
+/// Open a daemon `watch` request for `targets` and wait until `{ kind: "ready", mode }` establishes coverage.
+pub fn RemoteWatcher.open(
+    mut conn: pi_env.connection.Connection,
+    targets: Vec<WatchTarget>,
+    opts: RemoteWatchOptions = RemoteWatchOptions {},
+    timeout_ms: u64 = 10_000u64,
+) -> RemoteWatcher needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    let (handle, mode) = start_watch_request(mut conn, targets.view_of(), opts, timeout_ms)?
+    RemoteWatcher {
+        targets: targets.clone(),
+        opts: opts,
+        mode: mode,
+        request_id: handle.id,
+        session: handle.session,
+    }
+}
+
+/// Poll the next `FileChange` from `w`, handling `paths`, `overflow` (including fallback to polling),
+/// `error`, and connection-loss marking for reconnect.
+pub fn RemoteWatcher.poll_change(
+    mut w: RemoteWatcher,
+    mut conn: pi_env.connection.Connection,
+    timeout_ms: u64,
+) -> Option<FileChange> needs { std.sys.Clock } {
+    if !w.queued.is_empty() {
+        let first = w.queued[0u64].clone()
+        let rest = Vec.with_capacity<FileChange>(w.queued.len() - 1u64)
+        for i in 1u64..w.queued.len() {
+            rest.push(w.queued[i].clone())
+        }
+        w.queued = move rest
+        return .Some(move first)
+    }
+    if w.stopped || w.disconnected {
+        return .None
+    }
+    let next = try {
+        conn.wait_next_event(w.request_id, timeout_ms)?
+    } catch {
+        err => {
+            if pi_env.connection.is_connection_lost(err) {
+                w.disconnected = true
+                return .None
+            }
+            w.stopped = true
+            return .Some(.Failed { error: err.to_env_error() })
+        }
+    }
+    match move next {
+        .Event(frame) => {
+            let kind = pi_env.connection.json_opt_str(frame.json, "kind") ?? ""
+            if kind == "change" {
+                if pi_env.connection.json_opt_str(frame.json, "mode") is .Some(m) {
+                    if m == "polling" {
+                        w.mode = .Polling
+                    }
+                }
+                if pi_env.connection.json_opt_bool(frame.json, "overflow") ?? false {
+                    return .Some(.Overflow)
+                }
+                let paths: Vec<str> = []
+                if frame.json.get_view("paths") is .Some(ps) {
+                    if ps.to_owned() is .List { items } {
+                        for i in 0u64..items.len() {
+                            if items[i].as_str() is .Some(p) {
+                                paths.push(move p)
+                            }
+                        }
+                    }
+                }
+                return .Some(.Paths { paths: move paths })
+            }
+            if kind == "error" {
+                let code = pi_env.connection.json_opt_str(frame.json, "code") ?? "invalid"
+                let msg = pi_env.connection.json_opt_str(frame.json, "message") ?? "watch failed"
+                w.stopped = true
+                let err = if code == "permission_denied" {
+                    pi_env.errors.EnvError.PermissionDenied { path: "" }
+                } else {
+                    pi_env.errors.EnvError.Invalid { path: "", message: move msg }
+                }
+                return .Some(.Failed { error: move err })
+            }
+            .None
+        }
+        .Done(_) => {
+            w.stopped = true
+            .None
+        }
+        .Timeout => .None,
+    }
+}
+
+/// Return the next exponential reconnect delay (1 s .. 30 s) and advance the backoff state.
+pub fn RemoteWatcher.next_reconnect_delay_ms(mut w: RemoteWatcher) -> u64 {
+    let cur = w.reconnect_delay_ms
+    let doubled = cur * 2u64
+    w.reconnect_delay_ms = if doubled > RECONNECT_MAX_MS { RECONNECT_MAX_MS } else { doubled }
+    cur
+}
+
+/// Poll once and deliver any `FileChange` to `on_change` (swallowing callback errors so watching continues).
+/// Returns `true` if a change event was delivered.
+pub fn RemoteWatcher.poll_and_dispatch(
+    mut w: RemoteWatcher,
+    mut conn: pi_env.connection.Connection,
+    timeout_ms: u64,
+    on_change: (FileChange) -> Result<(), str>,
+) -> bool needs { std.sys.Clock } {
+    if w.poll_change(mut conn, timeout_ms) is .Some(change) {
+        if !w.stopped {
+            let _ = on_change(change)
+        }
+        return true
+    }
+    false
+}
+
+/// Re-establish `w` over a freshly connected `conn`, resetting backoff and queueing `FileChange.Overflow`
+/// so callers rescan for changes missed while disconnected.
+pub fn RemoteWatcher.reconnect(
+    mut w: RemoteWatcher,
+    mut conn: pi_env.connection.Connection,
+    timeout_ms: u64 = 10_000u64,
+) -> FileChange needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    if w.stopped {
+        fail pi_env.errors.EnvError.Cancelled { message: "watcher stopped" }
+    }
+    let (handle, mode) = start_watch_request(mut conn, w.targets.view_of(), w.opts, timeout_ms)?
+    w.request_id = handle.id
+    w.session = handle.session
+    w.mode = mode
+    w.disconnected = false
+    w.reconnect_delay_ms = RECONNECT_FIRST_MS
+    w.queued.push(.Overflow)
+    .Overflow
+}
+
+/// Attempt exponential-backoff reconnection (1 s .. 30 s) using `conn`'s auto-restart factory,
+/// emitting `FileChange.Overflow` on success or stopping on non-loss errors.
+pub fn RemoteWatcher.reconnect_loop(
+    mut w: RemoteWatcher,
+    mut conn: pi_env.connection.Connection,
+    timeout_ms: u64 = 10_000u64,
+) -> FileChange needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    while !w.stopped {
+        let delay_ms = w.next_reconnect_delay_ms()
+        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+        if w.stopped {
+            fail pi_env.errors.EnvError.Cancelled { message: "watcher stopped" }
+        }
+        let res = try {
+            Result<FileChange, pi_env.errors.EnvError>.Ok(w.reconnect(mut conn, timeout_ms)?)
+        } catch {
+            err => Result<FileChange, pi_env.errors.EnvError>.Err(err)
+        }
+        match move res {
+            .Ok(chg) => return chg,
+            .Err(err) => {
+                if !conn.is_live() {
+                    continue
+                }
+                w.stopped = true
+                fail err
+            }
+        }
+    }
+    fail pi_env.errors.EnvError.Cancelled { message: "watcher stopped" }
+}
+
+/// Stop `w` idempotently by cancelling its daemon `watch` request.
+pub fn RemoteWatcher.stop(mut w: RemoteWatcher, mut conn: pi_env.connection.Connection) {
+    if w.stopped {
+        return
+    }
+    w.stopped = true
+    w.disconnected = false
+    conn.cancel(w.request_id, w.session)
+}
+
+fn start_watch_request(
+    mut conn: pi_env.connection.Connection,
+    targets: [WatchTarget],
+    opts: RemoteWatchOptions,
+    timeout_ms: u64,
+) -> (pi_env.connection.RequestHandle, WatchMode) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi_env.errors.EnvError } {
+    let t_items = std.buf.new<std.json.Value>()
+    for i in 0u64..targets.len() {
+        let t = targets[i]
+        let ex_names = std.buf.new<std.json.Value>()
+        for j in 0u64..t.exclude.names.len() {
+            ex_names.push(std.json.Value.Str { value: t.exclude.names[j].clone() })
+        }
+        let ex_obj = std.json.ObjectBuilder {
+            keys: std.buf.new<str>(),
+            values: std.buf.new<std.json.Value>(),
+        }
+        ex_obj.push("hidden", std.json.Value.Bool { value: t.exclude.hidden })
+        ex_obj.push("names", std.json.Value.List { items: move ex_names })
+
+        let t_obj = std.json.ObjectBuilder {
+            keys: std.buf.new<str>(),
+            values: std.buf.new<std.json.Value>(),
+        }
+        t_obj.push("path", std.json.Value.Str { value: t.path.clone() })
+        t_obj.push("recursive", std.json.Value.Bool { value: t.recursive })
+        t_obj.push("exclude", ex_obj.finish())
+        t_items.push(t_obj.finish())
+    }
+    let body = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    body.push("targets", std.json.Value.List { items: move t_items })
+    if opts.mode is .Some(m) {
+        let m_str = match m {
+            .Native => "native",
+            .Polling => "polling",
+        }
+        body.push("mode", std.json.Value.Str { value: m_str })
+    }
+    if opts.poll_interval_ms is .Some(ms) {
+        body.push("pollIntervalMs", std.json.Value.from_u64(ms))
+    }
+    if opts.max_directories is .Some(max_d) {
+        body.push("maxDirectories", std.json.Value.from_u64(max_d))
+    }
+
+    let handle = try {
+        conn.start_request("watch", body.finish())?
+    } catch {
+        err => fail err.to_env_error()
+    }
+
+    let waited: u64 = 0u64
+    loop {
+        let rem = if timeout_ms > waited { timeout_ms - waited } else { 1u64 }
+        let slice = pi_env.connection.poll_step_ms(rem)
+        let next = try {
+            conn.wait_next_event(handle.id, slice)?
+        } catch {
+            err => fail err.to_env_error()
+        }
+        match move next {
+            .Event(frame) => {
+                let kind = pi_env.connection.json_opt_str(frame.json, "kind") ?? ""
+                if kind == "ready" {
+                    let m_str = pi_env.connection.json_opt_str(frame.json, "mode") ?? "native"
+                    let mode = if m_str == "polling" { WatchMode.Polling } else { WatchMode.Native }
+                    return (handle, mode)
+                }
+            }
+            .Done(_) => fail pi_env.errors.EnvError.Io { message: "watch ended before ready" },
+            .Timeout => {
+                waited += slice
+                if waited >= timeout_ms {
+                    conn.cancel(handle.id, handle.session)
+                    fail pi_env.errors.EnvError.Timeout { message: "watch did not become ready in time" }
+                }
+            }
+        }
+    }
+}
+
+fn compare_events(a: WatchEvent, b: WatchEvent) -> Ordering {
+    if a.path < b.path {
+        return .Less
+    }
+    if a.path > b.path {
+        return .Greater
+    }
+    let ra = kind_rank(a.kind)
+    let rb = kind_rank(b.kind)
+    if ra < rb {
+        .Less
+    } else if ra > rb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+fn kind_rank(kind: WatchEventKind) -> u8 {
+    match kind {
+        .Created => 0u8,
+        .Modified => 1u8,
+        .Deleted => 2u8,
+    }
+}
+
+fn map_kind(kind: std.sys.FileKind) -> pi_env.list_files.FileKind {
+    match kind {
+        .Dir => .Directory,
+        .Symlink => .Symlink,
+        .File => .File,
+        .Other => .File,
+    }
+}

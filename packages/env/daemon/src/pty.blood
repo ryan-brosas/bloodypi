@@ -1,0 +1,826 @@
+// Interactive pseudo-terminal (`pty`, `ptyWrite`, `ptyResize`, `ptyForeground`) using `pty.Pty`.
+namespace pi_env_daemon.pty
+
+const EXIT_GRACE_MS: u64 = 100u64
+const MAX_CELLS: u64 = 4096u64
+const IO_POLL_MS: i64 = 5i64
+const IDLE_SLEEP_MS: i64 = 5i64
+const READ_CAP_BYTES: u64 = 65_536u64
+
+/// Parsed `pty` request parameters matching `upstream-pi/packages/env/daemon/src/pty/mod.rs`.
+pub struct PtyRequest {
+    pub argv: Option<Vec<str>>,
+    pub cwd: str,
+    pub env: Vec<(str, str)>,
+    pub inherit_env: bool,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Active child PTY handle shared with `kept.blood` for holder lifecycle.
+pub struct StartedPty {
+    pub pty: pty.Pty,
+    pub pid: u32,
+    pub master_fd: i32,
+}
+
+/// Inbound frame queued for a kept-terminal holder attachment (`ptyWrite`, `ptyResize`, `ptyForeground`).
+pub struct KeptCommand {
+    pub frame: pi_env_daemon.frame.Frame,
+}
+
+struct OwnSlot {
+    pid: u32,
+    master_fd: i32,
+    input_chunks: Vec<Vec<u8>>,
+    input_head: u64,
+    pending_resize: Option<(u16, u16)>,
+}
+
+struct KeptSlot {
+    to_holder: Vec<KeptCommand>,
+    head: u64,
+    ended: bool,
+    asking: Vec<u32>,
+}
+
+enum TerminalSlot {
+    Own(OwnSlot),
+    Kept(KeptSlot),
+}
+
+/// Registry of active PTY requests (`pty` and `ptyAttach`) keyed by request id.
+pub linear struct Terminals {
+    priv map: std.sync.Shared<std.sync.Mutex<Map<u32, TerminalSlot>>>,
+}
+
+/// Construct a `Terminals` handle from its shared map.
+pub fn Terminals.from_raw(
+    move map: std.sync.Shared<std.sync.Mutex<Map<u32, TerminalSlot>>>,
+) -> Terminals {
+    Terminals { map }
+}
+
+/// Extract the underlying shared map from a `Terminals` handle.
+pub fn Terminals.into_raw(
+    move t: Terminals,
+) -> std.sync.Shared<std.sync.Mutex<Map<u32, TerminalSlot>>> {
+    let Terminals { map } = move t
+    map
+}
+
+/// Create an empty `Terminals` registry.
+pub fn Terminals.new() -> Terminals {
+    Terminals {
+        map: std.sync.Shared.new_mutex<Map<u32, TerminalSlot>>(Map.new<u32, TerminalSlot>()),
+    }
+}
+
+/// Duplicate a handle to the shared `Terminals` registry.
+pub fn Terminals.share(t: Terminals) -> Terminals {
+    Terminals { map: t.map.share() }
+}
+
+/// Release one handle to the shared `Terminals` registry.
+pub fn Terminals.release(move t: Terminals) {
+    let Terminals { map } = move t
+    std.sync.Shared.release_mutex(move map)
+}
+
+/// Parse and validate a `pty` request JSON object (`cwd`, `cols`, `rows`, optional `argv`, `env`, `inheritEnv`).
+pub fn PtyRequest.from_json(json: std.json.Value) -> PtyRequest fails { pi_env_daemon.frame.Failure } {
+    let argv = parse_optional_argv(json)?
+    let cwd = pi_env_daemon.frame.json_str(json, "cwd") ?? {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "pty needs cwd")
+    }
+    let env = parse_env_map(json)
+    let inherit_env = pi_env_daemon.frame.json_bool(json, "inheritEnv") ?? true
+    let cols = parse_cells(json, "cols")?
+    let rows = parse_cells(json, "rows")?
+    PtyRequest {
+        argv,
+        cwd,
+        env,
+        inherit_env,
+        cols,
+        rows,
+    }
+}
+
+/// Queue raw input bytes for a running `pty` or `ptyAttach` request.
+pub fn Terminals.write(
+    t: Terminals,
+    json: std.json.Value,
+    payload: Vec<u8>,
+) -> std.json.Value fails { pi_env_daemon.frame.Failure } {
+    let target = parse_target(json)?
+    let ok = std.sync.Shared.with_mutex(t.map) { mut m =>
+        match m.remove(target) {
+            .None => false,
+            .Some(slot) => match move slot {
+                .Own(own) => {
+                    let cur = own
+                    if !payload.is_empty() {
+                        cur.input_chunks.push(payload.clone())
+                    }
+                    m.insert(target, TerminalSlot.Own(cur))
+                    true
+                }
+                .Kept(kept) => {
+                    let cur = kept
+                    if cur.ended {
+                        m.insert(target, TerminalSlot.Kept(cur))
+                        false
+                    } else {
+                        let op_obj = pi_env_daemon.frame.new_obj()
+                        pi_env_daemon.frame.obj_str(mut op_obj, "op", "write")
+                        cur.to_holder.push(KeptCommand {
+                            frame: pi_env_daemon.frame.Frame {
+                                kind: pi_env_daemon.frame.REQUEST,
+                                id: 0u32,
+                                json: op_obj.finish(),
+                                payload: payload.clone(),
+                            },
+                        })
+                        m.insert(target, TerminalSlot.Kept(cur))
+                        true
+                    }
+                }
+            },
+        }
+    }
+    if !ok {
+        fail pi_env_daemon.frame.Failure.new("EBADF", "the terminal has ended")
+    }
+    pi_env_daemon.frame.empty_obj()
+}
+
+/// Queue a terminal resize (`cols` x `rows`) in order with input writes.
+pub fn Terminals.resize(
+    t: Terminals,
+    json: std.json.Value,
+) -> std.json.Value fails { pi_env_daemon.frame.Failure } {
+    let target = parse_target(json)?
+    let cols = parse_cells(json, "cols")?
+    let rows = parse_cells(json, "rows")?
+    let ok = std.sync.Shared.with_mutex(t.map) { mut m =>
+        match m.remove(target) {
+            .None => false,
+            .Some(slot) => match move slot {
+                .Own(own) => {
+                    let cur = own
+                    cur.pending_resize = .Some((cols, rows))
+                    m.insert(target, TerminalSlot.Own(cur))
+                    true
+                }
+                .Kept(kept) => {
+                    let cur = kept
+                    if cur.ended {
+                        m.insert(target, TerminalSlot.Kept(cur))
+                        false
+                    } else {
+                        let op_obj = pi_env_daemon.frame.new_obj()
+                        pi_env_daemon.frame.obj_str(mut op_obj, "op", "resize")
+                        pi_env_daemon.frame.obj_u64(mut op_obj, "cols", cols.to_u64())
+                        pi_env_daemon.frame.obj_u64(mut op_obj, "rows", rows.to_u64())
+                        cur.to_holder.push(KeptCommand {
+                            frame: pi_env_daemon.frame.Frame {
+                                kind: pi_env_daemon.frame.REQUEST,
+                                id: 0u32,
+                                json: op_obj.finish(),
+                                payload: [],
+                            },
+                        })
+                        m.insert(target, TerminalSlot.Kept(cur))
+                        true
+                    }
+                }
+            },
+        }
+    }
+    if !ok {
+        fail pi_env_daemon.frame.Failure.new("EBADF", "the terminal has ended")
+    }
+    pi_env_daemon.frame.empty_obj()
+}
+
+/// Answer `ptyForeground { target }` directly for own PTYs (returns `.Some(json)`), or forward to a
+/// kept terminal holder (returns `.None`; the attachment emits the reply frame for `req_id`).
+pub fn Terminals.foreground(
+    t: Terminals,
+    json: std.json.Value,
+    req_id: u32,
+) -> Option<std.json.Value> needs { pi_env_daemon.sys.DaemonPosix, std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let target = parse_target(json)?
+    let res: Result<Option<(u32, i32)>, str> = std.sync.Shared.with_mutex(t.map) { mut m =>
+        match m.remove(target) {
+            .None => Result.Err("the terminal has ended"),
+            .Some(slot) => match move slot {
+                .Own(own) => {
+                    let info = (own.pid, own.master_fd)
+                    m.insert(target, TerminalSlot.Own(own))
+                    Result.Ok(Option.Some(info))
+                }
+                .Kept(kept) => {
+                    let cur = kept
+                    if cur.ended {
+                        m.insert(target, TerminalSlot.Kept(cur))
+                        Result.Err("the terminal has ended")
+                    } else {
+                        let op_obj = pi_env_daemon.frame.new_obj()
+                        pi_env_daemon.frame.obj_str(mut op_obj, "op", "foreground")
+                        cur.to_holder.push(KeptCommand {
+                            frame: pi_env_daemon.frame.Frame {
+                                kind: pi_env_daemon.frame.REQUEST,
+                                id: req_id,
+                                json: op_obj.finish(),
+                                payload: [],
+                            },
+                        })
+                        cur.asking.push(req_id)
+                        m.insert(target, TerminalSlot.Kept(cur))
+                        Result.Ok(Option.None)
+                    }
+                }
+            },
+        }
+    }
+    match res {
+        .Err(msg) => fail pi_env_daemon.frame.Failure.new("EBADF", msg),
+        .Ok(.None) => .None,
+        .Ok(.Some((pid, master_fd))) => .Some(foreground_json(master_fd, pid)),
+    }
+}
+
+/// Remove all terminal registrations (called on session EOF).
+pub fn Terminals.close_all(t: Terminals) {
+    std.sync.Shared.with_mutex(t.map) { mut m =>
+        let ids: Vec<u32> = []
+        for k in m.keys_view() {
+            ids.push(k)
+        }
+        for id in ids {
+            let _ = m.remove(id)
+        }
+    }
+}
+
+/// Register a kept-terminal attachment slot before sending `started`/`attached`.
+pub fn Terminals.register_kept(t: Terminals, id: u32) {
+    std.sync.Shared.with_mutex(t.map) { mut m =>
+        m.insert(id, TerminalSlot.Kept(KeptSlot {
+            to_holder: [],
+            head: 0u64,
+            ended: false,
+            asking: [],
+        }))
+    }
+}
+
+/// Pop all queued outbound commands for kept attachment `id`.
+pub fn Terminals.drain_kept(t: Terminals, id: u32) -> Vec<pi_env_daemon.frame.Frame> {
+    std.sync.Shared.with_mutex(t.map) { mut m =>
+        match m.remove(id) {
+            .None => [],
+            .Some(slot) => match move slot {
+                .Kept(kept) => {
+                    let cur = kept
+                    let out: Vec<pi_env_daemon.frame.Frame> = []
+                    while cur.head < cur.to_holder.len() {
+                        out.push(cur.to_holder[cur.head].frame.clone())
+                        cur.head += 1u64
+                    }
+                    cur.to_holder.clear()
+                    cur.head = 0u64
+                    m.insert(id, TerminalSlot.Kept(cur))
+                    out
+                }
+                other => {
+                    m.insert(id, move other)
+                    []
+                }
+            },
+        }
+    }
+}
+
+/// Mark kept attachment `id` as ended so subsequent `ptyWrite`/`ptyResize`/`ptyForeground` fail `EBADF`.
+pub fn Terminals.mark_kept_ended(t: Terminals, id: u32) {
+    std.sync.Shared.with_mutex(t.map) { mut m =>
+        match m.remove(id) {
+            .None => {}
+            .Some(slot) => match move slot {
+                .Kept(kept) => {
+                    let cur = kept
+                    cur.ended = true
+                    m.insert(id, TerminalSlot.Kept(cur))
+                }
+                other => {
+                    m.insert(id, move other)
+                }
+            },
+        }
+    }
+}
+
+/// Remove a pending `ptyForeground` request id once its holder replies.
+pub fn Terminals.finish_kept_ask(t: Terminals, id: u32, req_id: u32) {
+    std.sync.Shared.with_mutex(t.map) { mut m =>
+        match m.remove(id) {
+            .None => {}
+            .Some(slot) => match move slot {
+                .Kept(kept) => {
+                    let cur = kept
+                    let next: Vec<u32> = []
+                    for asked in cur.asking {
+                        if asked != req_id {
+                            next.push(asked)
+                        }
+                    }
+                    cur.asking = next
+                    m.insert(id, TerminalSlot.Kept(cur))
+                }
+                other => {
+                    m.insert(id, move other)
+                }
+            },
+        }
+    }
+}
+
+/// Remove kept attachment `id` and return any unanswered `ptyForeground` request ids.
+pub fn Terminals.remove_kept(t: Terminals, id: u32) -> Vec<u32> {
+    std.sync.Shared.with_mutex(t.map) { mut m =>
+        match m.remove(id) {
+            .None => [],
+            .Some(slot) => match move slot {
+                .Kept(kept) => kept.asking,
+                other => {
+                    m.insert(id, move other)
+                    []
+                }
+            },
+        }
+    }
+}
+
+/// Inspect the controlling terminal's foreground process group and return wire JSON.
+pub fn foreground_json(master_fd: i32, program_pid: u32) -> std.json.Value needs { pi_env_daemon.sys.DaemonPosix, std.sys.Fs } {
+    if std.os.windows() || master_fd < 0i32 {
+        let obj = pi_env_daemon.frame.new_obj()
+        pi_env_daemon.frame.obj_str(mut obj, "kind", "unknown")
+        return obj.finish()
+    }
+    let pgid = pi_env_daemon.sys.tty_foreground_pgrp(master_fd)
+    if pgid < 0i32 {
+        let obj = pi_env_daemon.frame.new_obj()
+        pi_env_daemon.frame.obj_str(mut obj, "kind", "unknown")
+        return obj.finish()
+    }
+    if pgid == 0i32 || pgid.to_u32() == program_pid {
+        let obj = pi_env_daemon.frame.new_obj()
+        pi_env_daemon.frame.obj_str(mut obj, "kind", "program")
+        return obj.finish()
+    }
+    let obj = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut obj, "kind", "job")
+    pi_env_daemon.frame.obj_u64(mut obj, "pid", pgid.to_u64())
+    match read_proc_comm(pgid) {
+        .Some(name) => pi_env_daemon.frame.obj_str(mut obj, "name", name),
+        .None => obj.push("name", std.json.Value.Null),
+    }
+    obj.finish()
+}
+
+/// Spawn `req` inside a new pseudo-terminal (shared by `pty.run` and `kept.hold`).
+pub fn spawn_pty(req: PtyRequest) -> StartedPty needs { pty.PtySys, std.sys.Env, std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let cwd_exists = (try std.sys.Fs.exists(req.cwd)).unwrap_or(false)
+    if !cwd_exists {
+        fail pi_env_daemon.frame.Failure.new(
+            "spawn_error",
+            "Working directory does not exist: ${req.cwd}",
+        )
+    }
+    let (program, args) = resolve_program(req)
+    let env_policy: pty.EnvPolicy = if req.inherit_env {
+        if req.env.is_empty() {
+            .Inherit
+        } else {
+            .Overlay { set: req.env.clone(), unset: [] }
+        }
+    } else {
+        .Clear(req.env.clone())
+    }
+    let opts = pty.SpawnOptions {
+        cwd: req.cwd.clone(),
+        env: env_policy,
+        size: pty.WinSize.new(req.rows, req.cols),
+    }
+    let p = pty.Pty.spawn(program, args.view_of(), opts) catch {
+        err => fail pi_env_daemon.frame.Failure.new(
+            "spawn_error",
+            pi_env_daemon.fs.io_failure(err, "spawn", req.cwd).message,
+        ),
+    }
+    let pid = p.process_id().raw()
+    let master_fd = p.wait_handle().as_raw_fd() ?? -1i32
+    StartedPty { pty: p, pid, master_fd }
+}
+
+/// Convert a `pty.ExitStatus` into the daemon's integer exit code (`128 + sig` for signals).
+pub fn exit_code_of(status: pty.ExitStatus) -> i64 {
+    if status.code() is .Some(c) {
+        return c.to_i64()
+    }
+    if status.signal() is .Some(sig) {
+        return 128i64 + sig.to_i64()
+    }
+    1i64
+}
+
+/// Run an unkept `pty` request, emitting `started`, raw byte `output` events, and `{ exitCode }`.
+pub fn run(
+    id: u32,
+    req: PtyRequest,
+    output: pi_env_daemon.exec.Output,
+    controls: pi_env_daemon.exec.Controls,
+    groups: pi_env_daemon.exec.Groups,
+    terminals: Terminals,
+) -> std.json.Value needs {
+    pi_env_daemon.sys.DaemonPosix,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} fails { pi_env_daemon.frame.Failure } {
+    if pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+        fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+    }
+    let started = spawn_pty(req)?
+    let p = started.pty
+    let pid = started.pid
+    let master_fd = started.master_fd
+    let token = pi_env_daemon.exec.Groups.register(groups, pid.to_i32())
+    std.sync.Shared.with_mutex(terminals.map) { mut m =>
+        m.insert(id, TerminalSlot.Own(OwnSlot {
+            pid,
+            master_fd,
+            input_chunks: [],
+            input_head: 0u64,
+            pending_resize: .None,
+        }))
+    }
+    let ev_json = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut ev_json, "kind", "started")
+    pi_env_daemon.frame.obj_u64(mut ev_json, "pid", pid.to_u64())
+    pi_env_daemon.exec.Output.control(output, pi_env_daemon.frame.Frame {
+        kind: pi_env_daemon.frame.EVENT,
+        id,
+        json: ev_json.finish(),
+        payload: [],
+    })
+
+    let timer = std.time.Timer.start()
+    let cur_chunk: Vec<u8> = []
+    let cur_off: u64 = 0u64
+    let exit_opt: Option<pty.ExitStatus> = .None
+    let idle_deadline_ms: Option<u64> = .None
+    let eof = false
+    let aborted = false
+    let killed = false
+    let buf = std.bytes.Bytes.with_capacity(READ_CAP_BYTES)
+
+    if pi_env_daemon.exec.Controls.is_killed(controls, id) {
+        killed = true
+        pi_env_daemon.exec.Groups.kill(groups, token)
+    }
+
+    loop {
+        let now_ms = timer.elapsed_ms()
+        if !aborted && pi_env_daemon.exec.Controls.is_aborted(controls, id) {
+            aborted = true
+            if !killed {
+                killed = true
+                pi_env_daemon.exec.Groups.kill(groups, token)
+            }
+        }
+        if !killed && pi_env_daemon.exec.Controls.is_killed(controls, id) {
+            killed = true
+            pi_env_daemon.exec.Groups.kill(groups, token)
+        }
+        if exit_opt.is_some() && eof {
+            break
+        }
+        if idle_deadline_ms is .Some(idle_ms) {
+            if now_ms >= idle_ms {
+                break
+            }
+        }
+
+        // Apply pending resize before draining queued input so following writes see the new size.
+        if take_resize(terminals, id) is .Some((cols, rows)) {
+            let rz = try p.resize(pty.WinSize.new(rows, cols))
+            let _ = match rz {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+        }
+        let (next_chunk, next_off, progressed) = pump_pty_input(
+            mut p,
+            terminals,
+            id,
+            move cur_chunk,
+            cur_off,
+        )
+        cur_chunk = next_chunk
+        cur_off = next_off
+
+        let got_out = false
+        if !eof {
+            buf.clear()
+            let wait_ms = if progressed { 0i64 } else { IO_POLL_MS }
+            let r = try p.read_within(mut buf, std.time.millis(wait_ms))
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        if p.is_eof() {
+                            eof = true
+                        }
+                    } else {
+                        got_out = true
+                        emit_output(id, buf.view_of(), output)
+                    }
+                }
+                .Err(e) => {
+                    if !(e.kind is .TimedOut) {
+                        eof = true
+                    }
+                }
+            }
+        }
+        if got_out && exit_opt.is_some() {
+            idle_deadline_ms = .Some(timer.elapsed_ms() + EXIT_GRACE_MS)
+        }
+        if exit_opt.is_none() {
+            if p.try_wait() is .Some(st) {
+                exit_opt = .Some(st)
+                idle_deadline_ms = .Some(timer.elapsed_ms() + EXIT_GRACE_MS)
+            }
+        }
+        if got_out {
+            pi_env_daemon.exec.Output.wait_for_room(output, controls, id)
+        } else if eof && !progressed {
+            std.tasks.sleep(std.time.millis(IDLE_SLEEP_MS)) catch {
+                std.tasks.Cancelled { .. } => break,
+            }
+        }
+    }
+
+    std.sync.Shared.with_mutex(terminals.map) { mut m =>
+        let _ = m.remove(id)
+    }
+    if !killed {
+        pi_env_daemon.exec.Groups.kill(groups, token)
+    }
+    pi_env_daemon.exec.Groups.forget(groups, token)
+    let final_status = if aborted || killed {
+        p.kill_and_close()
+    } else {
+        p.close()
+    }
+    if aborted {
+        fail pi_env_daemon.frame.Failure.new("aborted", "aborted")
+    }
+    let st = match exit_opt {
+        .Some(s) => s,
+        .None => final_status,
+    }
+    let res = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_i64(mut res, "exitCode", exit_code_of(st))
+    res.finish()
+}
+
+fn take_resize(terminals: Terminals, id: u32) -> Option<(u16, u16)> {
+    std.sync.Shared.with_mutex(terminals.map) { mut m =>
+        match m.remove(id) {
+            .None => Option.None,
+            .Some(slot) => match move slot {
+                .Own(own) => {
+                    let cur = own
+                    let sz = cur.pending_resize
+                    cur.pending_resize = .None
+                    m.insert(id, TerminalSlot.Own(cur))
+                    sz
+                }
+                other => {
+                    m.insert(id, move other)
+                    Option.None
+                }
+            },
+        }
+    }
+}
+
+fn pop_input(terminals: Terminals, id: u32) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex(terminals.map) { mut m =>
+        match m.remove(id) {
+            .None => Option.None,
+            .Some(slot) => match move slot {
+                .Own(own) => {
+                    let cur = own
+                    if cur.input_head < cur.input_chunks.len() {
+                        let idx = cur.input_head
+                        cur.input_head += 1u64
+                        let bytes = cur.input_chunks[idx].clone()
+                        if cur.input_head == cur.input_chunks.len() {
+                            cur.input_chunks.clear()
+                            cur.input_head = 0u64
+                        }
+                        m.insert(id, TerminalSlot.Own(cur))
+                        Option.Some(bytes)
+                    } else {
+                        m.insert(id, TerminalSlot.Own(cur))
+                        Option.None
+                    }
+                }
+                other => {
+                    m.insert(id, move other)
+                    Option.None
+                }
+            },
+        }
+    }
+}
+
+fn pump_pty_input(
+    mut p: pty.Pty,
+    terminals: Terminals,
+    id: u32,
+    move cur_chunk: Vec<u8>,
+    cur_off: u64,
+) -> (Vec<u8>, u64, bool) needs { pty.PtySys, std.os.Libc } {
+    let chunk = cur_chunk
+    let off = cur_off
+    if off >= chunk.len() {
+        let .Some(next) = pop_input(terminals, id) else {
+            return ([], 0u64, false)
+        }
+        chunk = next
+        off = 0u64
+    }
+    let progressed = false
+    while off < chunk.len() {
+        let slice = chunk.view_of()[off..chunk.len()]
+        let wr = try p.write_some(slice)
+        match wr {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                off += n
+                progressed = true
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+            .Err(_) => {
+                return ([], 0u64, false)
+            }
+        }
+    }
+    if off >= chunk.len() {
+        chunk = []
+        off = 0u64
+    }
+    (chunk, off, progressed)
+}
+
+fn emit_output(id: u32, bytes: [u8], output: pi_env_daemon.exec.Output) {
+    let json = pi_env_daemon.frame.new_obj()
+    pi_env_daemon.frame.obj_str(mut json, "kind", "output")
+    pi_env_daemon.exec.Output.bulk(
+        output,
+        pi_env_daemon.frame.Frame {
+            kind: pi_env_daemon.frame.EVENT,
+            id,
+            json: json.finish(),
+            payload: bytes.to_vec(),
+        },
+        0u32,
+    )
+}
+
+fn read_proc_comm(pgid: i32) -> Option<str> needs { std.sys.Fs } {
+    if !std.os.linux() {
+        return .None
+    }
+    let text = std.sys.Fs.read_text("/proc/${pgid}/comm") catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed.clone())
+    }
+}
+
+fn resolve_program(req: PtyRequest) -> (str, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    if req.argv is .Some(argv) {
+        if !argv.is_empty() {
+            return (argv[0u64].clone(), argv.slice(1u64, argv.len()))
+        }
+    }
+    let shell_opt: Option<str> = .None
+    for pair in req.env {
+        if pair.0 == "SHELL" && !pair.1.is_empty() {
+            shell_opt = .Some(pair.1.clone())
+        }
+    }
+    if shell_opt.is_none() {
+        shell_opt = std.sys.Env.var("SHELL")
+    }
+    let chosen = match shell_opt {
+        .Some(s) => {
+            if !s.is_empty() && (try std.sys.Fs.exists(s)).unwrap_or(false) {
+                s
+            } else {
+                "/bin/sh"
+            }
+        }
+        .None => "/bin/sh",
+    }
+    (chosen, [])
+}
+
+fn parse_target(json: std.json.Value) -> u32 fails { pi_env_daemon.frame.Failure } {
+    let raw = pi_env_daemon.frame.json_u64(json, "target") ?? {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "missing field target")
+    }
+    if raw > std.u32.MAX.to_u64() {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field target")
+    }
+    raw.to_u32()
+}
+
+fn parse_cells(json: std.json.Value, key: str) -> u16 fails { pi_env_daemon.frame.Failure } {
+    match pi_env_daemon.frame.json_u64(json, key) {
+        .Some(v) => {
+            if v >= 1u64 && v <= MAX_CELLS {
+                v.to_u16()
+            } else {
+                fail pi_env_daemon.frame.Failure.new("EINVAL", "${key} must be between 1 and ${MAX_CELLS}")
+            }
+        }
+        .None => fail pi_env_daemon.frame.Failure.new("EINVAL", "${key} must be between 1 and ${MAX_CELLS}"),
+    }
+}
+
+fn parse_optional_argv(json: std.json.Value) -> Option<Vec<str>> fails { pi_env_daemon.frame.Failure } {
+    let .Some(v) = json.get_view("argv") else {
+        return .None
+    }
+    if v.is_null() {
+        return .None
+    }
+    if !v.is_array() || v.len() == 0u64 {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "argv must be a non-empty array")
+    }
+    let out: Vec<str> = Vec.with_capacity(v.len())
+    let i: u64 = 0u64
+    while i < v.len() {
+        let item = v.at_view(i) ?? {
+            fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field argv")
+        }
+        let s = item.as_str() ?? {
+            fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field argv")
+        }
+        out.push(s)
+        i += 1u64
+    }
+    .Some(out)
+}
+
+fn parse_env_map(json: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if json is .Object { keys, values } {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i] == "env" {
+                if values[i] is .Object { keys: ek, values: ev } {
+                    let j: u64 = 0u64
+                    while j < ek.len() {
+                        if ev[j] is .Str { value } {
+                            out.push((ek[j].clone(), value.clone()))
+                        }
+                        j += 1u64
+                    }
+                }
+                return out
+            }
+            i += 1u64
+        }
+    }
+    out
+}

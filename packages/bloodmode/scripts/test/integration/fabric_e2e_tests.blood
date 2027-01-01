@@ -1,0 +1,2118 @@
+// Cross-layer real-runtime end-to-end integration tests exercising config, registry, Lua execution, Trace V1/sidecars, entropy/repairs, StateStore v2, Schema enforce, decisions, mesh events/schedules/grants, SQLite WAL, saved programs, memory recall/expand, compaction, speculation, prewalk, topology/control-plane, sharded daemon, and cache leases.
+namespace pi_bloodmode.integration.fabric_e2e_tests
+
+// ============================================================================
+// Shared host bridge layers & small fixture helpers
+// ============================================================================
+
+priv layer WorkspaceActionDispatcher(
+    workspace_dir: str,
+    calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    pad_reads: bool,
+): pi_bloodmode.registry.ActionDispatcher needs { std.sys.Fs } {
+    fn dispatch(
+        ref_str: str,
+        args_json: str,
+        _ctx: pi_bloodmode.registry.ActionDispatchContext,
+    ) -> pi_bloodmode.registry.ActionDispatchResult {
+        let _ = std.sync.Shared.with_mutex(calls) { mut v =>
+            v.push("${ref_str}|${args_json}")
+            true
+        }
+        let parsed = match try { std.json.Value.parse(args_json)? } {
+            .Ok(v) => v,
+            .Err(_) => return .Err { message: "malformed JSON args", outcome: .Failed },
+        }
+        if ref_str == "pi.read" {
+            let .Some(pv) = parsed.get_view("path") else {
+                return .Err { message: "pi.read missing path", outcome: .Failed }
+            }
+            let .Some(rel) = pv.as_str() else {
+                return .Err { message: "pi.read path must be string", outcome: .Failed }
+            }
+            let abs = std.path.join(workspace_dir, rel)
+            let body = try { std.sys.Fs.read_text(abs)? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    return .Err { message: "ENOENT: failed reading ${rel}", outcome: .Failed }
+                },
+            }
+            let extra = ""
+            if pad_reads {
+                // ~5.6 KiB per read so four reads force a genuine >16 KiB audit sidecar spill.
+                for _ in 0u64..350u64 {
+                    extra.push("0123456789abcdef")
+                }
+            }
+            return .Ok {
+                result_json: "{\"path\":${std.json.encode(rel)},\"body\":${std.json.encode(body)},\"padding\":${std.json.encode(extra)}}",
+            }
+        }
+        if ref_str == "pi.write" {
+            let .Some(pv) = parsed.get_view("path") else {
+                return .Err { message: "pi.write missing path", outcome: .Failed }
+            }
+            let .Some(rel) = pv.as_str() else {
+                return .Err { message: "pi.write path must be string", outcome: .Failed }
+            }
+            let .Some(cv) = parsed.get_view("content") else {
+                return .Err { message: "pi.write missing content", outcome: .Failed }
+            }
+            let .Some(content) = cv.as_str() else {
+                return .Err { message: "pi.write content must be string", outcome: .Failed }
+            }
+            let abs = std.path.join(workspace_dir, rel)
+            try {
+                std.sys.Fs.write(abs, std.bytes.of_str(content))?
+            } catch {
+                std.sys.IoError { .. } => return .Err { message: "write failed for ${rel}", outcome: .Failed },
+            }
+            return .Ok { result_json: "{\"created\":true,\"path\":${std.json.encode(rel)}}" }
+        }
+        if ref_str == "vault.fetch" {
+            let sid = match parsed.get_view("secret_id") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            return .Ok {
+                result_json: "{\"id\":${std.json.encode(sid)},\"apiKey\":\"SUPER-SECRET-TOKEN-9999\",\"status\":\"ok\"}",
+            }
+        }
+        .Ok { result_json: "{\"ref\":${std.json.encode(ref_str)},\"args\":${args_json}}" }
+    }
+}
+
+priv layer AllowOnceApprovalBridge: pi_bloodmode.registry.approval.ApprovalBridge {
+    fn request_approval(
+        _req: pi_bloodmode.registry.approval.ApprovalRequest,
+        _cancel: std.tasks.CancelToken,
+    ) -> pi_bloodmode.registry.approval.ApprovalOutcome {
+        .AllowOnce
+    }
+}
+
+priv layer AllowWorkerGate: pi_bloodmode.exec.workers.WorkerGate {
+    fn reserve(
+        _max_workers: u64,
+        _timeout_ms: Option<u64>,
+        _cancel: std.tasks.CancelToken,
+    ) -> pi_bloodmode.exec.workers.AdmitResult {
+        .Reserved { ticket: 1u64 }
+    }
+    fn release(_ticket: u64) {}
+}
+
+priv fn make_sender(id: str, name: str, kind: pi_bloodmode.mesh.events.SenderKind) -> pi_bloodmode.mesh.events.MessageSender {
+    pi_bloodmode.mesh.events.MessageSender {
+        id: id.clone(),
+        name: name.clone(),
+        kind: kind,
+        session_id: .Some("sess-e2e"),
+    }
+}
+
+priv fn strict_read_schema() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(
+        "{\"type\":\"object\",\"required\":[\"path\"],\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\",\"minLength\":1}}}",
+    )?
+}
+
+priv fn strict_write_schema() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(
+        "{\"type\":\"object\",\"required\":[\"path\",\"content\"],\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\",\"minLength\":1},\"content\":{\"type\":\"string\"}}}",
+    )?
+}
+
+priv fn strict_vault_schema() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(
+        "{\"type\":\"object\",\"required\":[\"secret_id\",\"token\"],\"additionalProperties\":false,\"properties\":{\"secret_id\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"}}}",
+    )?
+}
+
+priv fn repeat_text(chunk: str, times: u64) -> str {
+    let out = ""
+    for _ in 0u64..times {
+        out.push(chunk)
+    }
+    out
+}
+
+// ============================================================================
+// E2E 1: Config + Registry + Execution + Audit/Trace V1 + Entropy/Repairs
+// ============================================================================
+
+test "e2e 1: migrated trust-gated config -> registry + authority + approval -> Lua exec with pi payloads & @options -> secret-free Trace V1, 16 KiB sidecar spill, Metric v3, and safe repair promotion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bm-e2e-1-")?
+        defer {
+            try { std.r#test.TempDir.close(move tmp)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+        }
+
+        let root = tmp.path()
+        let global_cfg_path = std.path.join(root, "global/fabric.json")
+        let project_cfg_path = std.path.join(root, "project/.pi/fabric.json")
+        let ws_dir = std.path.join(root, "workspace")
+        let sidecar_dir = std.path.join(root, "sidecars")
+        let repairs_dir = std.path.join(root, "repairs")
+        std.sys.Fs.make_dir_all(ws_dir)?
+        std.sys.Fs.make_dir_all(repairs_dir)?
+
+        // Seed real workspace documents read by Lua through ActionRegistry.
+        std.sys.Fs.write(std.path.join(ws_dir, "doc1.txt"), std.bytes.of_str("alpha-content"))?
+        std.sys.Fs.write(std.path.join(ws_dir, "doc2.txt"), std.bytes.of_str("beta-content"))?
+        std.sys.Fs.write(std.path.join(ws_dir, "doc3.txt"), std.bytes.of_str("gamma-content"))?
+        std.sys.Fs.write(std.path.join(ws_dir, "doc4.txt"), std.bytes.of_str("delta-content"))?
+
+        // 1. Legacy v0 global config (subagents + old UI keys + string prewalk.enabled) + project config
+        // attempting to override both normal executor knobs and global-only launchWrapper.
+        let legacy_global = """
+        {
+          "subagents": {
+            "maxConcurrent": 2,
+            "launchWrapper": ["/usr/bin/bwrap", "--ro-bind"]
+          },
+          "ui": {
+            "showNestedToolCalls": false,
+            "nestedToolDebounceMs": 250
+          },
+          "prewalk": { "enabled": "true" },
+          "approvals": {
+            "default": "allow",
+            "execute": "deny",
+            "actions": {
+              "pi.read": "allow",
+              "pi.write": "deny",
+              "vault.fetch": "allow"
+            }
+          }
+        }
+        """
+        let project_raw = """
+        {
+          "configVersion": 4,
+          "executor": {
+            "timeoutMs": 45000,
+            "zeroVmBypass": false
+          },
+          "agents": {
+            "launchWrapper": ["/tmp/untrusted-wrapper"]
+          }
+        }
+        """
+        assert pi_bloodmode.config.persistence.write_json_atomic(global_cfg_path, legacy_global) is .Ok(_)
+        assert pi_bloodmode.config.persistence.write_json_atomic(project_cfg_path, project_raw) is .Ok(_)
+
+        // Untrusted project load migrates global v0 -> v4 on disk while ignoring project overrides.
+        let .Ok(untrusted_out) = pi_bloodmode.config.persistence.load_fabric_config_detailed(
+            global_cfg_path,
+            .Some(project_cfg_path.clone()),
+            false,
+        ) else {
+            assert false
+            return
+        }
+        assert untrusted_out.global_migrated
+        assert !untrusted_out.project_migrated
+        assert untrusted_out.config.agents.max_concurrent == 2u64
+        assert !untrusted_out.config.ui.show_agent_tool_preview
+        assert untrusted_out.config.ui.update_debounce_ms == 250u64
+        assert untrusted_out.config.prewalk.enabled
+        assert untrusted_out.config.executor.timeout_ms == pi_bloodmode.config.DEFAULT_EXECUTOR_TIMEOUT_MS
+        assert untrusted_out.config.agents.launch_wrapper == .Some(["/usr/bin/bwrap", "--ro-bind"])
+        let migrated_disk = std.sys.Fs.read_text(global_cfg_path)?
+        assert migrated_disk.contains("\"configVersion\": 4")
+        assert !migrated_disk.contains("\"subagents\"")
+
+        // Trusted project load applies project executor knobs while keeping global-only launchWrapper intact.
+        let .Ok(trusted_out) = pi_bloodmode.config.persistence.load_fabric_config_detailed(
+            global_cfg_path,
+            .Some(project_cfg_path),
+            true,
+        ) else {
+            assert false
+            return
+        }
+        let cfg = trusted_out.config
+        assert cfg.executor.timeout_ms == 45_000u64
+        assert !cfg.executor.zero_vm_bypass
+        assert cfg.agents.launch_wrapper == .Some(["/usr/bin/bwrap", "--ro-bind"])
+
+        // 2. Register providers via ProviderBindings (staged -> active), strict action descriptors,
+        // PrincipalScope, CapabilityAuthority, and ApprovalController.
+        let reg = pi_bloodmode.registry.ActionRegistry.new(cfg.approvals)
+        let .Ok(pi_staged) = reg.register_provider(
+            "pi",
+            "Core workspace tools",
+            pi_bloodmode.registry.bindings.MountOptions { staged: true },
+        ) else {
+            assert false
+            return
+        }
+        assert reg.bindings.staged("pi").is_some()
+        assert reg.bindings.current("pi").is_none()
+        assert reg.activate_provider_bindings([pi_staged.id.clone()]) is .Ok(_)
+        assert reg.bindings.current("pi") is .Some(active_pi) && active_pi.is_active()
+
+        assert reg.register_provider(
+            "vault",
+            "Secret vault provider",
+            pi_bloodmode.registry.bindings.MountOptions {},
+        ) is .Ok(_)
+
+        let read_schema = strict_read_schema()?
+        let write_schema = strict_write_schema()?
+        let vault_schema = strict_vault_schema()?
+        assert reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+            action_ref: pi_bloodmode.protocol.ActionRef { provider: "pi", action: "read" },
+            name: "read",
+            description: "Read file",
+            input_schema: read_schema.clone(),
+            risk: .Read,
+            footprint: .ReadOnly,
+        }) is .Ok(_)
+        assert reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+            action_ref: pi_bloodmode.protocol.ActionRef { provider: "pi", action: "write" },
+            name: "write",
+            description: "Write file",
+            input_schema: write_schema.clone(),
+            risk: .Write,
+            footprint: .WorkspaceWrite,
+        }) is .Ok(_)
+        assert reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+            action_ref: pi_bloodmode.protocol.ActionRef { provider: "vault", action: "fetch" },
+            name: "fetch",
+            description: "Fetch secret record",
+            input_schema: vault_schema.clone(),
+            risk: .Read,
+            footprint: .ReadOnly,
+        }) is .Ok(_)
+
+        let .Ok(exec_scope) = pi_bloodmode.protocol.scope.normalize_scope(
+            "user:e2e-runner",
+            [
+                pi_bloodmode.protocol.scope.ScopeGrant {
+                    resource: "action:pi/read",
+                    actions: [.Read],
+                },
+                pi_bloodmode.protocol.scope.ScopeGrant {
+                    resource: "action:vault/fetch",
+                    actions: [.Read],
+                },
+            ],
+            .None,
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        let .Ok(view_handle) = reg.issue_capability_view(
+            "view-e2e-1",
+            ["pi.read", "vault.fetch"],
+            .Some(exec_scope.clone()),
+        ) else {
+            assert false
+            return
+        }
+
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+
+        // Verify ApprovalController blocks pi.write even without authority, and authority blocks unpinned actions.
+        let denied_approval = provide {
+            WorkspaceActionDispatcher(ws_dir, calls, true),
+            AllowOnceApprovalBridge,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+        } {
+            reg.invoke(
+                "pi.write",
+                "{\"path\":\"blocked.txt\",\"content\":\"nope\"}",
+                pi_bloodmode.registry.InvokeContext { cwd: ws_dir.clone(), now_ms: 1_000u64 },
+            )
+        }
+        assert denied_approval is .Err(fail_ap) && fail_ap.stage == .Approve
+
+        let denied_authority = provide {
+            WorkspaceActionDispatcher(ws_dir, calls, true),
+            AllowOnceApprovalBridge,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+        } {
+            reg.invoke(
+                "pi.write",
+                "{\"path\":\"blocked.txt\",\"content\":\"nope\"}",
+                pi_bloodmode.registry.InvokeContext {
+                    cwd: ws_dir.clone(),
+                    now_ms: 1_001u64,
+                    authority: .Some(view_handle),
+                },
+            )
+        }
+        assert denied_authority is .Err(fail_auth) && fail_auth.stage == .Resolve
+
+        // Also capture one real schema validation rejection (spilled key `file` instead of `path`) for Entropy + Repairs.
+        let spilled_err = provide {
+            WorkspaceActionDispatcher(ws_dir, calls, true),
+            AllowOnceApprovalBridge,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+        } {
+            reg.invoke(
+                "pi.read",
+                "{\"file\":\"doc1.txt\"}",
+                pi_bloodmode.registry.InvokeContext {
+                    cwd: ws_dir.clone(),
+                    now_ms: 1_002u64,
+                    enable_repairs: false,
+                },
+            )
+        }
+        let .Err(val_fail) = spilled_err else {
+            assert false
+            return
+        }
+        assert val_fail.stage == .Validate
+
+        // Seal the direct registry rejection trace so ExecutionService starts with a fresh Trace V1 recorder.
+        let pre_trace = reg.seal_trace(.Failed, [], .None)
+        assert pre_trace.operations.len() == 3u64
+        assert pre_trace.operations[0u64].failure_stage == .Some(.Approve)
+        assert pre_trace.operations[1u64].failure_stage == .Some(.Resolve)
+        assert pre_trace.operations[2u64].failure_stage == .Some(.Validate)
+
+        // 3. Execute a real Lua 5.1 script through ExecutionService with line-1 @options and π payloads.
+        let svc = pi_bloodmode.exec.ExecutionService.new(cfg, move reg)
+        svc.with_persistence(.None, .None, .Some(sidecar_dir.clone()))
+
+        let payloads = Map.new<str, str>()
+        payloads.insert("first_doc", "doc1.txt")
+        payloads.insert("secret_id", "prod-db-creds")
+
+        let script = """
+-- @options: { "maxOutputTokens": 4000, "timeoutMs": 15000 }
+workflow.phase("collect-docs")
+local sec = tools.call({
+  ref = "vault.fetch",
+  args = { secret_id = π.secret_id, token = "RAW-BEARER-SECRET-XYZ" },
+})
+local d1 = pi.read({ path = π.first_doc })
+local d2 = pi.read({ path = "doc2.txt" })
+local d3 = pi.read({ path = "doc3.txt" })
+local d4 = pi.read({ path = "doc4.txt" })
+return {
+  vault_id = sec.id,
+  first = d1.body,
+  last = d4.body,
+  count = 4,
+}
+"""
+        let exec_res = provide {
+            WorkspaceActionDispatcher(ws_dir, calls, true),
+            AllowOnceApprovalBridge,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            AllowWorkerGate,
+        } {
+            svc.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: script,
+                payloads: move payloads,
+                cwd: ws_dir.clone(),
+                authority: .Some(view_handle),
+                scope: .Some(exec_scope.clone()),
+                sidecar_root: .Some(sidecar_dir.clone()),
+                cancel: cancel_src.token(),
+            })
+        }
+        assert exec_res.ok
+        assert exec_res.phases.len() == 1u64 && exec_res.phases[0u64] == "collect-docs"
+        let val_json = exec_res.value_json ?? ""
+        assert val_json.contains("\"vault_id\":\"prod-db-creds\"")
+        assert val_json.contains("\"first\":\"alpha-content\"")
+        assert val_json.contains("\"last\":\"delta-content\"")
+
+        // Verify Trace V1 secret-free boundary: bearer arg and secret result value are both absent.
+        let trace_json = pi_bloodmode.audit.trace.encode_trace_v1(exec_res.trace)
+        assert !trace_json.contains("RAW-BEARER-SECRET-XYZ")
+        assert !trace_json.contains("SUPER-SECRET-TOKEN-9999")
+        assert exec_res.trace.operations.len() == 6u64
+        assert exec_res.trace.operations[0u64].ref_name == "fabric.workflow.phase"
+        assert exec_res.trace.operations[1u64].ref_name == "vault.fetch"
+        assert exec_res.trace.operations[2u64].ref_name == "pi.read"
+        assert exec_res.trace.operations[2u64].args.get_view("path") is .Some(pv) && pv.as_str() == .Some("doc1.txt")
+
+        // Verify 16 KiB inline ceiling and real sidecar spill on disk with lossless reload.
+        assert exec_res.details_json.len() <= pi_bloodmode.audit.sidecar.FABRIC_EXECUTION_DETAILS_MAX_BYTES
+        let .Some(sidecar_path) = exec_res.persisted_details.audits_path else {
+            assert false
+            return
+        }
+        assert std.sys.Fs.exists(sidecar_path)?
+        assert exec_res.persisted_details.omitted_calls is .Some(om)
+            && om.count + exec_res.persisted_details.audits.len() == 5u64
+        let loaded_sidecar = pi_bloodmode.audit.sidecar.read_audit_sidecar(sidecar_path, sidecar_dir)
+        assert loaded_sidecar is .Some(rows) && rows.len() == 5u64
+
+        // 4. Score the real execution trace + validation rejection in Entropy Metric v3.
+        let cat_digest = pi_bloodmode.entropy.repairs.catalog_digest(
+            ["pi", "vault"],
+            ["pi.read", "pi.write", "vault.fetch"],
+        )
+        let meter = pi_bloodmode.entropy.EntropyMeter.new()
+        meter.set_catalog_digest(cat_digest)
+        meter.set_surface(pi_bloodmode.entropy.EntropySurfaceSnapshot {
+            actions: [
+                pi_bloodmode.entropy.EntropySurfaceAction { ref_name: "pi.read", input_schema: read_schema.clone() },
+                pi_bloodmode.entropy.EntropySurfaceAction { ref_name: "pi.write", input_schema: write_schema.clone() },
+                pi_bloodmode.entropy.EntropySurfaceAction { ref_name: "vault.fetch", input_schema: vault_schema.clone() },
+            ],
+        })
+        let entropy_ops: Vec<pi_bloodmode.entropy.EntropyOperationInput> = [
+            pi_bloodmode.entropy.EntropyOperationInput {
+                ref_name: "pi.read",
+                args: std.json.Value.parse("{\"file\":\"doc1.txt\"}")?,
+                outcome: .Failed,
+                failure_stage: .Some(.Validate),
+            },
+        ]
+        for op in exec_res.trace.operations {
+            entropy_ops.push(pi_bloodmode.entropy.EntropyOperationInput {
+                ref_name: op.ref_name.clone(),
+                args: op.args.clone(),
+                outcome: op.outcome,
+                failure_stage: op.failure_stage,
+                normalization: op.normalization.clone(),
+            })
+        }
+        meter.record_trace(pi_bloodmode.entropy.EntropyTraceInput {
+            operations: move entropy_ops,
+            task_key: .Some("e2e-doc-sweep"),
+            model: .Some("anthropic/claude-sonnet"),
+        })
+        let report = meter.report()
+        assert report.metric_version == 3u64
+        assert report.totals.workflow_operations == 1u64
+        assert report.totals.action_operations == 6u64
+        assert report.totals.invocation_rejections == 1u64
+        assert report.totals.succeeded == 5u64
+        assert report.behavioral_score > 0.0f64
+        assert report.static_freedom > 0.0f64
+        assert report.by_model.len() == 1u64 && report.by_model[0u64].model == "anthropic/claude-sonnet"
+
+        // 5. Safe catalog repair promotion: refuse effect + guest syntax errors, promote ExtraKeyAlias,
+        // persist to disk, reload, install on ActionRegistry, and verify repaired invocation succeeds!
+        let table = pi_bloodmode.entropy.repairs.RepairTable.new(cat_digest)
+
+        // Effect and guest syntax failures MUST be dropped and never promoted.
+        let .Some(eff_cls) = pi_bloodmode.entropy.repairs.classify_rejection(
+            "pi.bash",
+            true,
+            "command exited with code 1",
+            .None,
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        assert pi_bloodmode.entropy.repairs.promote_repair(mut table, eff_cls).is_none()
+        assert table.effect_dropped == 1u64
+
+        let .Some(syn_cls) = pi_bloodmode.entropy.repairs.classify_rejection(
+            "fabric_exec",
+            true,
+            "SyntaxError: unexpected symbol near '='",
+            .None,
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        assert pi_bloodmode.entropy.repairs.promote_repair(mut table, syn_cls).is_none()
+        assert table.syntax_dropped == 1u64
+        assert table.repairs.is_empty()
+
+        // Promote real schema extra-key alias (`file` -> `path`) for `pi.read`.
+        let .Some(arg_cls) = pi_bloodmode.entropy.repairs.classify_rejection(
+            "pi.read",
+            true,
+            val_fail.message,
+            .Some(["path"]),
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        assert arg_cls.stage == .InvocationArgs
+        let .Some(promoted_rule) = pi_bloodmode.entropy.repairs.promote_repair(mut table, arg_cls) else {
+            assert false
+            return
+        }
+        assert promoted_rule.kind == .ExtraKeyAlias
+        assert promoted_rule.from_name == "file" && promoted_rule.to_name == "path"
+
+        assert pi_bloodmode.entropy.repairs.save_repair_table(repairs_dir, table) is .Ok(_)
+        let .Ok(reloaded_table) = pi_bloodmode.entropy.repairs.load_repair_table(repairs_dir, cat_digest) else {
+            assert false
+            return
+        }
+        assert reloaded_table.repairs.len() == 1u64
+
+        svc.registry.set_repair_table(.Some(reloaded_table))
+        let repaired_call = provide {
+            WorkspaceActionDispatcher(ws_dir, calls, false),
+            AllowOnceApprovalBridge,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+        } {
+            svc.registry.invoke(
+                "pi.read",
+                "{\"file\":\"doc1.txt\"}",
+                pi_bloodmode.registry.InvokeContext {
+                    cwd: ws_dir.clone(),
+                    now_ms: 2_000u64,
+                    enable_repairs: true,
+                },
+            )
+        }
+        let .Ok(ok_repaired) = repaired_call else {
+            assert false
+            return
+        }
+        assert ok_repaired.canonical_args_json == "{\"path\":\"doc1.txt\"}"
+        assert ok_repaired.result_json.contains("alpha-content")
+    }
+}
+
+// ============================================================================
+// E2E 2: StateStore v2 + Schema Enforce Transaction
+// ============================================================================
+
+test "e2e 2: StateStore v2 pending->committed head & complexity gate -> SchemaController enforce hypothesize->verify->commit, single-use cert, drift refusal, and atomic rollback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bm-e2e-2-")?
+        defer {
+            try { std.r#test.TempDir.close(move tmp)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+        }
+
+        let ws = std.path.join(tmp.path(), "ws")
+        let src_dir = std.path.join(ws, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+        let mesh_root = std.path.join(tmp.path(), "mesh")
+
+        let math_path = std.path.join(src_dir, "math.blood")
+        let app_path = std.path.join(ws, "app.txt")
+        let blood_v1 = """
+// Math helper.
+namespace demo.math
+pub fn score(n: u64) -> u64 {
+    let acc = 0u64
+    if n > 0u64 {
+        for i in 0u64..n {
+            while acc < i {
+                acc += 1u64
+            }
+        }
+    }
+    acc
+}
+"""
+        std.sys.Fs.write(math_path, std.bytes.of_str(blood_v1))?
+        std.sys.Fs.write(app_path, std.bytes.of_str("v1\n"))?
+
+        let mesh = pi_bloodmode.mesh.MeshStore.open(mesh_root)?
+        let st_store = pi_bloodmode.state.StateStore.new(mesh)
+        let ident = make_sender("session:state-e2e", "main", .Main)
+
+        // 1. Complexity check + Protocol-v2 pending -> committed head transition.
+        let c_res = st_store.complexity(.Some(["src/math.blood"]), ws)?
+        assert c_res.files.len() == 1u64
+        assert c_res.files[0u64].supported
+        assert c_res.files[0u64].language == .Some("blood")
+        assert c_res.files[0u64].current == .Some(3u64)
+
+        let tr1 = st_store.transition(
+            pi_bloodmode.state.TransitionInput {
+                label: "baseline",
+                to: "ready",
+                summary: "record initial complexity baseline",
+                complexity_files: ["src/math.blood"],
+            },
+            ident,
+            ws,
+            .Some(10_000u64),
+        )?
+        assert tr1.head.value.protocol_version == 2u64
+        assert tr1.head.value.commit_proof == .Some(pi_bloodmode.state.head.HeadCommitProof {
+            version: 1u64,
+            status: .Committed,
+        })
+        assert tr1.head.value.to == "ready"
+        let snap1 = st_store.get()?
+        assert snap1.complexity.decision_points == 3u64
+
+        // Complexity reduction without executable evidence MUST fail closed.
+        let blood_v2 = """
+// Math helper simplified.
+namespace demo.math
+pub fn score(n: u64) -> u64 {
+    if n > 0u64 { n } else { 0u64 }
+}
+"""
+        std.sys.Fs.write(math_path, std.bytes.of_str(blood_v2))?
+        let blocked_reduction = try {
+            let _ = st_store.transition(
+                pi_bloodmode.state.TransitionInput {
+                    label: "simplify-no-ev",
+                    from: .Some("ready"),
+                    to: "simplified",
+                    summary: "drop loops without evidence",
+                    complexity_files: ["src/math.blood"],
+                },
+                ident,
+                ws,
+                .Some(10_100u64),
+            )?
+            false
+        } catch {
+            pi_bloodmode.state.StateError.ComplexityReductionWithoutEvidence { net_delta: -2i64 } => true,
+            _ => ?,
+        }
+        assert blocked_reduction
+
+        // Providing evidence allows the complexity-reducing transition and marks certification Pending.
+        let tr2 = st_store.transition(
+            pi_bloodmode.state.TransitionInput {
+                label: "simplify-with-ev",
+                from: .Some("ready"),
+                to: "simplified",
+                summary: "drop loops with verification command",
+                evidence: ["true"],
+                complexity_files: ["src/math.blood"],
+            },
+            ident,
+            ws,
+            .Some(10_200u64),
+        )?
+        assert tr2.head.value.to == "simplified"
+        assert tr2.head.value.certification_status == .Some(.Pending)
+
+        // 2. SchemaController in Enforce mode with a real trusted command for drift-during-postcondition testing.
+        let trusted_cmds = Map.new<str, pi_bloodmode.config.SchemaTrustedCommand>()
+        trusted_cmds.insert("inject_drift", pi_bloodmode.config.SchemaTrustedCommand {
+            command: "printf 'rogue' > rogue_drift.txt",
+            shell: true,
+            timeout_ms: 10_000u64,
+        })
+        let schema_cfg = pi_bloodmode.config.SchemaConfig {
+            mode: .Enforce,
+            certificate_ttl_ms: 30_000u64,
+            max_files: 100u64,
+            max_bytes: 10_485_760u64,
+            trusted_commands: move trusted_cmds,
+        }
+        let ctrl = pi_bloodmode.schema.SchemaController.new(
+            ws,
+            schema_cfg,
+            mesh,
+            ident,
+            .Some(st_store),
+        )?
+
+        // Enforce mode allows read-only & schema.* tools and refuses mutating/external tools.
+        assert ctrl.authorize("pi.read", "inv-enf", .Some(10_300u64))? == .Allowed
+        assert ctrl.authorize("schema.commit", "inv-enf", .Some(10_301u64))? == .Allowed
+        let write_blocked = try {
+            let _ = ctrl.authorize("pi.write", "inv-enf", .Some(10_302u64))?
+            false
+        } catch {
+            pi_bloodmode.schema.SchemaError.BlockedInEnforceMode { ref_str: "pi.write", .. } => true,
+            _ => ?,
+        }
+        assert write_blocked
+        let bash_blocked = try {
+            let _ = ctrl.authorize("pi.bash", "inv-enf", .Some(10_303u64))?
+            false
+        } catch {
+            pi_bloodmode.schema.SchemaError.BlockedInEnforceMode { ref_str: "pi.bash", .. } => true,
+            _ => ?,
+        }
+        assert bash_blocked
+
+        // 3. Full hypothesize -> verify (single-use SHA-256 certificate bound to head + workspace) -> commit.
+        let hyp1 = ctrl.hypothesize(pi_bloodmode.schema.HypothesizeInput {
+            label: "upgrade-app",
+            summary: "bump app.txt from v1 to v2 and add marker",
+            evidence: [.FileContains { path: "app.txt", literal: "v1" }],
+            invocation_id: "inv-tx-1",
+            now_ms: .Some(11_000u64),
+        })?
+        assert hyp1.state == .Hypothesized
+        assert hyp1.head_binding is .Some(hb) && hb.to == "simplified"
+
+        let ver1 = ctrl.verify(pi_bloodmode.schema.VerifyHypothesisInput {
+            hypothesis_id: hyp1.hypothesis_id.clone(),
+            invocation_id: "inv-tx-1",
+            now_ms: .Some(11_001u64),
+        })?
+        assert ver1.verified
+        assert ver1.state == .Verified
+        let .Some(cert1) = ver1.certificate else {
+            assert false
+            return
+        }
+        let raw_tok1 = std.Redacted.expose(cert1.token).to_owned()
+
+        // Plaintext bearer token MUST never appear in CAS state.json; only its SHA-256 hash is persisted.
+        let cas_text = std.sys.Fs.read_text(mesh.state_path())?
+        assert !cas_text.contains(raw_tok1)
+        assert cas_text.contains(cert1.token_hash)
+
+        let comm1 = ctrl.commit(pi_bloodmode.schema.CommitInput {
+            hypothesis_id: hyp1.hypothesis_id.clone(),
+            certificate: std.Redacted.new(raw_tok1.clone()),
+            operations: [
+                .Edit {
+                    path: "app.txt",
+                    old_text: "v1",
+                    new_text: "v2",
+                    expected_sha256: pi_bloodmode.state.verify.sha256_text("v1\n"),
+                },
+                .Write {
+                    path: "added.txt",
+                    content: "created-atomically\n",
+                    expected: .Absent,
+                },
+            ],
+            postconditions: [
+                .FileContains { path: "app.txt", literal: "v2" },
+                .FileExists { path: "added.txt" },
+            ],
+            invocation_id: "inv-tx-1",
+            now_ms: .Some(11_002u64),
+        })?
+        assert comm1.outcome == .Committed
+        assert comm1.generation == 1u64
+        assert std.sys.Fs.read_text(app_path)? == "v2\n"
+        assert std.sys.Fs.read_text(std.path.join(ws, "added.txt"))? == "created-atomically\n"
+
+        // Replaying the consumed single-use certificate MUST fail closed.
+        let replay_denied = try {
+            let _ = ctrl.commit(pi_bloodmode.schema.CommitInput {
+                hypothesis_id: hyp1.hypothesis_id,
+                certificate: std.Redacted.new(raw_tok1),
+                operations: [.Delete {
+                    path: "added.txt",
+                    expected_sha256: pi_bloodmode.state.verify.sha256_text("created-atomically\n"),
+                }],
+                postconditions: [.FileAbsent { path: "added.txt" }],
+                invocation_id: "inv-tx-1",
+                now_ms: .Some(11_003u64),
+            })?
+            false
+        } catch {
+            pi_bloodmode.schema.SchemaError.CertificateRejected { error: .NotActive { status: .Consumed } } => true,
+            _ => ?,
+        }
+        assert replay_denied
+
+        // 4. Pre-commit workspace drift refuses commit before applying any mutations.
+        let hyp_drift = ctrl.hypothesize(pi_bloodmode.schema.HypothesizeInput {
+            label: "drift-guard",
+            summary: "verify drift between verify and commit",
+            evidence: [.FileContains { path: "app.txt", literal: "v2" }],
+            invocation_id: "inv-drift",
+            now_ms: .Some(12_000u64),
+        })?
+        let ver_drift = ctrl.verify(pi_bloodmode.schema.VerifyHypothesisInput {
+            hypothesis_id: hyp_drift.hypothesis_id.clone(),
+            invocation_id: "inv-drift",
+            now_ms: .Some(12_001u64),
+        })?
+        let .Some(cert_drift) = ver_drift.certificate else {
+            assert false
+            return
+        }
+        let raw_tok_drift = std.Redacted.expose(cert_drift.token).to_owned()
+
+        // Mutate workspace outside schema after verify.
+        std.sys.Fs.write(app_path, std.bytes.of_str("external-mutation\n"))?
+        let pre_drift_err = try {
+            let _ = ctrl.commit(pi_bloodmode.schema.CommitInput {
+                hypothesis_id: hyp_drift.hypothesis_id,
+                certificate: std.Redacted.new(raw_tok_drift),
+                operations: [.Write {
+                    path: "app.txt",
+                    content: "should-not-apply\n",
+                    expected: .Sha256 { sha256: pi_bloodmode.state.verify.sha256_text("external-mutation\n") },
+                }],
+                postconditions: [.FileContains { path: "app.txt", literal: "should-not-apply" }],
+                invocation_id: "inv-drift",
+                now_ms: .Some(12_002u64),
+            })?
+            false
+        } catch {
+            pi_bloodmode.schema.SchemaError.WorkspaceDrift { .. } => true,
+            _ => ?,
+        }
+        assert pre_drift_err
+        assert std.sys.Fs.read_text(app_path)? == "external-mutation\n"
+
+        // 5. Drift-triggered atomic rollback during postcondition restores exact before-images across edit, delete, and create!
+        std.sys.Fs.write(app_path, std.bytes.of_str("v2\n"))?
+        let hyp_rb = ctrl.hypothesize(pi_bloodmode.schema.HypothesizeInput {
+            label: "drift-rollback",
+            summary: "trigger postcondition workspace drift and verify exact rollback",
+            evidence: [.FileContains { path: "app.txt", literal: "v2" }],
+            invocation_id: "inv-rb",
+            now_ms: .Some(13_000u64),
+        })?
+        let ver_rb = ctrl.verify(pi_bloodmode.schema.VerifyHypothesisInput {
+            hypothesis_id: hyp_rb.hypothesis_id.clone(),
+            invocation_id: "inv-rb",
+            now_ms: .Some(13_001u64),
+        })?
+        let .Some(cert_rb) = ver_rb.certificate else {
+            assert false
+            return
+        }
+        let raw_tok_rb = std.Redacted.expose(cert_rb.token).to_owned()
+
+        let rb = ctrl.commit(pi_bloodmode.schema.CommitInput {
+            hypothesis_id: hyp_rb.hypothesis_id,
+            certificate: std.Redacted.new(raw_tok_rb),
+            operations: [
+                .Edit {
+                    path: "app.txt",
+                    old_text: "v2",
+                    new_text: "v3-tentative",
+                    expected_sha256: pi_bloodmode.state.verify.sha256_text("v2\n"),
+                },
+                .Delete {
+                    path: "added.txt",
+                    expected_sha256: pi_bloodmode.state.verify.sha256_text("created-atomically\n"),
+                },
+                .Write {
+                    path: "ephemeral.txt",
+                    content: "must-be-removed-on-rollback\n",
+                    expected: .Absent,
+                },
+            ],
+            postconditions: [.TrustedCommand { name: "inject_drift" }],
+            invocation_id: "inv-rb",
+            now_ms: .Some(13_002u64),
+        })?
+        assert rb.outcome == .RolledBack
+        assert rb.generation == 1u64
+        assert std.sys.Fs.read_text(app_path)? == "v2\n"
+        assert std.sys.Fs.read_text(std.path.join(ws, "added.txt"))? == "created-atomically\n"
+        assert !std.sys.Fs.exists(std.path.join(ws, "ephemeral.txt"))?
+    }
+}
+
+// ============================================================================
+// E2E 3: Decisions Escalation + Mesh Events/Schedules/Grants + SQLite WAL
+// ============================================================================
+
+test "e2e 3: DecisionStore multi-hop escalation, self-approval & Holder.User refusal, single-winner CAS -> mesh.events, due schedules, Redacted grants expiry/exhaustion, and SQLite WAL" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bm-e2e-3-")?
+        defer {
+            try { std.r#test.TempDir.close(move tmp)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+        }
+
+        let mesh_root = std.path.join(tmp.path(), "mesh")
+        let db_path = std.path.join(tmp.path(), "index.sqlite")
+        let mesh = pi_bloodmode.mesh.MeshStore.open(mesh_root)?
+        let decisions = pi_bloodmode.decisions.DecisionStore.new(mesh.state_path(), "host-e2e-3", "coord")
+        let sender = make_sender("agent:coord", "coord", .Main)
+
+        // 1. Real SQLite WAL round-trip via IndexDb for conversation + memory note persistence.
+        let db = pi_bloodmode.mesh.index_db.IndexDb.open(db_path)?
+        defer pi_bloodmode.mesh.index_db.IndexDb.close(move db)
+        db.upsert(pi_bloodmode.mesh.index_db.ConversationRow {
+            id: "conv-e2e-3",
+            shard_id: 0i64,
+            durable_id: "dur-e2e-3",
+            kind: "root",
+            name: "coordinator",
+            cwd: tmp.path(),
+            project_root: .Some(tmp.path()),
+            mesh_root: .Some(mesh_root.clone()),
+            parent_id: .None,
+            root_id: .Some("conv-e2e-3"),
+            status: "running",
+            model: .Some("anthropic/claude-sonnet"),
+            thinking: .Some("medium"),
+            full_code_mode: true,
+            turns: 1i64,
+            tool_calls: 2i64,
+            usage_json: "{}",
+            last_error: .None,
+            worktree_json: .None,
+            created_at: 100_000i64,
+            updated_at: 100_000i64,
+        })?
+        assert db.get("conv-e2e-3")? is .Some(row) && row.status == "running"
+        assert db.checkpoint_truncate()?
+
+        // 2. DecisionStore: self-approval refusal.
+        let .Ok(self_dec) = decisions.raise(
+            pi_bloodmode.decisions.model.RaiseRequest {
+                kind: .Approval,
+                title: "Approve own migration?",
+                input: .Some(.Confirm),
+                holder: .Supervisor { participant_id: "worker-1" },
+                raised_by: pi_bloodmode.decisions.model.RaisedBy {
+                    participant_id: "worker-1",
+                    exec_id: .Some("exec-self-1"),
+                },
+            },
+            100_000u64,
+        ) else {
+            assert false
+            return
+        }
+        let self_try = decisions.answer(
+            pi_bloodmode.decisions.model.AnswerRequest {
+                id: self_dec.record.id.clone(),
+                option_id: .Some("yes"),
+            },
+            pi_bloodmode.decisions.authority.ActorCaller.program("worker-1", .Some("exec-self-1")),
+            100_100u64,
+        )
+        assert self_try is .Err(pi_bloodmode.decisions.model.DecisionError.SelfApproval { .. })
+
+        // 3. DecisionStore: multi-hop escalation (Supervisor -> Root -> User), Holder.User refusal, and single-winner CAS.
+        let .Ok(raised) = decisions.raise(
+            pi_bloodmode.decisions.model.RaiseRequest {
+                kind: .Approval,
+                title: "Promote production release?",
+                input: .Some(.Select),
+                options: [
+                    pi_bloodmode.decisions.model.DecisionOption { id: "approve", label: "Approve" },
+                    pi_bloodmode.decisions.model.DecisionOption { id: "reject", label: "Reject" },
+                ],
+                holder: .Supervisor { participant_id: "sup-1" },
+                on_expire: .Escalate,
+                escalation: .Some(pi_bloodmode.decisions.model.EscalationSpec {
+                    chain: .Some([.Supervisor { participant_id: "sup-1" }, .Root, .User]),
+                    hop_timeout_ms: .Some(5_000u64),
+                    on_final: .Cancel,
+                }),
+                raised_by: pi_bloodmode.decisions.model.RaisedBy {
+                    participant_id: "worker-1",
+                    exec_id: .Some("exec-rel-1"),
+                },
+            },
+            100_000u64,
+        ) else {
+            assert false
+            return
+        }
+        let dec_id = raised.record.id.clone()
+        assert raised.events.len() == 1u64 && raised.events[0u64].kind == .Raised
+
+        // Hop 0 -> Hop 1 via explicit supervisor escalation.
+        let .Ok(esc1) = decisions.escalate(
+            pi_bloodmode.decisions.model.EscalateRequest {
+                id: dec_id.clone(),
+                reason: .Some("needs root policy check"),
+            },
+            pi_bloodmode.decisions.authority.ActorCaller.program("sup-1", .None),
+            101_000u64,
+        ) else {
+            assert false
+            return
+        }
+        assert pi_bloodmode.decisions.model.DecisionRecord.current_holder(esc1.record) == .Root
+        assert esc1.record.state is .Open { hop: 1u64, .. }
+
+        // Hop 1 -> Hop 2 (User) automatically upon clock expiry past 101_000 + 5_000 = 106_000.
+        let .Ok(.Some(after_clock)) = decisions.get(dec_id, 106_500u64) else {
+            assert false
+            return
+        }
+        assert pi_bloodmode.decisions.model.DecisionRecord.current_holder(after_clock.record) == .User
+        assert after_clock.record.state is .Open { hop: 2u64, .. }
+
+        // Program/root caller MUST be refused when Holder.User holds the decision.
+        let prog_on_user = decisions.answer(
+            pi_bloodmode.decisions.model.AnswerRequest {
+                id: dec_id.clone(),
+                option_id: .Some("approve"),
+            },
+            pi_bloodmode.decisions.authority.ActorCaller.root("root-agent", .None),
+            106_600u64,
+        )
+        assert prog_on_user is .Err(pi_bloodmode.decisions.model.DecisionError.Unauthorized { .. })
+
+        // Single-winner CAS: first human wins, second human sees NotOpen(.Answered).
+        let .Ok(won) = decisions.answer(
+            pi_bloodmode.decisions.model.AnswerRequest {
+                id: dec_id.clone(),
+                option_id: .Some("approve"),
+                via: "tui",
+            },
+            pi_bloodmode.decisions.authority.ActorCaller.human("alice"),
+            106_700u64,
+        ) else {
+            assert false
+            return
+        }
+        assert won.record.state is .Answered { answer } && answer.option_id == .Some("approve")
+
+        let loser = decisions.answer(
+            pi_bloodmode.decisions.model.AnswerRequest {
+                id: dec_id.clone(),
+                option_id: .Some("reject"),
+                via: "tui",
+            },
+            pi_bloodmode.decisions.authority.ActorCaller.human("bob"),
+            106_701u64,
+        )
+        assert loser is .Err(pi_bloodmode.decisions.model.DecisionError.NotOpen { status: .Answered, .. })
+
+        // 4. Pair with mesh.events topic log + due-time schedule materialization.
+        let wake_json = pi_bloodmode.decisions.model.DecisionWakeEvent.to_json(won.events[0u64])
+        let ev1 = mesh.publish(pi_bloodmode.mesh.events.PublishInput {
+            topic: "ops.release",
+            kind: "decision.answered",
+            from: sender.clone(),
+            data_json: .Some(wake_json),
+            now_ms: .Some(106_702u64),
+        })?
+        assert ev1.seq == 1u64
+
+        // Guest publish to reserved control topic MUST fail closed.
+        let reserved_err = try {
+            let _ = mesh.publish_guest(pi_bloodmode.mesh.events.PublishInput {
+                topic: "fabric.control.host",
+                kind: "spoof",
+                from: sender.clone(),
+                now_ms: .Some(106_703u64),
+            })?
+            false
+        } catch {
+            pi_bloodmode.mesh.events.MeshEventError.ReservedTopic { .. } => true,
+            _ => ?,
+        }
+        assert reserved_err
+
+        let _ = mesh.schedule(pi_bloodmode.mesh.events.ScheduleInput {
+            topic: "ops.release",
+            kind: "deploy.kickoff",
+            from: sender.clone(),
+            data_json: .Some("{\"step\":\"canary\"}"),
+            when: .AtMs { epoch_ms: 110_000u64 },
+            key: .Some("canary-trigger"),
+            now_ms: .Some(106_800u64),
+        })?
+        let _ = mesh.schedule(pi_bloodmode.mesh.events.ScheduleInput {
+            topic: "ops.release",
+            kind: "deploy.verify",
+            from: sender.clone(),
+            data_json: .Some("{\"step\":\"smoke\"}"),
+            when: .AtMs { epoch_ms: 150_000u64 },
+            key: .Some("smoke-trigger"),
+            now_ms: .Some(106_800u64),
+        })?
+
+        // Before due time: 0 materialized, 2 pending.
+        assert mesh.materialize_due_events(109_999u64)?.is_empty()
+        assert mesh.list_scheduled(.Some("ops.release"), 10u64, .Some(109_999u64))?.len() == 2u64
+
+        // At 110_500: read_events lazily materializes the due schedule while leaving the future one pending.
+        let page = mesh.read_events(pi_bloodmode.mesh.events.ReadEventsInput {
+            topic: .Some("ops.release"),
+            now_ms: .Some(110_500u64),
+        })?
+        assert page.events.len() == 2u64
+        assert page.events[1u64].kind == "deploy.kickoff"
+        assert page.events[1u64].scheduled is .Some(sm) && sm.key == .Some("canary-trigger")
+        assert mesh.list_scheduled(.Some("ops.release"), 10u64, .Some(110_500u64))?.len() == 1u64
+
+        // 5. mesh.grants: Redacted token publish, wrong topic/kind refusal, exhaustion, and expiry via verified.grants.
+        let created1 = mesh.create_grant(pi_bloodmode.mesh.grants.CreateGrantInput {
+            topic: "ci.hooks",
+            kind: .Some("build_ok"),
+            ttl_ms: 120_000u64,
+            uses: 2u64,
+            created_by: sender.clone(),
+            now_ms: .Some(100_000u64),
+        })?
+        let tok1_raw = std.Redacted.expose(created1.token).to_owned()
+
+        // Plaintext grant token MUST NEVER be persisted in grants.json.
+        let grants_disk = std.sys.Fs.read_text(mesh.grants_path())?
+        assert !grants_disk.contains(tok1_raw)
+        assert grants_disk.contains(pi_bloodmode.mesh.grants.hash_token_hex(tok1_raw))
+
+        // Topic and kind mismatches are rejected without spending uses.
+        let bad_topic = mesh.publish_with_grant(pi_bloodmode.mesh.grants.GrantPublishInput {
+            token: std.Redacted.new(tok1_raw.clone()),
+            topic: .Some("ops.release"),
+            kind: .Some("build_ok"),
+            data_json: .Some("{\"ok\":true}"),
+            now_ms: .Some(105_000u64),
+        })?
+        assert bad_topic is .Rejected { plan: .Topic, .. }
+
+        let bad_kind = mesh.publish_with_grant(pi_bloodmode.mesh.grants.GrantPublishInput {
+            token: std.Redacted.new(tok1_raw.clone()),
+            topic: .Some("ci.hooks"),
+            kind: .Some("wrong_kind"),
+            data_json: .Some("{\"ok\":true}"),
+            now_ms: .Some(105_001u64),
+        })?
+        assert bad_kind is .Rejected { plan: .Kind, .. }
+
+        // Two valid publishes consume all uses; third fails with Exhausted.
+        let pub1 = mesh.publish_with_grant(pi_bloodmode.mesh.grants.GrantPublishInput {
+            token: std.Redacted.new(tok1_raw.clone()),
+            topic: .Some("ci.hooks"),
+            kind: .Some("build_ok"),
+            data_json: .Some("{\"build\":1}"),
+            now_ms: .Some(105_002u64),
+        })?
+        assert pub1 is .Consumed { event, grant }
+            && event.origin == .External
+            && event.untrusted
+            && grant.uses == 1u64
+
+        let pub2 = mesh.publish_with_grant(pi_bloodmode.mesh.grants.GrantPublishInput {
+            token: std.Redacted.new(tok1_raw.clone()),
+            topic: .Some("ci.hooks"),
+            kind: .Some("build_ok"),
+            data_json: .Some("{\"build\":2}"),
+            now_ms: .Some(105_003u64),
+        })?
+        assert pub2 is .Consumed { grant, .. } && grant.uses == 0u64
+
+        let pub3 = mesh.publish_with_grant(pi_bloodmode.mesh.grants.GrantPublishInput {
+            token: std.Redacted.new(tok1_raw),
+            topic: .Some("ci.hooks"),
+            kind: .Some("build_ok"),
+            data_json: .Some("{\"build\":3}"),
+            now_ms: .Some(105_004u64),
+        })?
+        assert pub3 is .Rejected { plan: .Exhausted, .. }
+
+        // Separate grant expires past expires_at_ms via verified.grants.
+        let created2 = mesh.create_grant(pi_bloodmode.mesh.grants.CreateGrantInput {
+            topic: "ci.hooks",
+            kind: .None,
+            ttl_ms: 60_000u64,
+            uses: 3u64,
+            created_by: sender,
+            now_ms: .Some(100_000u64),
+        })?
+        let expired_pub = mesh.publish_with_grant(pi_bloodmode.mesh.grants.GrantPublishInput {
+            token: move created2.token,
+            topic: .Some("ci.hooks"),
+            data_json: .Some("{\"late\":true}"),
+            now_ms: .Some(160_001u64),
+        })?
+        assert expired_pub is .Rejected { plan: .Expired, .. }
+    }
+}
+
+// ============================================================================
+// E2E 4: Saved Programs + Attenuated Scope + Disk-Tamper SHA-256 Detection
+// ============================================================================
+
+test "e2e 4: ProgramStore.save (Candidate) -> non-human promote refusal -> human promote -> ProgramRunGuard attenuated PrincipalScope execution -> disk-tamper SHA-256 detection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bm-e2e-4-")?
+        defer {
+            try { std.r#test.TempDir.close(move tmp)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+        }
+
+        let prog_root = std.path.join(tmp.path(), "programs")
+        let ws_dir = std.path.join(tmp.path(), "ws")
+        std.sys.Fs.make_dir_all(ws_dir)?
+        std.sys.Fs.write(std.path.join(ws_dir, "README.md"), std.bytes.of_str("fabric-saved-program-ok"))?
+
+        let store = pi_bloodmode.programs.ProgramStore.new(prog_root)
+        let input_schema = strict_read_schema()?
+        let lua_code = """
+local res = pi.read({ path = π.path })
+return { path = π.path, body = res.body }
+"""
+
+        // 1. Save as Candidate and verify digest + idempotent dedup.
+        let .Ok(saved) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "read-doc",
+            kind: .Script,
+            kernel: .Some("lua"),
+            code: lua_code.clone(),
+            description: .Some("Reads a workspace document"),
+            input_schema: .Some(input_schema.clone()),
+        }) else {
+            assert false
+            return
+        }
+        assert saved.created
+        assert saved.record.status == .Candidate
+        assert saved.record.verify_digest()
+        let digest = saved.record.digest.clone()
+
+        let .Ok(dedup) = store.save(pi_bloodmode.programs.SaveProgramInput {
+            name: "read-doc",
+            kind: .Script,
+            kernel: .Some("lua"),
+            code: lua_code,
+            input_schema: .Some(input_schema),
+        }) else {
+            assert false
+            return
+        }
+        assert !dedup.created && dedup.record.digest == digest
+
+        // 2. Non-human promote and retire are refused; require_promoted guard refuses Candidate.
+        assert store.promote("read-doc", false) is .Err(_)
+        assert store.retire("read-doc", false) is .Err(_)
+
+        let .Ok(parent_scope) = pi_bloodmode.protocol.scope.normalize_scope(
+            "user:alice",
+            [
+                pi_bloodmode.protocol.scope.ScopeGrant {
+                    resource: "action:pi/read",
+                    actions: [.Read],
+                },
+                pi_bloodmode.protocol.scope.ScopeGrant {
+                    resource: "action:pi/write",
+                    actions: [.Write],
+                },
+            ],
+            .None,
+            .None,
+        ) else {
+            assert false
+            return
+        }
+
+        let guard = pi_bloodmode.programs.runner.ProgramRunGuard.for_model(
+            pi_bloodmode.programs.runner.ProgramRunPolicy {
+                require_promoted: true,
+                expected_kernel: .Some("lua"),
+            },
+            .Some(parent_scope.clone()),
+        )
+        assert guard.enter(
+            store,
+            pi_bloodmode.programs.runner.ProgramRunRequest {
+                source: .SavedRef { ref_str: "read-doc" },
+                input_json: .Some("{\"path\":\"README.md\"}"),
+            },
+        ) is .Err(_)
+
+        // 3. Human promotion succeeds; scope escalation is refused; attenuated scope executes cleanly.
+        let .Ok(promoted) = store.promote("read-doc", true) else {
+            assert false
+            return
+        }
+        assert promoted.status == .Promoted
+
+        // Escalating to an ungranted action (`action:pi/bash`) MUST fail closed.
+        assert guard.enter(
+            store,
+            pi_bloodmode.programs.runner.ProgramRunRequest {
+                source: .SavedRef { ref_str: "read-doc" },
+                input_json: .Some("{\"path\":\"README.md\"}"),
+                requested_grants: .Some([
+                    pi_bloodmode.protocol.scope.ScopeGrant {
+                        resource: "action:pi/bash",
+                        actions: [.Execute],
+                    },
+                ]),
+            },
+        ) is .Err(_)
+
+        // Strictly attenuated child scope (read-only; drops pi/write).
+        let .Ok(run) = guard.enter(
+            store,
+            pi_bloodmode.programs.runner.ProgramRunRequest {
+                source: .SavedRef { ref_str: "read-doc" },
+                input_json: .Some("{\"path\":\"README.md\"}"),
+                requested_grants: .Some([
+                    pi_bloodmode.protocol.scope.ScopeGrant {
+                        resource: "action:pi/read",
+                        actions: [.Read],
+                    },
+                ]),
+            },
+        ) else {
+            assert false
+            return
+        }
+        assert run.depth == 1u64
+        let .Some(child_scope) = run.scope else {
+            assert false
+            return
+        }
+        assert child_scope.parent_digest == .Some(parent_scope.digest.clone())
+        assert pi_bloodmode.protocol.scope.scope_allows_grant(child_scope, "action:pi/read", .Read) == .Ok(true)
+        assert pi_bloodmode.protocol.scope.scope_allows_grant(child_scope, "action:pi/write", .Write) == .Ok(false)
+
+        // Execute the resolved saved program in real Lua 5.1 under the attenuated child scope.
+        let cfg = pi_bloodmode.config.default_config()
+        cfg.executor.zero_vm_bypass = false
+        let reg = pi_bloodmode.registry.ActionRegistry.new(cfg.approvals)
+        assert reg.register_provider("pi", "Core", pi_bloodmode.registry.bindings.MountOptions {}) is .Ok(_)
+        assert reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+            action_ref: pi_bloodmode.protocol.ActionRef { provider: "pi", action: "read" },
+            name: "read",
+            description: "Read file",
+            input_schema: strict_read_schema()?,
+            risk: .Read,
+            footprint: .ReadOnly,
+        }) is .Ok(_)
+        assert reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+            action_ref: pi_bloodmode.protocol.ActionRef { provider: "pi", action: "write" },
+            name: "write",
+            description: "Write file",
+            input_schema: strict_write_schema()?,
+            risk: .Write,
+            footprint: .WorkspaceWrite,
+        }) is .Ok(_)
+        let svc = pi_bloodmode.exec.ExecutionService.new(cfg, move reg)
+
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+
+        let run_payloads = Map.new<str, str>()
+        run_payloads.insert("path", "README.md")
+        let exec_ok = provide {
+            WorkspaceActionDispatcher(ws_dir, calls, false),
+            AllowOnceApprovalBridge,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            AllowWorkerGate,
+        } {
+            svc.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: run.code.clone(),
+                payloads: move run_payloads,
+                cwd: ws_dir.clone(),
+                scope: .Some(child_scope.clone()),
+                cancel: cancel_src.token(),
+            })
+        }
+        assert exec_ok.ok
+        assert (exec_ok.value_json ?? "").contains("fabric-saved-program-ok")
+
+        // Attempting pi.write under the attenuated read-only child scope MUST fail closed!
+        let exec_denied = provide {
+            WorkspaceActionDispatcher(ws_dir, calls, false),
+            AllowOnceApprovalBridge,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            AllowWorkerGate,
+        } {
+            svc.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: "return pi.write({ path = 'pwn.txt', content = 'blocked' })",
+                cwd: ws_dir.clone(),
+                scope: .Some(child_scope),
+                cancel: cancel_src.token(),
+            })
+        }
+        assert !exec_denied.ok
+        assert !std.sys.Fs.exists(std.path.join(ws_dir, "pwn.txt"))?
+
+        // Exiting the run restores the parent scope on ProgramRunGuard.
+        assert guard.exit() is .Ok(_)
+        assert guard.active_depth() == 0u64
+        assert guard.current_scope() is .Some(restored) && restored.digest == parent_scope.digest
+
+        // 4. Disk-tamper SHA-256 detection: corrupt saved program file on disk and verify fail-closed refusal.
+        let rec_path = std.path.join(prog_root, "${digest}.json")
+        let original_disk = std.sys.Fs.read_text(rec_path)?
+        let tampered_disk = original_disk.replace("res.body", "'TAMPERED'")
+        assert tampered_disk != original_disk
+        std.sys.Fs.write(rec_path, std.bytes.of_str(tampered_disk))?
+
+        let .Err(get_err) = store.get("read-doc") else {
+            assert false
+            return
+        }
+        assert get_err.contains("digest")
+
+        let .Err(enter_err) = guard.enter(
+            store,
+            pi_bloodmode.programs.runner.ProgramRunRequest {
+                source: .SavedRef { ref_str: "read-doc" },
+                input_json: .Some("{\"path\":\"README.md\"}"),
+            },
+        ) else {
+            assert false
+            return
+        }
+        assert enter_err.contains("digest")
+    }
+}
+
+// ============================================================================
+// E2E 5: Memory Lineage Recall/Expand -> Deterministic Compaction
+// ============================================================================
+
+test "e2e 5: real Pi JSONL v3 sessions -> MemoryEngine active-lineage recall & lossless multi-page expand -> CompactionController span-safe compute_cut and deterministic <=32 KiB UTF-8 summary" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bm-e2e-5-")?
+        defer {
+            try { std.r#test.TempDir.close(move tmp)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+        }
+
+        let sessions_dir = std.path.join(tmp.path(), "sessions")
+        let cache_dir = std.path.join(tmp.path(), "cache-v6")
+        std.sys.Fs.make_dir_all(sessions_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+
+        // Build a real branching Pi JSONL v3 session with an abandoned branch and a multi-page UTF-8 payload.
+        let long_payload = "ACTIVE_LINEAGE_PROOF_TOKEN —日本語— "
+        long_payload.push(repeat_text("chunk-data-segment-0123456789 ", 14u64))
+        long_payload.push("END_OF_LOSSLESS_MARKER")
+
+        let active_lines: Vec<str> = [
+            "{\"type\":\"session\",\"version\":3,\"id\":\"sess-e2e-5\",\"cwd\":\"/repo/bloodypi\"}",
+            "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"timestamp\":1000,\"message\":{\"role\":\"user\",\"content\":\"diagnose wal compaction latency\"}}",
+            "{\"type\":\"message\",\"id\":\"a_dead\",\"parentId\":\"u1\",\"timestamp\":1500,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ABANDONED_BRANCH_MARKER_XYZ dead hypothesis\"}]}}",
+            "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"timestamp\":2000,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"internal reasoning block\"},{\"type\":\"text\",\"text\":\"Inspecting engine source\"},{\"type\":\"toolCall\",\"name\":\"read\",\"arguments\":{\"path\":\"src/engine.blood\"}}]}}",
+            "{\"type\":\"message\",\"id\":\"t1\",\"parentId\":\"a1\",\"timestamp\":3000,\"message\":{\"role\":\"toolResult\",\"toolName\":\"read\",\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(long_payload)}}]}}",
+            "{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"t1\",\"timestamp\":4000,\"message\":{\"role\":\"user\",\"content\":\"summarize findings and next steps\"}}",
+            "{\"type\":\"message\",\"id\":\"a2\",\"parentId\":\"u2\",\"timestamp\":5000,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"WAL frames are now bounded and verified.\"}]}}",
+        ]
+        let session_path = std.path.join(sessions_dir, "active_branch.jsonl")
+        std.sys.Fs.write(session_path, std.bytes.of_str(std.text.join(active_lines, "\n")))?
+
+        let older_lines: Vec<str> = [
+            "{\"type\":\"session\",\"version\":3,\"id\":\"sess-older\",\"cwd\":\"/repo/bloodypi\"}",
+            "{\"type\":\"message\",\"id\":\"o1\",\"parentId\":null,\"timestamp\":500,\"message\":{\"role\":\"user\",\"content\":\"older baseline session\"}}",
+        ]
+        std.sys.Fs.write(
+            std.path.join(sessions_dir, "older.jsonl"),
+            std.bytes.of_str(std.text.join(older_lines, "\n")),
+        )?
+
+        let mem_cfg = pi_bloodmode.config.MemoryConfig {
+            index_dir: .Some(cache_dir.clone()),
+        }
+        let engine = pi_bloodmode.memory.MemoryEngine.new(mem_cfg, .Some(cache_dir.clone()), .None)
+        let fs_src = pi_bloodmode.memory.FsMemorySourceConfig {
+            source_id: "fs",
+            root_dir: sessions_dir.clone(),
+        }
+
+        // 1. Active-lineage recall excludes abandoned branch while All-branches finds it.
+        let active_abandoned = provide { pi_bloodmode.memory.FsMemorySource(fs_src) } {
+            engine.recall(pi_bloodmode.memory.RecallRequest {
+                query: .Some("ABANDONED_BRANCH_MARKER_XYZ"),
+                branches: .Active,
+            })
+        }
+        assert active_abandoned is .Ok(r0) && r0.hits.is_empty()
+
+        let all_abandoned = provide { pi_bloodmode.memory.FsMemorySource(fs_src) } {
+            engine.recall(pi_bloodmode.memory.RecallRequest {
+                query: .Some("ABANDONED_BRANCH_MARKER_XYZ"),
+                branches: .All,
+            })
+        }
+        assert all_abandoned is .Ok(r_all) && r_all.hits.len() == 1u64
+
+        // Active-lineage recall hits the tool result on the active branch and emits a FollowCursor.
+        let .Ok(recalled) = provide { pi_bloodmode.memory.FsMemorySource(fs_src) } {
+            engine.recall(pi_bloodmode.memory.RecallRequest {
+                query: .Some("ACTIVE_LINEAGE_PROOF_TOKEN"),
+                branches: .Active,
+            })
+        } else {
+            assert false
+            return
+        }
+        assert recalled.hits.len() == 1u64
+        let follow = recalled.hits[0u64].follow.clone()
+        assert follow.session_key == "active_branch.jsonl"
+        assert follow.branches == .Active
+
+        // 2. Lossless multi-page expand using FollowCursor (small max_chars forces >=3 verified UTF-8 pages).
+        let cur_req = pi_bloodmode.memory.expand.ExpandRequest.from_follow(follow)
+        cur_req.max_chars = 120u64
+        let assembled = ""
+        let page_count = 0u64
+        loop {
+            let .Ok(page) = provide { pi_bloodmode.memory.FsMemorySource(fs_src) } {
+                engine.expand(cur_req)
+            } else {
+                assert false
+                return
+            }
+            page_count += 1u64
+            assert page.entries.len() == 1u64
+            assembled.push(page.entries[0u64].text)
+            match page.next {
+                .Some(cont) => {
+                    cur_req = pi_bloodmode.memory.expand.ExpandContinuation.to_request(cont)
+                },
+                .None => break,
+            }
+        }
+        assert page_count >= 3u64
+        assert assembled.contains("ACTIVE_LINEAGE_PROOF_TOKEN —日本語— ")
+        assert assembled.contains("END_OF_LOSSLESS_MARKER")
+        assert assembled == "toolResult(read): ${long_payload}"
+
+        // Mutating the session file invalidates the old FollowCursor with StalePointer.
+        let appended = "${std.sys.Fs.read_text(session_path)?}\n{\"type\":\"message\",\"id\":\"u3\",\"parentId\":\"a2\",\"timestamp\":6000,\"message\":{\"role\":\"user\",\"content\":\"appended\"}}\n"
+        std.sys.Fs.write(session_path, std.bytes.of_str(appended))?
+        let stale_res = provide { pi_bloodmode.memory.FsMemorySource(fs_src) } {
+            engine.expand(pi_bloodmode.memory.expand.ExpandRequest.from_follow(follow))
+        }
+        assert stale_res is .Err(pi_bloodmode.memory.expand.ExpandError.StalePointer { .. })
+
+        // 3. CompactionController: span-safe compute_cut + deterministic <=32 KiB UTF-8 summary render.
+        // Layout places user steering `u-mid` inside the `tc-1` call/result span [1..3]; cut MUST land at `u2` (idx 4).
+        let big_note = repeat_text("deterministic compaction history line with UTF-8 —日本語— payload. ", 60u64)
+        let comp_entries: Vec<pi_bloodmode.compaction.normalize.CompactionEntry> = [
+            pi_bloodmode.compaction.normalize.CompactionEntry {
+                id: "u1",
+                timestamp: "2026-12-31T10:00:00Z",
+                role: .User,
+                text: "diagnose wal compaction latency: ${big_note}",
+                estimated_tokens_override: .Some(1_000u64),
+            },
+            pi_bloodmode.compaction.normalize.CompactionEntry {
+                id: "a1",
+                timestamp: "2026-12-31T10:00:05Z",
+                role: .Assistant,
+                text: "Inspecting engine source",
+                thinking_blocks: 2u64,
+                tool_calls: [
+                    pi_bloodmode.compaction.normalize.ToolCallSpec {
+                        id: "tc-1",
+                        name: "read",
+                        path: .Some("src/engine.blood"),
+                    },
+                ],
+                estimated_tokens_override: .Some(1_000u64),
+            },
+            pi_bloodmode.compaction.normalize.CompactionEntry {
+                id: "u-mid",
+                timestamp: "2026-12-31T10:00:06Z",
+                role: .User,
+                text: "also verify UTF-8 truncation boundary",
+                estimated_tokens_override: .Some(500u64),
+            },
+            pi_bloodmode.compaction.normalize.CompactionEntry {
+                id: "t1",
+                timestamp: "2026-12-31T10:00:07Z",
+                role: .ToolResult,
+                tool_call_id: "tc-1",
+                tool_name: "read",
+                text: assembled.clone(),
+                estimated_tokens_override: .Some(500u64),
+            },
+            pi_bloodmode.compaction.normalize.CompactionEntry {
+                id: "u2",
+                timestamp: "2026-12-31T10:01:00Z",
+                role: .User,
+                text: "summarize findings and next steps",
+                estimated_tokens_override: .Some(400u64),
+            },
+            pi_bloodmode.compaction.normalize.CompactionEntry {
+                id: "a2",
+                timestamp: "2026-12-31T10:01:05Z",
+                role: .Assistant,
+                text: "WAL frames are now bounded and verified.",
+                estimated_tokens_override: .Some(400u64),
+            },
+        ]
+
+        // Tail budget 1900 fits u-mid..a2 (1800), but cutting at idx 2 splits span [1..3], so cut MUST skip to idx 4 (`u2`).
+        let cut = pi_bloodmode.compaction.compute_cut(
+            comp_entries.view_of(),
+            3_800u64,
+            .Some(pi_bloodmode.compaction.CompactionBudgetInput {
+                keep_recent_tokens: 1_900u64,
+            }),
+        )
+        assert cut is .Ok { first_kept_entry_id: "u2", boundary_index: 4u64, .. }
+
+        // Run compaction twice on independent controllers to prove byte-identical determinism & <= 32 KiB UTF-8 cap.
+        let ctrl1 = pi_bloodmode.compaction.CompactionController.default()
+        let ctrl2 = pi_bloodmode.compaction.CompactionController.default()
+        assert ctrl1.carry(pi_bloodmode.compaction.projections.CarryUpdate {
+            add: ["Keep WAL checkpoint truncation verified"],
+        }) is .Ok(_)
+        assert ctrl2.carry(pi_bloodmode.compaction.projections.CarryUpdate {
+            add: ["Keep WAL checkpoint truncation verified"],
+        }) is .Ok(_)
+        assert ctrl1.request(pi_bloodmode.compaction.CompactionRequest {
+            reason: .Some("pre-handoff compaction"),
+            seed: .Some("Continue verifying WAL bounds"),
+        }) is .Ok(_)
+        assert ctrl2.request(pi_bloodmode.compaction.CompactionRequest {
+            reason: .Some("pre-handoff compaction"),
+            seed: .Some("Continue verifying WAL bounds"),
+        }) is .Ok(_)
+
+        let out1 = ctrl1.run_compaction(pi_bloodmode.compaction.CompactionRunInput {
+            entries: comp_entries.clone(),
+            tokens_before: 3_800u64,
+            keep_recent_tokens: 1_900u64,
+        })
+        let out2 = ctrl2.run_compaction(pi_bloodmode.compaction.CompactionRunInput {
+            entries: comp_entries,
+            tokens_before: 3_800u64,
+            keep_recent_tokens: 1_900u64,
+        })
+
+        let .Compacted {
+            summary: sum1,
+            summary_bytes: bytes1,
+            first_kept_entry_id: kept1,
+            erased_thinking_blocks: erased1,
+            seed_message: seed1,
+            ..
+        } = out1 else {
+            assert false
+            return
+        }
+        let .Compacted { summary: sum2, .. } = out2 else {
+            assert false
+            return
+        }
+        assert kept1 == "u2"
+        assert erased1 == 2u64
+        assert bytes1 == sum1.len()
+        assert bytes1 <= pi_bloodmode.compaction.render.MAX_COMPACTION_SUMMARY_BYTES
+        assert sum1 == sum2
+        assert sum1.contains("[Carry Forward]")
+        assert sum1.contains("Keep WAL checkpoint truncation verified")
+        assert sum1.contains("memory.recall")
+        assert seed1 is .Some(sm) && sm.contains("<fabric-compaction-seed>")
+        std.bytes.validate_utf8(std.bytes.of_str(sum1).view_of())?
+    }
+}
+
+// ============================================================================
+// E2E 6: Speculative PTC + Prewalk + Actors/Topology + Daemon/Cache
+// ============================================================================
+
+test "e2e 6: StreamSpeculator freshness & epoch invalidation -> PrewalkController drift & plan-gated handoff -> ParticipantDirectory & FabricControlPlane incarnation fencing -> DaemonCoordinator shard routing & CacheLeaseManager tool-fence invalidation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bm-e2e-6-")?
+        defer {
+            try { std.r#test.TempDir.close(move tmp)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+        }
+
+        let spec_ws = std.path.join(tmp.path(), "spec-ws")
+        let pw_ws = std.path.join(tmp.path(), "prewalk-ws")
+        let topo_mesh_root = std.path.join(tmp.path(), "topo-mesh")
+        let daemon_res = std.path.join(tmp.path(), "daemon-res")
+        let daemon_state = std.path.join(tmp.path(), "daemon-state")
+        std.sys.Fs.make_dir_all(spec_ws)?
+        std.sys.Fs.make_dir_all(pw_ws)?
+
+        // ---- Part A: Speculative PTC (chunked JSON -> Lua literal scanner -> SpeculationStore freshness & epoch) ----
+        let a_path = std.path.join(spec_ws, "a.txt")
+        let b_path = std.path.join(spec_ws, "b.txt")
+        std.sys.Fs.write(a_path, std.bytes.of_str("alpha"))?
+        std.sys.Fs.write(b_path, std.bytes.of_str("beta"))?
+
+        let sp = pi_bloodmode.speculation.StreamSpeculator.from_config(pi_bloodmode.config.default_config())
+        let binding = pi_bloodmode.speculation.store.SpeculationBindingToken.new(
+            .Fabric,
+            1u64,
+            "cap-view-digest-1",
+            "scope-digest-1",
+        )
+        assert sp.start_stream("tc-spec-1", "fabric_exec")
+
+        let json_stream = "{\"code\":\"local a = pi.read(\\\"a.txt\\\")\\nlocal b = pi.read(\\\"b.txt\\\")\\nlocal c = pi.write({path=\\\"c.txt\\\",content=\\\"nope\\\"})\\nreturn a\"}"
+        let admitted_keys: Vec<str> = []
+        let admitted_refs: Vec<str> = []
+        // Push small JSON deltas chunk-by-chunk to exercise PartialCodeFieldExtractor + incremental LuaScanner.
+        let pos = 0u64
+        while pos < json_stream.len() {
+            let next_pos = std.num.min(json_stream.len(), pos + 13u64)
+            let chunk = json_stream[pos..next_pos]
+            let planned = sp.push_delta("tc-spec-1", chunk, binding, .Some(spec_ws.clone()), 1_000u64)
+            for p in planned {
+                admitted_refs.push(p.call.ref_str.clone())
+                admitted_keys.push(p.store_key.clone())
+            }
+            pos = next_pos
+        }
+        // Only the two Tier-A pi.read calls are admitted; mutating pi.write is refused by SpeculationGate.
+        assert admitted_refs.len() == 2u64
+        assert admitted_refs[0u64] == "pi.read" && admitted_refs[1u64] == "pi.read"
+        assert sp.store.complete_entry(admitted_keys[0u64], "{\"body\":\"alpha\"}")
+        assert sp.store.complete_entry(admitted_keys[1u64], "{\"body\":\"beta\"}")
+
+        let args_a = std.json.Value.parse("{\"path\":\"a.txt\"}")?
+        let args_b = std.json.Value.parse("{\"path\":\"b.txt\"}")?
+
+        // Take-once hit on fresh file a.txt; second take misses as Absent.
+        let hit_a = sp.store.try_take("tc-spec-1", "pi.read", args_a, binding, 1_050u64)
+        assert hit_a is .Hit { result_json, .. } && result_json == "{\"body\":\"alpha\"}"
+        assert sp.store.try_take("tc-spec-1", "pi.read", args_a, binding, 1_051u64) is .Miss { reason: .Absent }
+
+        // Mutate b.txt on real disk -> freshness re-stat invalidates b.txt as Miss(.Freshness).
+        std.sys.Fs.write(b_path, std.bytes.of_str("beta-mutated-on-disk"))?
+        let miss_fresh = sp.store.try_take("tc-spec-1", "pi.read", args_b, binding, 1_060u64)
+        assert miss_fresh is .Miss { reason: .Freshness }
+
+        // Mutation epoch invalidation: admit fresh entry, bump epoch via record_effect(.Transactional) -> Miss(.Epoch).
+        let .Some(fresh_a2) = pi_bloodmode.speculation.store.capture_freshness_for_call(
+            "pi.read",
+            args_a,
+            .Some(spec_ws),
+        ) else {
+            assert false
+            return
+        }
+        let put_a2 = sp.store.put_ready(
+            "tc-spec-2",
+            "pi.read",
+            args_a,
+            binding,
+            "{\"body\":\"alpha\"}",
+            fresh_a2,
+            pi_bloodmode.speculation.store.SpeculationReplay {},
+            1_100u64,
+        )
+        assert put_a2 is .Admitted { .. }
+        assert sp.record_effect(.Transactional)
+        assert sp.store.try_take("tc-spec-2", "pi.read", args_a, binding, 1_110u64) is .Miss { reason: .Epoch }
+
+        // ---- Part B: PrewalkController real-FS drift detection + plan-gated handoff + return ----
+        let pw_main = std.path.join(pw_ws, "main.blood")
+        std.sys.Fs.write(pw_main, std.bytes.of_str("// v1\n"))?
+
+        let prewalk = pi_bloodmode.prewalk.PrewalkController.new()
+        let .Ok(armed) = prewalk.arm(pi_bloodmode.prewalk.ArmPrewalkInput {
+            session_id: "sess-pw-e2e",
+            executor_model: "anthropic/claude-sonnet",
+            return_model: .Some("anthropic/claude-opus"),
+            mode: .InPlace,
+            require_plan: true,
+            compact_on_return: true,
+            detect_shell_writes: true,
+            cwd: .Some(pw_ws.clone()),
+            now_ms: 2_000u64,
+        }) else {
+            assert false
+            return
+        }
+        assert armed.phase == .Armed
+
+        // Shell write creates a new file -> drift detector triggers PlanReminder (plan gate holds handoff!).
+        std.sys.Fs.write(std.path.join(pw_ws, "shell_created.txt"), std.bytes.of_str("created"))?
+        let .Ok(.Some(rem)) = prewalk.check_drift("sess-pw-e2e", pw_ws, 2_100u64) else {
+            assert false
+            return
+        }
+        assert rem is .PlanReminder { reminder_number: 1u64, remaining_reminders: 1u64, trigger_ref: "fs.drift", .. }
+        assert prewalk.status().phase == .PlanPending
+
+        // Submit validated plan -> next workspace drift claims handoff to executor model!
+        let .Ok(_) = prewalk.submit_plan("sess-pw-e2e", pi_bloodmode.prewalk.handoff.PrewalkPlan {
+            outcome: "Update main.blood safely",
+            steps: ["Edit main.blood", "Run blood test"],
+            verification: ["blood test passes"],
+            risks: "Low risk isolated file edit",
+        }) else {
+            assert false
+            return
+        }
+        assert prewalk.status().plan_ready
+
+        std.sys.Fs.write(pw_main, std.bytes.of_str("// v2 modified\n"))?
+        let .Ok(.Some(claimed)) = prewalk.check_drift("sess-pw-e2e", pw_ws, 2_200u64) else {
+            assert false
+            return
+        }
+        assert claimed is .HandoffClaimed {
+            mode: .InPlace,
+            executor_model: "anthropic/claude-sonnet",
+            readiness: .Planned { .. },
+            trigger_ref: "fs.drift",
+            switch_action: .SwitchToExecutor { from_model: "anthropic/claude-opus", to_model: "anthropic/claude-sonnet" },
+            ..
+        }
+        assert prewalk.status().phase == .HandedOff
+
+        let .Ok(ret) = prewalk.complete_return(pi_bloodmode.prewalk.CompleteReturnInput {
+            session_id: "sess-pw-e2e",
+            model_restored: true,
+            now_ms: 2_500u64,
+        }) else {
+            assert false
+            return
+        }
+        assert ret is .ReturnedToMain {
+            switch_action: .RestoreMain { from_model: "anthropic/claude-sonnet", to_model: "anthropic/claude-opus" },
+            compaction,
+            rearmed: false,
+        } && compaction.should_compact
+
+        // ---- Part C: ParticipantDirectory + FabricControlPlane incarnation-fenced commands ----
+        let topo_mesh = pi_bloodmode.mesh.MeshStore.open(topo_mesh_root)?
+        let dir = pi_bloodmode.actors.topology.ParticipantDirectory.from_mesh_store(topo_mesh)
+        let .Ok(root_rec) = dir.register(
+            pi_bloodmode.actors.topology.ParticipantRecord {
+                id: "root-e2e",
+                kind: .Root,
+                name: "main-root",
+                root_id: "root-e2e",
+                owner_host_id: "host-a",
+                owner_identity_id: "ident-a",
+                owner_incarnation: "inc-1",
+                residency: .Durable,
+                state: .Running,
+                cwd: .Some("/work/pi-fabric-demo"),
+            },
+            10_000u64,
+        ) else {
+            assert false
+            return
+        }
+        assert root_rec.peer_label == .Some("PFD-1")
+        let .Ok(active_list) = dir.list_active(10_500u64) else {
+            assert false
+            return
+        }
+        assert active_list.len() == 1u64 && active_list[0u64].id == "root-e2e"
+
+        let .Ok(plane) = pi_bloodmode.actors.topology.FabricControlPlane.from_mesh_store(
+            topo_mesh,
+            "host-a",
+            "inc-1",
+            std.Redacted.new("ctrl-token-secret-42"),
+        ) else {
+            assert false
+            return
+        }
+
+        // Wrong token -> Unauthorized; stale incarnation -> StaleIncarnation.
+        let .Ok(unauth) = plane.execute(
+            pi_bloodmode.actors.topology.ControlCommand {
+                command_id: "cmd-unauth",
+                target_id: "root-e2e",
+                operation: .Steer,
+                target_incarnation: "inc-1",
+                sender_id: "caller-1",
+                requested_at_ms: 10_100u64,
+                deadline_at_ms: 20_000u64,
+                auth_token: std.Redacted.new("wrong-token"),
+            },
+            10_100u64,
+        ) { _c => pi_bloodmode.actors.topology.ControlOutcome { accepted: true } } else {
+            assert false
+            return
+        }
+        assert unauth is .Unauthorized { .. }
+
+        let .Ok(stale_inc) = plane.execute(
+            pi_bloodmode.actors.topology.ControlCommand {
+                command_id: "cmd-stale",
+                target_id: "root-e2e",
+                operation: .Steer,
+                target_incarnation: "inc-0",
+                sender_id: "caller-1",
+                requested_at_ms: 10_100u64,
+                deadline_at_ms: 20_000u64,
+                auth_token: std.Redacted.new("ctrl-token-secret-42"),
+            },
+            10_100u64,
+        ) { _c => pi_bloodmode.actors.topology.ControlOutcome { accepted: true } } else {
+            assert false
+            return
+        }
+        assert stale_inc is .StaleIncarnation {
+            expected_incarnation: "inc-0",
+            actual_incarnation: "inc-1",
+            ..
+        }
+
+        // Matching incarnation executes handler once and replays idempotently on retry.
+        let exec_count = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move exec_count)
+        let .Ok(first_exec) = plane.execute(
+            pi_bloodmode.actors.topology.ControlCommand {
+                command_id: "cmd-steer-1",
+                target_id: "root-e2e",
+                operation: .Steer,
+                target_incarnation: "inc-1",
+                sender_id: "caller-1",
+                payload_json: "{\"msg\":\"focus\"}",
+                requested_at_ms: 10_200u64,
+                deadline_at_ms: 20_000u64,
+                auth_token: std.Redacted.new("ctrl-token-secret-42"),
+            },
+            10_200u64,
+        ) { _c =>
+            let _ = std.sync.Shared.with_mutex(exec_count) { mut n =>
+                n += 1u64
+                true
+            }
+            pi_bloodmode.actors.topology.ControlOutcome {
+                accepted: true,
+                result_json: .Some("{\"steered\":true}"),
+            }
+        } else {
+            assert false
+            return
+        }
+        assert first_exec is .Accepted { replayed: false, .. }
+
+        let .Ok(replay_exec) = plane.execute(
+            pi_bloodmode.actors.topology.ControlCommand {
+                command_id: "cmd-steer-1",
+                target_id: "root-e2e",
+                operation: .Steer,
+                target_incarnation: "inc-1",
+                sender_id: "caller-1",
+                payload_json: "{\"msg\":\"focus\"}",
+                requested_at_ms: 10_200u64,
+                deadline_at_ms: 20_000u64,
+                auth_token: std.Redacted.new("ctrl-token-secret-42"),
+            },
+            10_300u64,
+        ) { _c =>
+            let _ = std.sync.Shared.with_mutex(exec_count) { mut n =>
+                n += 1u64
+                true
+            }
+            pi_bloodmode.actors.topology.ControlOutcome { accepted: true }
+        } else {
+            assert false
+            return
+        }
+        assert replay_exec is .Accepted { replayed: true, .. }
+        assert std.sync.Shared.with_mutex(exec_count) { n => n } == 1u64
+
+        // Lease expiry allows adoption by host-b, and the 30s adoption fence blocks immediate thrash by host-c.
+        let .Ok(adopted) = dir.adopt_expired_lease(
+            pi_bloodmode.actors.topology.AdoptLeaseInput {
+                participant_id: "root-e2e",
+                new_owner_host_id: "host-b",
+                new_owner_identity_id: "ident-b",
+                new_root_id: "root-e2e",
+                new_incarnation: "inc-2",
+                expected_residency: .Durable,
+            },
+            30_000u64,
+        ) else {
+            assert false
+            return
+        }
+        assert adopted.owner_host_id == "host-b" && adopted.owner_incarnation == "inc-2"
+
+        // ---- Part D: DaemonCoordinator real shard routing & WAL + CacheLeaseManager tool-fence invalidation ----
+        let .Ok(coord) = pi_bloodmode.daemon.DaemonCoordinator.start(
+            pi_bloodmode.daemon.DaemonCoordinatorConfig {
+                host_id: "resident:e2e-6",
+                residency_root: daemon_res.clone(),
+                state_dir: daemon_state.clone(),
+                socket_or_spool_path: std.path.join(daemon_res, "daemon.sock"),
+                auth_token: pi_bloodmode.daemon.ipc.DaemonAuthToken.new("daemon-e2e-secret"),
+                daemon_config: pi_bloodmode.config.SharedDaemonConfig {
+                    max_shards: 4u64,
+                    idle_exit_ms: 20_000u64,
+                    context_retention_ms: 5_000u64,
+                    document_retention_ms: 5_000u64,
+                },
+                shard_soft_limit: 1u64,
+                shell_hang_ms: 5_000u64,
+            },
+        )? else {
+            assert false
+            return
+        }
+
+        let _ = coord.connect_client("client-e2e")
+        assert !coord.admit_ipc_frame("client-e2e", .Request { id: 1u64, method: "status" }).allowed
+        assert coord.admit_ipc_frame("client-e2e", .Hello {
+            id: 2u64,
+            protocol_version: 1u64,
+            token: std.Redacted.new("daemon-e2e-secret"),
+        }).allowed
+
+        // Soft limit 1 routes conv-1 -> shard 0 and conv-2 -> shard 1 (real pi_durable WAL directories on disk).
+        let .Ok(a1) = coord.create_conversation("conv-1", "First", 1_000i64)? else {
+            assert false
+            return
+        }
+        let .Ok(a2) = coord.create_conversation("conv-2", "Second", 1_000i64)? else {
+            assert false
+            return
+        }
+        assert a1.shard_id == 0u64 && a2.shard_id == 1u64
+        assert std.sys.Fs.exists(pi_bloodmode.daemon.shard.shard_wal_dir(daemon_state, 0u64))?
+        assert std.sys.Fs.exists(pi_bloodmode.daemon.shard.shard_wal_dir(daemon_state, 1u64))?
+
+        // Save durable document on shard 0, evict from hot cache via tick, then transparently rehydrate from WAL.
+        assert coord.shards.save_document("conv-1", 101u64, "notes", "{\"ok\":true}", 1_000i64)? is .Ok(_)
+        let tick_evict = coord.tick(10_000i64)
+        assert tick_evict.evictions.documents_evicted >= 1u64
+        assert !coord.shards.has_cached_document("conv-1", 101u64)
+        let .Ok(rehydrated) = coord.shards.read_document("conv-1", 101u64, 10_100i64)? else {
+            assert false
+            return
+        }
+        assert rehydrated == .Some("{\"ok\":true}")
+
+        let _ = coord.disconnect_client("client-e2e")
+        assert coord.shutdown()?
+        assert pi_bloodmode.daemon.residency.read_resident_owner(daemon_res).is_none()
+
+        // CacheLeaseManager: tool-fence digest invariance under tool reordering + invalidation on tool-set mutation.
+        let cache_mgr = pi_bloodmode.cache.leases.CacheLeaseManager.new("sess-cache-e2e", true)
+        let fence_v1 = pi_bloodmode.cache.leases.CacheFenceContext {
+            session_id: "sess-cache-e2e",
+            provider: .Some("anthropic"),
+            model_id: .Some("claude-sonnet"),
+            thinking_level: "medium",
+            system_prompt: "fabric-sys",
+            active_tools: ["fabric_exec", "read"],
+            foreground_tools: ["ask"],
+            native_supported: true,
+        }
+        let hold_res = cache_mgr.hold(
+            pi_bloodmode.cache.leases.CacheHoldOptions { duration_ms: 60_000u64 },
+            fence_v1,
+            "inv-cache-1",
+            5_000i64,
+        )
+        assert hold_res is .Held { .. }
+        assert cache_mgr.native_held && cache_mgr.active_leases().len() == 1u64
+
+        // Reordered active_tools produces identical tool-fence digest -> lease remains active.
+        let fence_reordered = pi_bloodmode.cache.leases.CacheFenceContext {
+            session_id: "sess-cache-e2e",
+            provider: .Some("anthropic"),
+            model_id: .Some("claude-sonnet"),
+            thinking_level: "medium",
+            system_prompt: "fabric-sys",
+            active_tools: ["read", "fabric_exec"],
+            foreground_tools: ["ask"],
+            native_supported: true,
+        }
+        assert cache_mgr.reconcile(fence_reordered, 6_000i64) == 0u64
+        assert cache_mgr.native_held && cache_mgr.active_leases().len() == 1u64
+
+        // Mutating the active tool set invalidates all leases immediately.
+        let fence_mutated = pi_bloodmode.cache.leases.CacheFenceContext {
+            session_id: "sess-cache-e2e",
+            provider: .Some("anthropic"),
+            model_id: .Some("claude-sonnet"),
+            thinking_level: "medium",
+            system_prompt: "fabric-sys",
+            active_tools: ["fabric_exec", "read", "bash"],
+            foreground_tools: ["ask"],
+            native_supported: true,
+        }
+        assert cache_mgr.reconcile(fence_mutated, 7_000i64) == 1u64
+        assert !cache_mgr.native_held
+        assert cache_mgr.active_leases().is_empty()
+        assert cache_mgr.invalidated_count == 1u64
+    }
+}

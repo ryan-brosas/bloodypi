@@ -1,0 +1,391 @@
+// Time-bounded prompt-cache warming leases fenced by active and foreground tool-set digest.
+namespace pi_bloodmode.cache.leases
+
+pub const MIN_CACHE_LEASE_MS: u64 = 1_000u64
+pub const MAX_CACHE_LEASE_MS: u64 = 1_800_000u64
+pub const MAX_CACHE_LEASES: u64 = 128u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CacheLeaseTarget {
+    SelfSession,
+    MainSession,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CacheLeaseScope {
+    Session,
+    Component,
+}
+
+@derive(Eq, Show)
+pub struct CacheFenceContext {
+    pub session_id: str,
+    pub provider: Option<str> = .None,
+    pub model_id: Option<str> = .None,
+    pub thinking_level: str = "",
+    pub system_prompt: str = "",
+    pub active_tools: Vec<str> = [],
+    pub foreground_tools: Vec<str> = [],
+    pub native_supported: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct CacheWarmingLease {
+    pub id: str,
+    pub scope: CacheLeaseScope,
+    pub session_id: str,
+    pub model: str,
+    pub fence_digest: str,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub invocation_id: str = "",
+}
+
+@derive(Copy, Show)
+pub struct CacheHoldOptions {
+    pub target: CacheLeaseTarget = .SelfSession,
+    pub duration_ms: u64,
+    pub max_refreshes: Option<u64> = .None,
+    pub max_cost_usd: Option<f64> = .None,
+}
+
+pub enum CacheHoldResult {
+    Held { lease: CacheWarmingLease },
+    Unsupported { reason: str },
+    Unavailable { reason: str },
+}
+
+@derive(Copy, Eq, Show)
+pub struct CacheReleaseResult {
+    pub released: bool,
+    pub denied_component_scope: bool = false,
+    pub native_released: bool = false,
+}
+
+pub struct CacheStatusSnapshot {
+    pub session_id: str,
+    pub model: Option<str>,
+    pub supported: bool,
+    pub reason: Option<str>,
+    pub leases: Vec<CacheWarmingLease>,
+    pub active_fence_digest: Option<str>,
+    pub native_held: bool,
+    pub observation: pi_bloodmode.cache.CacheObservation,
+}
+
+pub struct CacheLeaseManager {
+    pub session_id: str,
+    pub is_main_runtime: bool = false,
+    pub closed: bool = false,
+    pub native_held: bool = false,
+    pub active_fence_digest: Option<str> = .None,
+    pub failed_fence_digest: Option<str> = .None,
+    pub next_seq: u64 = 1u64,
+    pub leases: Map<str, CacheWarmingLease>,
+    pub invalidated_count: u64 = 0u64,
+    pub expired_count: u64 = 0u64,
+}
+
+/// Computes the deterministic SHA-256 fence digest covering session, model, thinking level,
+/// system prompt, and sorted active + foreground tool sets.
+pub fn compute_tool_fence_digest(ctx: CacheFenceContext) -> str {
+    let active_sorted = sorted_copy(ctx.active_tools.view_of())
+    let foreground_sorted = sorted_copy(ctx.foreground_tools.view_of())
+    let canonical: str = "["
+    canonical.push(json_str(ctx.session_id))
+    canonical.push(",")
+    canonical.push(opt_json_str(ctx.provider))
+    canonical.push(",")
+    canonical.push(opt_json_str(ctx.model_id))
+    canonical.push(",")
+    canonical.push(json_str(ctx.thinking_level))
+    canonical.push(",")
+    canonical.push(json_str(ctx.system_prompt))
+    canonical.push(",")
+    canonical.push(json_str_array(active_sorted.view_of()))
+    canonical.push(",")
+    canonical.push(json_str_array(foreground_sorted.view_of()))
+    canonical.push("]")
+    let raw = std.bytes.of_str(canonical)
+    std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+}
+
+pub fn CacheLeaseManager.new(session_id: str, is_main_runtime: bool = false) -> CacheLeaseManager {
+    CacheLeaseManager {
+        session_id: session_id.clone(),
+        is_main_runtime: is_main_runtime,
+        closed: false,
+        native_held: false,
+        active_fence_digest: .None,
+        failed_fence_digest: .None,
+        next_seq: 1u64,
+        leases: Map.new<str, CacheWarmingLease>(),
+        invalidated_count: 0u64,
+        expired_count: 0u64,
+    }
+}
+
+/// Sweeps expired leases and automatically invalidates all leases whenever the
+/// active/foreground tool-set fence digest mutates or native support disappears.
+pub fn CacheLeaseManager.reconcile(
+    mut mgr: CacheLeaseManager,
+    ctx: CacheFenceContext,
+    now_ms: i64,
+) -> u64 {
+    let dropped: u64 = mgr.sweep_expired(now_ms)
+    let digest = compute_tool_fence_digest(ctx)
+    if mgr.active_fence_digest is .Some(bound) {
+        if bound != digest || !ctx.native_supported {
+            dropped += mgr.invalidate_all()
+        }
+    }
+    if mgr.failed_fence_digest is .Some(failed) {
+        if failed != digest {
+            mgr.failed_fence_digest = .None
+        }
+    }
+    dropped
+}
+
+/// Acquires a session-scoped time-bounded warming hold (`cache.hold`).
+pub fn CacheLeaseManager.hold(
+    mut mgr: CacheLeaseManager,
+    opts: CacheHoldOptions,
+    ctx: CacheFenceContext,
+    invocation_id: str,
+    now_ms: i64,
+) -> CacheHoldResult {
+    mgr.acquire_scoped(opts, ctx, .Session, invocation_id, now_ms)
+}
+
+/// Acquires a component-scoped time-bounded warming lease (`cache.lease`).
+pub fn CacheLeaseManager.lease(
+    mut mgr: CacheLeaseManager,
+    opts: CacheHoldOptions,
+    ctx: CacheFenceContext,
+    invocation_id: str,
+    now_ms: i64,
+) -> CacheHoldResult {
+    mgr.acquire_scoped(opts, ctx, .Component, invocation_id, now_ms)
+}
+
+/// Idempotently releases a session-owned lease (`cache.release`).
+/// Component-scoped leases must be released via `dispose_component_lease`.
+pub fn CacheLeaseManager.release(mut mgr: CacheLeaseManager, lease_id: str) -> CacheReleaseResult {
+    let .Some(existing) = mgr.leases.lookup(lease_id) else {
+        return CacheReleaseResult {
+            released: false,
+            denied_component_scope: false,
+            native_released: false,
+        }
+    }
+    if existing.scope == .Component {
+        return CacheReleaseResult {
+            released: false,
+            denied_component_scope: true,
+            native_released: false,
+        }
+    }
+    mgr.drop_lease(lease_id)
+}
+
+/// Releases a component-owned (or session-owned) lease at scope disposal.
+pub fn CacheLeaseManager.dispose_component_lease(
+    mut mgr: CacheLeaseManager,
+    lease_id: str,
+) -> CacheReleaseResult {
+    mgr.drop_lease(lease_id)
+}
+
+/// Reconciles expiry and tool-set fence digest, then returns current cache status (`cache.status`).
+pub fn CacheLeaseManager.status(
+    mut mgr: CacheLeaseManager,
+    ctx: CacheFenceContext,
+    observation: pi_bloodmode.cache.CacheObservation,
+    now_ms: i64,
+) -> CacheStatusSnapshot {
+    let _ = mgr.reconcile(ctx, now_ms)
+    let model_label: Option<str> = match (ctx.provider, ctx.model_id) {
+        (.Some(p), .Some(m)) if !p.is_empty() && !m.is_empty() => .Some("${p}/${m}"),
+        _ => .None,
+    }
+    let reason: Option<str> = if ctx.native_supported {
+        .None
+    } else {
+        .Some("Native scoped cache warming is unavailable; observations remain available")
+    }
+    CacheStatusSnapshot {
+        session_id: mgr.session_id.clone(),
+        model: move model_label,
+        supported: ctx.native_supported,
+        reason: move reason,
+        leases: mgr.active_leases(),
+        active_fence_digest: mgr.active_fence_digest.clone(),
+        native_held: mgr.native_held,
+        observation: observation.clone(),
+    }
+}
+
+pub fn CacheLeaseManager.active_leases(mgr: CacheLeaseManager) -> Vec<CacheWarmingLease> {
+    let out: Vec<CacheWarmingLease> = []
+    let keys = mgr.leases.keys_view()
+    for i in 0u64..keys.len() {
+        if mgr.leases.lookup(keys[i]) is .Some(lease) {
+            out.push(move lease)
+        }
+    }
+    out
+}
+
+pub fn CacheLeaseManager.invalidate_all(mut mgr: CacheLeaseManager) -> u64 {
+    let count = mgr.leases.len()
+    mgr.leases = Map.new<str, CacheWarmingLease>()
+    mgr.native_held = false
+    mgr.active_fence_digest = .None
+    mgr.failed_fence_digest = .None
+    mgr.invalidated_count += count
+    count
+}
+
+pub fn CacheLeaseManager.close(mut mgr: CacheLeaseManager) -> u64 {
+    mgr.closed = true
+    mgr.invalidate_all()
+}
+
+priv fn CacheLeaseManager.acquire_scoped(
+    mut mgr: CacheLeaseManager,
+    opts: CacheHoldOptions,
+    ctx: CacheFenceContext,
+    scope: CacheLeaseScope,
+    invocation_id: str,
+    now_ms: i64,
+) -> CacheHoldResult {
+    if opts.target == .MainSession && !mgr.is_main_runtime {
+        return .Unavailable {
+            reason: "Main cache is not local to this runtime; use self for this child session",
+        }
+    }
+    if mgr.closed || ctx.session_id != mgr.session_id {
+        return .Unavailable { reason: "Session or provider generation has ended" }
+    }
+    let _ = mgr.reconcile(ctx, now_ms)
+    if !ctx.native_supported {
+        return .Unsupported {
+            reason: "Native scoped cache warming is unavailable; no fallback requests are made",
+        }
+    }
+    if opts.max_refreshes.is_some() || opts.max_cost_usd.is_some() {
+        return .Unsupported {
+            reason: "Native cost and refresh-count admission is unavailable; requested bounds cannot be enforced",
+        }
+    }
+    if opts.duration_ms < MIN_CACHE_LEASE_MS || opts.duration_ms > MAX_CACHE_LEASE_MS {
+        return .Unavailable {
+            reason: "Cache lease duration_ms must be between ${MIN_CACHE_LEASE_MS} and ${MAX_CACHE_LEASE_MS}",
+        }
+    }
+    let model_label = match (ctx.provider, ctx.model_id) {
+        (.Some(p), .Some(m)) if !p.is_empty() && !m.is_empty() => "${p}/${m}",
+        _ => return .Unavailable { reason: "No current model" },
+    }
+    if mgr.leases.len() >= MAX_CACHE_LEASES {
+        return .Unavailable { reason: "Cache lease capacity reached" }
+    }
+    let digest = compute_tool_fence_digest(ctx)
+    if mgr.failed_fence_digest == .Some(digest.clone()) {
+        return .Unavailable { reason: "Native acquisition failed for this binding; no automatic retry" }
+    }
+    mgr.native_held = true
+    mgr.active_fence_digest = .Some(digest.clone())
+    let seq = mgr.next_seq
+    mgr.next_seq += 1u64
+    let id = "lease-${mgr.session_id}-${seq}"
+    let lease = CacheWarmingLease {
+        id: id.clone(),
+        scope: scope,
+        session_id: mgr.session_id.clone(),
+        model: move model_label,
+        fence_digest: move digest,
+        created_at_ms: now_ms,
+        expires_at_ms: now_ms + opts.duration_ms.to_i64(),
+        invocation_id: invocation_id.clone(),
+    }
+    mgr.leases.insert(move id, lease.clone())
+    .Held { lease: move lease }
+}
+
+priv fn CacheLeaseManager.sweep_expired(mut mgr: CacheLeaseManager, now_ms: i64) -> u64 {
+    let expired: Vec<str> = []
+    let keys = mgr.leases.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if mgr.leases.lookup(k) is .Some(lease) {
+            if now_ms >= lease.expires_at_ms {
+                expired.push(k.clone())
+            }
+        }
+    }
+    let dropped: u64 = 0u64
+    for k in expired {
+        let res = mgr.drop_lease(k)
+        if res.released {
+            mgr.expired_count += 1u64
+            dropped += 1u64
+        }
+    }
+    dropped
+}
+
+priv fn CacheLeaseManager.drop_lease(mut mgr: CacheLeaseManager, lease_id: str) -> CacheReleaseResult {
+    let removed = mgr.leases.remove(lease_id)
+    if removed.is_none() {
+        return CacheReleaseResult {
+            released: false,
+            denied_component_scope: false,
+            native_released: false,
+        }
+    }
+    let native_released = false
+    if mgr.leases.len() == 0u64 {
+        mgr.native_held = false
+        mgr.active_fence_digest = .None
+        native_released = true
+    }
+    CacheReleaseResult {
+        released: true,
+        denied_component_scope: false,
+        native_released: native_released,
+    }
+}
+
+priv fn sorted_copy(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..items.len() {
+        out.push(items[i].clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn json_str(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn opt_json_str(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => json_str(s),
+        .None => "null",
+    }
+}
+
+priv fn json_str_array(items: [str]) -> str {
+    let out: str = "["
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(json_str(items[i]))
+    }
+    out.push("]")
+    out
+}

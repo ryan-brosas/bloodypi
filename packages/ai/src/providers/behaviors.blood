@@ -1,0 +1,774 @@
+// Pure provider runtime policy functions: model filtering, header policy, classifier URL rewriting, and catalog refresh.
+namespace pi_ai.providers.behaviors
+
+pub struct ProviderFilterContext {
+    pub credential_kind: Option<pi_ai.auth.types.CredentialKind> = .None,
+    pub available_model_ids: Option<Vec<str>> = .None,
+    pub available_classifier_model_ids: Option<Vec<str>> = .None,
+}
+
+pub struct RefreshModelsOptions {
+    pub allow_network: bool = true,
+    pub force: bool = false,
+    pub api_key: Option<std.Redacted<str>> = .None,
+    pub base_url: Option<str> = .None,
+    pub credential_gateway: Option<str> = .None,
+    pub now_ms: i64 = 0i64,
+    pub ttl_ms: i64 = pi_ai.models_store.DEFAULT_TTL_MS,
+    pub save_store: bool = false,
+}
+
+pub struct RefreshPolicyResult {
+    pub provider_id: str,
+    pub chat_models: Vec<pi_ai.model_types.ChatModel> = [],
+    pub image_models: Vec<pi_ai.model_types.ImageModel> = [],
+    pub classifier_models: Vec<pi_ai.model_types.ClassifierModel> = [],
+    pub default_model_id: Option<str> = .None,
+    pub persist_entry: Option<pi_ai.models_store.ProviderModelsEntry> = .None,
+    pub restored_from_store: bool = false,
+    pub refreshed_from_network: bool = false,
+    pub published: bool = false,
+    pub error: Option<str> = .None,
+}
+
+/// Builds a `ProviderFilterContext` from a parsed `auth.json` document for `provider`.
+pub fn filter_context_from_auth_doc(doc: std.json.Value, provider: str) -> ProviderFilterContext {
+    let .Some(entry) = doc.get_view(provider) else {
+        return ProviderFilterContext {}
+    }
+    if entry.as_str().is_some() {
+        return ProviderFilterContext { credential_kind: .Some(.ApiKey) }
+    }
+    if !(entry is .Object { .. }) {
+        return ProviderFilterContext {}
+    }
+    let kind_str = pi_ai.utils.json.json_str(entry, "type") ?? "api_key"
+    if kind_str == "oauth" {
+        return ProviderFilterContext {
+            credential_kind: .Some(.OAuth),
+            available_model_ids: extract_string_array_strict(entry.get_view("availableModelIds")),
+            available_classifier_model_ids: extract_string_array_strict(entry.get_view("availableClassifierModelIds")),
+        }
+    }
+    if kind_str == "api_key" {
+        return ProviderFilterContext { credential_kind: .Some(.ApiKey) }
+    }
+    ProviderFilterContext {}
+}
+
+/// Builds a `ProviderFilterContext` from an in-memory `StoredCredential` and optional OAuth allowlists.
+pub fn filter_context_from_credential(
+    cred: Option<pi_ai.auth.types.StoredCredential>,
+    available_model_ids: Option<Vec<str>> = .None,
+    available_classifier_model_ids: Option<Vec<str>> = .None,
+) -> ProviderFilterContext {
+    match cred {
+        .Some(c) => match c.kind() {
+            .OAuth => ProviderFilterContext {
+                credential_kind: .Some(.OAuth),
+                available_model_ids: available_model_ids.clone(),
+                available_classifier_model_ids: available_classifier_model_ids.clone(),
+            },
+            .ApiKey => ProviderFilterContext { credential_kind: .Some(.ApiKey) },
+        },
+        .None => ProviderFilterContext {},
+    }
+}
+
+/// Applies `policy` to `models` under credential context `ctx`.
+pub fn apply_filter_policy(
+    policy: pi_ai.providers.types.ModelFilterPolicy,
+    models: [pi_ai.model_types.AnyModel],
+    ctx: ProviderFilterContext,
+) -> Vec<pi_ai.model_types.AnyModel> {
+    let out: Vec<pi_ai.model_types.AnyModel> = []
+    match policy {
+        .None => {
+            for m in models { out.push(m.clone()) }
+        },
+        .GitHubCopilotAccountAllowlist => {
+            if ctx.credential_kind != .Some(.OAuth) {
+                for m in models { out.push(m.clone()) }
+                return out
+            }
+            for m in models {
+                match m {
+                    .Chat(c) => {
+                        if allowed_or_unrestricted(ctx.available_model_ids, c.id) {
+                            out.push(m.clone())
+                        }
+                    },
+                    .Image(im) => {
+                        if allowed_or_unrestricted(ctx.available_model_ids, im.id) {
+                            out.push(m.clone())
+                        }
+                    },
+                    .Classifier(cm) => {
+                        if allowed_or_unrestricted(ctx.available_classifier_model_ids, cm.id) {
+                            out.push(m.clone())
+                        }
+                    },
+                }
+            }
+        },
+        .OpenAIChatGptNoClassifiers => {
+            for m in models {
+                if ctx.credential_kind == .Some(.OAuth) {
+                    if m is .Classifier(cm) && cm.api == .OpenAIDecisions {
+                        continue
+                    }
+                }
+                out.push(m.clone())
+            }
+        },
+    }
+    out
+}
+
+/// Applies `provider.headers` and `provider.header_policy` beneath caller-supplied `headers`
+/// using case-insensitive merging.
+pub fn apply_header_policy(
+    provider: pi_ai.providers.types.Provider,
+    headers: [(str, str)],
+    session_id: Option<str>,
+) -> Vec<(str, str)> {
+    let policy_defaults = policy_default_headers(provider.header_policy, session_id)
+    let with_static = pi_ai.utils.headers.merge_headers_ci(policy_defaults.view_of(), provider.headers.view_of())
+    pi_ai.utils.headers.merge_headers_ci(with_static.view_of(), headers)
+}
+
+/// Rewrites GitHub Copilot classifier base URLs to include `/v1` (`/v1/decisions`, `/v1/systemone`)
+/// because Copilot's chat catalog base URL omits the version prefix while classifier endpoints require it.
+pub fn rewrite_classifier_url(
+    provider: str,
+    api: pi_ai.model_types.ClassifierApi,
+    base_url: str,
+) -> str {
+    if provider != "github-copilot" {
+        return base_url.clone()
+    }
+    if api != .OpenAIDecisions && api != .TypesafeSystemOne {
+        return base_url.clone()
+    }
+    let trimmed = strip_trailing_slashes(base_url.trim())
+    if trimmed.is_empty() || trimmed.ends_with("/v1") {
+        return trimmed
+    }
+    "${trimmed}/v1"
+}
+
+/// Returns a cloned classifier model with provider-specific URL rewriting applied.
+pub fn rewrite_classifier_model_url(
+    model: pi_ai.model_types.ClassifierModel,
+) -> pi_ai.model_types.ClassifierModel {
+    let rewritten = model.clone()
+    rewritten.base_url = rewrite_classifier_url(model.provider, model.api, model.base_url)
+    rewritten
+}
+
+/// Executes `provider.refresh_policy` against `store` (offline restore first, optional network fetch)
+/// and returns the candidate models and optional store entry for generation-checked publication.
+pub fn run_refresh_policy(
+    provider: pi_ai.providers.types.Provider,
+    store: pi_ai.models_store.ModelsStore,
+    options: RefreshModelsOptions,
+) -> RefreshPolicyResult needs { http.Client, std.sys.Clock } {
+    match provider.refresh_policy {
+        .Static => RefreshPolicyResult { provider_id: provider.id.clone() },
+        .RadiusGateway { gateway_url } => run_radius_refresh(provider, gateway_url, store, options),
+        .OpenRouterUserCatalog => run_openrouter_refresh(provider, store, options),
+        .RemotePiCatalog => run_remote_pi_refresh(provider, store, options),
+    }
+}
+
+priv fn run_radius_refresh(
+    provider: pi_ai.providers.types.Provider,
+    default_gateway: str,
+    store: pi_ai.models_store.ModelsStore,
+    options: RefreshModelsOptions,
+) -> RefreshPolicyResult needs { http.Client } {
+    let result = RefreshPolicyResult { provider_id: provider.id.clone() }
+    let gateway_raw = match options.base_url {
+        .Some(u) if !u.trim().is_empty() => u.trim(),
+        _ => match provider.base_url {
+            .Some(u) if !u.trim().is_empty() => u.trim(),
+            _ => default_gateway.clone(),
+        },
+    }
+    let gateway = pi_ai.providers.radius_config.normalize_radius_gateway_url(gateway_raw)
+    let origin_res: Result<str, pi_ai.providers.radius_config.RadiusConfigError> = try {
+        .Ok(pi_ai.providers.radius_config.gateway_origin(gateway)?)
+    } catch {
+        e => .Err(move e),
+    }
+    if origin_res is .Err(e) {
+        result.error = .Some(describe_radius_error(e))
+        return result
+    }
+
+    // Phase 1: origin-pinned offline restore from ModelsStore (never restores defaultModel offline).
+    if store.get_provider_entry_for_origin(provider.id, gateway) is .Some(stored_entry) {
+        result.chat_models = stored_entry.chat_models.clone()
+        result.image_models = stored_entry.image_models.clone()
+        result.classifier_models = stored_entry.classifier_models.clone()
+        result.restored_from_store = true
+        result.published = true
+    }
+
+    if !options.allow_network {
+        return result
+    }
+
+    let gw_check: Result<(), pi_ai.providers.radius_config.RadiusConfigError> = try {
+        pi_ai.providers.radius_config.assert_radius_credential_gateway(options.credential_gateway, gateway)?
+        Result<(), pi_ai.providers.radius_config.RadiusConfigError>.Ok(())
+    } catch {
+        e => Result<(), pi_ai.providers.radius_config.RadiusConfigError>.Err(move e),
+    }
+    if gw_check is .Err(e) {
+        result.error = .Some(describe_radius_error(e))
+        return result
+    }
+
+    let has_key = match options.api_key {
+        .Some(sec) => !sec.expose().trim().is_empty(),
+        .None => false,
+    }
+    if !has_key {
+        return result
+    }
+    if !options.force && options.now_ms > 0i64 && store.is_fresh_for_origin(provider.id, gateway, options.now_ms, options.ttl_ms) {
+        return result
+    }
+
+    let fetch_res: Result<pi_ai.providers.radius_config.RadiusConfig, pi_ai.providers.radius_config.RadiusConfigError> = try {
+        let cfg = pi_ai.providers.radius_config.fetch_radius_config(gateway, options.api_key, provider.id)?
+        Result<pi_ai.providers.radius_config.RadiusConfig, pi_ai.providers.radius_config.RadiusConfigError>.Ok(move cfg)
+    } catch {
+        e => Result<pi_ai.providers.radius_config.RadiusConfig, pi_ai.providers.radius_config.RadiusConfigError>.Err(move e),
+    }
+    let cfg = match move fetch_res {
+        .Ok(c) => move c,
+        .Err(e) => {
+            result.error = .Some(describe_radius_error(e))
+            return result
+        },
+    }
+
+    let store_entry = pi_ai.providers.radius_config.to_models_store_entry(
+        cfg,
+        provider.id,
+        options.now_ms,
+    )
+    result.chat_models = cfg.chat_models.clone()
+    result.image_models = cfg.image_models.clone()
+    result.classifier_models = cfg.classifier_models.clone()
+    result.default_model_id = cfg.default_model.clone()
+    result.persist_entry = .Some(move store_entry)
+    result.refreshed_from_network = true
+    result.published = true
+    result
+}
+
+priv fn run_openrouter_refresh(
+    provider: pi_ai.providers.types.Provider,
+    store: pi_ai.models_store.ModelsStore,
+    options: RefreshModelsOptions,
+) -> RefreshPolicyResult needs { http.Client } {
+    let result = RefreshPolicyResult { provider_id: provider.id.clone() }
+    let base_chat: Vec<pi_ai.model_types.ChatModel> = []
+    let existing_images: Vec<pi_ai.model_types.ImageModel> = []
+    let existing_classifiers: Vec<pi_ai.model_types.ClassifierModel> = []
+    for m in provider.effective_models() {
+        match m {
+            .Chat(c) => base_chat.push(c.clone()),
+            .Image(im) => existing_images.push(im.clone()),
+            .Classifier(cm) => existing_classifiers.push(cm.clone()),
+        }
+    }
+
+    if store.get_provider_entry(provider.id) is .Some(stored) && !stored.chat_models.is_empty() {
+        result.chat_models = stored.chat_models.clone()
+        result.image_models = if stored.image_models.is_empty() {
+            existing_images.clone()
+        } else {
+            stored.image_models.clone()
+        }
+        result.classifier_models = if stored.classifier_models.is_empty() {
+            existing_classifiers.clone()
+        } else {
+            stored.classifier_models.clone()
+        }
+        result.restored_from_store = true
+        result.published = true
+    }
+
+    if !options.allow_network {
+        return result
+    }
+    let has_key = match options.api_key {
+        .Some(sec) => !sec.expose().trim().is_empty(),
+        .None => false,
+    }
+    if !has_key {
+        return result
+    }
+    if !options.force && options.now_ms > 0i64 && store.is_fresh(provider.id, options.now_ms, options.ttl_ms) {
+        return result
+    }
+
+    let fetch_res: Result<Vec<pi_ai.model_types.ChatModel>, pi_ai.providers.openrouter_user_models.OpenRouterUserModelsError> = try {
+        let personalized = pi_ai.providers.openrouter_user_models.fetch_and_personalize_openrouter_catalog(
+            base_chat.view_of(),
+            options.api_key,
+            options.base_url,
+        )?
+        Result<Vec<pi_ai.model_types.ChatModel>, pi_ai.providers.openrouter_user_models.OpenRouterUserModelsError>.Ok(move personalized)
+    } catch {
+        e => Result<Vec<pi_ai.model_types.ChatModel>, pi_ai.providers.openrouter_user_models.OpenRouterUserModelsError>.Err(move e),
+    }
+    let personalized = match move fetch_res {
+        .Ok(list) => move list,
+        .Err(e) => {
+            result.error = .Some(describe_openrouter_error(e))
+            return result
+        },
+    }
+
+    let entry = pi_ai.models_store.ProviderModelsEntry {
+        provider: provider.id.clone(),
+        chat_models: personalized.clone(),
+        image_models: existing_images.clone(),
+        classifier_models: existing_classifiers.clone(),
+        fetched_at_ms: options.now_ms,
+    }
+    result.chat_models = move personalized
+    result.image_models = move existing_images
+    result.classifier_models = move existing_classifiers
+    result.persist_entry = .Some(move entry)
+    result.refreshed_from_network = true
+    result.published = true
+    result
+}
+
+priv fn run_remote_pi_refresh(
+    provider: pi_ai.providers.types.Provider,
+    store: pi_ai.models_store.ModelsStore,
+    options: RefreshModelsOptions,
+) -> RefreshPolicyResult needs { http.Client, std.sys.Clock } {
+    let result = RefreshPolicyResult { provider_id: provider.id.clone() }
+    let existing_opt = store.get_provider_entry(provider.id)
+    if existing_opt is .Some(stored) {
+        result.chat_models = stored.chat_models.clone()
+        result.image_models = stored.image_models.clone()
+        result.classifier_models = stored.classifier_models.clone()
+        result.restored_from_store = true
+        result.published = true
+    }
+    if !options.allow_network {
+        return result
+    }
+
+    let now_ms = if options.now_ms > 0i64 {
+        options.now_ms
+    } else {
+        std.sys.Clock.wall().ns / 1_000_000i64
+    }
+    let validator_opt: Option<str> = .None
+    if existing_opt is .Some(existing) {
+        if existing.total_model_count() > 0u64 {
+            if !options.force && now_ms > 0i64 && store.is_fresh(provider.id, now_ms, options.ttl_ms) {
+                return result
+            }
+            if existing.etag is .Some(et) && !et.is_empty() {
+                validator_opt = .Some(et.clone())
+            }
+        }
+    }
+
+    let base = match options.base_url {
+        .Some(u) if !u.trim().is_empty() => strip_trailing_slashes(u.trim()),
+        _ => "https://pi.dev",
+    }
+    let url = "${base}/api/models/providers/${provider.id}?types=chat,image,classifier"
+    let req_res = try {
+        let r = http.ClientRequest.get(url)
+            .with_header("Accept", "application/json")?
+            .with_header("User-Agent", "bloodypi/0.1.0")?
+        if validator_opt is .Some(etag) {
+            r = r.with_header("If-None-Match", etag)?
+        }
+        Option<http.ClientRequest>.Some(move r)
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => Option<http.ClientRequest>.None,
+    }
+    let req = match move req_res {
+        .Some(r) => move r,
+        .None => {
+            result.error = .Some("Invalid remote catalog request for ${provider.id}")
+            return result
+        },
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => {
+            result.error = .Some("Failed to refresh remote catalog for ${provider.id}")
+            return result
+        },
+    }
+
+    if resp.status == 304u16 {
+        if existing_opt is .Some(existing) {
+            let next_etag: Option<str> = match resp.header("etag") {
+                .Some(et) if !et.is_empty() => .Some(move et),
+                _ => existing.etag.clone(),
+            }
+            let updated = pi_ai.models_store.ProviderModelsEntry {
+                provider: provider.id.clone(),
+                chat_models: existing.chat_models.clone(),
+                image_models: existing.image_models.clone(),
+                classifier_models: existing.classifier_models.clone(),
+                models_json: existing.models_json.clone(),
+                fetched_at_ms: now_ms,
+                last_modified_ms: existing.last_modified_ms,
+                etag: move next_etag,
+                source_origin: existing.source_origin.clone(),
+            }
+            result.persist_entry = .Some(move updated)
+            result.refreshed_from_network = true
+            result.published = true
+        }
+        return result
+    }
+
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        result.error = .Some("Failed to refresh remote catalog for ${provider.id} (HTTP ${resp.status})")
+        return result
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(resp.body.view_of())
+    let body_str = pi_ai.utils.json.bytes_to_str_lossy(move b)
+    let parsed = try { std.json.Value.parse(body_str)? } catch {
+        std.json.Bad { .. } => {
+            result.error = .Some("Invalid JSON in remote catalog for ${provider.id}")
+            return result
+        },
+    }
+    let .Some(models_val) = extract_remote_models_array(parsed) else {
+        result.error = .Some("Missing models array in remote catalog for ${provider.id}")
+        return result
+    }
+    let etag_opt: Option<str> = match resp.header("etag") {
+        .Some(et) if !et.is_empty() => .Some(move et),
+        _ => .None,
+    }
+    // Parse purely in memory so Models.publish_refresh_outcome persists only after the generation check passes.
+    let fresh = decode_remote_provider_entry(provider.id, models_val, now_ms, etag_opt)
+    result.chat_models = fresh.chat_models.clone()
+    result.image_models = fresh.image_models.clone()
+    result.classifier_models = fresh.classifier_models.clone()
+    result.persist_entry = .Some(move fresh)
+    result.refreshed_from_network = true
+    result.published = true
+    result
+}
+
+priv fn policy_default_headers(
+    policy: pi_ai.providers.types.HeaderPolicy,
+    session_id: Option<str>,
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match policy {
+        .None => (),
+        .GitHubCopilot => {
+            out.push(("Editor-Version", "vscode/1.107.0"))
+            out.push(("Copilot-Integration-Id", "vscode-chat"))
+            out.push(("Openai-Intent", "conversation-edits"))
+            out.push(("X-Initiator", "user"))
+        },
+        .OpenCodeSession => {
+            out.push(("x-opencode-client", "pi"))
+            if session_id is .Some(sid) {
+                let trimmed = sid.trim()
+                if !trimmed.is_empty() {
+                    out.push(("x-opencode-session", move trimmed))
+                }
+            }
+        },
+        .OpenRouterAttribution => {
+            out.push(("HTTP-Referer", "https://pi.dev"))
+            out.push(("X-OpenRouter-Title", "pi"))
+            out.push(("X-OpenRouter-Categories", "cli-agent"))
+        },
+    }
+    out
+}
+
+priv fn allowed_or_unrestricted(allowed: Option<Vec<str>>, id: str) -> bool {
+    match allowed {
+        .Some(list) => list.contains(id),
+        .None => true,
+    }
+}
+
+priv fn extract_string_array_strict(v_opt: Option<view std.json.Value>) -> Option<Vec<str>> {
+    let .Some(v) = v_opt else { return .None }
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0u64..v.len() {
+        let .Some(elem) = v.at_view(i) else { return .None }
+        let .Some(s) = elem.as_str() else { return .None }
+        out.push(move s)
+    }
+    .Some(move out)
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn describe_radius_error(err: pi_ai.providers.radius_config.RadiusConfigError) -> str {
+    match err {
+        .InvalidGateway(msg) => msg.clone(),
+        .InvalidJson(msg) => msg.clone(),
+        .MissingField(f) => "Missing Radius config field: ${f}",
+        .OriginMismatch { expected_origin, actual_origin } => {
+            "Radius origin mismatch: expected ${expected_origin}, got ${actual_origin}"
+        },
+        .HttpFailed { status, message } => "Radius HTTP ${status}: ${message}",
+    }
+}
+
+priv fn extract_remote_models_array(doc: std.json.Value) -> Option<std.json.Value> {
+    if doc.is_array() {
+        return .Some(doc.clone())
+    }
+    if doc.get_view("models") is .Some(arr) && arr.is_array() {
+        return .Some(arr.to_owned())
+    }
+    if doc is .Object { keys, values } {
+        let items: Vec<std.json.Value> = []
+        let i = 0u64
+        while i < keys.len() && i < values.len() {
+            if values[i].get_view("id").is_some() {
+                items.push(values[i].clone())
+            }
+            i = i + 1u64
+        }
+        return .Some(std.json.Value.List { items: items.items })
+    }
+    .None
+}
+
+priv fn decode_remote_provider_entry(
+    provider: str,
+    arr: std.json.Value,
+    fetched_at_ms: i64,
+    etag: Option<str>,
+) -> pi_ai.models_store.ProviderModelsEntry {
+    let chat_models: Vec<pi_ai.model_types.ChatModel> = []
+    let image_models: Vec<pi_ai.model_types.ImageModel> = []
+    let classifier_models: Vec<pi_ai.model_types.ClassifierModel> = []
+    let models_json: Vec<std.json.Value> = []
+    if arr.is_array() {
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                models_json.push(item.to_owned())
+                let mtype = pi_ai.utils.json.json_str(item, "type") ?? "chat"
+                if mtype == "image" {
+                    if decode_remote_image_model(item, provider) is .Some(im) {
+                        image_models.push(move im)
+                    }
+                } else if mtype == "classifier" {
+                    if decode_remote_classifier_model(item, provider) is .Some(cm) {
+                        classifier_models.push(move cm)
+                    }
+                } else if mtype == "chat" || mtype.is_empty() {
+                    if decode_remote_chat_model(item, provider) is .Some(m) {
+                        chat_models.push(move m)
+                    }
+                }
+            }
+        }
+    }
+    pi_ai.models_store.ProviderModelsEntry {
+        provider: provider.clone(),
+        chat_models: move chat_models,
+        image_models: move image_models,
+        classifier_models: move classifier_models,
+        models_json: move models_json,
+        fetched_at_ms: fetched_at_ms,
+        etag: etag.clone(),
+    }
+}
+
+priv fn decode_remote_chat_model(
+    v: std.json.Value,
+    default_provider: str,
+) -> Option<pi_ai.model_types.ChatModel> {
+    let id = pi_ai.utils.json.json_str(v, "id") ?? return .None
+    let name = pi_ai.utils.json.json_str(v, "name") ?? id.clone()
+    let provider = pi_ai.utils.json.json_str(v, "provider") ?? default_provider.clone()
+    let api_raw = pi_ai.utils.json.json_str(v, "api") ?? "openai-completions"
+    let api = pi_ai.model_types.parse_chat_api(api_raw) ?? .OpenAICompletions
+    let base_url = pi_ai.utils.json.json_str(v, "baseUrl")
+        ?? pi_ai.model_types.default_base_url(provider, api)
+    let reasoning = pi_ai.utils.json.json_bool(v, "reasoning") ?? false
+    let supports_images = json_array_has_str(v.get_view("input"), "image", true)
+    let ctx = pi_ai.utils.json.json_u64(v, "contextWindow") ?? 128000u64
+    let max_t = pi_ai.utils.json.json_u64(v, "maxTokens") ?? 16384u64
+    let cost = match v.get_view("cost") {
+        .Some(c) => parse_remote_cost_rates(c),
+        .None => pi_ai.model_types.ModelCostRates {},
+    }
+    let cost_tiers = match v.get_view("cost") {
+        .Some(c) => pi_ai.models_store.parse_cost_tiers_json(c),
+        .None => [],
+    }
+    let input_limits: Option<pi_ai.model_types.ModelInputLimits> = match v.get_view("inputLimits") {
+        .Some(il) => pi_ai.models_store.parse_input_limits_json(il),
+        .None => .None,
+    }
+    let prompt_cache: Option<pi_ai.model_types.ModelPromptCache> = match v.get_view("promptCache") {
+        .Some(pc) => pi_ai.models_store.parse_prompt_cache_json(pc),
+        .None => .None,
+    }
+    let thinking_level_map: Option<pi_ai.model_types.ThinkingLevelMap> = match v.get_view("thinkingLevelMap") {
+        .Some(tlm) => pi_ai.models_store.parse_thinking_level_map_json(tlm),
+        .None => .None,
+    }
+    let compat = match v.get_view("compat") {
+        .Some(c) => pi_ai.models_store.parse_compat_json(pi_ai.model_types.ModelCompat {}, c),
+        .None => pi_ai.model_types.ModelCompat {},
+    }
+    let headers = match v.get_view("headers") {
+        .Some(h) => pi_ai.models_store.parse_headers_obj(h),
+        .None => [],
+    }
+    let deprecated = pi_ai.utils.json.json_bool(v, "deprecated") ?? false
+    .Some(pi_ai.model_types.ChatModel {
+        id: move id,
+        name: move name,
+        api: api,
+        api_raw: move api_raw,
+        provider: move provider,
+        base_url: move base_url,
+        reasoning: reasoning,
+        supports_images: supports_images,
+        context_window: ctx,
+        max_tokens: max_t,
+        cost: cost,
+        cost_tiers: move cost_tiers,
+        input_limits: move input_limits,
+        prompt_cache: move prompt_cache,
+        thinking_level_map: move thinking_level_map,
+        compat: move compat,
+        headers: move headers,
+        api_key_override: pi_ai.utils.json.json_str(v, "apiKey"),
+        deprecated: deprecated,
+    })
+}
+
+priv fn decode_remote_image_model(
+    v: std.json.Value,
+    default_provider: str,
+) -> Option<pi_ai.model_types.ImageModel> {
+    let id = pi_ai.utils.json.json_str(v, "id") ?? return .None
+    let name = pi_ai.utils.json.json_str(v, "name") ?? id.clone()
+    let provider = pi_ai.utils.json.json_str(v, "provider") ?? default_provider.clone()
+    let api_raw = pi_ai.utils.json.json_str(v, "api") ?? "pi-image"
+    let api = pi_ai.model_types.parse_image_api(api_raw) ?? .PiImage
+    let base_url = pi_ai.utils.json.json_str(v, "baseUrl")
+        ?? (pi_ai.model_types.default_base_url_for_provider(provider) ?? "")
+    let supports_images = json_array_has_str(v.get_view("input"), "image", true)
+    let output_text = json_array_has_str(v.get_view("output"), "text", false)
+    let context_window = pi_ai.utils.json.json_u64(v, "contextWindow")
+    let cost = match v.get_view("cost") {
+        .Some(c) => parse_remote_cost_rates(c),
+        .None => pi_ai.model_types.ModelCostRates {},
+    }
+    .Some(pi_ai.model_types.ImageModel {
+        id: move id,
+        name: move name,
+        api: api,
+        provider: move provider,
+        base_url: move base_url,
+        output_text: output_text,
+        supports_images: supports_images,
+        context_window: context_window,
+        cost: cost,
+    })
+}
+
+priv fn decode_remote_classifier_model(
+    v: std.json.Value,
+    default_provider: str,
+) -> Option<pi_ai.model_types.ClassifierModel> {
+    let id = pi_ai.utils.json.json_str(v, "id") ?? return .None
+    let name = pi_ai.utils.json.json_str(v, "name") ?? id.clone()
+    let provider = pi_ai.utils.json.json_str(v, "provider") ?? default_provider.clone()
+    let api_raw = pi_ai.utils.json.json_str(v, "api") ?? "pi-decision"
+    let api = pi_ai.model_types.parse_classifier_api(api_raw) ?? .PiDecision
+    let base_url = pi_ai.utils.json.json_str(v, "baseUrl")
+        ?? (pi_ai.model_types.default_base_url_for_provider(provider) ?? "")
+    let supports_images = json_array_has_str(v.get_view("input"), "image", false)
+    let context_window = pi_ai.utils.json.json_u64(v, "contextWindow")
+    let cost = match v.get_view("cost") {
+        .Some(c) => parse_remote_cost_rates(c),
+        .None => pi_ai.model_types.ModelCostRates {},
+    }
+    .Some(pi_ai.model_types.ClassifierModel {
+        id: move id,
+        name: move name,
+        api: api,
+        provider: move provider,
+        base_url: move base_url,
+        supports_images: supports_images,
+        context_window: context_window,
+        cost: cost,
+    })
+}
+
+priv fn parse_remote_cost_rates(v: std.json.Value) -> pi_ai.model_types.ModelCostRates {
+    pi_ai.model_types.ModelCostRates {
+        input: match v.get_view("input") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+        output: match v.get_view("output") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+        cache_read: match v.get_view("cacheRead") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+        cache_write: match v.get_view("cacheWrite") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+    }
+}
+
+priv fn json_array_has_str(
+    arr_opt: Option<view std.json.Value>,
+    needle: str,
+    default_if_missing: bool,
+) -> bool {
+    let .Some(arr) = arr_opt else { return default_if_missing }
+    if !arr.is_array() {
+        return default_if_missing
+    }
+    for i in 0u64..arr.len() {
+        if arr.at_view(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) && s == needle {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn describe_openrouter_error(
+    err: pi_ai.providers.openrouter_user_models.OpenRouterUserModelsError,
+) -> str {
+    match err {
+        .InvalidJson(msg) => msg.clone(),
+        .HttpFailed { status, message } => "OpenRouter HTTP ${status}: ${message}",
+    }
+}

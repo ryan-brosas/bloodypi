@@ -1,0 +1,226 @@
+// Tests for PrewalkController plan-gated handoff state machine, reminder cap, drift trigger, and return compaction contract.
+namespace pi_bloodmode.prewalk
+
+test "prewalk full lifecycle Idle -> Armed -> PlanPending -> submit_plan -> HandedOff -> Returned" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let ctrl = PrewalkController.new()
+        assert ctrl.status().phase == .Idle
+
+        let armed = ctrl.arm(ArmPrewalkInput {
+            session_id: "s1",
+            executor_model: "openai/gpt-5.4-mini",
+            return_model: .Some("anthropic/claude-opus-4-6"),
+            mode: .InPlace,
+            task: .Some("Implement feature X"),
+            always_rearm: false,
+            require_plan: true,
+            compact_on_return: true,
+            detect_shell_writes: false,
+            now_ms: 1_000u64,
+        })
+        assert armed is .Ok(st_arm) && st_arm.phase == .Armed && st_arm.require_plan && !st_arm.plan_ready
+
+        // Non-trigger reads never fire a plan reminder or handoff.
+        assert ctrl.record_mutation("s1", pi_bloodmode.prewalk.handoff.MutationTrigger {
+            ref_name: "pi.read",
+            occurred_at_ms: 1_100u64,
+        }) is .Ok(.Ignored)
+        assert ctrl.status().phase == .Armed
+
+        // First mutating edit without a plan enters PlanPending (reminder 1/2).
+        let rem1 = ctrl.record_mutation("s1", pi_bloodmode.prewalk.handoff.MutationTrigger {
+            ref_name: "pi.edit",
+            occurred_at_ms: 1_200u64,
+        })
+        assert rem1 is .Ok(.PlanReminder { reminder_number: 1u64, remaining_reminders: 1u64, .. })
+        assert ctrl.status().phase == .PlanPending
+
+        // Submit validated plan -> plan_ready = true, phase returns to Armed.
+        let plan = pi_bloodmode.prewalk.handoff.PrewalkPlan {
+            outcome: "Add feature X with tests",
+            steps: ["Edit core.blood", "Add core_tests.blood"],
+            verification: ["Run blood test"],
+            risks: "None expected",
+        }
+        assert ctrl.submit_plan("s1", plan) is .Ok(_)
+        assert ctrl.status().phase == .Armed && ctrl.status().plan_ready
+
+        // Next mutation claims handoff with Planned readiness and SwitchToExecutor action.
+        let claimed = ctrl.record_mutation("s1", pi_bloodmode.prewalk.handoff.MutationTrigger {
+            ref_name: "pi.write",
+            occurred_at_ms: 1_500u64,
+        })
+        assert claimed is .Ok(.HandoffClaimed {
+            seq: 1u64,
+            mode: .InPlace,
+            readiness: .Planned { .. },
+            switch_action: .SwitchToExecutor { from_model, to_model },
+            ..
+        }) && from_model == "anthropic/claude-opus-4-6" && to_model == "openai/gpt-5.4-mini"
+        assert ctrl.status().phase == .HandedOff
+
+        // Complete return plans compaction + RestoreMain and transitions to Returned.
+        let ret = ctrl.complete_return(CompleteReturnInput {
+            session_id: "s1",
+            model_restored: true,
+            has_existing_pending_compaction: false,
+            now_ms: 2_000u64,
+        })
+        assert ret is .Ok(.ReturnedToMain {
+            switch_action: .RestoreMain { from_model, to_model },
+            compaction,
+            rearmed: false,
+        })
+            && from_model == "openai/gpt-5.4-mini"
+            && to_model == "anthropic/claude-opus-4-6"
+            && compaction.should_compact
+            && compaction.requested_by == "prewalk"
+        assert ctrl.status().phase == .Returned
+        assert ctrl.status().borrowed.is_none()
+    }
+}
+
+test "prewalk enforces max-2 plan reminders then fails open unplanned" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let ctrl = PrewalkController.new()
+        assert ctrl.arm(ArmPrewalkInput {
+            session_id: "s2",
+            executor_model: "openai/gpt-5.4-mini",
+            return_model: .Some("anthropic/claude-opus-4-6"),
+            mode: .Trajectory,
+            require_plan: true,
+            detect_shell_writes: false,
+        }) is .Ok(_)
+
+        let t = pi_bloodmode.prewalk.handoff.MutationTrigger { ref_name: "pi.edit" }
+        assert ctrl.record_mutation("s2", t) is .Ok(.PlanReminder { reminder_number: 1u64, remaining_reminders: 1u64, .. })
+        assert ctrl.record_mutation("s2", t) is .Ok(.PlanReminder { reminder_number: 2u64, remaining_reminders: 0u64, .. })
+
+        // Third mutation fails open as Unplanned(reminders: 2) in Trajectory mode (NoSwitch).
+        let open = ctrl.record_mutation("s2", t)
+        assert open is .Ok(.HandoffClaimed {
+            seq: 1u64,
+            mode: .Trajectory,
+            readiness: .Unplanned { reminders: 2u64 },
+            switch_action: .NoSwitch,
+            ..
+        })
+        assert ctrl.status().phase == .HandedOff
+    }
+}
+
+test "prewalk shell drift triggers handoff and failed in-place restore preserves borrowed recovery tuple" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("bm-prewalk-drift-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        std.sys.Fs.write(std.path.join(root, "app.blood"), std.bytes.of_str("v1"))?
+
+        let ctrl = PrewalkController.new()
+        assert ctrl.arm(ArmPrewalkInput {
+            session_id: "s3",
+            executor_model: "openai/gpt-5.4-mini",
+            return_model: .Some("anthropic/claude-opus-4-6"),
+            mode: .InPlace,
+            always_rearm: true,
+            require_plan: false,
+            compact_on_return: true,
+            detect_shell_writes: true,
+            cwd: .Some(root.clone()),
+            now_ms: 1_000u64,
+        }) is .Ok(_)
+
+        // No file edits yet -> check_drift returns None.
+        assert ctrl.check_drift("s3", root, 1_100u64) is .Ok(.None)
+
+        // Shell-induced edit detected -> claims handoff with trigger_ref == "fs.drift".
+        std.sys.Fs.write(std.path.join(root, "app.blood"), std.bytes.of_str("v2 modified"))?
+        let drift_res = ctrl.check_drift("s3", root, 1_200u64)
+        assert drift_res is .Ok(.Some(.HandoffClaimed {
+            trigger_ref,
+            trigger_files,
+            readiness: .Disabled,
+            ..
+        })) && trigger_ref == "fs.drift" && trigger_files.len() == 1u64 && trigger_files[0u64] == "app.blood"
+
+        // Simulated failed model restore disarms to Idle while preserving borrowed for restart recovery!
+        assert ctrl.complete_return(CompleteReturnInput {
+            session_id: "s3",
+            model_restored: false,
+            has_existing_pending_compaction: false,
+            now_ms: 1_500u64,
+        }) is .Err(_)
+        let st = ctrl.status()
+        assert st.phase == .Idle
+        let .Some(b) = st.borrowed else { assert false; return }
+        assert b.return_model == "anthropic/claude-opus-4-6"
+            && b.executor_model == "openai/gpt-5.4-mini"
+
+        // Recovery plan restores Main only when still on executor model.
+        let restore_act = pi_bloodmode.prewalk.handoff.plan_borrowed_restore(
+            b,
+            .Some("openai/gpt-5.4-mini"),
+        )
+        assert restore_act is .Some(.RestoreMain { to_model, .. })
+            && to_model == "anthropic/claude-opus-4-6"
+        assert pi_bloodmode.prewalk.handoff.plan_borrowed_restore(
+            b,
+            .Some("anthropic/claude-opus-4-6"),
+        ) is .None
+    }
+}
+
+test "prewalk plan validation rejects blank/oversized fields and always_rearm keeps monotonic claim_seq" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        assert pi_bloodmode.prewalk.handoff.validate_prewalk_plan(pi_bloodmode.prewalk.handoff.PrewalkPlan {
+            outcome: "   ",
+            steps: ["s1"],
+            verification: ["v1"],
+            risks: "r1",
+        }) is .Err(_)
+
+        assert pi_bloodmode.prewalk.handoff.validate_prewalk_plan(pi_bloodmode.prewalk.handoff.PrewalkPlan {
+            outcome: "ok",
+            steps: [],
+            verification: ["v1"],
+            risks: "r1",
+        }) is .Err(_)
+
+        let ctrl = PrewalkController.new()
+        assert ctrl.arm(ArmPrewalkInput {
+            session_id: "s4",
+            executor_model: "openai/gpt-5.4-mini",
+            return_model: .Some("anthropic/claude-opus-4-6"),
+            mode: .InPlace,
+            always_rearm: true,
+            require_plan: false,
+            compact_on_return: true,
+            detect_shell_writes: false,
+        }) is .Ok(_)
+
+        let t = pi_bloodmode.prewalk.handoff.MutationTrigger { ref_name: "schema.commit" }
+        assert ctrl.record_mutation("s4", t) is .Ok(.HandoffClaimed { seq: 1u64, .. })
+
+        // Existing pending compaction takes precedence over prewalk return compaction.
+        assert ctrl.complete_return(CompleteReturnInput {
+            session_id: "s4",
+            model_restored: true,
+            has_existing_pending_compaction: true,
+            now_ms: 2_000u64,
+        }) is .Ok(.ReturnedToMain {
+            compaction,
+            rearmed: true,
+            ..
+        }) && !compaction.should_compact && compaction.preserve_existing_pending_compaction
+        assert ctrl.status().phase == .Armed
+
+        // Second handoff increments monotonic claim_seq to 2.
+        assert ctrl.record_mutation("s4", t) is .Ok(.HandoffClaimed { seq: 2u64, .. })
+
+        // Cancel returns to Idle while keeping borrowed recovery state until cleared.
+        ctrl.cancel()
+        assert ctrl.status().phase == .Idle && ctrl.status().borrowed.is_some()
+        ctrl.clear_borrowed()
+        assert ctrl.status().borrowed.is_none()
+    }
+}

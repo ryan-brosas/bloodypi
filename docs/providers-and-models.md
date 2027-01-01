@@ -25,7 +25,7 @@
 | `azure`, `azure-openai-responses` | `AZURE_OPENAI_API_KEY` |
 | `github-copilot` | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` |
 
-Anthropic tokens starting with `sk-ant-oat` are treated as OAuth tokens automatically. `packages/ai/src/auth/auth.blood` stays free of `std.sys.Process` and rejects `!cmd` strings instead of returning them as literal keys. `packages/coding-agent/src/core/model_catalog.blood` resolves `!cmd` entries in `auth.json` through `packages/coding-agent/src/core/config_value.blood`.
+Anthropic tokens starting with `sk-ant-oat` are treated as OAuth tokens automatically. `packages/ai/src/auth/resolve.blood` stays free of `std.sys.Process` and rejects `!cmd` strings instead of returning them as literal keys. `packages/coding-agent/src/core/model_catalog.blood` resolves `!cmd` entries in `auth.json` through `packages/coding-agent/src/core/config_value.blood`.
 
 ## Auth CLI subcommands and `auth_guidance`
 

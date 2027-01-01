@@ -1,0 +1,398 @@
+// Tests for ParticipantDirectory, incarnation-fenced FabricControlPlane, and LifecycleBroker.
+namespace pi_bloodmode.actors.topology
+
+test "peer_label_prefix derives Linear-style labels for single and multi-word paths" {
+    assert peer_label_prefix("/workspace/fabric") == "FAB"
+    assert peer_label_prefix("/workspace/pi-queue-steer") == "PQS"
+    assert peer_label_prefix("/a/b/my_cool_app_extra_long/") == "MCAE"
+    assert peer_label_prefix("") == "P"
+}
+
+test "participant directory registers, mints peer labels, heartbeats, and filters expired leases" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = std.r#test.TempDir.with_prefix("bm-topo-dir-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(dir.path(), "state.json")
+        let pd = ParticipantDirectory.new(state_path, 15_000u64, 30_000u64, 32u64, 604_800_000u64)
+
+        let root1 = ParticipantRecord {
+            id: "root-1",
+            kind: .Root,
+            name: "main",
+            root_id: "root-1",
+            owner_host_id: "host-a",
+            owner_identity_id: "ident-a",
+            owner_incarnation: "inc-a-1",
+            residency: .Session,
+            scope: .Project,
+            state: .Running,
+            cwd: .Some("/mnt/code/fabric"),
+            capabilities: [.Steer, .FollowUp, .Fabric],
+        }
+        let reg1 = pd.register(root1, 1_000u64)
+        assert reg1 is .Ok(r1) && r1.peer_label == .Some("FAB-1")
+
+        let root2 = ParticipantRecord {
+            id: "root-2",
+            kind: .Root,
+            name: "main",
+            root_id: "root-2",
+            owner_host_id: "host-b",
+            owner_identity_id: "ident-b",
+            owner_incarnation: "inc-b-1",
+            residency: .Session,
+            scope: .Project,
+            state: .Idle,
+            cwd: .Some("/mnt/code/fabric"),
+            capabilities: [.Steer, .FollowUp],
+        }
+        let reg2 = pd.register(root2, 2_000u64)
+        assert reg2 is .Ok(r2) && r2.peer_label == .Some("FAB-2")
+
+        // Both active at t=10_000.
+        let active_10 = pd.list_active(10_000u64)
+        assert active_10 is .Ok(a10) && a10.len() == 2u64
+
+        // Renew only host-a at t=12_000; host-b expires at 17_000.
+        assert pd.heartbeat(HostHeartbeatInput {
+            host_id: "host-a",
+            root_id: "root-1",
+            identity_id: "ident-a",
+            incarnation: "inc-a-1",
+        }, 12_000u64) is .Ok(hb)
+            && hb.expires_at_ms == 27_000u64
+
+        // At t=20_000 only root-1 is active; root-2 appears in departed as Lost.
+        let active_20 = pd.list_active(20_000u64)
+        assert active_20 is .Ok(a20) && a20.len() == 1u64 && a20[0u64].id == "root-1"
+        let dep_20 = pd.list_departed(20_000u64, 0u64)
+        assert dep_20 is .Ok(d20) && d20.len() == 1u64
+            && d20[0u64].id == "root-2" && d20[0u64].status == .Lost
+    }
+}
+
+test "participant directory departed tombstones enforce 32-entry cap and 7-day retention" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = std.r#test.TempDir.with_prefix("bm-topo-dep-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(dir.path(), "state.json")
+        let pd = ParticipantDirectory.new(state_path, 15_000u64, 30_000u64, 32u64, DEPARTED_RETENTION_MS)
+
+        // Register and depart 35 participants; tombstone cap of 32 keeps newest 32.
+        for i in 0u64..35u64 {
+            let pid = "p-${i}"
+            let ts = 1_000_000u64 + i * 1_000u64
+            let rec = ParticipantRecord {
+                id: pid.clone(),
+                kind: .Root,
+                name: pid.clone(),
+                root_id: pid.clone(),
+                owner_host_id: "host-${i}",
+                owner_identity_id: "id-${i}",
+                owner_incarnation: "inc-${i}",
+                state: .Idle,
+            }
+            assert pd.register(rec, ts) is .Ok(_)
+            assert pd.depart(pid, .Stopped, ts + 500u64) is .Ok(dep) && dep.status == .Stopped
+        }
+        let now_after = 1_040_000u64
+        let .Ok(list) = pd.list_departed(now_after, 0u64) else { assert false; return }
+        assert list.len() == 32u64
+        assert list[0u64].id == "p-34"
+        assert list[31u64].id == "p-3"
+
+        // After >7 days retention window, old tombstones are excluded.
+        let past_retention = now_after + DEPARTED_RETENTION_MS + 10_000u64
+        let expired_list = pd.list_departed(past_retention, 0u64)
+        assert expired_list is .Ok(empty) && empty.len() == 0u64
+    }
+}
+
+test "participant directory adopt_expired_lease enforces active lease, residency, and 30s adopted_at fence" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = std.r#test.TempDir.with_prefix("bm-topo-adopt-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(dir.path(), "state.json")
+        let pd = ParticipantDirectory.new(state_path, 15_000u64, ADOPTION_FENCE_MS, 32u64, DEPARTED_RETENTION_MS)
+
+        let durable_actor = ParticipantRecord {
+            id: "actor-durable-1",
+            kind: .Actor,
+            name: "watchdog",
+            root_id: "root-old",
+            parent_id: .Some("root-old"),
+            owner_host_id: "host-old",
+            owner_identity_id: "ident-old",
+            owner_incarnation: "inc-old",
+            residency: .Durable,
+            scope: .Project,
+            state: .Idle,
+        }
+        assert pd.register(durable_actor, 10_000u64) is .Ok(_)
+
+        // Active lease cannot be adopted (expires at 25_000).
+        assert pd.adopt_expired_lease(AdoptLeaseInput {
+            participant_id: "actor-durable-1",
+            new_owner_host_id: "host-new",
+            new_owner_identity_id: "ident-new",
+            new_root_id: "root-new",
+            new_incarnation: "inc-new",
+            expected_residency: .Durable,
+        }, 20_000u64) is .Err(_)
+
+        // Wrong residency cannot adopt even after expiry.
+        assert pd.adopt_expired_lease(AdoptLeaseInput {
+            participant_id: "actor-durable-1",
+            new_owner_host_id: "host-new",
+            new_owner_identity_id: "ident-new",
+            new_root_id: "root-new",
+            new_incarnation: "inc-new",
+            expected_residency: .Session,
+        }, 30_000u64) is .Err(_)
+
+        // Expired lease with matching residency succeeds and sets adopted_at_ms = 30_000.
+        let adopted1 = pd.adopt_expired_lease(AdoptLeaseInput {
+            participant_id: "actor-durable-1",
+            new_owner_host_id: "host-new",
+            new_owner_identity_id: "ident-new",
+            new_root_id: "root-new",
+            new_incarnation: "inc-new",
+            expected_residency: .Durable,
+        }, 30_000u64)
+        assert adopted1 is .Ok(a1)
+            && a1.owner_host_id == "host-new"
+            && a1.owner_incarnation == "inc-new"
+            && a1.adopted_at_ms == .Some(30_000u64)
+
+        // Even after host-new's 15s lease expires (at t=45_000), the 30s adopted_at fence
+        // blocks host-third until t=60_000!
+        assert pd.adopt_expired_lease(AdoptLeaseInput {
+            participant_id: "actor-durable-1",
+            new_owner_host_id: "host-third",
+            new_owner_identity_id: "ident-third",
+            new_root_id: "root-third",
+            new_incarnation: "inc-third",
+            expected_residency: .Durable,
+        }, 50_000u64) is .Err(_)
+
+        // Once past the 30s fence (t=60_000) and lease expired, host-third can adopt.
+        let adopted2 = pd.adopt_expired_lease(AdoptLeaseInput {
+            participant_id: "actor-durable-1",
+            new_owner_host_id: "host-third",
+            new_owner_identity_id: "ident-third",
+            new_root_id: "root-third",
+            new_incarnation: "inc-third",
+            expected_residency: .Durable,
+        }, 60_000u64)
+        assert adopted2 is .Ok(a2)
+            && a2.owner_host_id == "host-third"
+            && a2.adopted_at_ms == .Some(60_000u64)
+    }
+}
+
+test "control plane enforces Redacted SHA-256 auth, incarnation fence, idempotency, and crash Indeterminate" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = std.r#test.TempDir.with_prefix("bm-topo-ctrl-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(dir.path(), "state.json")
+
+        let good_tok = std.Redacted.new("secret-control-token-v1")
+        let .Ok(plane1) = FabricControlPlane.new(state_path, "host-1", "inc-1", good_tok) else {
+            assert false
+            return
+        }
+
+        // Wrong token is rejected as Unauthorized.
+        let bad_cmd = ControlCommand {
+            command_id: "cmd-auth-fail",
+            target_id: "actor-1",
+            operation: .Steer,
+            target_incarnation: "inc-1",
+            sender_id: "coord",
+            requested_at_ms: 1_000u64,
+            deadline_at_ms: 10_000u64,
+            auth_token: std.Redacted.new("wrong-token"),
+        }
+        let runs = 0u64
+        let r_bad = plane1.execute(bad_cmd, 2_000u64) { _c =>
+            runs += 1u64
+            ControlOutcome { accepted: true, message_id: .Some("m1") }
+        }
+        assert r_bad is .Ok(.Unauthorized { .. }) && runs == 0u64
+
+        // Stale incarnation is refused without running handler.
+        let stale_cmd = ControlCommand {
+            command_id: "cmd-stale",
+            target_id: "actor-1",
+            operation: .Steer,
+            target_incarnation: "inc-0",
+            sender_id: "coord",
+            requested_at_ms: 1_000u64,
+            deadline_at_ms: 10_000u64,
+            auth_token: std.Redacted.new("secret-control-token-v1"),
+        }
+        let r_stale = plane1.execute(stale_cmd, 2_000u64) { _c =>
+            runs += 1u64
+            ControlOutcome { accepted: true }
+        }
+        assert r_stale is .Ok(.StaleIncarnation { expected_incarnation, actual_incarnation, .. })
+            && expected_incarnation == "inc-0" && actual_incarnation == "inc-1" && runs == 0u64
+
+        // Valid command executes once; duplicate command_id replays idempotently without re-running handler.
+        let ok_cmd1 = ControlCommand {
+            command_id: "cmd-ok-1",
+            target_id: "actor-1",
+            operation: .FollowUp,
+            target_incarnation: "inc-1",
+            sender_id: "coord",
+            requested_at_ms: 1_000u64,
+            deadline_at_ms: 10_000u64,
+            auth_token: std.Redacted.new("secret-control-token-v1"),
+        }
+        let r_ok1 = plane1.execute(ok_cmd1, 2_000u64) { _c =>
+            runs += 1u64
+            ControlOutcome { accepted: true, message_id: .Some("msg-42") }
+        }
+        assert r_ok1 is .Ok(.Accepted { outcome, replayed, .. })
+            && !replayed && outcome.message_id == .Some("msg-42") && runs == 1u64
+
+        let ok_cmd_dup = ControlCommand {
+            command_id: "cmd-ok-1",
+            target_id: "actor-1",
+            operation: .FollowUp,
+            target_incarnation: "inc-1",
+            sender_id: "coord",
+            requested_at_ms: 1_000u64,
+            deadline_at_ms: 10_000u64,
+            auth_token: std.Redacted.new("secret-control-token-v1"),
+        }
+        let r_dup = plane1.execute(ok_cmd_dup, 3_000u64) { _c =>
+            runs += 1u64
+            ControlOutcome { accepted: true, message_id: .Some("msg-99") }
+        }
+        assert r_dup is .Ok(.Accepted { outcome, replayed, .. })
+            && replayed && outcome.message_id == .Some("msg-42") && runs == 1u64
+
+        // Crash between claim and completion: claim_command succeeds, owner crashes before complete_claim.
+        let crash_cmd = ControlCommand {
+            command_id: "cmd-crash-1",
+            target_id: "actor-1",
+            operation: .Stop,
+            target_incarnation: "inc-1",
+            sender_id: "coord",
+            requested_at_ms: 1_000u64,
+            deadline_at_ms: 10_000u64,
+            auth_token: std.Redacted.new("secret-control-token-v1"),
+        }
+        let claimed = plane1.claim_command(crash_cmd, 4_000u64)
+        assert claimed is .Ok(.ReadyToExecute { .. })
+
+        // Restarted owner (new incarnation inc-2) sees unfinished claim -> explicit .Indeterminate, NEVER re-executes!
+        let .Ok(plane2) = FabricControlPlane.new(
+            state_path,
+            "host-1",
+            "inc-2",
+            std.Redacted.new("secret-control-token-v1"),
+        ) else {
+            assert false
+            return
+        }
+        let retry_cmd = ControlCommand {
+            command_id: "cmd-crash-1",
+            target_id: "actor-1",
+            operation: .Stop,
+            target_incarnation: "inc-2",
+            sender_id: "coord",
+            requested_at_ms: 4_500u64,
+            deadline_at_ms: 15_000u64,
+            auth_token: std.Redacted.new("secret-control-token-v1"),
+        }
+        let r_indet = plane2.execute(retry_cmd, 5_000u64) { _c =>
+            runs += 1u64
+            ControlOutcome { accepted: true }
+        }
+        assert r_indet is .Ok(.Indeterminate { claimed_by_incarnation, .. })
+            && claimed_by_incarnation == "inc-1" && runs == 1u64
+    }
+}
+
+test "lifecycle broker subscribes, matches events by cursor, handles once, and unsubscribes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = std.r#test.TempDir.with_prefix("bm-topo-lc-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(dir.path(), "state.json")
+        let broker = LifecycleBroker.new(state_path, "host-main")
+
+        // Self-subscription is rejected.
+        assert broker.subscribe(LifecycleSubscriptionRequest {
+            id: "sub-self",
+            from_id: "a1",
+            to_id: "a1",
+            events: [.RunCompleted],
+            delivery: .FollowUp,
+            trigger_turn: true,
+        }, 1_000u64) is .Err(_)
+
+        // Subscribe recurring + one-shot subscriptions.
+        assert broker.subscribe(LifecycleSubscriptionRequest {
+            id: "sub-rec",
+            from_id: "worker-1",
+            to_id: "main",
+            events: [.RunCompleted, .RunFailed],
+            delivery: .FollowUp,
+            trigger_turn: true,
+            once: false,
+            after_seq: 5u64,
+        }, 1_000u64) is .Ok(_)
+
+        assert broker.subscribe(LifecycleSubscriptionRequest {
+            id: "sub-once",
+            from_id: "worker-1",
+            to_id: "observer",
+            events: [.RunCompleted],
+            delivery: .Steer,
+            trigger_turn: false,
+            once: true,
+            after_seq: 5u64,
+        }, 1_001u64) is .Ok(_)
+
+        let all_subs = broker.list_subscriptions(.None, .None)
+        assert all_subs is .Ok(list) && list.len() == 2u64
+
+        // Event at seq <= 5 does not match.
+        let old_ev = LifecycleEvent {
+            id: "ev-5",
+            seq: 5u64,
+            event_type: .RunCompleted,
+            source_id: "worker-1",
+            source_root_id: "main",
+            source_owner_host_id: "host-main",
+            occurred_at_ms: 1_500u64,
+        }
+        assert broker.match_subscribers(old_ev) is .Ok(m0) && m0.len() == 0u64
+
+        // Event at seq 6 matches both.
+        let ev6 = LifecycleEvent {
+            id: "ev-6",
+            seq: 6u64,
+            event_type: .RunCompleted,
+            source_id: "worker-1",
+            source_root_id: "main",
+            source_owner_host_id: "host-main",
+            occurred_at_ms: 2_000u64,
+        }
+        assert broker.match_subscribers(ev6) is .Ok(m6) && m6.len() == 2u64
+
+        // Record delivery: recurring advances cursor to 6, one-shot deletes itself.
+        assert broker.record_delivery("sub-rec", "ev-6", 6u64, 2_010u64) is .Ok(true)
+        assert broker.record_delivery("sub-once", "ev-6", 6u64, 2_011u64) is .Ok(true)
+
+        assert broker.list_subscriptions(.None, .None) is .Ok(rem)
+            && rem.len() == 1u64 && rem[0u64].id == "sub-rec" && rem[0u64].after_seq == 6u64
+
+        // Unsubscribe removes remaining subscription cleanly.
+        assert broker.unsubscribe("sub-rec") is .Ok(true)
+        assert broker.unsubscribe("sub-rec") is .Ok(false)
+        assert broker.list_subscriptions(.None, .None) is .Ok(final_list) && final_list.len() == 0u64
+    }
+}

@@ -1,0 +1,944 @@
+// Google AI Ultra OAuth PKCE + RFC 9449 DPoP (pure Blood ES256/P-256 + RFC 6979) with use_dpop_nonce and clock-skew retry.
+namespace pi_ai.auth.oauth.google_ai_ultra
+
+pub const AUTHORIZE_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+pub const TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+pub const QUOTA_SCOPE: str = "https://www.googleapis.com/auth/generative-language.peruserquota"
+pub const SCOPES: str = "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota"
+pub const CALLBACK_PATH: str = "/oauth2callback"
+pub const CALLBACK_TIMEOUT_MS: u64 = 600_000u64
+pub const UNPAID_SERVICES_TERMS_URL: str = "https://ai.google.dev/gemini-api/terms#unpaid-services"
+pub const SIGN_IN_AGAIN_MESSAGE: str = "Your Google AI Ultra plan sign-in is no longer valid. Please sign in again."
+const REQUEST_TIMEOUT_MS: u64 = 30_000u64
+const DEFAULT_EXPIRES_IN_SECS: u64 = 3599u64
+
+/// App-supplied Google Desktop app OAuth client credentials and overridable endpoints.
+pub struct GoogleAiUltraClient {
+    pub client_id: str,
+    pub client_secret: std.Redacted<str>,
+    pub authorize_url: str = AUTHORIZE_URL,
+    pub token_url: str = TOKEN_URL,
+}
+
+/// P-256 private JWK stored on the OAuth credential (`d` redacted; only public fields go into DPoP headers).
+pub struct EcPrivateJwk {
+    pub kty: str,
+    pub crv: str,
+    pub x: str,
+    pub y: str,
+    pub d: std.Redacted<str>,
+}
+
+/// Claims signed into an RFC 9449 `dpop+jwt` proof header.
+pub struct DpopProofClaims {
+    pub jti: str,
+    pub htu: str = TOKEN_URL,
+    pub htm: str = "POST",
+    pub nonce: Option<str> = .None,
+    pub iat: i64,
+}
+
+/// Parameters for building the Google AI Ultra authorization URL.
+pub struct GoogleAuthorizeRequest {
+    pub challenge: str,
+    pub state: str,
+    pub nonce: str,
+    pub redirect_uri: str,
+}
+
+/// Parameters for exchanging a Google AI Ultra authorization code with DPoP binding.
+pub struct GoogleSignInParams {
+    pub code: str,
+    pub verifier: str,
+    pub nonce: str,
+    pub redirect_uri: str,
+    pub dpop_key: EcPrivateJwk,
+}
+
+/// Serializes `jwk` as a redacted JSON string suitable for `OAuthToken.dpop_jwk`.
+pub fn EcPrivateJwk.to_json_redacted(jwk: EcPrivateJwk) -> std.Redacted<str> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pi_ai.utils.json.push_json_kv_str(mut out, "kty", jwk.kty, true)
+    pi_ai.utils.json.push_json_kv_str(mut out, "crv", jwk.crv, false)
+    pi_ai.utils.json.push_json_kv_str(mut out, "x", jwk.x, false)
+    pi_ai.utils.json.push_json_kv_str(mut out, "y", jwk.y, false)
+    pi_ai.utils.json.push_json_kv_str(mut out, "d", jwk.d.expose(), false)
+    out.push_str("}")
+    std.Redacted.new(pi_ai.utils.json.bytes_to_str_lossy(move out))
+}
+
+/// Parses and validates a stored P-256 `EcPrivateJwk` JSON payload.
+pub fn EcPrivateJwk.from_json(
+    raw: std.Redacted<str>,
+) -> EcPrivateJwk fails { pi_ai.auth.types.OAuthError } {
+    let doc = pi_ai.utils.json.parse_json_obj(raw.expose())
+        ?? fail pi_ai.auth.types.OAuthError.InvalidResponse(SIGN_IN_AGAIN_MESSAGE)
+    let kty = pi_ai.utils.json.json_str(doc, "kty") ?? ""
+    let crv = pi_ai.utils.json.json_str(doc, "crv") ?? ""
+    let x = pi_ai.utils.json.json_str(doc, "x") ?? ""
+    let y = pi_ai.utils.json.json_str(doc, "y") ?? ""
+    let d = pi_ai.utils.json.json_str(doc, "d") ?? ""
+    if kty != "EC" || crv != "P-256" || x.is_empty() || y.is_empty() || d.is_empty() {
+        fail pi_ai.auth.types.OAuthError.InvalidResponse(SIGN_IN_AGAIN_MESSAGE)
+    }
+    EcPrivateJwk {
+        kty: move kty,
+        crv: move crv,
+        x: move x,
+        y: move y,
+        d: std.Redacted.new(move d),
+    }
+}
+
+/// Generates a fresh P-256 DPoP keypair using `std.sys.Random`.
+pub fn create_dpop_key() -> EcPrivateJwk needs { std.sys.Random } fails { pi_ai.auth.types.OAuthError } {
+    for _attempt in 0u64..64u64 {
+        let raw = try { std.sys.Random.bytes(32u64)? } catch {
+            std.os.Errno { code } => fail pi_ai.auth.types.OAuthError.HttpFailed("Random bytes failed (${code})"),
+        }
+        if raw.len() == 32u64 {
+            let scalar = slice_to_bytes32(raw.view_of())
+            let d_int = u256_from_be(scalar)
+            if is_valid_p256_scalar(d_int) {
+                return create_dpop_key_from_scalar(scalar)?
+            }
+        }
+    }
+    fail pi_ai.auth.types.OAuthError.InvalidResponse("Failed to generate P-256 DPoP key")
+}
+
+/// Derives a P-256 `EcPrivateJwk` deterministically from a 32-byte big-endian private scalar `d`.
+pub fn create_dpop_key_from_scalar(
+    d_bytes: [u8; 32],
+) -> EcPrivateJwk fails { pi_ai.auth.types.OAuthError } {
+    let d_int = u256_from_be(d_bytes)
+    if !is_valid_p256_scalar(d_int) {
+        fail pi_ai.auth.types.OAuthError.InvalidResponse("Invalid P-256 private scalar")
+    }
+    let (pub_x, pub_y) = p256_public_affine(d_int)
+    let x_bytes = u256_to_be(pub_x)
+    let y_bytes = u256_to_be(pub_y)
+    EcPrivateJwk {
+        kty: "EC",
+        crv: "P-256",
+        x: std.enc.base64_str(x_bytes[0u64..32u64], .UrlNoPad),
+        y: std.enc.base64_str(y_bytes[0u64..32u64], .UrlNoPad),
+        d: std.Redacted.new(std.enc.base64_str(d_bytes[0u64..32u64], .UrlNoPad)),
+    }
+}
+
+/// Signs `message` using deterministic RFC 6979 ECDSA P-256 SHA-256, returning 64-byte raw `R || S`.
+pub fn es256_sign_raw(
+    d_bytes: [u8; 32],
+    message: [u8],
+) -> [u8; 64] fails { pi_ai.auth.types.OAuthError } {
+    let d_int = u256_from_be(d_bytes)
+    if !is_valid_p256_scalar(d_int) {
+        fail pi_ai.auth.types.OAuthError.InvalidResponse("Invalid P-256 private scalar")
+    }
+    let digest = std.crypto.sha256(message)
+    let z = u256_from_be(digest)
+    let z_red = if u256_gte(z, P256_N) { u256_sub_borrow(z, P256_N).0 } else { z }
+    let h1_oct = u256_to_be(z_red)
+
+    let k_hmac: [u8; 32] = [0x00u8; 32]
+    let v_hmac: [u8; 32] = [0x01u8; 32]
+
+    // RFC 6979 §3.2 d-g
+    k_hmac = rfc6979_hmac_step(k_hmac, v_hmac, 0x00u8, d_bytes, h1_oct)
+    v_hmac = std.crypto.hmac_sha256(k_hmac[0u64..32u64], v_hmac[0u64..32u64])
+    k_hmac = rfc6979_hmac_step(k_hmac, v_hmac, 0x01u8, d_bytes, h1_oct)
+    v_hmac = std.crypto.hmac_sha256(k_hmac[0u64..32u64], v_hmac[0u64..32u64])
+
+    for _attempt in 0u64..64u64 {
+        v_hmac = std.crypto.hmac_sha256(k_hmac[0u64..32u64], v_hmac[0u64..32u64])
+        let k_int = u256_from_be(v_hmac)
+        if is_valid_p256_scalar(k_int) {
+            let (rx, _ry) = p256_public_affine(k_int)
+            let r = if u256_gte(rx, P256_N) { u256_sub_borrow(rx, P256_N).0 } else { rx }
+            if !u256_is_zero(r) {
+                let k_inv = mod_inv(k_int, P256_N, P256_N_MINUS_2)
+                let rd = mod_mul(r, d_int, P256_N)
+                let num = mod_add(z_red, rd, P256_N)
+                let s = mod_mul(k_inv, num, P256_N)
+                if !u256_is_zero(s) {
+                    let r_bytes = u256_to_be(r)
+                    let s_bytes = u256_to_be(s)
+                    let sig: [u8; 64] = [0u8; 64]
+                    for i in 0u64..32u64 {
+                        sig[i] = r_bytes[i]
+                        sig[32u64 + i] = s_bytes[i]
+                    }
+                    return sig
+                }
+            }
+        }
+        let retry_buf: [u8; 33] = [0u8; 33]
+        for i in 0u64..32u64 {
+            retry_buf[i] = v_hmac[i]
+        }
+        retry_buf[32u64] = 0x00u8
+        k_hmac = std.crypto.hmac_sha256(k_hmac[0u64..32u64], retry_buf[0u64..33u64])
+        v_hmac = std.crypto.hmac_sha256(k_hmac[0u64..32u64], v_hmac[0u64..32u64])
+    }
+    fail pi_ai.auth.types.OAuthError.InvalidResponse("Failed to generate ECDSA P-256 signature")
+}
+
+/// Verifies a 64-byte raw `R || S` ECDSA P-256 SHA-256 signature against public coordinates `(x, y)`.
+pub fn es256_verify_raw(
+    pub_x_bytes: [u8; 32],
+    pub_y_bytes: [u8; 32],
+    message: [u8],
+    sig: [u8; 64],
+) -> bool {
+    let qx = u256_from_be(pub_x_bytes)
+    let qy = u256_from_be(pub_y_bytes)
+    if u256_gte(qx, P256_P) || u256_gte(qy, P256_P) || !is_on_p256_curve(qx, qy) {
+        return false
+    }
+    let r = u256_from_be(slice_to_bytes32(sig[0u64..32u64]))
+    let s = u256_from_be(slice_to_bytes32(sig[32u64..64u64]))
+    if !is_valid_p256_scalar(r) || !is_valid_p256_scalar(s) {
+        return false
+    }
+    let digest = std.crypto.sha256(message)
+    let z = u256_from_be(digest)
+    let z_red = if u256_gte(z, P256_N) { u256_sub_borrow(z, P256_N).0 } else { z }
+
+    let w = mod_inv(s, P256_N, P256_N_MINUS_2)
+    let u1 = mod_mul(z_red, w, P256_N)
+    let u2 = mod_mul(r, w, P256_N)
+
+    let p1 = jac_scalar_mul(p256_generator_jac(), u1)
+    let q_jac = JacPoint { x: qx, y: qy, z: U256_ONE, inf: false }
+    let p2 = jac_scalar_mul(q_jac, u2)
+    let sum = jac_add(p1, p2)
+    if sum.inf {
+        return false
+    }
+    let (rx, _ry) = jac_to_affine(sum)
+    let v = if u256_gte(rx, P256_N) { u256_sub_borrow(rx, P256_N).0 } else { rx }
+    v == r
+}
+
+/// Builds and signs an RFC 9449 ES256 `dpop+jwt` proof header using `key`.
+pub fn create_dpop_proof(
+    key: EcPrivateJwk,
+    claims: DpopProofClaims,
+) -> str fails { pi_ai.auth.types.OAuthError } {
+    let d_bytes = decode_jwk_scalar(key.d)?
+    create_dpop_proof_with_signer(key, claims) { signing_input =>
+        let sig = es256_sign_raw(d_bytes, signing_input)?
+        let out: Vec<u8> = []
+        for i in 0u64..64u64 {
+            out.push(sig[i])
+        }
+        out
+    }?
+}
+
+/// Builds an RFC 9449 `dpop+jwt` proof using a caller-provided raw ES256 signer hook.
+@inline
+pub fn create_dpop_proof_with_signer(
+    key: EcPrivateJwk,
+    claims: DpopProofClaims,
+    sign_fn: ([u8]) -> Vec<u8> from { sign_fn } fails E,
+) -> str fails { pi_ai.auth.types.OAuthError, E } {
+    // Only public JWK fields (kty, crv, x, y) are included; Google rejects ext/key_ops/d.
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\",\"jwk\":{")
+    pi_ai.utils.json.push_json_kv_str(mut hdr, "kty", key.kty, true)
+    pi_ai.utils.json.push_json_kv_str(mut hdr, "crv", key.crv, false)
+    pi_ai.utils.json.push_json_kv_str(mut hdr, "x", key.x, false)
+    pi_ai.utils.json.push_json_kv_str(mut hdr, "y", key.y, false)
+    hdr.push_str("}}")
+
+    let pay = std.bytes.Bytes.new()
+    pay.push_str("{")
+    pi_ai.utils.json.push_json_kv_str(mut pay, "jti", claims.jti, true)
+    if claims.nonce is .Some(n) {
+        if !n.is_empty() {
+            pi_ai.utils.json.push_json_kv_str(mut pay, "nonce", n, false)
+        }
+    }
+    pi_ai.utils.json.push_json_kv_str(mut pay, "htm", claims.htm, false)
+    pi_ai.utils.json.push_json_kv_str(mut pay, "htu", claims.htu, false)
+    pay.push_str(",\"iat\":")
+    pay.push_i64(claims.iat)
+    pay.push_str("}")
+
+    let hdr_b64 = std.enc.base64_str(hdr.view_of(), .UrlNoPad)
+    let pay_b64 = std.enc.base64_str(pay.view_of(), .UrlNoPad)
+    let signing_input = "${hdr_b64}.${pay_b64}"
+    let input_bytes = std.bytes.of_str(signing_input)
+    let sig_bytes = sign_fn(input_bytes.view_of())?
+    let sig_b64 = std.enc.base64_str(sig_bytes.view_of(), .UrlNoPad)
+    "${signing_input}.${sig_b64}"
+}
+
+/// Builds the Google AI Ultra authorization URL with PKCE, state, and OIDC nonce.
+pub fn build_authorize_url(
+    client: GoogleAiUltraClient,
+    req: GoogleAuthorizeRequest,
+) -> str {
+    let qs = pi_ai.auth.oauth.http.form_encode([
+        ("client_id", client.client_id.clone()),
+        ("redirect_uri", req.redirect_uri.clone()),
+        ("response_type", "code"),
+        ("scope", SCOPES),
+        ("code_challenge", req.challenge.clone()),
+        ("code_challenge_method", "S256"),
+        ("state", req.state.clone()),
+        ("nonce", req.nonce.clone()),
+    ])
+    "${client.authorize_url}?${qs}"
+}
+
+/// Validates Google's OIDC ID token issuer, audience, nonce, and expiry (with 60s skew).
+pub fn validate_id_token(
+    id_token: str,
+    expected_nonce: str,
+    expected_client_id: str,
+    now_ms: i64,
+) fails { pi_ai.auth.types.OAuthError } {
+    if id_token.trim().is_empty() {
+        fail pi_ai.auth.types.OAuthError.InvalidResponse("Google sign-in returned no ID token")
+    }
+    let claims = pi_ai.auth.helpers.decode_jwt_payload(id_token)
+        ?? fail pi_ai.auth.types.OAuthError.InvalidResponse("Google sign-in returned an unreadable ID token")
+    let iss = pi_ai.utils.json.json_str(claims, "iss") ?? ""
+    let aud = pi_ai.utils.json.json_str(claims, "aud") ?? ""
+    let nonce = pi_ai.utils.json.json_str(claims, "nonce") ?? ""
+    let exp_ms = match claims.get_view("exp") {
+        .Some(v) => match v.as_i64() {
+            .Some(secs) => secs * 1000i64,
+            .None => 0i64,
+        },
+        .None => 0i64,
+    }
+    let issuer_ok = iss == "https://accounts.google.com" || iss == "accounts.google.com"
+    let not_expired = exp_ms > (now_ms - 60_000i64)
+    if !issuer_ok || aud != expected_client_id || nonce != expected_nonce || !not_expired {
+        fail pi_ai.auth.types.OAuthError.InvalidResponse(
+            "Google sign-in returned an ID token that failed validation",
+        )
+    }
+}
+
+/// Completes Google AI Ultra sign-in: exchanges the code with `jti = base64url(sha256(code))`,
+/// validates the granted quota scope and ID token, and persists the redacted DPoP JWK.
+pub fn finish_sign_in(
+    client: GoogleAiUltraClient,
+    params: GoogleSignInParams,
+) -> pi_ai.auth.types.OAuthToken needs { http.Client, std.sys.Clock } fails { pi_ai.auth.types.OAuthError } {
+    let code_bytes = std.bytes.of_str(params.code)
+    let code_hash = std.crypto.sha256(code_bytes.view_of())
+    let jti = std.enc.base64_str(code_hash[0u64..32u64], .UrlNoPad)
+    let now_ms = pi_ai.auth.oauth.http.now_epoch_ms()
+    let dpop_proof = create_dpop_proof(
+        params.dpop_key,
+        DpopProofClaims {
+            jti: move jti,
+            htu: client.token_url.clone(),
+            htm: "POST",
+            nonce: .None,
+            iat: now_ms / 1000i64,
+        },
+    )?
+    let resp = post_token(
+        client,
+        [
+            ("grant_type", "authorization_code"),
+            ("code", params.code.clone()),
+            ("code_verifier", params.verifier.clone()),
+            ("redirect_uri", params.redirect_uri.clone()),
+        ],
+        dpop_proof,
+    )?
+    let doc = pi_ai.utils.json.parse_json_obj(resp.body)
+    let access = match doc { .Some(d) => pi_ai.utils.json.json_str(d, "access_token") ?? "", .None => "" }
+    let refresh_tok = match doc { .Some(d) => pi_ai.utils.json.json_str(d, "refresh_token") ?? "", .None => "" }
+    if resp.status != 200u16 || access.is_empty() || refresh_tok.is_empty() {
+        fail describe_token_error("Google sign-in failed", resp.status, resp.body)
+    }
+    let scope_str = match doc { .Some(d) => pi_ai.utils.json.json_str(d, "scope") ?? "", .None => "" }
+    if !contains_space_token(scope_str, QUOTA_SCOPE) {
+        fail pi_ai.auth.types.OAuthError.Denied(
+            "Google did not grant access to the Google AI Ultra plan. Try signing in again.",
+        )
+    }
+    let id_token = match doc { .Some(d) => pi_ai.utils.json.json_str(d, "id_token") ?? "", .None => "" }
+    validate_id_token(id_token, params.nonce, client.client_id, now_ms)?
+    let expires_in = match doc {
+        .Some(d) => pi_ai.utils.json.json_u64(d, "expires_in") ?? DEFAULT_EXPIRES_IN_SECS,
+        .None => DEFAULT_EXPIRES_IN_SECS,
+    }
+    pi_ai.auth.types.OAuthToken {
+        access: std.Redacted.new(move access),
+        refresh: std.Redacted.new(move refresh_tok),
+        expires: now_ms + (expires_in.to_i64() * 1000i64),
+        scope: .Some(move scope_str),
+        dpop_jwk: .Some(params.dpop_key.to_json_redacted()),
+    }
+}
+
+/// Refreshes a Google AI Ultra OAuth credential with DPoP proof, automatically retrying
+/// up to twice on `use_dpop_nonce` (using `DPoP-Nonce`) and `invalid_dpop_proof` (using `Date`).
+pub fn refresh(
+    client: GoogleAiUltraClient,
+    refresh_token: std.Redacted<str>,
+    dpop_key: EcPrivateJwk,
+    cached_nonce: Option<str> = .None,
+    timeout_ms: Option<u64> = .None,
+) -> pi_ai.auth.types.OAuthToken needs { http.Client, std.sys.Clock, std.sys.Random } fails { pi_ai.auth.types.OAuthError } {
+    let active_nonce = cached_nonce.clone()
+    let override_iat: Option<i64> = .None
+
+    let result = post_refresh_once(client, refresh_token, dpop_key, active_nonce, override_iat, timeout_ms)?
+    for _retry in 0u64..2u64 {
+        let doc = pi_ai.utils.json.parse_json_obj(result.body)
+        let err = match doc { .Some(d) => pi_ai.utils.json.json_str(d, "error") ?? "", .None => "" }
+        let resp_nonce = result.header("dpop-nonce")
+        let server_time: Option<i64> = match result.header("date") {
+            .Some(date_hdr) => parse_http_date_epoch_secs(date_hdr),
+            .None => .None,
+        }
+        if err == "use_dpop_nonce" && resp_nonce is .Some(new_nonce) && !new_nonce.is_empty() {
+            let same = match active_nonce {
+                .Some(prev) => prev == new_nonce,
+                .None => false,
+            }
+            if !same {
+                active_nonce = .Some(move new_nonce)
+                result = post_refresh_once(client, refresh_token, dpop_key, active_nonce, override_iat, timeout_ms)?
+                continue
+            }
+        }
+        if err == "invalid_dpop_proof" && override_iat is .None && server_time is .Some(st) {
+            override_iat = .Some(st)
+            result = post_refresh_once(client, refresh_token, dpop_key, active_nonce, override_iat, timeout_ms)?
+            continue
+        }
+        break
+    }
+
+    let doc = pi_ai.utils.json.parse_json_obj(result.body)
+    let access = match doc { .Some(d) => pi_ai.utils.json.json_str(d, "access_token") ?? "", .None => "" }
+    if result.status != 200u16 || access.is_empty() {
+        let err = match doc { .Some(d) => pi_ai.utils.json.json_str(d, "error") ?? "", .None => "" }
+        if err == "invalid_grant" || err == "unauthorized_client" {
+            fail pi_ai.auth.types.OAuthError.Denied(SIGN_IN_AGAIN_MESSAGE)
+        }
+        fail describe_token_error("Google token refresh failed", result.status, result.body)
+    }
+    let next_nonce: Option<str> = match result.header("dpop-nonce") {
+        .Some(n) if !n.is_empty() => .Some(move n),
+        _ => active_nonce,
+    }
+    let expires_in = match doc {
+        .Some(d) => pi_ai.utils.json.json_u64(d, "expires_in") ?? DEFAULT_EXPIRES_IN_SECS,
+        .None => DEFAULT_EXPIRES_IN_SECS,
+    }
+    let refreshed_refresh = match doc {
+        .Some(d) => match pi_ai.utils.json.json_str(d, "refresh_token") {
+            .Some(r) if !r.is_empty() => std.Redacted.new(move r),
+            _ => refresh_token.clone(),
+        },
+        .None => refresh_token.clone(),
+    }
+    pi_ai.auth.types.OAuthToken {
+        access: std.Redacted.new(move access),
+        refresh: move refreshed_refresh,
+        expires: pi_ai.auth.oauth.http.now_epoch_ms() + (expires_in.to_i64() * 1000i64),
+        dpop_jwk: .Some(dpop_key.to_json_redacted()),
+        dpop_nonce: move next_nonce,
+    }
+}
+
+/// Parses an RFC 7231 IMF-fixdate header (`Wed, 21 Oct 2015 07:28:00 GMT`) into Unix epoch seconds.
+pub fn parse_http_date_epoch_secs(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    let parts = trimmed.split(" ")
+    let tokens: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() {
+            tokens.push(p.clone())
+        }
+    }
+    // Expected: ["Wed,", "21", "Oct", "2015", "07:28:00", "GMT"]
+    if tokens.len() < 6u64 {
+        return .None
+    }
+    let day_opt: Option<i64> = try std.num.parse_i64(tokens[1u64])
+    let day = day_opt ?? return .None
+    let month = parse_month_abbr(tokens[2u64]) ?? return .None
+    let year_opt: Option<i64> = try std.num.parse_i64(tokens[3u64])
+    let year = year_opt ?? return .None
+    let hms = tokens[4u64].split(":")
+    if hms.len() != 3u64 {
+        return .None
+    }
+    let hour_opt: Option<i64> = try std.num.parse_i64(hms[0u64])
+    let hour = hour_opt ?? return .None
+    let min_opt: Option<i64> = try std.num.parse_i64(hms[1u64])
+    let min = min_opt ?? return .None
+    let sec_opt: Option<i64> = try std.num.parse_i64(hms[2u64])
+    let sec = sec_opt ?? return .None
+    if day < 1i64 || day > 31i64 || hour < 0i64 || hour > 23i64 || min < 0i64 || min > 59i64 || sec < 0i64 || sec > 60i64 {
+        return .None
+    }
+    let days = days_from_civil(year, month, day)
+    .Some((days * 86_400i64) + (hour * 3600i64) + (min * 60i64) + sec)
+}
+
+priv fn post_refresh_once(
+    client: GoogleAiUltraClient,
+    refresh_token: std.Redacted<str>,
+    dpop_key: EcPrivateJwk,
+    nonce: Option<str>,
+    override_iat: Option<i64>,
+    timeout_ms: Option<u64> = .None,
+) -> pi_ai.auth.types.HttpCallResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { pi_ai.auth.types.OAuthError } {
+    let jti = pi_ai.auth.oauth.pkce.random_base64url(24u64)?
+    let iat = override_iat ?? (pi_ai.auth.oauth.http.now_epoch_ms() / 1000i64)
+    let proof = create_dpop_proof(
+        dpop_key,
+        DpopProofClaims {
+            jti: move jti,
+            htu: client.token_url.clone(),
+            htm: "POST",
+            nonce: nonce.clone(),
+            iat: iat,
+        },
+    )?
+    post_token(
+        client,
+        [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.expose().to_owned()),
+        ],
+        proof,
+        timeout_ms,
+    )?
+}
+
+priv fn post_token(
+    client: GoogleAiUltraClient,
+    params: [(str, str)],
+    dpop_proof: str,
+    timeout_ms: Option<u64> = .None,
+) -> pi_ai.auth.types.HttpCallResponse needs { http.Client } fails { pi_ai.auth.types.OAuthError } {
+    let fields: Vec<(str, str)> = []
+    for p in params {
+        fields.push((p.0.clone(), p.1.clone()))
+    }
+    fields.push(("client_id", client.client_id.clone()))
+    fields.push(("client_secret", client.client_secret.expose().to_owned()))
+    let form = pi_ai.auth.oauth.http.form_encode(fields.view_of())
+    pi_ai.auth.oauth.http.http_post_form(
+        client.token_url,
+        form,
+        [("DPoP", dpop_proof.clone())],
+        .Some(timeout_ms ?? REQUEST_TIMEOUT_MS),
+    )?
+}
+
+priv fn describe_token_error(
+    prefix: str,
+    status: u16,
+    raw_body: str,
+) -> pi_ai.auth.types.OAuthError {
+    pi_ai.auth.types.OAuthError.HttpFailed(
+        pi_ai.auth.oauth.http.format_http_error(prefix, status, raw_body),
+    )
+}
+
+priv fn contains_space_token(haystack: str, needle: str) -> bool {
+    for tok in haystack.split(" ") {
+        if tok == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_month_abbr(s: str) -> Option<i64> {
+    if s == "Jan" { return .Some(1i64) }
+    if s == "Feb" { return .Some(2i64) }
+    if s == "Mar" { return .Some(3i64) }
+    if s == "Apr" { return .Some(4i64) }
+    if s == "May" { return .Some(5i64) }
+    if s == "Jun" { return .Some(6i64) }
+    if s == "Jul" { return .Some(7i64) }
+    if s == "Aug" { return .Some(8i64) }
+    if s == "Sep" { return .Some(9i64) }
+    if s == "Oct" { return .Some(10i64) }
+    if s == "Nov" { return .Some(11i64) }
+    if s == "Dec" { return .Some(12i64) }
+    .None
+}
+
+// Howard Hinnant's civil-to-days algorithm relative to 1970-01-01.
+priv fn days_from_civil(year_in: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year_in - 1i64 } else { year_in }
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - (era * 400i64)
+    let m_adj = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (((153i64 * m_adj) + 2i64) / 5i64) + day - 1i64
+    let doe = (yoe * 365i64) + (yoe / 4i64) - (yoe / 100i64) + doy
+    (era * 146_097i64) + doe - 719_468i64
+}
+
+priv fn decode_jwk_scalar(d_secret: std.Redacted<str>) -> [u8; 32] fails { pi_ai.auth.types.OAuthError } {
+    let raw_bytes = std.bytes.of_str(d_secret.expose())
+    let decoded = try {
+        std.enc.base64_decode_vec(raw_bytes.view_of(), .UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail pi_ai.auth.types.OAuthError.InvalidResponse(SIGN_IN_AGAIN_MESSAGE),
+    }
+    if decoded.len() == 0u64 || decoded.len() > 32u64 {
+        fail pi_ai.auth.types.OAuthError.InvalidResponse(SIGN_IN_AGAIN_MESSAGE)
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let offset = 32u64 - decoded.len()
+    for i in 0u64..decoded.len() {
+        out[offset + i] = decoded[i]
+    }
+    out
+}
+
+priv fn slice_to_bytes32(src: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let n = if src.len < 32u64 { src.len } else { 32u64 }
+    for i in 0u64..n {
+        out[i] = src[i]
+    }
+    out
+}
+
+priv fn rfc6979_hmac_step(
+    k: [u8; 32],
+    v: [u8; 32],
+    sep: u8,
+    x_oct: [u8; 32],
+    h1_oct: [u8; 32],
+) -> [u8; 32] {
+    let buf: [u8; 97] = [0u8; 97]
+    for i in 0u64..32u64 {
+        buf[i] = v[i]
+        buf[33u64 + i] = x_oct[i]
+        buf[65u64 + i] = h1_oct[i]
+    }
+    buf[32u64] = sep
+    std.crypto.hmac_sha256(k[0u64..32u64], buf[0u64..97u64])
+}
+
+// --- Pure Blood NIST P-256 (secp256r1) 256-bit arithmetic ---
+
+@derive(Copy, Eq)
+priv struct U256 {
+    l0: u64,
+    l1: u64,
+    l2: u64,
+    l3: u64,
+}
+
+priv const U256_ZERO: U256 = U256 { l0: 0u64, l1: 0u64, l2: 0u64, l3: 0u64 }
+priv const U256_ONE: U256 = U256 { l0: 1u64, l1: 0u64, l2: 0u64, l3: 0u64 }
+
+priv const P256_P: U256 = U256 {
+    l0: 0xffffffffffffffffu64,
+    l1: 0x00000000ffffffffu64,
+    l2: 0x0000000000000000u64,
+    l3: 0xffffffff00000001u64,
+}
+priv const P256_P_MINUS_2: U256 = U256 {
+    l0: 0xfffffffffffffffdu64,
+    l1: 0x00000000ffffffffu64,
+    l2: 0x0000000000000000u64,
+    l3: 0xffffffff00000001u64,
+}
+priv const P256_B: U256 = U256 {
+    l0: 0x3bce3c3e27d2604bu64,
+    l1: 0x651d06b0cc53b0f6u64,
+    l2: 0xb3ebbd55769886bcu64,
+    l3: 0x5ac635d8aa3a93e7u64,
+}
+priv const P256_N: U256 = U256 {
+    l0: 0xf3b9cac2fc632551u64,
+    l1: 0xbce6faada7179e84u64,
+    l2: 0xffffffffffffffffu64,
+    l3: 0xffffffff00000000u64,
+}
+priv const P256_N_MINUS_2: U256 = U256 {
+    l0: 0xf3b9cac2fc63254fu64,
+    l1: 0xbce6faada7179e84u64,
+    l2: 0xffffffffffffffffu64,
+    l3: 0xffffffff00000000u64,
+}
+priv const P256_GX: U256 = U256 {
+    l0: 0xf4a13945d898c296u64,
+    l1: 0x77037d812deb33a0u64,
+    l2: 0xf8bce6e563a440f2u64,
+    l3: 0x6b17d1f2e12c4247u64,
+}
+priv const P256_GY: U256 = U256 {
+    l0: 0xcbb6406837bf51f5u64,
+    l1: 0x2bce33576b315eceu64,
+    l2: 0x8ee7eb4a7c0f9e16u64,
+    l3: 0x4fe342e2fe1a7f9bu64,
+}
+
+priv struct JacPoint {
+    x: U256,
+    y: U256,
+    z: U256,
+    inf: bool,
+}
+
+priv fn jac_inf() -> JacPoint {
+    JacPoint { x: U256_ZERO, y: U256_ONE, z: U256_ZERO, inf: true }
+}
+
+priv fn p256_generator_jac() -> JacPoint {
+    JacPoint { x: P256_GX, y: P256_GY, z: U256_ONE, inf: false }
+}
+
+priv fn u256_is_zero(a: U256) -> bool {
+    a.l0 == 0u64 && a.l1 == 0u64 && a.l2 == 0u64 && a.l3 == 0u64
+}
+
+priv fn u256_gte(a: U256, b: U256) -> bool {
+    if a.l3 != b.l3 { return a.l3 > b.l3 }
+    if a.l2 != b.l2 { return a.l2 > b.l2 }
+    if a.l1 != b.l1 { return a.l1 > b.l1 }
+    a.l0 >= b.l0
+}
+
+priv fn is_valid_p256_scalar(k: U256) -> bool {
+    !u256_is_zero(k) && !u256_gte(k, P256_N)
+}
+
+priv fn u256_bit(a: U256, bit: u64) -> bool {
+    let limb = if bit < 64u64 {
+        a.l0
+    } else if bit < 128u64 {
+        a.l1
+    } else if bit < 192u64 {
+        a.l2
+    } else {
+        a.l3
+    }
+    ((limb >> (bit & 63u64)) & 1u64) != 0u64
+}
+
+priv fn u256_from_be(b: [u8; 32]) -> U256 {
+    U256 {
+        l3: be_u64(b, 0u64),
+        l2: be_u64(b, 8u64),
+        l1: be_u64(b, 16u64),
+        l0: be_u64(b, 24u64),
+    }
+}
+
+priv fn u256_to_be(a: U256) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    put_be_u64(mut out, 0u64, a.l3)
+    put_be_u64(mut out, 8u64, a.l2)
+    put_be_u64(mut out, 16u64, a.l1)
+    put_be_u64(mut out, 24u64, a.l0)
+    out
+}
+
+priv fn be_u64(b: [u8; 32], off: u64) -> u64 {
+    (b[off].to_u64() << 56u64)
+        | (b[off + 1u64].to_u64() << 48u64)
+        | (b[off + 2u64].to_u64() << 40u64)
+        | (b[off + 3u64].to_u64() << 32u64)
+        | (b[off + 4u64].to_u64() << 24u64)
+        | (b[off + 5u64].to_u64() << 16u64)
+        | (b[off + 6u64].to_u64() << 8u64)
+        | b[off + 7u64].to_u64()
+}
+
+priv fn put_be_u64(mut out: [u8; 32], off: u64, v: u64) {
+    out[off] = ((v >> 56u64) & 0xffu64).to_u8()
+    out[off + 1u64] = ((v >> 48u64) & 0xffu64).to_u8()
+    out[off + 2u64] = ((v >> 40u64) & 0xffu64).to_u8()
+    out[off + 3u64] = ((v >> 32u64) & 0xffu64).to_u8()
+    out[off + 4u64] = ((v >> 24u64) & 0xffu64).to_u8()
+    out[off + 5u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    out[off + 6u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    out[off + 7u64] = (v & 0xffu64).to_u8()
+}
+
+@overflow(wrap)
+priv fn add_u64_carry(a: u64, b: u64, carry_in: u64) -> (u64, u64) {
+    let s1 = a + b
+    let c1 = if s1 < a { 1u64 } else { 0u64 }
+    let s2 = s1 + carry_in
+    let c2 = if s2 < s1 { 1u64 } else { 0u64 }
+    (s2, c1 + c2)
+}
+
+@overflow(wrap)
+priv fn sub_u64_borrow(a: u64, b: u64, borrow_in: u64) -> (u64, u64) {
+    let d1 = a - b
+    let b1 = if a < b { 1u64 } else { 0u64 }
+    let d2 = d1 - borrow_in
+    let b2 = if d1 < borrow_in { 1u64 } else { 0u64 }
+    (d2, b1 + b2)
+}
+
+priv fn u256_add_carry(a: U256, b: U256) -> (U256, u64) {
+    let (r0, c0) = add_u64_carry(a.l0, b.l0, 0u64)
+    let (r1, c1) = add_u64_carry(a.l1, b.l1, c0)
+    let (r2, c2) = add_u64_carry(a.l2, b.l2, c1)
+    let (r3, c3) = add_u64_carry(a.l3, b.l3, c2)
+    (U256 { l0: r0, l1: r1, l2: r2, l3: r3 }, c3)
+}
+
+priv fn u256_sub_borrow(a: U256, b: U256) -> (U256, u64) {
+    let (r0, b0) = sub_u64_borrow(a.l0, b.l0, 0u64)
+    let (r1, b1) = sub_u64_borrow(a.l1, b.l1, b0)
+    let (r2, b2) = sub_u64_borrow(a.l2, b.l2, b1)
+    let (r3, b3) = sub_u64_borrow(a.l3, b.l3, b2)
+    (U256 { l0: r0, l1: r1, l2: r2, l3: r3 }, b3)
+}
+
+priv fn mod_add(a: U256, b: U256, m: U256) -> U256 {
+    let (sum, carry) = u256_add_carry(a, b)
+    if carry != 0u64 || u256_gte(sum, m) {
+        return u256_sub_borrow(sum, m).0
+    }
+    sum
+}
+
+priv fn mod_sub(a: U256, b: U256, m: U256) -> U256 {
+    let (diff, borrow) = u256_sub_borrow(a, b)
+    if borrow != 0u64 {
+        return u256_add_carry(diff, m).0
+    }
+    diff
+}
+
+priv fn mod_mul(a: U256, b: U256, m: U256) -> U256 {
+    let acc = U256_ZERO
+    let cur = a
+    for bit in 0u64..256u64 {
+        if u256_bit(b, bit) {
+            acc = mod_add(acc, cur, m)
+        }
+        cur = mod_add(cur, cur, m)
+    }
+    acc
+}
+
+priv fn mod_inv(a: U256, m: U256, exp: U256) -> U256 {
+    let acc = U256_ONE
+    let base = a
+    for bit in 0u64..256u64 {
+        if u256_bit(exp, bit) {
+            acc = mod_mul(acc, base, m)
+        }
+        base = mod_mul(base, base, m)
+    }
+    acc
+}
+
+priv fn fp_add(a: U256, b: U256) -> U256 { mod_add(a, b, P256_P) }
+priv fn fp_sub(a: U256, b: U256) -> U256 { mod_sub(a, b, P256_P) }
+priv fn fp_mul(a: U256, b: U256) -> U256 { mod_mul(a, b, P256_P) }
+priv fn fp_sq(a: U256) -> U256 { mod_mul(a, a, P256_P) }
+
+priv fn is_on_p256_curve(x: U256, y: U256) -> bool {
+    let lhs = fp_sq(y)
+    let x2 = fp_sq(x)
+    let x3 = fp_mul(x2, x)
+    let three_x = fp_add(fp_add(x, x), x)
+    let rhs = fp_add(fp_sub(x3, three_x), P256_B)
+    lhs == rhs
+}
+
+// Jacobian doubling for a = -3 (dbl-2001-b).
+priv fn jac_double(p: JacPoint) -> JacPoint {
+    if p.inf || u256_is_zero(p.y) {
+        return jac_inf()
+    }
+    let delta = fp_sq(p.z)
+    let gamma = fp_sq(p.y)
+    let beta = fp_mul(p.x, gamma)
+    let x_minus_d = fp_sub(p.x, delta)
+    let x_plus_d = fp_add(p.x, delta)
+    let prod = fp_mul(x_minus_d, x_plus_d)
+    let alpha = fp_add(fp_add(prod, prod), prod)
+    let beta2 = fp_add(beta, beta)
+    let beta4 = fp_add(beta2, beta2)
+    let beta8 = fp_add(beta4, beta4)
+    let x3 = fp_sub(fp_sq(alpha), beta8)
+    let y_plus_z = fp_add(p.y, p.z)
+    let z3 = fp_sub(fp_sub(fp_sq(y_plus_z), gamma), delta)
+    let gamma_sq = fp_sq(gamma)
+    let gamma_sq2 = fp_add(gamma_sq, gamma_sq)
+    let gamma_sq4 = fp_add(gamma_sq2, gamma_sq2)
+    let gamma_sq8 = fp_add(gamma_sq4, gamma_sq4)
+    let y3 = fp_sub(fp_mul(alpha, fp_sub(beta4, x3)), gamma_sq8)
+    JacPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+// Jacobian addition (add-2007-bl).
+priv fn jac_add(p: JacPoint, q: JacPoint) -> JacPoint {
+    if p.inf { return q }
+    if q.inf { return p }
+    let z1z1 = fp_sq(p.z)
+    let z2z2 = fp_sq(q.z)
+    let u1 = fp_mul(p.x, z2z2)
+    let u2 = fp_mul(q.x, z1z1)
+    let s1 = fp_mul(fp_mul(p.y, q.z), z2z2)
+    let s2 = fp_mul(fp_mul(q.y, p.z), z1z1)
+    if u1 == u2 {
+        if s1 == s2 {
+            return jac_double(p)
+        }
+        return jac_inf()
+    }
+    let h = fp_sub(u2, u1)
+    let h2 = fp_add(h, h)
+    let i = fp_sq(h2)
+    let j = fp_mul(h, i)
+    let s_diff = fp_sub(s2, s1)
+    let r = fp_add(s_diff, s_diff)
+    let v = fp_mul(u1, i)
+    let v2 = fp_add(v, v)
+    let x3 = fp_sub(fp_sub(fp_sq(r), j), v2)
+    let s1j = fp_mul(s1, j)
+    let y3 = fp_sub(fp_mul(r, fp_sub(v, x3)), fp_add(s1j, s1j))
+    let z_sum = fp_add(p.z, q.z)
+    let z3 = fp_mul(fp_sub(fp_sub(fp_sq(z_sum), z1z1), z2z2), h)
+    JacPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn jac_scalar_mul(base: JacPoint, scalar: U256) -> JacPoint {
+    let acc = jac_inf()
+    let cur = base
+    for bit in 0u64..256u64 {
+        if u256_bit(scalar, bit) {
+            acc = jac_add(acc, cur)
+        }
+        cur = jac_double(cur)
+    }
+    acc
+}
+
+priv fn jac_to_affine(p: JacPoint) -> (U256, U256) {
+    let z_inv = mod_inv(p.z, P256_P, P256_P_MINUS_2)
+    let z_inv2 = fp_sq(z_inv)
+    let z_inv3 = fp_mul(z_inv2, z_inv)
+    (fp_mul(p.x, z_inv2), fp_mul(p.y, z_inv3))
+}
+
+priv fn p256_public_affine(d: U256) -> (U256, U256) {
+    let pt = jac_scalar_mul(p256_generator_jac(), d)
+    jac_to_affine(pt)
+}

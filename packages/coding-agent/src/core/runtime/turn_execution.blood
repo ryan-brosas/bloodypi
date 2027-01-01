@@ -12,25 +12,30 @@ pub fn run_turn_with_runtime_host(
     mut session: pi_coding_agent.core.session.SessionManager,
     mut catalog_state: pi_coding_agent.core.tools.catalog.ToolCatalogState,
     tools: pi_coding_agent.core.tools.registry.ToolRegistry,
-    worker_pool: pi_bloodmode.workers.WorkerPool,
-    model: pi_ai.models.ModelSpec,
+    worker_pool: pi_bloodmode.exec.workers.WorkerPool,
+    model: pi_ai.model_types.ChatModel,
     thinking: pi_ai.types.ThinkingLevel,
     explicit_api_key: Option<std.Redacted<str>>,
     history: [pi_ai.types.Message],
     prompts: Vec<pi_ai.types.Message>,
     live: pi_agent.loop.LiveQueues,
     system_prompt: str,
-    prompt_span_id: u64,
+    prompt_span: pi_telemetry.TelemetryContextHandle,
     cancel: std.tasks.CancelToken,
     on_event: |pi_agent.events.AgentEvent| -> (),
 ) -> pi_agent.loop.LoopResult needs {
     http.Client,
+    http.HostLookup,
     pi_coding_agent.core.tools.mutation_queue.FileMutationQueue,
-    pi_telemetry.memory.Telemetry,
+    pi_telemetry.Telemetry,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
     std.sys.Process,
+    std.sys.Random,
+    std.sys.TlsRoots, tls.Tls,
     std.tasks.Tasks,
 } {
     let codemode_mode = services.effective_codemode_mode()
@@ -44,6 +49,45 @@ pub fn run_turn_with_runtime_host(
         thinking,
     )
 
+    // Resolve stored secret refs before moving session/catalog into handles so unresolved "$VAR"/"!cmd"
+    // entries fail closed without touching Models.stream_cancellable.
+    let chat_api_key = match explicit_api_key {
+        .Some(k) => Option<std.Redacted<str>>.Some(k.clone()),
+        .None => {
+            if model.api_key_override is .Some(_) {
+                pi_coding_agent.core.model_catalog.resolve_model_api_key(model, .AllowShellCommands)
+            } else {
+                match pi_coding_agent.core.model_catalog.resolve_stored_api_key_ref_checked(
+                    model.provider,
+                    services.credential_auth_path(),
+                ) {
+                    .NotARef => Option<std.Redacted<str>>.None,
+                    .Resolved(tok) => Option<std.Redacted<str>>.Some(move tok),
+                    .UnresolvedRef => {
+                        let detail = "Stored credential reference for provider \"${model.provider}\" could not be resolved"
+                        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                        let failure = pi_ai.types.Message {
+                            role: .Assistant,
+                            timestamp: now_ms,
+                            stop_reason: .Some(.Error),
+                            error_message: .Some(detail.clone()),
+                            provider: .Some(model.provider.clone()),
+                            model: .Some(model.id.clone()),
+                            api: .Some(pi_ai.model_types.chat_api_to_str(model.api)),
+                        }
+                        on_event(.MessageEnd { message: failure.clone() })
+                        on_event(.AgentSettled { aborted: true })
+                        return pi_agent.loop.LoopResult {
+                            new_messages: [move failure],
+                            aborted: true,
+                            error_message: .Some(move detail),
+                        }
+                    },
+                }
+            }
+        },
+    }
+
     let dummy_sm = pi_coding_agent.core.session.SessionManager.in_memory(services.cwd, "active", "0")
     let live_sm = std.mem.replace(mut session, move dummy_sm)
     let session_handle = pi_coding_agent.core.runtime.tool_host.SharedSessionHandle.new(move live_sm)
@@ -54,41 +98,41 @@ pub fn run_turn_with_runtime_host(
 
     let env_snap = pi_coding_agent.extensions.codemode.exec.capture_env_snapshot()
     let env_snap_for_host = pi_coding_agent.extensions.codemode.exec.capture_env_snapshot()
-    let chat_api_key = match explicit_api_key {
-        .Some(k) => Option<std.Redacted<str>>.Some(k.clone()),
-        .None => pi_coding_agent.core.model_catalog.resolve_model_api_key(model, .AllowShellCommands),
+    let model_cfg = pi_coding_agent.extensions.codemode.models.ModelBridgeConfig {
+        snapshot: services.catalog.share(),
+        env_snap: pi_coding_agent.extensions.codemode.exec.capture_env_snapshot(),
+        session_id: .Some(move active_session_id),
+        explicit_key: pi_coding_agent.core.secrets.clone_opt_redacted(explicit_api_key),
+        explicit_key_provider: if explicit_api_key is .Some(_) {
+            .Some(model.provider.clone())
+        } else {
+            .None
+        },
     }
-    let model_cfg = pi_coding_agent.extensions.codemode.models.config_from_paths(
-        services.paths,
-        .Some(move active_session_id),
-        pi_coding_agent.core.secrets.clone_opt_redacted(explicit_api_key),
-    )
-    model_cfg.explicit_key_provider = if explicit_api_key is .Some(_) {
-        .Some(model.provider.clone())
-    } else {
-        .None
-    }
+    defer model_cfg.close()
 
     let host_cfg = pi_coding_agent.core.runtime.tool_host.AgentToolHostConfig {
         registry: pi_coding_agent.core.runtime.prompt_assembly.clone_tool_registry(tools),
         mcp: services.mcp.share(),
         session: session_handle.share(),
         paths: pi_coding_agent.core.runtime.prompt_assembly.clone_agent_paths(services.paths),
+        extensions: services.extensions.clone(),
         codemode_mode: codemode_mode,
         bloodmode_dispatch: .LegacyCompatible,
         explicit_api_key: pi_coding_agent.core.secrets.clone_opt_redacted(explicit_api_key),
         session_meta: move session_meta,
         env_snap: move env_snap_for_host,
-        parent_span_id: prompt_span_id,
+        parent_span: prompt_span.clone_handle(),
     }
 
+    let base_headers = pi_coding_agent.core.client_identity.default_request_headers(model.provider, model.base_url)
     let loop_cfg = pi_agent.loop.Config {
         model: model.clone(),
         thinking: thinking,
         api_key: move chat_api_key,
         auth_path: services.credential_auth_path(),
         system_prompt: system_prompt.clone(),
-        headers: pi_coding_agent.core.client_identity.default_request_headers(model.provider, model.base_url),
+        headers: services.extensions.apply_headers(base_headers.view_of()),
         retry: services.settings.effective.retry.stream_policy(),
         steering_mode: queue_mode_to_delivery(services.settings.effective.steering),
         follow_up_mode: queue_mode_to_delivery(services.settings.effective.follow_up),
@@ -101,12 +145,15 @@ pub fn run_turn_with_runtime_host(
         pi_coding_agent.extensions.codemode.models.CatalogModelBridge(model_cfg),
         pi_coding_agent.core.runtime.tool_host.RuntimeMcpBridge(services.mcp, env_snap),
         pi_coding_agent.core.runtime.tool_host.SharedToolCatalog(catalog_handle),
-        pi_bloodmode.workers.LiveWorkerGate(worker_pool),
+        pi_bloodmode.exec.workers.LiveWorkerGate(worker_pool),
+        pi_coding_agent.core.extensions.runner.RegistryExtensionHost(services.extensions),
     } {
         provide {
             pi_coding_agent.core.runtime.tool_host.AgentToolHost(host_cfg),
+            pi_coding_agent.core.extensions.runner.ExtensionAgentHooks,
+            pi_agent.loop.ModelsStreamProvider(services.catalog.models),
         } {
-            pi_agent.loop.run_agent_loop_live(
+            pi_agent.loop.run_agent_loop_live_with_hooks(
                 loop_cfg,
                 history,
                 prompts,
@@ -208,7 +255,7 @@ pub fn session_write_failure(
 // Preserves a clamped level (e.g. xhigh running as high) instead of overwriting the branch request (#11451).
 pub fn record_thinking_level_for_branch(
     mut session: pi_coding_agent.core.session.SessionManager,
-    model: pi_ai.models.ModelSpec,
+    model: pi_ai.model_types.ChatModel,
     thinking: pi_ai.types.ThinkingLevel,
     ts_str: str,
 ) needs { std.sys.Clock } {
@@ -280,8 +327,8 @@ pub fn observe_turn_mutations(
                     if pi_coding_agent.core.tools.map.extract_mutation_path(name, arguments_json) is .Some(path) {
                         pi_coding_agent.core.tools.map.observe_map_mutation(mut rt, cwd, path, now_ms)
                     } else if name == "map" {
-                        if pi_ai.parse_json_obj(arguments_json) is .Some(doc) {
-                            if pi_ai.json_str(doc, "root") is .Some(r) {
+                        if pi_ai.utils.json.parse_json_obj(arguments_json) is .Some(doc) {
+                            if pi_ai.utils.json.json_str(doc, "root") is .Some(r) {
                                 if !r.trim().is_empty() {
                                     let _ = rt.bind_root(cwd, .Some(r.trim()))
                                 }
@@ -311,7 +358,7 @@ pub fn extract_http_status_code(err_msg: str) -> Option<u16> {
 
 pub fn extract_bash_exit_code(structured_json: Option<str>, is_error: bool) -> i32 {
     if structured_json is .Some(raw) {
-        if pi_ai.parse_json_obj(raw) is .Some(doc) {
+        if pi_ai.utils.json.parse_json_obj(raw) is .Some(doc) {
             if pi_coding_agent.core.tools.result.parse_opt_i64(doc, "exit_code") is .Some(code) {
                 return code.to_i32()
             }
@@ -321,7 +368,7 @@ pub fn extract_bash_exit_code(structured_json: Option<str>, is_error: bool) -> i
 }
 
 priv fn clamp_thinking_level_for_model(
-    model: pi_ai.models.ModelSpec,
+    model: pi_ai.model_types.ChatModel,
     level: pi_ai.types.ThinkingLevel,
 ) -> pi_ai.types.ThinkingLevel {
     if !model.reasoning {

@@ -1,0 +1,335 @@
+// Tests for pi_bloodmode.exec.journal (pi-fabric.durable-journal.v1) crash replay, canonical digests, intent durability, and corruption/mismatch refusal.
+namespace pi_bloodmode.exec.journal_tests
+
+priv layer CountingDispatcher(
+    calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): pi_bloodmode.registry.ActionDispatcher {
+    fn dispatch(
+        ref_str: str,
+        args_json: str,
+        _ctx: pi_bloodmode.registry.ActionDispatchContext,
+    ) -> pi_bloodmode.registry.ActionDispatchResult {
+        let count = std.sync.Shared.with_mutex(calls) { mut v =>
+            v.push("${ref_str}:${args_json}")
+            v.len()
+        }
+        .Ok { result_json: "{\"ref\":${std.json.encode(ref_str)},\"callNo\":${count}}" }
+    }
+}
+
+priv layer AllowAllApproval: pi_bloodmode.registry.approval.ApprovalBridge {
+    fn request_approval(
+        _req: pi_bloodmode.registry.approval.ApprovalRequest,
+        _cancel: std.tasks.CancelToken,
+    ) -> pi_bloodmode.registry.approval.ApprovalOutcome {
+        .AllowOnce
+    }
+}
+
+priv layer PassWorkerGate: pi_bloodmode.exec.workers.WorkerGate {
+    fn reserve(_max_workers: u64, _timeout_ms: Option<u64>, _cancel: std.tasks.CancelToken) -> pi_bloodmode.exec.workers.AdmitResult {
+        .Reserved { ticket: 1u64 }
+    }
+    fn release(_ticket: u64) {}
+}
+
+priv fn make_journal_service() -> pi_bloodmode.exec.ExecutionService {
+    let cfg = pi_bloodmode.config.default_config()
+    cfg.executor.zero_vm_bypass = false
+    let reg = pi_bloodmode.registry.ActionRegistry.new(cfg.approvals)
+    let _ = reg.register_provider("pi", "Pi tools", pi_bloodmode.registry.bindings.MountOptions {})
+    let _ = reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+        action_ref: pi_bloodmode.protocol.ActionRef { provider: "pi", action: "read" },
+        name: "read",
+        description: "Read file",
+        input_schema: std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+        risk: .Read,
+        footprint: .ReadOnly,
+    })
+    let _ = reg.register_action(pi_bloodmode.protocol.ActionDescriptor {
+        action_ref: pi_bloodmode.protocol.ActionRef { provider: "pi", action: "write" },
+        name: "write",
+        description: "Write file",
+        input_schema: std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+        risk: .Write,
+        footprint: .WorkspaceWrite,
+    })
+    pi_bloodmode.exec.ExecutionService.new(cfg, move reg)
+}
+
+test "journal: canonical identity digest is key-order invariant and sensitive to drift" {
+    let p1 = Map.new<str, str>()
+    p1.insert("b", "two")
+    p1.insert("a", "one")
+    let p2 = Map.new<str, str>()
+    p2.insert("a", "one")
+    p2.insert("b", "two")
+
+    let id1 = pi_bloodmode.exec.journal.JournalIdentity {
+        code: "return pi.read({ path = 'x' })",
+        payloads: move p1,
+        settings_json: "{\"b\":2,\"a\":1}",
+    }
+    let id2 = pi_bloodmode.exec.journal.JournalIdentity {
+        code: "return pi.read({ path = 'x' })",
+        payloads: move p2,
+        settings_json: "{\"a\":1,\"b\":2}",
+    }
+    let d1 = pi_bloodmode.exec.journal.compute_identity_digest(id1)
+    let d2 = pi_bloodmode.exec.journal.compute_identity_digest(id2)
+    assert d1 == d2
+    assert !d1.is_empty()
+
+    let id_code = pi_bloodmode.exec.journal.JournalIdentity {
+        code: "return pi.read({ path = 'y' })",
+        settings_json: "{\"a\":1,\"b\":2}",
+    }
+    assert pi_bloodmode.exec.journal.compute_identity_digest(id_code) != d1
+
+    let id_eng = pi_bloodmode.exec.journal.JournalIdentity {
+        code: "return pi.read({ path = 'x' })",
+        settings_json: "{\"a\":1,\"b\":2}",
+        engine_tag: "other-engine",
+    }
+    assert pi_bloodmode.exec.journal.compute_identity_digest(id_eng) != d1
+}
+
+test "journal: create, record completions, and deterministic resume replay" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bm-journal-replay-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let jpath = std.path.join(td.path(), "exec.journal")
+        let ident = pi_bloodmode.exec.journal.JournalIdentity {
+            code: "local a = pi.read({path='a'}); return pi.write({path='b', content=a})",
+            settings_json: "{\"profile\":\"additive\"}",
+        }
+        let j1 = match pi_bloodmode.exec.journal.ExecJournal.create(jpath, ident, 42u64, 1_000u64) {
+            .Ok(j) => move j,
+            .Err(e) => { assert false; return },
+        }
+        assert j1.header.format == pi_bloodmode.exec.journal.JOURNAL_FORMAT
+        assert j1.header.seed == 42u64
+        assert j1.header.started_at_ms == 1_000u64
+        let hdr_digest = j1.header_digest.clone()
+
+        // Call #1: repeatable read needs no intent before completion.
+        let p1 = j1.plan_call(1u64, "pi.read", "{\"path\":\"a\"}", true)
+        assert p1 == .ExecuteLive { needs_intent: false }
+        assert j1.record_completion(
+            1u64, "pi.read", "{\"path\":\"a\"}",
+            .Ok { result_json: "{\"content\":\"hello\"}" },
+            1_050u64,
+            pi_bloodmode.exec.journal.CompletionMeta { repeatable_read: true },
+        ) is .Ok(_)
+
+        // Call #2: non-repeatable write requires intent persisted before execution.
+        let p2 = j1.plan_call(2u64, "pi.write", "{\"path\":\"b\",\"content\":\"hello\"}", false)
+        assert p2 == .ExecuteLive { needs_intent: true }
+        assert j1.record_intent(2u64, "pi.write", "{\"path\":\"b\",\"content\":\"hello\"}") is .Ok(_)
+        assert j1.record_completion(
+            2u64, "pi.write", "{\"path\":\"b\",\"content\":\"hello\"}",
+            .Ok { result_json: "{\"ok\":true}" },
+            1_120u64,
+            pi_bloodmode.exec.journal.CompletionMeta {},
+        ) is .Ok(_)
+        j1.close()
+
+        // Resume replays both calls deterministically and advances virtual clock.
+        let j2 = match pi_bloodmode.exec.journal.ExecJournal.resume(jpath, .Some(hdr_digest), ident) {
+            .Ok(j) => move j,
+            .Err(_) => { assert false; return },
+        }
+        assert j2.resuming
+        assert j2.header.seed == 42u64
+        assert j2.replay.len() == 2u64
+
+        let rp1 = j2.plan_call(1u64, "pi.read", "{\"path\":\"a\"}", true)
+        assert rp1 is .Replay { .. }
+        let rec1 = match j2.advance_replay() {
+            .Ok(r) => move r,
+            .Err(_) => { assert false; return },
+        }
+        assert rec1.outcome == .Ok { result_json: "{\"content\":\"hello\"}" }
+        assert j2.clock.now_ms() == 1_050u64
+
+        let rp2 = j2.plan_call(2u64, "pi.write", "{\"content\":\"hello\",\"path\":\"b\"}", false)
+        assert rp2 is .Replay { .. }
+        let rec2 = match j2.advance_replay() {
+            .Ok(r) => move r,
+            .Err(_) => { assert false; return },
+        }
+        assert rec2.outcome == .Ok { result_json: "{\"ok\":true}" }
+        assert j2.clock.now_ms() == 1_120u64
+        assert j2.check_uncompleted_intents().is_none()
+        j2.close()
+    }
+}
+
+test "journal: refuses ambiguous interrupted non-repeatable effect while allowing repeatable reads" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bm-journal-ambig-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let jpath = std.path.join(td.path(), "ambig.journal")
+        let ident = pi_bloodmode.exec.journal.JournalIdentity {
+            code: "pi.read({path='a'}); pi.write({path='b'})",
+        }
+        let j1 = match pi_bloodmode.exec.journal.ExecJournal.create(jpath, ident, 7u64, 500u64) {
+            .Ok(j) => move j,
+            .Err(_) => { assert false; return },
+        }
+        assert j1.record_completion(1u64, "pi.read", "{\"path\":\"a\"}", .Ok { result_json: "\"ok\"" }, 510u64, pi_bloodmode.exec.journal.CompletionMeta { repeatable_read: true }) is .Ok(_)
+        // Crash immediately after persisting intent for non-repeatable call #2!
+        assert j1.record_intent(2u64, "pi.write", "{\"path\":\"b\"}") is .Ok(_)
+        let digest = j1.header_digest.clone()
+        j1.close()
+
+        let j2 = match pi_bloodmode.exec.journal.ExecJournal.resume(jpath, .Some(digest), ident) {
+            .Ok(j) => move j,
+            .Err(_) => { assert false; return },
+        }
+        assert j2.plan_call(1u64, "pi.read", "{\"path\":\"a\"}", true) is .Replay { .. }
+        assert j2.advance_replay() is .Ok(_)
+
+        // Reaching interrupted non-repeatable call #2 refuses automatic re-run!
+        let p2 = j2.plan_call(2u64, "pi.write", "{\"path\":\"b\"}", false)
+        assert p2 is .RefuseAmbiguousEffect { seq: 2u64, .. }
+        // And check_uncompleted_intents also catches it if the guest exited early.
+        assert j2.check_uncompleted_intents() is .Some(err) && err.kind == .AmbiguousInterruptedEffect
+        j2.close()
+
+        // Repeatable read allowlist check.
+        assert pi_bloodmode.exec.journal.is_repeatable_read("pi.read", .Read, .ReadOnly)
+        assert !pi_bloodmode.exec.journal.is_repeatable_read("pi.write", .Write, .WorkspaceWrite)
+        assert !pi_bloodmode.exec.journal.is_repeatable_read("pi.read", .Write, .ReadOnly)
+        assert !pi_bloodmode.exec.journal.is_repeatable_read("custom.unknown", .Read, .ReadOnly)
+    }
+}
+
+test "journal: refuses code/payload/engine/digest mismatch, corruption, chain break, handle, and truncates torn tail" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bm-journal-refuse-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let jpath = std.path.join(td.path(), "strict.journal")
+        let ident = pi_bloodmode.exec.journal.JournalIdentity {
+            code: "return pi.read({path='a'})",
+        }
+        let j1 = match pi_bloodmode.exec.journal.ExecJournal.create(jpath, ident, 9u64, 100u64) {
+            .Ok(j) => move j,
+            .Err(_) => { assert false; return },
+        }
+        assert j1.record_completion(1u64, "pi.read", "{\"path\":\"a\"}", .Ok { result_json: "\"v1\"" }, 110u64, pi_bloodmode.exec.journal.CompletionMeta { repeatable_read: true }) is .Ok(_)
+        let digest = j1.header_digest.clone()
+        j1.close()
+
+        // 1. Missing file refusal.
+        let missing_res = pi_bloodmode.exec.journal.ExecJournal.resume(std.path.join(td.path(), "nope.journal"), .None, ident)
+        assert missing_res is .Err(e) && e.kind == .Missing
+
+        // 2. Header digest mismatch refusal.
+        let bad_hdr = pi_bloodmode.exec.journal.ExecJournal.resume(jpath, .Some("deadbeef"), ident)
+        assert bad_hdr is .Err(e) && e.kind == .HeaderMismatch
+
+        // 3. Code mismatch refusal.
+        let drift_code = pi_bloodmode.exec.journal.JournalIdentity { code: "return pi.read({path='DIFFERENT'})" }
+        assert pi_bloodmode.exec.journal.ExecJournal.resume(jpath, .Some(digest.clone()), drift_code) is .Err(e) && e.kind == .IdentityMismatch
+
+        // 4. Engine mismatch refusal.
+        let drift_eng = pi_bloodmode.exec.journal.JournalIdentity {
+            code: "return pi.read({path='a'})",
+            engine_tag: "wrong-vm",
+        }
+        assert pi_bloodmode.exec.journal.ExecJournal.resume(jpath, .Some(digest.clone()), drift_eng) is .Err(e) && e.kind == .EngineMismatch
+
+        // 5. Divergence during replay (different args on call #1).
+        let j_div = match pi_bloodmode.exec.journal.ExecJournal.resume(jpath, .Some(digest.clone()), ident) {
+            .Ok(j) => move j,
+            .Err(_) => { assert false; return },
+        }
+        assert j_div.plan_call(1u64, "pi.read", "{\"path\":\"CHANGED\"}", true) is .RefuseDivergence { .. }
+        j_div.close()
+
+        // 6. Crash-torn trailing partial line (no trailing newline) is truncated cleanly on resume.
+        let orig = std.sys.Fs.read_text(jpath)?
+        let torn = "${orig}12345678\t{\"p\":\"partial-unterminated"
+        std.sys.write_text(jpath, torn)?
+        let j_torn = match pi_bloodmode.exec.journal.ExecJournal.resume(jpath, .Some(digest), ident) {
+            .Ok(j) => move j,
+            .Err(_) => { assert false; return },
+        }
+        assert j_torn.replay.len() == 1u64
+        j_torn.close()
+
+        // 7. Mid-file CRC corruption is refused.
+        let corrupted_crc = orig.replace("v1", "v9")
+        assert corrupted_crc != orig
+        let bad_crc_path = std.path.join(td.path(), "badcrc.journal")
+        std.sys.write_text(bad_crc_path, corrupted_crc)?
+        assert pi_bloodmode.exec.journal.ExecJournal.resume(bad_crc_path, .None, ident) is .Err(e) && e.kind == .CorruptedChecksum
+
+        // 8. Process-local handle recorded in journal refuses resume.
+        let hpath = std.path.join(td.path(), "handle.journal")
+        let jh = match pi_bloodmode.exec.journal.ExecJournal.create(hpath, ident, 1u64, 100u64) {
+            .Ok(j) => move j,
+            .Err(_) => { assert false; return },
+        }
+        assert jh.record_completion(1u64, "agents.spawn", "{}", .Ok { result_json: "{\"handle\":\"h1\"}" }, 105u64, pi_bloodmode.exec.journal.CompletionMeta { holds_handle: true }) is .Ok(_)
+        jh.close()
+        assert pi_bloodmode.exec.journal.ExecJournal.resume(hpath, .None, ident) is .Err(e) && e.kind == .ProcessLocalHandle
+    }
+}
+
+test "journal: ExecutionService end-to-end durable replay avoids re-executing host calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bm-journal-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let jpath = std.path.join(td.path(), "run.journal")
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move calls)
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+
+        let code = "local r = pi.read({ path = 'a.txt' }); local w = pi.write({ path = 'b.txt', content = 'hi' }); return { r = r, w = w }"
+        let svc1 = make_journal_service()
+        let res1 = provide {
+            CountingDispatcher(calls),
+            AllowAllApproval,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassWorkerGate,
+        } {
+            svc1.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: code.clone(),
+                journal_path: .Some(jpath.clone()),
+                journal_seed: 123u64,
+                cancel: cancel_src.token(),
+            })
+        }
+        assert res1.ok
+        assert res1.journal_header_digest is .Some(_)
+        let digest = res1.journal_header_digest ?? ""
+        let live_calls_after_first = std.sync.Shared.with_mutex(calls) { v => v.len() }
+        assert live_calls_after_first == 2u64
+
+        // Resume with expected header digest: returns identical values with ZERO new dispatcher calls!
+        let svc2 = make_journal_service()
+        let res2 = provide {
+            CountingDispatcher(calls),
+            AllowAllApproval,
+            pi_bloodmode.registry.approval.NoopPolicyHookService,
+            pi_bloodmode.exec.models.NullModelBridge,
+            PassWorkerGate,
+        } {
+            svc2.execute(pi_bloodmode.exec.FabricExecRequest {
+                code: code.clone(),
+                journal_path: .Some(jpath.clone()),
+                journal_expected_digest: .Some(digest),
+                journal_seed: 123u64,
+                cancel: cancel_src.token(),
+            })
+        }
+        assert res2.ok
+        let live_calls_after_resume = std.sync.Shared.with_mutex(calls) { v => v.len() }
+        assert live_calls_after_resume == 2u64
+        assert res2.value_json == res1.value_json
+    }
+}

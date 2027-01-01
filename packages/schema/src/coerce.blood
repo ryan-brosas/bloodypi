@@ -1,189 +1,1748 @@
-// Trust-boundary coercion of loosely typed JSON values towards a Schema.
+// Owns 3-pass copy-on-write coercion over a lazily compiled flat-arena CoercePlan with identity-when-valid fast path.
 namespace pi_schema.coerce
 
-/// Coerces `value` towards `schema` (e.g. string to number/int/bool, nested objects/arrays).
-/// Values that cannot be coerced are returned unchanged so validation can report them.
-pub fn coerce_value(
-    schema: pi_schema.types.Schema,
+/// Safe IEEE-754 integer bounds for bigint-suffixed string coercion (`"12n"`).
+const MAX_SAFE_INT: i64 = 9007199254740991i64
+const MIN_SAFE_INT: i64 = -9007199254740991i64
+
+const NO_IDX: u32 = 4294967295u32
+
+const PRIM_NONE: u8 = 0u8
+const PRIM_STRING: u8 = 1u8
+const PRIM_NUMBER: u8 = 2u8
+const PRIM_INTEGER: u8 = 3u8
+const PRIM_BOOLEAN: u8 = 4u8
+const PRIM_NULL: u8 = 5u8
+const PRIM_ARRAY: u8 = 6u8
+const PRIM_OBJECT: u8 = 7u8
+const PRIM_OTHER: u8 = 255u8
+
+@derive(Copy)
+priv struct Span {
+    start: u32 = 0u32,
+    len: u32 = 0u32,
+}
+
+@derive(Copy)
+priv enum CheckRef {
+    None,
+    PlanNode { id: u32 },
+    ExtraPlan { idx: u32 },
+}
+
+priv struct CoerceProp {
+    key: str,
+    node_id: u32,
+    required: bool,
+    is_ref: bool,
+    rejects_null: bool,
+}
+
+@derive(Copy)
+priv struct CoercePattern {
+    regex: pi_schema.shared.CompiledRegex,
+    node_id: u32,
+}
+
+priv struct CoerceNode {
+    is_object: bool = false,
+    check_ref: CheckRef = .None,
+    ref_target: u32 = NO_IDX,
+    has_ref: bool = false,
+    has_const: bool = false,
+    const_val: std.json.Value = std.json.Value.Null,
+    has_enum: bool = false,
+    enums: Span = Span {},
+    has_any_of: bool = false,
+    any_of: Span = Span {},
+    has_one_of: bool = false,
+    one_of: Span = Span {},
+    has_all_of: bool = false,
+    all_of: Span = Span {},
+    has_type_kw: bool = false,
+    types: Span = Span {},
+    type_mask: u32 = 0u32,
+    single_type: u8 = PRIM_NONE,
+    props: Span = Span {},
+    patterns: Span = Span {},
+    additional: u32 = NO_IDX,
+    has_prefix: bool = false,
+    draft7_tuple_items: bool = false,
+    prefix_items: Span = Span {},
+    has_items: bool = false,
+    items_is_obj: bool = false,
+    items: u32 = NO_IDX,
+    has_obj_kws: bool = false,
+    has_members: bool = false,
+    has_d7_ref_sibling: bool = false,
+    has_d7_prefix_items: bool = false,
+}
+
+priv struct CoercePlan {
+    nodes: Vec<CoerceNode>,
+    props: Vec<CoerceProp>,
+    pats: Vec<CoercePattern>,
+    node_ids: Vec<u32>,
+    values: Vec<std.json.Value>,
+    type_ids: Vec<u8>,
+    re2_matchers: Vec<regex.Matcher>,
+    check_plan: pi_schema.checks.CompiledPlan,
+    extra_plans: Vec<pi_schema.checks.CompiledPlan>,
+    root_id: u32,
+    identity_when_valid: bool,
+}
+
+priv struct ReenterEntry {
+    is_wrap: bool,
+    node_id: u32,
     value: std.json.Value,
-) -> std.json.Value {
-    match schema.kind {
-        .Boolean => coerce_bool(value),
-        .Integer { .. } => coerce_int(value),
-        .Number { .. } => coerce_number(value),
-        .String { .. } => coerce_string(value),
-        .Null => coerce_null(value),
-        .Array { items, .. } => coerce_array(items, value),
-        .Object { properties, additional_properties, .. } => {
-            coerce_object(properties, additional_properties, value)
+}
+
+priv struct CoerceState {
+    entered: Vec<ReenterEntry>,
+    cuts: u64,
+    memo: Map<u32, Map<u64, Vec<(std.json.Value, std.json.Value)>>>,
+}
+
+/// Reusable per-schema coercion engine backed by a flat-arena CoercePlan and identity-when-valid fast path.
+pub struct Coercer {
+    priv plan: CoercePlan,
+    priv state: CoerceState,
+}
+
+priv struct CoerceBuilder {
+    resolver: pi_schema.resolver.Resolver,
+    raw_schema: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    docs: pi_schema.resolver.SubSchemaDocs,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+    loc_to_node: Map<pi_schema.resolver.SchemaLoc, u32>,
+    loc_to_coerce: Map<pi_schema.resolver.SchemaLoc, u32>,
+    plan: CoercePlan,
+}
+
+/// Constructs a reusable Coercer, lazily compiling the flat-arena CoercePlan and single CompiledPlan.
+pub fn Coercer.new(
+    raw_schema: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+) -> Coercer {
+    let plan = build_coerce_plan(raw_schema, draft, formats, raw_schemas, unresolved_refs)
+    Coercer {
+        plan: move plan,
+        state: CoerceState {
+            entered: [],
+            cuts: 0u64,
+            memo: Map.new<u32, Map<u64, Vec<(std.json.Value, std.json.Value)>>>(),
         },
-        .OneOf { schemas } => coerce_union(schemas, value),
-        .AnyOf { schemas } => coerce_union(schemas, value),
-        .AllOf { schemas } => coerce_all_of(schemas, value),
-        .Literal { .. } => value.clone(),
-        .Ref { .. } => value.clone(),
-        .Any => value.clone(),
     }
 }
 
-fn coerce_bool(value: std.json.Value) -> std.json.Value {
-    if value.as_str() is .Some(s) {
-        let trimmed = s.trim()
-        if trimmed == "true" {
-            return std.json.Value.Bool { value: true }
-        }
-        if trimmed == "false" {
-            return std.json.Value.Bool { value: false }
-        }
-    }
-    value.clone()
+/// Returns whether `check(v) == true` guarantees `coerce(v)` is an exact identity for this schema.
+pub fn Coercer.identity_when_valid(c: Coercer) -> bool {
+    c.plan.identity_when_valid
 }
 
-fn coerce_int(value: std.json.Value) -> std.json.Value {
-    if value.as_str() is .Some(s) {
-        let trimmed = s.trim()
-        if trimmed.is_empty() {
-            return value.clone()
-        }
-        let parsed_i = std.num.parse_i64(trimmed) catch {
-            std.Malformed { .. } => {
-                let parsed_f = std.num.parse_f64(trimmed) catch {
-                    std.Malformed { .. } => { return value.clone() },
-                }
-                if parsed_f >= -9223372036854775808.0 && parsed_f <= 9223372036854774784.0 {
-                    return std.json.Value.from_i64(parsed_f.to_i64())
-                }
-                return value.clone()
-            },
-            std.Overflow { .. } => { return value.clone() },
-        }
-        return std.json.Value.from_i64(parsed_i)
+/// Coerces `value` against `c`'s schema using the identity-when-valid fast path or all 3 passes.
+pub fn Coercer.coerce(mut c: Coercer, value: std.json.Value) -> std.json.Value {
+    if c.plan.root_id == NO_IDX {
+        return value.clone()
     }
-    if value.is_number() && value.as_i64().is_none() {
-        if value.as_f64() is .Some(f) {
-            if f >= -9223372036854775808.0 && f <= 9223372036854774784.0 {
-                return std.json.Value.from_i64(f.to_i64())
+    if c.plan.identity_when_valid && pi_schema.checks.eval_plan(c.plan.check_plan, value) {
+        return value.clone()
+    }
+    coerce_passes(mut c, value)
+}
+
+/// Runs all 3 coercion passes directly, bypassing the `identity_when_valid` fast path.
+pub fn Coercer.coerce_no_fastpath(mut c: Coercer, value: std.json.Value) -> std.json.Value {
+    if c.plan.root_id == NO_IDX {
+        return value.clone()
+    }
+    coerce_passes(mut c, value)
+}
+
+priv fn coerce_passes(mut c: Coercer, value: std.json.Value) -> std.json.Value {
+    let after_p1 = match drop_optional_nulls_cow(c.plan, c.plan.root_id, value) {
+        .Some(v) => move v,
+        .None => value.clone(),
+    }
+    clear_state(mut c.state)
+    let p2 = convert_id_cow(mut c.state, c.plan, c.plan.root_id, after_p1)
+    clear_state(mut c.state)
+    let after_p2 = match p2 {
+        .Some(v) => move v,
+        .None => move after_p1,
+    }
+    match coerce_types_cow(c.plan, c.plan.root_id, after_p2) {
+        .Some(v) => move v,
+        .None => move after_p2,
+    }
+}
+
+/// Runs Pass 2 alone (TypeBox 1.3.27 `Value.Convert` rules) while resetting per-call Pass 2 state.
+pub fn Coercer.convert_only(mut c: Coercer, value: std.json.Value) -> std.json.Value {
+    if c.plan.root_id == NO_IDX {
+        return value.clone()
+    }
+    clear_state(mut c.state)
+    let p2 = convert_id_cow(mut c.state, c.plan, c.plan.root_id, value)
+    clear_state(mut c.state)
+    match p2 {
+        .Some(v) => move v,
+        .None => value.clone(),
+    }
+}
+
+priv fn clear_state(mut st: CoerceState) {
+    if !st.entered.is_empty() {
+        st.entered.clear()
+    }
+    st.cuts = 0u64
+    if !st.memo.is_empty() {
+        st.memo.clear()
+    }
+}
+
+/// Coerces `value` against `raw_schema` using all 3 passes (optional nulls, TypeBox conversion, Ajv coerceTypes).
+pub fn coerce_compiled(
+    raw_schema: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+    value: std.json.Value,
+) -> std.json.Value {
+    let c = Coercer.new(raw_schema, draft, formats, raw_schemas, unresolved_refs)
+    c.coerce(value)
+}
+
+/// Runs Pass 2 alone (TypeBox 1.3.27 `Value.Convert` rules) against `raw_schema`.
+pub fn convert_only_compiled(
+    raw_schema: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+    value: std.json.Value,
+) -> std.json.Value {
+    let c = Coercer.new(raw_schema, draft, formats, raw_schemas, unresolved_refs)
+    c.convert_only(value)
+}
+
+/// Legacy compatibility entry point: converts `schema` AST to JSON, compiles it, and runs all 3 coercion passes.
+pub fn coerce_value(schema: pi_schema.types.Schema, value: std.json.Value) -> std.json.Value {
+    let raw = pi_schema.builders.to_json_value(schema)
+    let opts = pi_schema.compiler.CompileOptions { draft: .Some(schema.draft), assert_formats: true, coerce: true }
+    let .Ok(compiled) = pi_schema.compiler.compile_raw_value(raw, opts) else {
+        return value.clone()
+    }
+    coerce_compiled(compiled.raw_schema_value(), compiled.draft, compiled.formats, compiled.raw_schemas, compiled.unresolved_refs, value)
+}
+
+// =============================================================================
+// CoercePlan builder (runs once lazily inside Coercer.new)
+// =============================================================================
+
+priv fn build_coerce_plan(
+    raw_schema: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+) -> CoercePlan {
+    let .Ok((check_plan, loc_to_node)) = pi_schema.compiler.compile_with_loc_map(
+        raw_schema, draft, formats, raw_schemas, unresolved_refs,
+    ) else {
+        return CoercePlan {
+            nodes: [], props: [], pats: [], node_ids: [], values: [], type_ids: [],
+            re2_matchers: [], check_plan: pi_schema.checks.CompiledPlan.empty(),
+            extra_plans: [], root_id: NO_IDX, identity_when_valid: false,
+        }
+    }
+    let b = CoerceBuilder {
+        resolver: pi_schema.resolver.Resolver.new(raw_schema, draft, raw_schemas, unresolved_refs),
+        raw_schema: raw_schema.clone(),
+        draft: draft,
+        formats: formats.clone(),
+        raw_schemas: raw_schemas.clone(),
+        docs: pi_schema.resolver.SubSchemaDocs.new(),
+        unresolved_refs: unresolved_refs,
+        loc_to_node: move loc_to_node,
+        loc_to_coerce: Map.new<pi_schema.resolver.SchemaLoc, u32>(),
+        plan: CoercePlan {
+            nodes: [], props: [], pats: [], node_ids: [], values: [], type_ids: [],
+            re2_matchers: [], check_plan: move check_plan, extra_plans: [],
+            root_id: NO_IDX, identity_when_valid: false,
+        },
+    }
+    let root_base = b.resolver.root_base.clone()
+    let root_id = build_node(mut b, pi_schema.resolver.Resolver.root_loc(), root_base, true)
+    b.plan.root_id = root_id
+    if !has_dynamic_kw(raw_schema, 0u64) && root_id != NO_IDX {
+        let visiting = Set.new<u32>()
+        let safe = Map.new<u32, bool>()
+        b.plan.identity_when_valid = is_safe_coerce_node(b.plan, root_id, draft, mut visiting, mut safe)
+    }
+    move b.plan
+}
+
+priv fn resolve_check_ref(
+    mut b: CoerceBuilder,
+    loc: pi_schema.resolver.SchemaLoc,
+    base: str,
+    raw_node: std.json.Value,
+    need_compiled: bool,
+) -> CheckRef {
+    if b.loc_to_node.get_view(loc) is .Some(nid) {
+        return .PlanNode { id: nid }
+    }
+    if !need_compiled {
+        return .None
+    }
+    let target_val = if pi_schema.resolver.contains_ref_or_id(raw_node, 0u64) {
+        b.docs.ensure_ready(b.raw_schema, b.raw_schemas, b.draft)
+        let doc_uri = b.docs.doc_uri_for(b.resolver, loc.doc_id, base)
+        let enc_ptr = pi_schema.resolver.encode_fragment_ptr(loc.ptr)
+        pi_schema.resolver.make_ref_wrapper("${doc_uri}#${enc_ptr}")
+    } else {
+        raw_node.clone()
+    }
+    let schemas_arg = b.docs.schemas_for_compile(b.raw_schemas)
+    match pi_schema.compiler.compile_sub_value(target_val, b.draft, b.formats, schemas_arg, b.unresolved_refs) {
+        .Ok(sp) => {
+            let idx = b.plan.extra_plans.len().to_u32()
+            b.plan.extra_plans.push(move sp)
+            .ExtraPlan { idx: idx }
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn build_id_list(
+    mut b: CoerceBuilder,
+    doc_id: u32,
+    parent_ptr: str,
+    kw: str,
+    count: u64,
+    nb: str,
+    need_check: bool,
+) -> Span {
+    let base_ptr = pi_schema.resolver.append_pointer(parent_ptr, kw)
+    let local_ids: Vec<u32> = []
+    for i in 0u64..count {
+        let cl = pi_schema.resolver.SchemaLoc { doc_id: doc_id, ptr: pi_schema.resolver.append_pointer(base_ptr, "$i") }
+        local_ids.push(build_node(mut b, cl, nb, need_check))
+    }
+    let start = b.plan.node_ids.len().to_u32()
+    for i in 0u64..local_ids.len() {
+        b.plan.node_ids.push(local_ids[i])
+    }
+    Span { start: start, len: local_ids.len().to_u32() }
+}
+
+priv fn is_d7_sibling_kw(k: str) -> bool {
+    k == "properties" || k == "patternProperties" || k == "additionalProperties"
+        || k == "items" || k == "prefixItems" || k == "type"
+        || k == "allOf" || k == "anyOf" || k == "oneOf" || k == "const" || k == "enum"
+}
+
+priv fn type_code_and_bit(name: str) -> (u8, u32) {
+    match name {
+        "string" => (PRIM_STRING, pi_schema.checks.TYPE_STRING),
+        "number" => (PRIM_NUMBER, pi_schema.checks.TYPE_NUMBER),
+        "integer" => (PRIM_INTEGER, pi_schema.checks.TYPE_INTEGER),
+        "boolean" => (PRIM_BOOLEAN, pi_schema.checks.TYPE_BOOLEAN),
+        "null" => (PRIM_NULL, pi_schema.checks.TYPE_NULL),
+        "array" => (PRIM_ARRAY, pi_schema.checks.TYPE_ARRAY),
+        "object" => (PRIM_OBJECT, pi_schema.checks.TYPE_OBJECT),
+        _ => (PRIM_OTHER, 0u32),
+    }
+}
+
+priv fn build_node(
+    mut b: CoerceBuilder,
+    loc: pi_schema.resolver.SchemaLoc,
+    base: str,
+    need_check: bool,
+) -> u32 {
+    if b.loc_to_coerce.get_view(loc) is .Some(existing) {
+        if need_check && b.plan.nodes[existing.to_u64()].check_ref is .None {
+            if b.resolver.get_cloned(loc) is .Some(rn) {
+                let nb = b.resolver.base_for(loc, base)
+                b.plan.nodes[existing.to_u64()].check_ref = resolve_check_ref(mut b, loc, nb, rn, true)
+            }
+        }
+        return existing
+    }
+    let id = b.plan.nodes.len().to_u32()
+    b.plan.nodes.push(CoerceNode {})
+    b.loc_to_coerce.insert(loc.clone(), id)
+
+    let .Some(node) = b.resolver.get_cloned(loc) else {
+        return id
+    }
+    // Boolean schemas must carry NODE_ALWAYS / NODE_NEVER so union short-circuit matches check().
+    if node is .Bool { value: allow } {
+        let check_id = if allow { pi_schema.checks.NODE_ALWAYS } else { pi_schema.checks.NODE_NEVER }
+        b.plan.nodes[id.to_u64()] = CoerceNode { check_ref: .PlanNode { id: check_id } }
+        return id
+    }
+    if !node.is_object() {
+        return id
+    }
+    let nb = b.resolver.base_for(loc, base)
+    let cn = CoerceNode { is_object: true }
+
+    if b.draft == .Draft7 {
+        if pi_schema.resolver.get_field_cloned(node, "prefixItems") is .Some(piv) && piv.is_array() {
+            cn.has_d7_prefix_items = true
+        }
+        if pi_schema.resolver.get_str_field(node, "$$ref").is_some() {
+            if node is .Object { keys, .. } {
+                for i in 0u64..std.buf.len<str>(keys) {
+                    if is_d7_sibling_kw(keys[i]) {
+                        cn.has_d7_ref_sibling = true
+                        break
+                    }
+                }
             }
         }
     }
-    value.clone()
-}
 
-fn coerce_number(value: std.json.Value) -> std.json.Value {
-    if value.as_str() is .Some(s) {
-        let trimmed = s.trim()
-        if trimmed.is_empty() {
-            return value.clone()
-        }
-        let parsed = std.num.parse_f64(trimmed) catch {
-            std.Malformed { .. } => { return value.clone() },
-        }
-        return std.json.Value.from_f64(parsed)
-    }
-    value.clone()
-}
-
-fn coerce_string(value: std.json.Value) -> std.json.Value {
-    match value {
-        .Bool { value: b } => std.json.Value.Str { value: if b { "true" } else { "false" } },
-        .Number { value: n } => std.json.Value.Str { value: n.text.clone() },
-        .Null => std.json.Value.Str { value: "null" },
-        _ => value.clone(),
-    }
-}
-
-fn coerce_null(value: std.json.Value) -> std.json.Value {
-    if value.as_str() is .Some(s) {
-        let trimmed = s.trim()
-        if trimmed.is_empty() || trimmed == "null" {
-            return std.json.Value.Null
-        }
-    }
-    value.clone()
-}
-
-fn coerce_array(
-    items_schema: Option<Box<pi_schema.types.Schema>>,
-    value: std.json.Value,
-) -> std.json.Value {
-    let elems = match value {
-        .List { items } => items,
-        _ => { return value.clone() },
-    }
-    let item_s = match items_schema {
-        .Some(b) => b,
-        .None => { return value.clone() },
-    }
-    let out = std.buf.new<std.json.Value>()
-    for i in 0..elems.len() {
-        std.buf.push<std.json.Value>(mut out, coerce_value(item_s.view(), elems[i]))
-    }
-    std.json.Value.List { items: move out }
-}
-
-fn coerce_object(
-    properties: Vec<pi_schema.types.Property>,
-    additional_properties: pi_schema.types.AdditionalProperties,
-    value: std.json.Value,
-) -> std.json.Value {
-    match value {
-        .Object { keys, values } => {
-            let builder = std.json.ObjectBuilder {
-                keys: std.buf.new<str>(),
-                values: std.buf.new<std.json.Value>(),
+    if pi_schema.resolver.get_str_field(node, "$$ref") is .Some(ref_str) {
+        cn.has_ref = true
+        if b.resolver.resolve(ref_str, nb) is .Ok(resolved) {
+            if !b.resolver.is_unresolved(ref_str, nb) {
+                let target_is_obj = match b.resolver.get_view(resolved.loc) {
+                    .Some(v) => v.is_object(),
+                    .None => false,
+                }
+                if target_is_obj {
+                    cn.ref_target = build_node(mut b, resolved.loc, resolved.base, false)
+                }
             }
-            for i in 0..keys.len() {
+        }
+    }
+
+    if pi_schema.resolver.get_field_cloned(node, "const") is .Some(cv) {
+        cn.has_const = true
+        cn.const_val = move cv
+    }
+
+    let need_self_check = need_check
+    if pi_schema.resolver.get_field_cloned(node, "enum") is .Some(ev) {
+        if ev is .List { items: evs } {
+            cn.has_enum = true
+            need_self_check = true
+            let estart = b.plan.values.len().to_u32()
+            for i in 0u64..std.buf.len<std.json.Value>(evs) {
+                b.plan.values.push(evs[i].clone())
+            }
+            cn.enums = Span { start: estart, len: std.buf.len<std.json.Value>(evs).to_u32() }
+        }
+    }
+    if pi_schema.resolver.get_field_cloned(node, "anyOf") is .Some(av) {
+        if av is .List { items } {
+            cn.has_any_of = true
+            need_self_check = true
+            cn.any_of = build_id_list(mut b, loc.doc_id, loc.ptr, "anyOf", std.buf.len<std.json.Value>(items), nb, true)
+        }
+    }
+    if pi_schema.resolver.get_field_cloned(node, "oneOf") is .Some(ov) {
+        if ov is .List { items } {
+            cn.has_one_of = true
+            need_self_check = true
+            cn.one_of = build_id_list(mut b, loc.doc_id, loc.ptr, "oneOf", std.buf.len<std.json.Value>(items), nb, true)
+        }
+    }
+    if pi_schema.resolver.get_field_cloned(node, "allOf") is .Some(alv) {
+        if alv is .List { items } {
+            cn.has_all_of = true
+            cn.all_of = build_id_list(mut b, loc.doc_id, loc.ptr, "allOf", std.buf.len<std.json.Value>(items), nb, false)
+        }
+    }
+
+    if pi_schema.resolver.get_field_cloned(node, "type") is .Some(tv) {
+        cn.has_type_kw = true
+        let tstart = b.plan.type_ids.len().to_u32()
+        let tlen = 0u32
+        if tv is .Str { value: s } {
+            let (code, bit) = type_code_and_bit(s)
+            cn.single_type = code
+            cn.type_mask = bit
+            b.plan.type_ids.push(code)
+            tlen = 1u32
+        } else if tv is .List { items: ts } {
+            cn.single_type = PRIM_OTHER
+            for i in 0u64..std.buf.len<std.json.Value>(ts) {
+                if ts[i] is .Str { value: s } {
+                    let (code, bit) = type_code_and_bit(s)
+                    cn.type_mask = cn.type_mask | bit
+                    b.plan.type_ids.push(code)
+                    tlen += 1u32
+                }
+            }
+        } else {
+            cn.single_type = PRIM_OTHER
+        }
+        cn.types = Span { start: tstart, len: tlen }
+    }
+
+    cn.check_ref = resolve_check_ref(mut b, loc, nb, node, need_self_check)
+
+    let required = collect_required(node)
+    let props_opt = pi_schema.resolver.get_obj_field(node, "properties")
+    let pat_opt = pi_schema.resolver.get_obj_field(node, "patternProperties")
+    let addl_opt = pi_schema.resolver.get_obj_field(node, "additionalProperties")
+    cn.has_obj_kws = props_opt.is_some() || pat_opt.is_some()
+    cn.has_members = pi_schema.resolver.obj_has_key(node, "properties")
+        || pi_schema.resolver.obj_has_key(node, "patternProperties")
+        || pi_schema.resolver.obj_has_key(node, "additionalProperties")
+
+    if props_opt is .Some(pv) {
+        if pv is .Object { keys, values } {
+            let props_ptr = pi_schema.resolver.append_pointer(loc.ptr, "properties")
+            let local_props: Vec<CoerceProp> = []
+            for i in 0u64..std.buf.len<str>(keys) {
                 let k = keys[i]
-                let v = values[i]
-                let coerced = match find_property(properties, k) {
-                    .Some(idx) => coerce_value(properties[idx].schema, v),
-                    .None => match additional_properties {
-                        .Schema { schema } => coerce_value(schema.view(), v),
-                        _ => v.clone(),
-                    },
-                }
-                builder.push(k, coerced)
+                let prop_val = values[i]
+                let is_ref = pi_schema.resolver.get_str_field(prop_val, "$$ref").is_some()
+                let is_req = required.contains(k)
+                let prop_loc = pi_schema.resolver.SchemaLoc { doc_id: loc.doc_id, ptr: pi_schema.resolver.append_pointer(props_ptr, k) }
+                let p_need_null = !is_req && !is_ref && prop_val.is_object()
+                let child_id = build_node(mut b, prop_loc, nb, p_need_null)
+                let rejects_null = p_need_null
+                    && eval_check_ref(b.plan, b.plan.nodes[child_id.to_u64()].check_ref, std.json.Value.Null) == .Some(false)
+                local_props.push(CoerceProp { key: k.clone(), node_id: child_id, required: is_req, is_ref: is_ref, rejects_null: rejects_null })
             }
-            builder.finish()
+            let pstart = b.plan.props.len().to_u32()
+            let plen = local_props.len().to_u32()
+            let moved = move local_props
+            moved.drain_with { move x => b.plan.props.push(move x) }
+            cn.props = Span { start: pstart, len: plen }
+        }
+    }
+    if pat_opt is .Some(ppv) {
+        if ppv is .Object { keys, .. } {
+            let pat_ptr = pi_schema.resolver.append_pointer(loc.ptr, "patternProperties")
+            let local_pats: Vec<CoercePattern> = []
+            for i in 0u64..std.buf.len<str>(keys) {
+                let pat = keys[i]
+                let compiled_re: Option<pi_schema.shared.CompiledRegex> = match pi_schema.shared.CompiledRegex.compile_ecma(pat) {
+                    .Ok(.Fast { pat: fast }) => .Some(fast),
+                    .Ok(.Re2 { matcher }) => {
+                        let ridx = b.plan.re2_matchers.len().to_u32()
+                        b.plan.re2_matchers.push(move matcher)
+                        .Some(.Re2 { idx: ridx })
+                    },
+                    .Err(_) => .None,
+                }
+                if compiled_re is .Some(re) {
+                    let pl = pi_schema.resolver.SchemaLoc { doc_id: loc.doc_id, ptr: pi_schema.resolver.append_pointer(pat_ptr, pat) }
+                    local_pats.push(CoercePattern { regex: re, node_id: build_node(mut b, pl, nb, false) })
+                }
+            }
+            let pstart = b.plan.pats.len().to_u32()
+            for i in 0u64..local_pats.len() {
+                b.plan.pats.push(local_pats[i])
+            }
+            cn.patterns = Span { start: pstart, len: local_pats.len().to_u32() }
+        }
+    }
+    if addl_opt.is_some() {
+        let al = pi_schema.resolver.SchemaLoc { doc_id: loc.doc_id, ptr: pi_schema.resolver.append_pointer(loc.ptr, "additionalProperties") }
+        cn.additional = build_node(mut b, al, nb, false)
+    }
+
+    let items_opt = pi_schema.resolver.get_field_cloned(node, "items")
+    let prefix_opt = pi_schema.resolver.get_field_cloned(node, "prefixItems")
+    if items_opt is .Some(iv) && iv.is_array() {
+        cn.has_prefix = true
+        cn.draft7_tuple_items = true
+        if iv is .List { items: p_items } {
+            cn.prefix_items = build_id_list(mut b, loc.doc_id, loc.ptr, "items", std.buf.len<std.json.Value>(p_items), nb, false)
+        }
+    } else {
+        if prefix_opt is .Some(piv) && piv.is_array() {
+            cn.has_prefix = true
+            if piv is .List { items: p_items } {
+                cn.prefix_items = build_id_list(mut b, loc.doc_id, loc.ptr, "prefixItems", std.buf.len<std.json.Value>(p_items), nb, false)
+            }
+        }
+        if items_opt is .Some(iv) {
+            cn.has_items = true
+            if iv.is_object() {
+                cn.items_is_obj = true
+                let il = pi_schema.resolver.SchemaLoc { doc_id: loc.doc_id, ptr: pi_schema.resolver.append_pointer(loc.ptr, "items") }
+                cn.items = build_node(mut b, il, nb, false)
+            }
+        }
+    }
+
+    b.plan.nodes[id.to_u64()] = move cn
+    id
+}
+
+priv fn eval_check_ref(plan: CoercePlan, cref: CheckRef, value: std.json.Value) -> Option<bool> {
+    match cref {
+        .None => .None,
+        .PlanNode { id } => .Some(pi_schema.checks.eval_node(plan.check_plan, id, value)),
+        .ExtraPlan { idx } => .Some(pi_schema.checks.eval_plan(plan.extra_plans[idx.to_u64()], value)),
+    }
+}
+
+priv fn passes_node(plan: CoercePlan, nid: u32, value: std.json.Value) -> Option<bool> {
+    eval_check_ref(plan, plan.nodes[nid.to_u64()].check_ref, value)
+}
+
+// =============================================================================
+// Exact static predicate: coerce_identity_when_valid
+// =============================================================================
+
+priv fn has_dynamic_kw(v: std.json.Value, depth: u64) -> bool {
+    if depth > 128u64 {
+        return true
+    }
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..std.buf.len<str>(keys) {
+                let k = keys[i]
+                if k == "$$dynamicRef" || k == "$$dynamicAnchor" || has_dynamic_kw(values[i], depth + 1u64) {
+                    return true
+                }
+            }
+            false
         },
-        _ => value.clone(),
+        .List { items } => {
+            for i in 0u64..std.buf.len<std.json.Value>(items) {
+                if has_dynamic_kw(items[i], depth + 1u64) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
     }
 }
 
-fn coerce_union(
-    schemas: Vec<pi_schema.types.Schema>,
-    value: std.json.Value,
-) -> std.json.Value {
-    for i in 0..schemas.len() {
-        if pi_schema.validator.validate(schemas[i], value).ok {
-            return value.clone()
+priv fn check_coerce_members_safe(
+    plan: CoercePlan,
+    n: CoerceNode,
+    draft: pi_schema.types.SchemaDraft,
+    mut visiting: Set<u32>,
+    mut safe: Map<u32, bool>,
+) -> bool {
+    let ps = n.props.start.to_u64()
+    for i in ps..(ps + n.props.len.to_u64()) {
+        if !is_safe_coerce_node(plan, plan.props[i].node_id, draft, mut visiting, mut safe) { return false }
+    }
+    let pats = n.patterns.start.to_u64()
+    for i in pats..(pats + n.patterns.len.to_u64()) {
+        if !is_safe_coerce_node(plan, plan.pats[i].node_id, draft, mut visiting, mut safe) { return false }
+    }
+    if n.additional != NO_IDX && !is_safe_coerce_node(plan, n.additional, draft, mut visiting, mut safe) {
+        return false
+    }
+    let pis = n.prefix_items.start.to_u64()
+    for i in pis..(pis + n.prefix_items.len.to_u64()) {
+        if !is_safe_coerce_node(plan, plan.node_ids[i], draft, mut visiting, mut safe) { return false }
+    }
+    !(n.items_is_obj && n.items != NO_IDX && !is_safe_coerce_node(plan, n.items, draft, mut visiting, mut safe))
+}
+
+priv fn is_safe_coerce_node(
+    plan: CoercePlan,
+    nid: u32,
+    draft: pi_schema.types.SchemaDraft,
+    mut visiting: Set<u32>,
+    mut safe: Map<u32, bool>,
+) -> bool {
+    if safe.get_view(nid) is .Some(cached) {
+        return cached
+    }
+    if visiting.contains(nid) {
+        return true
+    }
+    let n = plan.nodes[nid.to_u64()]
+    if !n.is_object {
+        return true
+    }
+    let _ = visiting.insert(nid)
+    let ok = !(draft == .Draft7 && (n.has_d7_prefix_items || n.has_d7_ref_sibling))
+    if ok {
+        if n.has_ref {
+            ok = n.ref_target != NO_IDX
+                && is_safe_coerce_node(plan, n.ref_target, draft, mut visiting, mut safe)
+                && check_coerce_members_safe(plan, n, draft, mut visiting, mut safe)
+        } else if n.has_const || n.has_enum {
+            ok = true
+        } else if n.has_any_of || n.has_one_of {
+            ok = check_coerce_members_safe(plan, n, draft, mut visiting, mut safe)
+        } else if n.has_all_of {
+            let as_ = n.all_of.start.to_u64()
+            for i in as_..(as_ + n.all_of.len.to_u64()) {
+                if !is_safe_coerce_node(plan, plan.node_ids[i], draft, mut visiting, mut safe) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                ok = check_coerce_members_safe(plan, n, draft, mut visiting, mut safe)
+            }
+        } else if !n.has_type_kw && !n.has_obj_kws && !n.has_prefix && n.has_items {
+            // Untyped non-tuple `items` wraps non-array values in Pass 2.
+            ok = false
+        } else {
+            ok = check_coerce_members_safe(plan, n, draft, mut visiting, mut safe)
         }
     }
-    for i in 0..schemas.len() {
-        let candidate = coerce_value(schemas[i], value)
-        if pi_schema.validator.validate(schemas[i], candidate).ok {
-            return move candidate
-        }
+    let _ = visiting.remove(nid)
+    if visiting.is_empty() {
+        safe.insert(nid, ok)
     }
-    value.clone()
+    ok
 }
 
-fn coerce_all_of(
-    schemas: Vec<pi_schema.types.Schema>,
-    value: std.json.Value,
-) -> std.json.Value {
-    let current = value.clone()
-    for i in 0..schemas.len() {
-        current = coerce_value(schemas[i], current)
-    }
-    move current
-}
+// =============================================================================
+// Pass 1: drop `null` in optional object properties whose schema rejects `null`
+// =============================================================================
 
-fn find_property(properties: Vec<pi_schema.types.Property>, name: str) -> Option<u64> {
-    for i in 0..properties.len() {
-        if properties[i].name == name {
+priv fn find_prop_idx(plan: CoercePlan, span: Span, key: str) -> Option<u64> {
+    let start = span.start.to_u64()
+    for i in start..(start + span.len.to_u64()) {
+        if plan.props[i].key == key {
             return .Some(i)
         }
     }
     .None
+}
+
+priv fn item_node_at(plan: CoercePlan, n: CoerceNode, index: u64) -> Option<u32> {
+    if n.has_prefix {
+        if index < n.prefix_items.len.to_u64() {
+            return .Some(plan.node_ids[n.prefix_items.start.to_u64() + index])
+        }
+        if n.draft7_tuple_items {
+            return .None
+        }
+    }
+    if n.items_is_obj && n.items != NO_IDX {
+        return .Some(n.items)
+    }
+    .None
+}
+
+priv fn drop_optional_nulls_cow(plan: CoercePlan, nid: u32, value: std.json.Value) -> Option<std.json.Value> {
+    let n = plan.nodes[nid.to_u64()]
+    if !n.is_object {
+        return .None
+    }
+    if value is .List { items: elems } {
+        if !n.has_prefix && !n.items_is_obj {
+            return .None
+        }
+        let changed = false
+        let out = std.buf.new<std.json.Value>()
+        for i in 0u64..elems.len() {
+            let next_opt: Option<std.json.Value> = match item_node_at(plan, n, i) {
+                .Some(cid) => drop_optional_nulls_cow(plan, cid, elems[i]),
+                .None => .None,
+            }
+            if next_opt is .Some(next) {
+                if !changed {
+                    changed = true
+                    for prev in 0u64..i { std.buf.push<std.json.Value>(mut out, elems[prev].clone()) }
+                }
+                std.buf.push<std.json.Value>(mut out, move next)
+            } else if changed {
+                std.buf.push<std.json.Value>(mut out, elems[i].clone())
+            }
+        }
+        return if changed { .Some(std.json.Value.List { items: move out }) } else { .None }
+    }
+    let .Object { keys: v_keys, values: v_vals } = value else {
+        return .None
+    }
+    if n.props.len == 0u32 && n.patterns.len == 0u32 && n.additional == NO_IDX {
+        return .None
+    }
+    let changed = false
+    let kept_keys: Vec<str> = []
+    let kept_vals: Vec<std.json.Value> = []
+    let pat_start = n.patterns.start.to_u64()
+    let pat_end = pat_start + n.patterns.len.to_u64()
+    for i in 0u64..v_keys.len() {
+        let k = v_keys[i]
+        let cur = v_vals[i].clone()
+        let dropped = false
+        let matched = false
+        let elem_changed = false
+        if find_prop_idx(plan, n.props, k) is .Some(pi) {
+            let prop = plan.props[pi]
+            matched = true
+            if cur.is_null() && !prop.required && !prop.is_ref && prop.rejects_null {
+                dropped = true
+                if !changed {
+                    changed = true
+                    for prev in 0u64..i {
+                        kept_keys.push(v_keys[prev].clone())
+                        kept_vals.push(v_vals[prev].clone())
+                    }
+                }
+            }
+            if !dropped {
+                if drop_optional_nulls_cow(plan, prop.node_id, cur) is .Some(next) {
+                    cur = move next
+                    elem_changed = true
+                }
+            }
+        }
+        if !dropped {
+            for pi in pat_start..pat_end {
+                let pat = plan.pats[pi]
+                if pat.regex.is_match_str(plan.re2_matchers.view_of(), k) {
+                    matched = true
+                    if drop_optional_nulls_cow(plan, pat.node_id, cur) is .Some(next) {
+                        cur = move next
+                        elem_changed = true
+                    }
+                }
+            }
+            if !matched && n.additional != NO_IDX {
+                if drop_optional_nulls_cow(plan, n.additional, cur) is .Some(next) {
+                    cur = move next
+                    elem_changed = true
+                }
+            }
+        }
+        if elem_changed && !changed {
+            changed = true
+            for prev in 0u64..i {
+                kept_keys.push(v_keys[prev].clone())
+                kept_vals.push(v_vals[prev].clone())
+            }
+        }
+        if !dropped && changed {
+            kept_keys.push(k.clone())
+            kept_vals.push(move cur)
+        }
+    }
+    if changed { .Some(build_object(kept_keys, kept_vals)) } else { .None }
+}
+
+// =============================================================================
+// Pass 2: TypeBox 1.3.27 Value.Convert rules with re-entry guard & memoization
+// =============================================================================
+
+priv fn reenter_cow(
+    mut st: CoerceState,
+    plan: CoercePlan,
+    nid: u32,
+    value: std.json.Value,
+    is_wrap: bool,
+    memoize: bool,
+) -> Option<std.json.Value> {
+    for i in 0u64..st.entered.len() {
+        let entry = st.entered[i]
+        if entry.is_wrap == is_wrap && entry.node_id == nid && entry.value == value {
+            st.cuts += 1u64
+            return .None
+        }
+    }
+    let val_hash = if memoize { hash_json_value(value) } else { 0u64 }
+    if memoize {
+        if memo_lookup(st, nid, val_hash, value) is .Some(cached) {
+            return if cached == value { .None } else { .Some(move cached) }
+        }
+    }
+    let cuts_before = st.cuts
+    st.entered.push(ReenterEntry { is_wrap: is_wrap, node_id: nid, value: value.clone() })
+    let res_opt = convert_id_cow(mut st, plan, nid, value)
+    let _ = st.entered.try_pop()
+    if memoize && st.cuts == cuts_before {
+        let stored = match res_opt { .Some(v) => v.clone(), .None => value.clone() }
+        memo_insert(mut st, nid, val_hash, value, move stored)
+    }
+    move res_opt
+}
+
+priv fn convert_id_cow(
+    mut st: CoerceState,
+    plan: CoercePlan,
+    nid: u32,
+    value: std.json.Value,
+) -> Option<std.json.Value> {
+    let n = plan.nodes[nid.to_u64()]
+    if !n.is_object {
+        return .None
+    }
+    if n.has_ref {
+        return if n.ref_target != NO_IDX { reenter_cow(mut st, plan, n.ref_target, value, false, true) } else { .None }
+    }
+    if n.has_const {
+        return convert_literal_cow(n.const_val, value)
+    }
+    if n.has_enum {
+        return convert_enum_cow(plan, nid, n.enums, value)
+    }
+    if n.has_any_of {
+        return convert_union_cow(mut st, plan, nid, n, n.any_of, value)
+    }
+    if n.has_one_of {
+        return convert_union_cow(mut st, plan, nid, n, n.one_of, value)
+    }
+    if n.has_all_of {
+        let cur = value.clone()
+        let changed = false
+        let start = n.all_of.start.to_u64()
+        for i in start..(start + n.all_of.len.to_u64()) {
+            if convert_id_cow(mut st, plan, plan.node_ids[i], cur) is .Some(next) {
+                cur = move next
+                changed = true
+            }
+        }
+        if n.has_members {
+            if convert_object_cow(mut st, plan, n, cur) is .Some(next) {
+                return .Some(move next)
+            }
+        }
+        return if changed { .Some(move cur) } else { .None }
+    }
+    if n.has_type_kw {
+        return match n.single_type {
+            1u8 => try_string_cow(value),
+            2u8 => try_number_cow(value),
+            3u8 => try_integer_cow(value),
+            4u8 => try_boolean_cow(value),
+            5u8 => try_null_cow(value),
+            6u8 => convert_array_cow(mut st, plan, n, value),
+            7u8 => convert_object_cow(mut st, plan, n, value),
+            _ => .None,
+        }
+    }
+    if n.has_obj_kws {
+        convert_object_cow(mut st, plan, n, value)
+    } else if n.has_items || n.has_prefix {
+        convert_array_cow(mut st, plan, n, value)
+    } else {
+        .None
+    }
+}
+
+priv fn convert_enum_cow(plan: CoercePlan, nid: u32, enums: Span, value: std.json.Value) -> Option<std.json.Value> {
+    let start = enums.start.to_u64()
+    let end = start + enums.len.to_u64()
+    for i in start..end {
+        if js_strict_eq(plan.values[i], value) { return .None }
+    }
+    for i in start..end {
+        if convert_literal_cow(plan.values[i], value) is .Some(candidate) {
+            if passes_node(plan, nid, candidate) == .Some(true) {
+                return .Some(move candidate)
+            }
+        }
+    }
+    .None
+}
+
+priv fn convert_union_cow(
+    mut st: CoerceState,
+    plan: CoercePlan,
+    nid: u32,
+    n: CoerceNode,
+    branches: Span,
+    value: std.json.Value,
+) -> Option<std.json.Value> {
+    let start = branches.start.to_u64()
+    let end = start + branches.len.to_u64()
+    for i in start..end {
+        if passes_node(plan, plan.node_ids[i], value) == .Some(true) {
+            return if n.has_members { convert_object_cow(mut st, plan, n, value) } else { .None }
+        }
+    }
+    for i in start..end {
+        let br_opt = convert_id_cow(mut st, plan, plan.node_ids[i], value)
+        let br_changed = br_opt.is_some()
+        let br_val = match br_opt { .Some(v) => move v, .None => value.clone() }
+        let mem_opt: Option<std.json.Value> = if n.has_members { convert_object_cow(mut st, plan, n, br_val) } else { .None }
+        let changed = br_changed || mem_opt.is_some()
+        let cand = match mem_opt { .Some(v) => move v, .None => move br_val }
+        if passes_node(plan, nid, cand) == .Some(true) {
+            return if changed { .Some(move cand) } else { .None }
+        }
+    }
+    if n.has_members { convert_object_cow(mut st, plan, n, value) } else { .None }
+}
+
+priv fn convert_array_cow(mut st: CoerceState, plan: CoercePlan, n: CoerceNode, value: std.json.Value) -> Option<std.json.Value> {
+    if n.has_prefix || value.is_array() {
+        let .List { items: elems } = value else { return .None }
+        if !n.has_prefix && !n.items_is_obj { return .None }
+        let changed = false
+        let out = std.buf.new<std.json.Value>()
+        for i in 0u64..elems.len() {
+            let next_opt: Option<std.json.Value> = if n.has_prefix {
+                match item_node_at(plan, n, i) { .Some(cid) => convert_id_cow(mut st, plan, cid, elems[i]), .None => .None }
+            } else {
+                convert_id_cow(mut st, plan, n.items, elems[i])
+            }
+            if next_opt is .Some(next) {
+                if !changed {
+                    changed = true
+                    for prev in 0u64..i { std.buf.push<std.json.Value>(mut out, elems[prev].clone()) }
+                }
+                std.buf.push<std.json.Value>(mut out, move next)
+            } else if changed {
+                std.buf.push<std.json.Value>(mut out, elems[i].clone())
+            }
+        }
+        return if changed { .Some(std.json.Value.List { items: move out }) } else { .None }
+    }
+    let wrapped = if n.items_is_obj {
+        match reenter_cow(mut st, plan, n.items, value, true, false) { .Some(v) => move v, .None => value.clone() }
+    } else {
+        value.clone()
+    }
+    let out = std.buf.new<std.json.Value>()
+    std.buf.push<std.json.Value>(mut out, move wrapped)
+    .Some(std.json.Value.List { items: move out })
+}
+
+priv fn convert_object_cow(mut st: CoerceState, plan: CoercePlan, n: CoerceNode, value: std.json.Value) -> Option<std.json.Value> {
+    let .Object { keys: v_keys, values: v_vals } = value else { return .None }
+    if n.props.len == 0u32 && n.patterns.len == 0u32 && n.additional == NO_IDX { return .None }
+    let changed = false
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    let pat_start = n.patterns.start.to_u64()
+    let pat_end = pat_start + n.patterns.len.to_u64()
+    for i in 0u64..v_keys.len() {
+        let k = v_keys[i]
+        let cur = v_vals[i].clone()
+        let matched = false
+        let elem_changed = false
+        if find_prop_idx(plan, n.props, k) is .Some(pi) {
+            matched = true
+            if convert_id_cow(mut st, plan, plan.props[pi].node_id, cur) is .Some(next) {
+                cur = move next
+                elem_changed = true
+            }
+        }
+        for pi in pat_start..pat_end {
+            let pat = plan.pats[pi]
+            if pat.regex.is_match_str(plan.re2_matchers.view_of(), k) {
+                matched = true
+                if convert_id_cow(mut st, plan, pat.node_id, cur) is .Some(next) {
+                    cur = move next
+                    elem_changed = true
+                }
+            }
+        }
+        if !matched && n.additional != NO_IDX {
+            if convert_id_cow(mut st, plan, n.additional, cur) is .Some(next) {
+                cur = move next
+                elem_changed = true
+            }
+        }
+        if elem_changed && !changed {
+            changed = true
+            for prev in 0u64..i {
+                out_keys.push(v_keys[prev].clone())
+                out_vals.push(v_vals[prev].clone())
+            }
+        }
+        if changed {
+            out_keys.push(k.clone())
+            out_vals.push(move cur)
+        }
+    }
+    if changed { .Some(build_object(out_keys, out_vals)) } else { .None }
+}
+
+// =============================================================================
+// Pass 3: Ajv-style primitive coercion by `type`
+// =============================================================================
+
+priv fn type_code_name(code: u8) -> str {
+    match code {
+        1u8 => "string", 2u8 => "number", 3u8 => "integer",
+        4u8 => "boolean", 5u8 => "null", 6u8 => "array", 7u8 => "object", _ => "",
+    }
+}
+
+priv fn coerce_types_cow(plan: CoercePlan, nid: u32, value: std.json.Value) -> Option<std.json.Value> {
+    let n = plan.nodes[nid.to_u64()]
+    if !n.is_object { return .None }
+    let cur = value.clone()
+    let changed = false
+    if n.has_all_of {
+        let start = n.all_of.start.to_u64()
+        for i in start..(start + n.all_of.len.to_u64()) {
+            if coerce_types_cow(plan, plan.node_ids[i], cur) is .Some(next) {
+                cur = move next
+                changed = true
+            }
+        }
+    }
+    if n.has_any_of {
+        if coerce_union_cow(plan, n.any_of, cur) is .Some(next) { cur = move next
+        changed = true }
+    }
+    if n.has_one_of {
+        if coerce_union_cow(plan, n.one_of, cur) is .Some(next) { cur = move next
+        changed = true }
+    }
+    let tstart = n.types.start.to_u64()
+    let tend = tstart + n.types.len.to_u64()
+    let matches_union_member = if n.types.len > 1u32 {
+        for i in tstart..tend {
+            if pi_schema.checks.matches_type_name(cur, type_code_name(plan.type_ids[i])) { break true }
+        } else { false }
+    } else { false }
+    if n.types.len > 0u32 && !matches_union_member {
+        for i in tstart..tend {
+            if coerce_primitive_cow(cur, type_code_name(plan.type_ids[i])) is .Some(next) {
+                cur = move next
+                changed = true
+                break
+            }
+        }
+    }
+    if (n.type_mask & pi_schema.checks.TYPE_OBJECT) != 0u32 && cur.is_object() {
+        if coerce_properties_cow(plan, n, cur) is .Some(next) { cur = move next
+        changed = true }
+    }
+    if (n.type_mask & pi_schema.checks.TYPE_ARRAY) != 0u32 && cur.is_array() {
+        if coerce_items_cow(plan, n, cur) is .Some(next) { cur = move next
+        changed = true }
+    }
+    if changed { .Some(move cur) } else { .None }
+}
+
+priv fn coerce_union_cow(plan: CoercePlan, branches: Span, value: std.json.Value) -> Option<std.json.Value> {
+    let start = branches.start.to_u64()
+    let end = start + branches.len.to_u64()
+    for i in start..end {
+        if passes_node(plan, plan.node_ids[i], value) == .Some(true) { return .None }
+    }
+    for i in start..end {
+        let br_id = plan.node_ids[i]
+        if coerce_types_cow(plan, br_id, value) is .Some(coerced) {
+            if passes_node(plan, br_id, coerced) == .Some(true) { return .Some(move coerced) }
+        }
+    }
+    .None
+}
+
+priv fn coerce_properties_cow(plan: CoercePlan, n: CoerceNode, value: std.json.Value) -> Option<std.json.Value> {
+    let .Object { keys: v_keys, values: v_vals } = value else { return .None }
+    if n.props.len == 0u32 && n.patterns.len == 0u32 && n.additional == NO_IDX { return .None }
+    let changed = false
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    let pat_start = n.patterns.start.to_u64()
+    let pat_end = pat_start + n.patterns.len.to_u64()
+    for i in 0u64..v_keys.len() {
+        let k = v_keys[i]
+        let cur = v_vals[i].clone()
+        let matched = false
+        let elem_changed = false
+        if find_prop_idx(plan, n.props, k) is .Some(pi) {
+            matched = true
+            if coerce_types_cow(plan, plan.props[pi].node_id, cur) is .Some(next) {
+                cur = move next
+                elem_changed = true
+            }
+        }
+        for pi in pat_start..pat_end {
+            let pat = plan.pats[pi]
+            if pat.regex.is_match_str(plan.re2_matchers.view_of(), k) {
+                matched = true
+                if coerce_types_cow(plan, pat.node_id, cur) is .Some(next) {
+                    cur = move next
+                    elem_changed = true
+                }
+            }
+        }
+        if !matched && n.additional != NO_IDX {
+            if coerce_types_cow(plan, n.additional, cur) is .Some(next) {
+                cur = move next
+                elem_changed = true
+            }
+        }
+        if elem_changed && !changed {
+            changed = true
+            for prev in 0u64..i {
+                out_keys.push(v_keys[prev].clone())
+                out_vals.push(v_vals[prev].clone())
+            }
+        }
+        if changed {
+            out_keys.push(k.clone())
+            out_vals.push(move cur)
+        }
+    }
+    if changed { .Some(build_object(out_keys, out_vals)) } else { .None }
+}
+
+priv fn coerce_items_cow(plan: CoercePlan, n: CoerceNode, value: std.json.Value) -> Option<std.json.Value> {
+    let .List { items: elems } = value else { return .None }
+    if !n.has_prefix && !n.items_is_obj { return .None }
+    let changed = false
+    let out = std.buf.new<std.json.Value>()
+    for i in 0u64..elems.len() {
+        let next_opt: Option<std.json.Value> = match item_node_at(plan, n, i) {
+            .Some(cid) => coerce_types_cow(plan, cid, elems[i]),
+            .None => .None,
+        }
+        if next_opt is .Some(next) {
+            if !changed {
+                changed = true
+                for prev in 0u64..i { std.buf.push<std.json.Value>(mut out, elems[prev].clone()) }
+            }
+            std.buf.push<std.json.Value>(mut out, move next)
+        } else if changed {
+            std.buf.push<std.json.Value>(mut out, elems[i].clone())
+        }
+    }
+    if changed { .Some(std.json.Value.List { items: move out }) } else { .None }
+}
+
+// =============================================================================
+// Primitive conversion rules (TypeBox Pass 2 & Ajv Pass 3)
+// =============================================================================
+
+priv fn convert_literal_cow(literal: std.json.Value, value: std.json.Value) -> Option<std.json.Value> {
+    if js_strict_eq(literal, value) {
+        return .None
+    }
+    let converted: Option<std.json.Value> = match literal {
+        .Str { .. } => try_string_cow(value),
+        .Number { .. } => try_number_cow(value),
+        .Bool { .. } => try_boolean_cow(value),
+        _ => .None,
+    }
+    if converted is .Some(cand) {
+        if js_strict_eq(cand, literal) {
+            return .Some(move cand)
+        }
+    }
+    .None
+}
+
+priv fn try_string_cow(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Str { .. } => .None,
+        .Bool { value: b } => .Some(std.json.Value.Str { value: if b { "true" } else { "false" } }),
+        .Number { value: n } => .Some(std.json.Value.Str { value: js_number_to_str(n.text) }),
+        .Null => .Some(std.json.Value.Str { value: "null" }),
+        _ => .None,
+    }
+}
+
+priv fn try_number_cow(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Number { .. } => .None,
+        .Bool { value: b } => .Some(std.json.Value.from_i64(if b { 1i64 } else { 0i64 })),
+        .Null => .Some(std.json.Value.from_i64(0i64)),
+        .Str { value: s } => parse_typebox_number_str(s),
+        _ => .None,
+    }
+}
+
+priv fn try_integer_cow(value: std.json.Value) -> Option<std.json.Value> {
+    let base = match value {
+        .Number { .. } => value.clone(),
+        _ => match try_number_cow(value) {
+            .Some(v) => move v,
+            .None => { return .None },
+        },
+    }
+    if pi_schema.checks.is_json_integer(base) {
+        return if value.is_number() { .None } else { .Some(move base) }
+    }
+    let .Some(f) = base.as_f64() else {
+        return .None
+    }
+    if !is_finite_f64(f) {
+        return .None
+    }
+    let truncated = if f >= -9223372036854775808.0 && f <= 9223372036854774784.0 {
+        std.json.Value.from_i64(f.to_i64())
+    } else {
+        move base
+    }
+    .Some(move truncated)
+}
+
+priv fn try_boolean_cow(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Bool { .. } => .None,
+        .Null => .Some(std.json.Value.Bool { value: false }),
+        .Number { .. } => {
+            if value.as_f64() is .Some(f) {
+                if f == 0.0 {
+                    return .Some(std.json.Value.Bool { value: false })
+                }
+                if f == 1.0 {
+                    return .Some(std.json.Value.Bool { value: true })
+                }
+            }
+            .None
+        },
+        .Str { value: s } => {
+            let low = std.text.ascii_lower_str(s)
+            if low == "false" || s == "0" {
+                .Some(std.json.Value.Bool { value: false })
+            } else if low == "true" || s == "1" {
+                .Some(std.json.Value.Bool { value: true })
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn try_null_cow(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Null => .None,
+        .Bool { value: false } => .Some(std.json.Value.Null),
+        .Number { .. } => {
+            if value.as_f64() is .Some(f) && f == 0.0 {
+                .Some(std.json.Value.Null)
+            } else {
+                .None
+            }
+        },
+        .Str { value: s } => {
+            let low = std.text.ascii_lower_str(s)
+            if low == "undefined" || low == "null" || s.is_empty() || s == "0" {
+                .Some(std.json.Value.Null)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn coerce_primitive_cow(value: std.json.Value, target_type: str) -> Option<std.json.Value> {
+    match target_type {
+        "number" | "integer" => {
+            match value {
+                .Null => .Some(std.json.Value.from_i64(0i64)),
+                .Bool { value: b } => .Some(std.json.Value.from_i64(if b { 1i64 } else { 0i64 })),
+                .Str { value: s } => {
+                    let trimmed = s.trim()
+                    if trimmed.is_empty() {
+                        return .None
+                    }
+                    let .Some(parsed) = parse_js_finite_number(trimmed) else {
+                        return .None
+                    }
+                    if target_type == "integer" && !pi_schema.checks.is_json_integer(parsed) {
+                        return .None
+                    }
+                    .Some(move parsed)
+                },
+                _ => .None,
+            }
+        },
+        "boolean" => {
+            match value {
+                .Null => .Some(std.json.Value.Bool { value: false }),
+                .Str { value: "true" } => .Some(std.json.Value.Bool { value: true }),
+                .Str { value: "false" } => .Some(std.json.Value.Bool { value: false }),
+                .Number { .. } => {
+                    if value.as_f64() is .Some(f) {
+                        if f == 1.0 {
+                            return .Some(std.json.Value.Bool { value: true })
+                        }
+                        if f == 0.0 {
+                            return .Some(std.json.Value.Bool { value: false })
+                        }
+                    }
+                    .None
+                },
+                _ => .None,
+            }
+        },
+        "string" => {
+            match value {
+                .Null => .Some(std.json.Value.Str { value: "" }),
+                .Bool { value: b } => .Some(std.json.Value.Str { value: if b { "true" } else { "false" } }),
+                .Number { value: n } => .Some(std.json.Value.Str { value: js_number_to_str(n.text) }),
+                _ => .None,
+            }
+        },
+        "null" => {
+            match value {
+                .Str { value: "" } => .Some(std.json.Value.Null),
+                .Bool { value: false } => .Some(std.json.Value.Null),
+                .Number { .. } => {
+                    if value.as_f64() is .Some(f) && f == 0.0 {
+                        .Some(std.json.Value.Null)
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_typebox_number_str(s: str) -> Option<std.json.Value> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .Some(std.json.Value.from_i64(0i64))
+    }
+    if parse_js_finite_number(trimmed) is .Some(n) {
+        return .Some(move n)
+    }
+    let low = std.text.ascii_lower_str(s)
+    if low == "false" {
+        return .Some(std.json.Value.from_i64(0i64))
+    }
+    if low == "true" {
+        return .Some(std.json.Value.from_i64(1i64))
+    }
+    // TypeBox `bigIntOfString`: accept `"12n"` within IEEE-754 safe integer range.
+    if s.len() >= 2u64 && s.byte(s.len() - 1u64) == 110u8 {
+        let head = s[0u64..(s.len() - 1u64)]
+        if is_bigint_digits(head) {
+            let parsed_i: Option<i64> = try {
+                let n = std.num.parse_i64(head)?
+                .Some(n)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed_i is .Some(n) && n >= MIN_SAFE_INT && n <= MAX_SAFE_INT {
+                return .Some(std.json.Value.from_i64(n))
+            }
+        }
+    }
+    .None
+}
+
+// Mirrors JavaScript unary `+trimmed` for finite numbers (decimal, 0x, 0b, 0o).
+priv fn parse_js_finite_number(trimmed: str) -> Option<std.json.Value> {
+    if trimmed.len() >= 3u64 && trimmed.byte(0u64) == 48u8 {
+        let prefix = trimmed.byte(1u64)
+        let digits = trimmed[2u64..trimmed.len()]
+        if prefix == 120u8 || prefix == 88u8 {
+            return parse_radix_u64(digits, 16u64)
+        }
+        if prefix == 98u8 || prefix == 66u8 {
+            return parse_radix_u64(digits, 2u64)
+        }
+        if prefix == 111u8 || prefix == 79u8 {
+            return parse_radix_u64(digits, 8u64)
+        }
+    }
+    if !is_decimal_numeric_str(trimmed) {
+        return .None
+    }
+    if !trimmed.contains(".") && !trimmed.contains("e") && !trimmed.contains("E") && trimmed != "-0" {
+        let parsed_i: Option<i64> = try {
+            let n = std.num.parse_i64(trimmed)?
+            .Some(n)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed_i is .Some(n) {
+            return .Some(std.json.Value.from_i64(n))
+        }
+    }
+    let parsed_f: Option<f64> = try {
+        let f = std.num.parse_f64(trimmed)?
+        .Some(f)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if parsed_f is .Some(f) && is_finite_f64(f) {
+        return .Some(f64_to_js_json(f))
+    }
+    .None
+}
+
+priv fn parse_radix_u64(digits: str, radix: u64) -> Option<std.json.Value> {
+    if digits.is_empty() {
+        return .None
+    }
+    let acc = 0u64
+    let overflowed = false
+    for i in 0u64..digits.len() {
+        let b = digits.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        if d >= radix {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / radix {
+            overflowed = true
+        } else {
+            acc = acc * radix + d
+        }
+    }
+    if overflowed {
+        return .None
+    }
+    .Some(std.json.Value.from_u64(acc))
+}
+
+priv fn f64_to_js_json(f: f64) -> std.json.Value {
+    if f == 0.0 {
+        return std.json.Value.from_i64(0i64)
+    }
+    if f >= -9007199254740991.0 && f <= 9007199254740991.0 {
+        let t = f.to_i64()
+        if t.to_f64() == f {
+            return std.json.Value.from_i64(t)
+        }
+    }
+    std.json.Value.from_f64(f)
+}
+
+priv fn js_number_to_str(text: str) -> str {
+    let parsed_f: Option<f64> = try {
+        let f = std.num.parse_f64(text)?
+        .Some(f)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if parsed_f is .Some(f) && is_finite_f64(f) {
+        if f == 0.0 {
+            return "0"
+        }
+        if f >= -9007199254740991.0 && f <= 9007199254740991.0 {
+            let t = f.to_i64()
+            if t.to_f64() == f {
+                return "$t"
+            }
+        }
+        return std.json.Value.from_f64(f).encode()
+    }
+    text.clone()
+}
+
+priv fn is_decimal_numeric_str(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let pos = 0u64
+    let first = s.byte(0u64)
+    if first == 43u8 || first == 45u8 {
+        pos += 1u64
+    }
+    let saw_digit = false
+    while pos < n && is_digit(s.byte(pos)) {
+        saw_digit = true
+        pos += 1u64
+    }
+    if pos < n && s.byte(pos) == 46u8 {
+        pos += 1u64
+        while pos < n && is_digit(s.byte(pos)) {
+            saw_digit = true
+            pos += 1u64
+        }
+    }
+    if !saw_digit {
+        return false
+    }
+    if pos < n && (s.byte(pos) == 101u8 || s.byte(pos) == 69u8) {
+        pos += 1u64
+        if pos < n && (s.byte(pos) == 43u8 || s.byte(pos) == 45u8) {
+            pos += 1u64
+        }
+        let exp_start = pos
+        while pos < n && is_digit(s.byte(pos)) {
+            pos += 1u64
+        }
+        if pos == exp_start {
+            return false
+        }
+    }
+    pos == n
+}
+
+priv fn is_bigint_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let pos = 0u64
+    if s.byte(0u64) == 45u8 {
+        pos += 1u64
+    }
+    if pos >= n {
+        return false
+    }
+    if s.byte(pos) == 48u8 {
+        return pos + 1u64 == n
+    }
+    if s.byte(pos) < 49u8 || s.byte(pos) > 57u8 {
+        return false
+    }
+    pos += 1u64
+    while pos < n {
+        if !is_digit(s.byte(pos)) {
+            return false
+        }
+        pos += 1u64
+    }
+    true
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_finite_f64(f: f64) -> bool {
+    f == f && (f - f) == 0.0
+}
+
+// =============================================================================
+// Schema & value helpers
+// =============================================================================
+
+priv fn collect_required(node: std.json.Value) -> Set<str> {
+    let out = Set.new<str>()
+    if pi_schema.resolver.get_field_cloned(node, "required") is .Some(rv) {
+        if rv is .List { items } {
+            for i in 0u64..items.len() {
+                if items[i] is .Str { value: s } {
+                    let _ = out.insert(s.clone())
+                }
+            }
+        }
+    }
+    move out
+}
+
+// JS `===` semantics for JSON values: objects/arrays never match by value equality; numbers compare numerically.
+priv fn js_strict_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: av } => match b {
+            .Bool { value: bv } => av == bv,
+            _ => false,
+        },
+        .Str { value: av } => match b {
+            .Str { value: bv } => av == bv,
+            _ => false,
+        },
+        .Number { value: an } => match b {
+            .Number { value: bn } => pi_schema.checks.cmp_json_number_text(an.text, bn.text) == .Equal,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn build_object(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let ob = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    for i in 0u64..keys.len() {
+        ob.push(keys[i], values[i].clone())
+    }
+    ob.finish()
+}
+
+priv fn contains_str(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+// Fast FNV-1a structural hash for Pass 2 memoization buckets (avoids JSON string encoding).
+priv fn hash_json_value(v: std.json.Value) -> u64 {
+    let h = 14695981039346656037u64
+    hash_mix_value(v, mut h)
+    h
+}
+
+@overflow(wrap)
+priv fn hash_mix_byte(mut h: u64, b: u8) {
+    h = (h ^ b.to_u64()) * 1099511628211u64
+}
+
+priv fn hash_mix_str(mut h: u64, s: str) {
+    for i in 0u64..s.len() {
+        hash_mix_byte(mut h, s.byte(i))
+    }
+    hash_mix_byte(mut h, 255u8)
+}
+
+priv fn hash_mix_value(v: std.json.Value, mut h: u64) {
+    match v {
+        .Null => hash_mix_byte(mut h, 1u8),
+        .Bool { value: false } => hash_mix_byte(mut h, 2u8),
+        .Bool { value: true } => hash_mix_byte(mut h, 3u8),
+        .Number { value: n } => {
+            hash_mix_byte(mut h, 4u8)
+            hash_mix_str(mut h, n.text)
+        },
+        .Str { value: s } => {
+            hash_mix_byte(mut h, 5u8)
+            hash_mix_str(mut h, s)
+        },
+        .List { items } => {
+            hash_mix_byte(mut h, 6u8)
+            for i in 0u64..std.buf.len<std.json.Value>(items) {
+                hash_mix_value(items[i], mut h)
+            }
+            hash_mix_byte(mut h, 254u8)
+        },
+        .Object { keys, values } => {
+            hash_mix_byte(mut h, 7u8)
+            for i in 0u64..std.buf.len<str>(keys) {
+                hash_mix_str(mut h, keys[i])
+                hash_mix_value(values[i], mut h)
+            }
+            hash_mix_byte(mut h, 253u8)
+        },
+    }
+}
+
+priv fn memo_lookup(st: CoerceState, nid: u32, h: u64, value: std.json.Value) -> Option<std.json.Value> {
+    let .Some(buckets) = st.memo.get_view(nid) else { return .None }
+    let .Some(entries) = buckets.get_view(h) else { return .None }
+    for i in 0u64..entries.len() {
+        if entries[i].0 == value { return .Some(entries[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn memo_insert(mut st: CoerceState, nid: u32, h: u64, key_val: std.json.Value, move out_val: std.json.Value) {
+    let buckets = match st.memo.remove(nid) {
+        .Some(b) => move b,
+        .None => Map.new<u64, Vec<(std.json.Value, std.json.Value)>>(),
+    }
+    let entries = match buckets.remove(h) { .Some(es) => move es, .None => [] }
+    entries.push((key_val.clone(), move out_val))
+    buckets.insert(h, move entries)
+    st.memo.insert(nid, move buckets)
 }

@@ -1,0 +1,352 @@
+// Tests for pi_bloodmode.daemon.residency: owner.json atomic claim, stale takeover, crash-conservative spool, and idle exit policy.
+namespace pi_bloodmode.tests.daemon.residency_tests
+
+priv layer MockResidencyProcess: std.sys.Process needs { std.sys.Process } {
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        if pid == 77u64 { return }
+        if pid == 88u64 { fail std.os.Errno { code: std.os.EPERM } }
+        std.sys.Process.kill(pid, sig)?
+    }
+    ..
+}
+
+priv fn proc_stat_line(ticks: u64) -> str {
+    "77 (daemon) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ${ticks}"
+}
+
+priv fn seed_procfs(ticks: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/self/ns")?
+    std.sys.Fs.make_dir_all("/proc/sys/kernel/random")?
+    std.sys.Fs.write("/proc/sys/kernel/random/boot_id", std.bytes.of_str("boot-res-1\n"))?
+    std.sys.Fs.symlink("pid:[4026531836]", "/proc/self/ns/pid")?
+    std.sys.Fs.write("/proc/stat", std.bytes.of_str("cpu 1 2 3\nbtime 100\n"))?
+    std.sys.Fs.write("/proc/self/stat", std.bytes.of_str(proc_stat_line(ticks)))?
+}
+
+test "owner record encodes decodes and claims atomically with heartbeat refresh and release" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockResidencyProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("res-host")
+        seed_procfs(100u64)?
+        std.sys.Clock.Test.advance(std.time.millis(10_000i64))
+
+        let root = "/run/residency"
+        let host_id = pi_bloodmode.daemon.residency.resident_host_id("project-root-a")
+        assert host_id.starts_with("resident:")
+        assert host_id.len() == 33u64
+
+        let claimed = pi_bloodmode.daemon.residency.claim_resident_owner(
+            root,
+            pi_bloodmode.daemon.residency.ClaimOwnerOptions {
+                host_id: host_id.clone(),
+                socket_or_spool_path: "/run/residency/d.sock",
+                owner_token: .Some(std.Redacted.new("secret-owner-token-1")),
+            },
+        )?
+        let rec = match move claimed {
+            .Claimed { record, took_over_stale } => {
+                assert !took_over_stale
+                assert record.incarnation == 1u64
+                assert record.pid == 1u64
+                assert record.hostname == "res-host"
+                assert record.pid_namespace == .Some("pid:[4026531836]")
+                assert record.boot_id == .Some("boot-res-1")
+                assert record.heartbeat_ms == 10_000i64
+                move record
+            },
+            .AlreadyOwned { .. } => {
+                assert false
+                return
+            },
+        }
+
+        // Roundtrip read from disk matches fields and redacted token.
+        let .Some(disk) = pi_bloodmode.daemon.residency.read_resident_owner(root) else {
+            assert false
+            return
+        }
+        assert disk.host_id == host_id
+        assert disk.incarnation == 1u64
+        assert disk.socket_or_spool_path == "/run/residency/d.sock"
+        let .Some(tok) = disk.owner_token else { assert false; return }
+        assert tok.eq_str("secret-owner-token-1")
+
+        // Second claim while owner is live is refused without overwriting owner.json.
+        let contender = pi_bloodmode.daemon.residency.claim_resident_owner(
+            root,
+            pi_bloodmode.daemon.residency.ClaimOwnerOptions {
+                host_id: "resident:other",
+                socket_or_spool_path: "/run/residency/other.sock",
+            },
+        )?
+        match contender {
+            .AlreadyOwned { current } => {
+                assert current.host_id == host_id
+                assert current.incarnation == 1u64
+            },
+            .Claimed { .. } => assert false,
+        }
+
+        // Heartbeat refresh updates timestamp atomically while preserving incarnation.
+        std.sys.Clock.Test.advance(std.time.millis(15_000i64))
+        assert pi_bloodmode.daemon.residency.refresh_owner_heartbeat(root, mut rec)?
+        assert rec.heartbeat_ms == 25_000i64
+        let .Some(after_hb) = pi_bloodmode.daemon.residency.read_resident_owner(root) else {
+            assert false
+            return
+        }
+        assert after_hb.heartbeat_ms == 25_000i64
+        assert after_hb.incarnation == 1u64
+
+        // Release removes owner.json; subsequent heartbeat returns false gracefully.
+        assert pi_bloodmode.daemon.residency.release_resident_owner(root, rec)?
+        assert pi_bloodmode.daemon.residency.read_resident_owner(root).is_none()
+        assert !pi_bloodmode.daemon.residency.refresh_owner_heartbeat(root, mut rec)?
+    }
+}
+
+test "owner stale takeover respects PID namespace boot_id and heartbeat TTL" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockResidencyProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("local-node")
+        seed_procfs(100u64)?
+        std.sys.Clock.Test.advance(std.time.millis(20_000i64))
+
+        let root = "/run/takeover"
+        std.sys.Fs.make_dir_all(root)?
+        let owner_path = pi_bloodmode.daemon.residency.owner_json_path(root)
+
+        // 1. Foreign PID namespace with fresh heartbeat blocks takeover.
+        let foreign = pi_bloodmode.daemon.residency.ResidentOwnerRecord {
+            host_id: "resident:foreign",
+            incarnation: 4u64,
+            pid: 999_999u64,
+            hostname: "local-node",
+            pid_namespace: .Some("pid:[999999]"),
+            boot_id: .Some("boot-res-1"),
+            started_at_ms: 1_000i64,
+            heartbeat_ms: 15_000i64,
+            socket_or_spool_path: "/run/takeover/d.sock",
+        }
+        assert !pi_bloodmode.daemon.residency.is_owner_stale(foreign, 20_000i64, 45_000i64)
+        pi_bloodmode.mesh.lock.write_text_atomic(
+            owner_path,
+            pi_bloodmode.daemon.residency.encode_owner_record_json(foreign),
+            .Default,
+        )?
+        let blocked = pi_bloodmode.daemon.residency.claim_resident_owner(
+            root,
+            pi_bloodmode.daemon.residency.ClaimOwnerOptions {
+                host_id: "resident:new",
+                socket_or_spool_path: "/run/takeover/d.sock",
+                heartbeat_ttl_ms: 45_000i64,
+            },
+        )?
+        assert blocked is .AlreadyOwned { .. }
+
+        // 2. Advance past heartbeat TTL (15_000 + 45_000 = 60_000) -> stale-heartbeat takeover!
+        std.sys.Clock.Test.advance(std.time.millis(50_000i64))
+        assert pi_bloodmode.daemon.residency.is_owner_stale(foreign, 70_000i64, 45_000i64)
+        let taken = pi_bloodmode.daemon.residency.claim_resident_owner(
+            root,
+            pi_bloodmode.daemon.residency.ClaimOwnerOptions {
+                host_id: "resident:new",
+                socket_or_spool_path: "/run/takeover/d.sock",
+                heartbeat_ttl_ms: 45_000i64,
+            },
+        )?
+        match taken {
+            .Claimed { record, took_over_stale } => {
+                assert took_over_stale
+                assert record.incarnation == 5u64
+                assert record.host_id == "resident:new"
+                assert record.heartbeat_ms == 70_000i64
+            },
+            .AlreadyOwned { .. } => assert false,
+        }
+
+        // 3. Same host, older boot_id -> immediately stale even with fresh heartbeat.
+        let rebooted = pi_bloodmode.daemon.residency.ResidentOwnerRecord {
+            host_id: "resident:oldboot",
+            incarnation: 9u64,
+            pid: 77u64,
+            hostname: "local-node",
+            pid_namespace: .Some("pid:[4026531836]"),
+            boot_id: .Some("boot-res-0"),
+            started_at_ms: 1_000i64,
+            heartbeat_ms: 70_000i64,
+            socket_or_spool_path: "/run/takeover/d.sock",
+        }
+        assert pi_bloodmode.daemon.residency.is_owner_stale(rebooted, 70_000i64, 45_000i64)
+        pi_bloodmode.mesh.lock.write_text_atomic(
+            owner_path,
+            pi_bloodmode.daemon.residency.encode_owner_record_json(rebooted),
+            .Default,
+        )?
+        let after_reboot = pi_bloodmode.daemon.residency.claim_resident_owner(
+            root,
+            pi_bloodmode.daemon.residency.ClaimOwnerOptions {
+                host_id: "resident:postboot",
+                socket_or_spool_path: "/run/takeover/d.sock",
+                heartbeat_ttl_ms: 45_000i64,
+            },
+        )?
+        match after_reboot {
+            .Claimed { record, took_over_stale } => {
+                assert took_over_stale
+                assert record.incarnation == 10u64
+                assert record.host_id == "resident:postboot"
+            },
+            .AlreadyOwned { .. } => assert false,
+        }
+
+        // 4. Dead same-namespace PID is immediately stale even with fresh heartbeat.
+        let dead_local = pi_bloodmode.daemon.residency.ResidentOwnerRecord {
+            host_id: "resident:deadpid",
+            incarnation: 11u64,
+            pid: 999_999u64,
+            hostname: "local-node",
+            pid_namespace: .Some("pid:[4026531836]"),
+            boot_id: .Some("boot-res-1"),
+            started_at_ms: 101_000i64,
+            heartbeat_ms: 70_000i64,
+            socket_or_spool_path: "/run/takeover/d.sock",
+        }
+        assert pi_bloodmode.daemon.residency.is_owner_stale(dead_local, 70_000i64, 45_000i64)
+
+        // 5. Live peer PID 77 in same namespace with matching start time blocks takeover,
+        //    while PID reuse (mismatched /proc/77/stat start ticks) is immediately stale.
+        std.sys.Fs.make_dir_all("/proc/77")?
+        std.sys.Fs.write("/proc/77/stat", std.bytes.of_str(proc_stat_line(100u64)))?
+        let peer_live = pi_bloodmode.daemon.residency.ResidentOwnerRecord {
+            host_id: "resident:peer",
+            incarnation: 12u64,
+            pid: 77u64,
+            hostname: "local-node",
+            pid_namespace: .Some("pid:[4026531836]"),
+            boot_id: .Some("boot-res-1"),
+            started_at_ms: 101_000i64,
+            heartbeat_ms: 70_000i64,
+            socket_or_spool_path: "/run/takeover/d.sock",
+        }
+        assert !pi_bloodmode.daemon.residency.is_owner_stale(peer_live, 70_000i64, 45_000i64)
+        std.sys.Fs.write("/proc/77/stat", std.bytes.of_str(proc_stat_line(900u64)))?
+        assert pi_bloodmode.daemon.residency.is_owner_stale(peer_live, 70_000i64, 45_000i64)
+    }
+}
+
+test "residency spool enforces crash-conservative processing and indeterminate recovery" {
+    provide { std.sys.MemFs } {
+        let spool = pi_bloodmode.daemon.residency.ResidencySpool.open("/run/spool")?
+
+        // Unsafe path traversal request IDs are rejected at the boundary.
+        let bad = spool.enqueue(pi_bloodmode.daemon.residency.SpoolRequest {
+            request_id: "../escape",
+            root_id: "root-1",
+            operation: "spawn",
+            created_at_ms: 1_000i64,
+        })?
+        assert bad.is_err()
+
+        // Normal lifecycle: enqueue -> claim_next -> complete -> read_response.
+        let enq1 = spool.enqueue(pi_bloodmode.daemon.residency.SpoolRequest {
+            request_id: "req-001",
+            root_id: "root-1",
+            operation: "spawn",
+            payload_json: "{\"task\":\"build\"}",
+            created_at_ms: 1_000i64,
+        })?
+        assert enq1.is_ok()
+        let enq2 = spool.enqueue(pi_bloodmode.daemon.residency.SpoolRequest {
+            request_id: "req-002",
+            root_id: "root-1",
+            operation: "cleanup",
+            payload_json: "{}",
+            created_at_ms: 1_001i64,
+        })?
+        assert enq2.is_ok()
+        assert spool.pending_count() == 2u64
+
+        // Abandoning unstarted req-002 cancels it before host claims it.
+        spool.abandon("req-002")
+        assert spool.pending_count() == 1u64
+
+        let .Some(claimed) = spool.claim_next() else { assert false; return }
+        assert claimed.request_id == "req-001"
+        assert claimed.operation == "spawn"
+        assert spool.pending_count() == 0u64
+
+        // Abandoning an already-claimed request leaves processing/ untouched.
+        spool.abandon("req-001")
+        assert std.sys.Fs.exists(std.path.join(spool.processing_dir, "req-001.json"))?
+
+        // Crash recovery settles orphaned processing/ entries as Indeterminate.
+        let recovered = spool.recover_interrupted(2_500i64)?
+        assert recovered.len() == 1u64
+        assert recovered[0] == "req-001"
+        assert !std.sys.Fs.exists(std.path.join(spool.processing_dir, "req-001.json"))?
+        let .Some(resp) = spool.read_response("req-001") else { assert false; return }
+        assert !resp.ok
+        assert resp.outcome == .Indeterminate
+        assert resp.completed_at_ms == 2_500i64
+
+        // Completing a fresh request writes response and cleans processing/.
+        let _ = spool.enqueue(pi_bloodmode.daemon.residency.SpoolRequest {
+            request_id: "req-003",
+            root_id: "root-1",
+            operation: "foreground",
+            created_at_ms: 3_000i64,
+        })?
+        let .Some(c3) = spool.claim_next() else { assert false; return }
+        assert c3.request_id == "req-003"
+        let done3 = spool.complete(pi_bloodmode.daemon.residency.SpoolResponse {
+            request_id: "req-003",
+            ok: true,
+            outcome: .Completed,
+            result_json: .Some("{\"ok\":true}"),
+            completed_at_ms: 3_100i64,
+        })?
+        assert done3.is_ok()
+        let .Some(r3) = spool.read_response("req-003") else { assert false; return }
+        assert r3.ok
+        assert r3.outcome == .Completed
+        assert r3.result_json == .Some("{\"ok\":true}")
+    }
+}
+
+test "resident idle controller delegates directly to verified daemon_idle_step" {
+    let ctrl = pi_bloodmode.daemon.residency.ResidentIdleController.new(30_000u64)
+
+    // Connected client keeps daemon Running.
+    let c1 = ctrl.on_client_connect()
+    assert c1.next.clients == 1u64
+    assert c1.next.phase == .Running
+    let t1 = ctrl.tick(10_000u64)
+    assert t1.next.phase == .Running
+    assert !t1.should_close
+
+    // Pending spool request keeps daemon Running even with 0 clients.
+    let _ = ctrl.on_client_disconnect()
+    let t2 = ctrl.tick(15_000u64, 1u64)
+    assert t2.next.phase == .Running
+    assert !t2.should_close
+
+    // Once empty, first tick arms IdleArmed.
+    let t3 = ctrl.tick(20_000u64, 0u64)
+    assert t3.next.phase == .IdleArmed
+    assert t3.next.idle_since == 20_000u64
+    assert !t3.should_close
+
+    // Before idle_exit_ms elapses, still IdleArmed.
+    let t4 = ctrl.tick(49_999u64, 0u64)
+    assert t4.next.phase == .IdleArmed
+    assert !t4.should_close
+
+    // At idle_exit_ms (20_000 + 30_000 = 50_000), transitions to Closing with should_close.
+    let t5 = ctrl.tick(50_000u64, 0u64)
+    assert t5.next.phase == .Closing
+    assert t5.should_close
+
+    // Once Closing, further ticks never re-emit should_close.
+    let t6 = ctrl.tick(60_000u64, 0u64)
+    assert t6.next.phase == .Closing
+    assert !t6.should_close
+}

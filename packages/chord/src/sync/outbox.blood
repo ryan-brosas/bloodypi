@@ -1,0 +1,268 @@
+// Session sync outbox with bounded batch dispatch, acknowledgement, and exponential backoff scheduling.
+namespace pi_chord.sync.outbox
+
+pub const DEFAULT_BATCH_BYTES: u64 = 8388608u64
+
+@derive(Copy, Eq, Show)
+pub struct FlushSchedule {
+    pub base_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub max_batch_size: u64,
+    pub max_batch_bytes: u64,
+}
+
+pub fn FlushSchedule.default() -> FlushSchedule {
+    FlushSchedule {
+        base_backoff_ms: 100u64,
+        max_backoff_ms: 30000u64,
+        max_batch_size: 64u64,
+        max_batch_bytes: DEFAULT_BATCH_BYTES,
+    }
+}
+
+pub fn FlushSchedule.new(
+    base_backoff_ms: u64,
+    max_backoff_ms: u64,
+    max_batch_size: u64,
+    max_batch_bytes: u64,
+) -> FlushSchedule {
+    let clamped_max = if max_backoff_ms < base_backoff_ms {
+        base_backoff_ms
+    } else {
+        max_backoff_ms
+    }
+    let batch_size = if max_batch_size == 0u64 { 1u64 } else { max_batch_size }
+    FlushSchedule {
+        base_backoff_ms: base_backoff_ms,
+        max_backoff_ms: clamped_max,
+        max_batch_size: batch_size,
+        max_batch_bytes: max_batch_bytes,
+    }
+}
+
+pub fn FlushSchedule.backoff_for_attempt(s: FlushSchedule, attempts: u64) -> u64 {
+    if attempts <= 1u64 {
+        return s.base_backoff_ms
+    }
+    let delay = s.base_backoff_ms
+    let steps = attempts - 1u64
+    for _ in 0..steps {
+        if delay >= s.max_backoff_ms {
+            return s.max_backoff_ms
+        }
+        if delay > s.max_backoff_ms / 2u64 {
+            return s.max_backoff_ms
+        }
+        delay = delay * 2u64
+    }
+    if delay > s.max_backoff_ms {
+        s.max_backoff_ms
+    } else {
+        delay
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutboxEntryState {
+    Pending,
+    InFlight,
+}
+
+@derive(Eq, Show)
+pub struct OutboxEntry {
+    pub seq: u64,
+    pub session_id: str,
+    pub payload_json: str,
+    pub attempts: u64,
+    pub ready_at_ms: u64,
+    pub state: OutboxEntryState,
+    pub last_error: Option<str>,
+}
+
+pub struct SyncOutbox {
+    pub schedule: FlushSchedule,
+    priv next_seq: u64,
+    priv entries: Vec<OutboxEntry>,
+    priv acked_seq: u64,
+}
+
+pub fn SyncOutbox.new(schedule: FlushSchedule) -> SyncOutbox {
+    SyncOutbox {
+        schedule: schedule,
+        next_seq: 1u64,
+        entries: [],
+        acked_seq: 0u64,
+    }
+}
+
+pub fn SyncOutbox.default() -> SyncOutbox {
+    SyncOutbox.new(FlushSchedule.default())
+}
+
+pub fn SyncOutbox.enqueue(
+    mut o: SyncOutbox,
+    session_id: str,
+    payload_json: str,
+    now_ms: u64,
+) -> OutboxEntry {
+    let seq = o.next_seq
+    o.next_seq += 1u64
+    let entry = OutboxEntry {
+        seq: seq,
+        session_id: session_id.clone(),
+        payload_json: payload_json.clone(),
+        attempts: 0u64,
+        ready_at_ms: now_ms,
+        state: .Pending,
+        last_error: .None,
+    }
+    o.entries.push(clone_entry(entry))
+    entry
+}
+
+pub fn SyncOutbox.take_batch(
+    mut o: SyncOutbox,
+    now_ms: u64,
+    max_items: u64,
+) -> Vec<OutboxEntry> {
+    let limit = if max_items == 0u64 || max_items > o.schedule.max_batch_size {
+        o.schedule.max_batch_size
+    } else {
+        max_items
+    }
+    let batch: Vec<OutboxEntry> = []
+    let batch_bytes: u64 = 0u64
+
+    for i in 0..o.entries.len() {
+        if batch.len() >= limit {
+            break
+        }
+        if o.entries[i].state != .Pending || o.entries[i].ready_at_ms > now_ms {
+            continue
+        }
+        let item_bytes = o.entries[i].payload_json.len()
+        if !batch.is_empty() && o.schedule.max_batch_bytes > 0u64 && (batch_bytes + item_bytes) > o.schedule.max_batch_bytes {
+            break
+        }
+        o.entries[i].state = .InFlight
+        o.entries[i].attempts += 1u64
+        batch_bytes += item_bytes
+        batch.push(clone_entry(o.entries[i]))
+    }
+    batch
+}
+
+pub fn SyncOutbox.ack(mut o: SyncOutbox, seqs: [u64]) -> u64 {
+    let ack_set: Set<u64> = Set.new()
+    for i in 0..seqs.len() {
+        ack_set.insert(seqs[i])
+    }
+    let kept: Vec<OutboxEntry> = []
+    let removed: u64 = 0u64
+    for i in 0..o.entries.len() {
+        let seq = o.entries[i].seq
+        if ack_set.contains(seq) {
+            removed += 1u64
+            if seq > o.acked_seq {
+                o.acked_seq = seq
+            }
+        } else {
+            kept.push(clone_entry(o.entries[i]))
+        }
+    }
+    o.entries = kept
+    removed
+}
+
+pub fn SyncOutbox.nack_with_backoff(
+    mut o: SyncOutbox,
+    seq: u64,
+    now_ms: u64,
+    reason: str,
+) -> u64 fails { pi_chord.contracts.ChordError } {
+    for i in 0..o.entries.len() {
+        if o.entries[i].seq == seq {
+            if o.entries[i].state != .InFlight {
+                fail pi_chord.contracts.ChordError.invalid(
+                    "args",
+                    "outbox entry ${seq} is not in flight",
+                )
+            }
+            let delay = o.schedule.backoff_for_attempt(o.entries[i].attempts)
+            let retry_at = now_ms + delay
+            o.entries[i].state = .Pending
+            o.entries[i].ready_at_ms = retry_at
+            o.entries[i].last_error = .Some(reason.clone())
+            return retry_at
+        }
+    }
+    fail pi_chord.contracts.ChordError.new(.Gone, .None, "outbox entry ${seq} not found")
+}
+
+pub fn SyncOutbox.pending_count(o: SyncOutbox) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..o.entries.len() {
+        if o.entries[i].state == .Pending {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn SyncOutbox.in_flight_count(o: SyncOutbox) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..o.entries.len() {
+        if o.entries[i].state == .InFlight {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn SyncOutbox.unacked_count(o: SyncOutbox) -> u64 {
+    o.entries.len()
+}
+
+pub fn SyncOutbox.acked_through(o: SyncOutbox) -> u64 {
+    if o.entries.is_empty() {
+        return o.acked_seq
+    }
+    // Contiguous watermark cannot advance past the lowest still-unacknowledged entry.
+    let min_seq = o.entries[0u64].seq
+    for i in 1u64..o.entries.len() {
+        if o.entries[i].seq < min_seq {
+            min_seq = o.entries[i].seq
+        }
+    }
+    let contiguous = if min_seq > 0u64 { min_seq - 1u64 } else { 0u64 }
+    std.num.min(o.acked_seq, contiguous)
+}
+
+pub fn SyncOutbox.next_flush_at_ms(o: SyncOutbox) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for i in 0..o.entries.len() {
+        if o.entries[i].state == .Pending {
+            let ready = o.entries[i].ready_at_ms
+            earliest = match earliest {
+                .None => .Some(ready),
+                .Some(cur) => .Some(if ready < cur { ready } else { cur }),
+            }
+        }
+    }
+    earliest
+}
+
+fn clone_entry(e: OutboxEntry) -> OutboxEntry {
+    OutboxEntry {
+        seq: e.seq,
+        session_id: e.session_id.clone(),
+        payload_json: e.payload_json.clone(),
+        attempts: e.attempts,
+        ready_at_ms: e.ready_at_ms,
+        state: e.state,
+        last_error: match e.last_error {
+            .Some(err) => .Some(err.clone()),
+            .None => .None,
+        },
+    }
+}

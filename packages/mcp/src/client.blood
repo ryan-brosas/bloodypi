@@ -1,4 +1,4 @@
-// Manages configured MCP servers and dispatches qualified tools through either transport.
+// Manages configured MCP servers, shared pagination, tool/prompt/resource dispatch, and InMemoryMcpClient.
 namespace pi_mcp.client
 
 pub struct McpToolEntry {
@@ -19,15 +19,29 @@ pub struct McpManager {
     pub next_req_id: u64 = 1u64,
 }
 
+pub linear struct InMemoryMcpClient {
+    pub server_name: str,
+    pub protocol_version: Option<str> = .None,
+    pub timeout_ms: u64 = 5_000u64,
+    priv endpoint: pi_mcp.transports.in_memory.InMemoryEndpoint,
+    priv next_req_id: u64 = 1u64,
+    priv state: pi_mcp.types.McpServerState = .Disconnected,
+    priv last_error: Option<str> = .None,
+    priv capabilities: pi_mcp.types.McpServerCapabilities = pi_mcp.types.McpServerCapabilities {},
+    priv notifications: Vec<pi_mcp.types.McpServerNotification> = [],
+    priv roots: Vec<pi_mcp.types.McpRoot> = [],
+}
+
 pub fn qualified_tool_name(server_name: str, tool_name: str) -> str {
     pi_mcp.protocol.format_qualified_tool_name(server_name, tool_name)
 }
 
 // A non-repeating cursor stream must also be bounded. Pi accepts a terminal page at the limit.
-const MAX_LIST_PAGES: u64 = 1_000
+const MAX_LIST_PAGES: u64 = 1_000u64
+const MAX_IN_MEMORY_SKIPPED: u64 = 256u64
 
-fn list_all<T>(
-    method: pi_mcp.protocol.ListMethod,
+pub fn paginate_all<T>(
+    method_name: str,
     fetch: Option<str> -> Result<pi_mcp.types.ListPage<T>, str>,
 ) -> Result<Vec<T>, str> {
     let items: Vec<T> = []
@@ -38,11 +52,18 @@ fn list_all<T>(
         items.append_move(move page.items)
         let .Some(next) = move page.next_cursor else { return .Ok(move items) }
         if !seen.insert(next.clone()) {
-            return .Err("MCP ${method.name()} returned duplicate cursor: ${next}")
+            return .Err("MCP ${method_name} returned duplicate cursor: ${next}")
         }
         cursor = .Some(move next)
     }
-    .Err("MCP ${method.name()} exceeded ${MAX_LIST_PAGES} pages")
+    .Err("MCP ${method_name} exceeded ${MAX_LIST_PAGES} pages")
+}
+
+fn list_all<T>(
+    method: pi_mcp.protocol.ListMethod,
+    fetch: Option<str> -> Result<pi_mcp.types.ListPage<T>, str>,
+) -> Result<Vec<T>, str> {
+    paginate_all<T>(method.name(), fetch)
 }
 
 pub fn McpManager.new() -> McpManager {
@@ -193,19 +214,220 @@ pub fn McpManager.call_tool_structured(
             }
         },
         .Http { url, headers } => {
-            let http_client = pi_mcp.http_client.HttpMcpClient.new(
-                pi_mcp.http_client.HttpConnectSpec {
-                    server_name: secure.name.clone(),
-                    url: move url,
-                    headers: move headers,
-                },
-            )
-            http_client.session_id = get_session_id(m, secure.name)
-            http_client.protocol_version = m.protocol_versions.lookup(secure.name)
+            let http_client = prepare_http_client(m, secure.name, move url, move headers)
             let res = http_client.call_tool(entry.tool_name, args_json)
-            if http_client.session_id is .Some(sid) {
-                set_session_id(mut m, secure.name, sid)
+            save_http_session(mut m, secure.name, http_client)
+            res
+        },
+    }
+}
+
+pub fn McpManager.ping_server(
+    mut m: McpManager,
+    server_name: str,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Process, http.Client } {
+    let srv_idx = match find_server_idx(m.servers.view_of(), server_name) {
+        .Some(idx) => idx,
+        .None => return .Err("Unknown MCP server: ${server_name}"),
+    }
+    let secure = to_secure_server_config(m.servers[srv_idx])
+    match move secure.transport {
+        .Stdio { command, args, env, cwd } => {
+            let spec = pi_mcp.stdio_client.StdioConnectSpec {
+                server_name: secure.name.clone(),
+                command: move command,
+                args: move args,
+                env: move env,
+                cwd: move cwd,
+                timeout_ms: secure.timeout_ms,
             }
+            let client = pi_mcp.stdio_client.PersistentStdioClient.connect(move spec)?
+            let res = client.ping()
+            client.shutdown()
+            res
+        },
+        .Http { url, headers } => {
+            let http_client = prepare_http_client(m, secure.name, move url, move headers)
+            let res = http_client.ping()
+            save_http_session(mut m, secure.name, http_client)
+            res
+        },
+    }
+}
+
+pub fn McpManager.list_prompts(
+    mut m: McpManager,
+    server_name: str,
+) -> Result<Vec<pi_mcp.types.McpPrompt>, str> needs { std.sys.Env, std.sys.Process, http.Client } {
+    let srv_idx = match find_server_idx(m.servers.view_of(), server_name) {
+        .Some(idx) => idx,
+        .None => return .Err("Unknown MCP server: ${server_name}"),
+    }
+    let secure = to_secure_server_config(m.servers[srv_idx])
+    match move secure.transport {
+        .Stdio { command, args, env, cwd } => {
+            let spec = pi_mcp.stdio_client.StdioConnectSpec {
+                server_name: secure.name.clone(),
+                command: move command,
+                args: move args,
+                env: move env,
+                cwd: move cwd,
+                timeout_ms: secure.timeout_ms,
+            }
+            let client = pi_mcp.stdio_client.PersistentStdioClient.connect(move spec)?
+            let res = client.list_prompts()
+            client.shutdown()
+            res
+        },
+        .Http { url, headers } => {
+            let http_client = prepare_http_client(m, secure.name, move url, move headers)
+            let res = http_client.list_prompts()
+            save_http_session(mut m, secure.name, http_client)
+            res
+        },
+    }
+}
+
+pub fn McpManager.get_prompt(
+    mut m: McpManager,
+    server_name: str,
+    prompt_name: str,
+    args_json: Option<str>,
+) -> pi_mcp.types.McpGetPromptResult needs { std.sys.Env, std.sys.Process, http.Client } {
+    let srv_idx = match find_server_idx(m.servers.view_of(), server_name) {
+        .Some(idx) => idx,
+        .None => return pi_mcp.types.McpGetPromptResult.error(
+            server_name,
+            prompt_name,
+            "Unknown MCP server: ${server_name}",
+        ),
+    }
+    let secure = to_secure_server_config(m.servers[srv_idx])
+    match move secure.transport {
+        .Stdio { command, args, env, cwd } => {
+            let spec = pi_mcp.stdio_client.StdioConnectSpec {
+                server_name: secure.name.clone(),
+                command: move command,
+                args: move args,
+                env: move env,
+                cwd: move cwd,
+                timeout_ms: secure.timeout_ms,
+            }
+            match pi_mcp.stdio_client.PersistentStdioClient.connect(move spec) {
+                .Ok(client) => {
+                    let res = client.get_prompt(prompt_name, args_json)
+                    client.shutdown()
+                    res
+                },
+                .Err(msg) => pi_mcp.types.McpGetPromptResult.error(server_name, prompt_name, msg),
+            }
+        },
+        .Http { url, headers } => {
+            let http_client = prepare_http_client(m, secure.name, move url, move headers)
+            let res = http_client.get_prompt(prompt_name, args_json)
+            save_http_session(mut m, secure.name, http_client)
+            res
+        },
+    }
+}
+
+pub fn McpManager.set_log_level(
+    mut m: McpManager,
+    server_name: str,
+    level: pi_mcp.types.McpLogLevel,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Process, http.Client } {
+    let srv_idx = match find_server_idx(m.servers.view_of(), server_name) {
+        .Some(idx) => idx,
+        .None => return .Err("Unknown MCP server: ${server_name}"),
+    }
+    let secure = to_secure_server_config(m.servers[srv_idx])
+    match move secure.transport {
+        .Stdio { command, args, env, cwd } => {
+            let spec = pi_mcp.stdio_client.StdioConnectSpec {
+                server_name: secure.name.clone(),
+                command: move command,
+                args: move args,
+                env: move env,
+                cwd: move cwd,
+                timeout_ms: secure.timeout_ms,
+            }
+            let client = pi_mcp.stdio_client.PersistentStdioClient.connect(move spec)?
+            let res = client.set_log_level(level)
+            client.shutdown()
+            res
+        },
+        .Http { url, headers } => {
+            let http_client = prepare_http_client(m, secure.name, move url, move headers)
+            let res = http_client.set_log_level(level)
+            save_http_session(mut m, secure.name, http_client)
+            res
+        },
+    }
+}
+
+pub fn McpManager.subscribe_resource(
+    mut m: McpManager,
+    server_name: str,
+    uri: str,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Process, http.Client } {
+    let srv_idx = match find_server_idx(m.servers.view_of(), server_name) {
+        .Some(idx) => idx,
+        .None => return .Err("Unknown MCP server: ${server_name}"),
+    }
+    let secure = to_secure_server_config(m.servers[srv_idx])
+    match move secure.transport {
+        .Stdio { command, args, env, cwd } => {
+            let spec = pi_mcp.stdio_client.StdioConnectSpec {
+                server_name: secure.name.clone(),
+                command: move command,
+                args: move args,
+                env: move env,
+                cwd: move cwd,
+                timeout_ms: secure.timeout_ms,
+            }
+            let client = pi_mcp.stdio_client.PersistentStdioClient.connect(move spec)?
+            let res = client.subscribe_resource(uri)
+            client.shutdown()
+            res
+        },
+        .Http { url, headers } => {
+            let http_client = prepare_http_client(m, secure.name, move url, move headers)
+            let res = http_client.subscribe_resource(uri)
+            save_http_session(mut m, secure.name, http_client)
+            res
+        },
+    }
+}
+
+pub fn McpManager.unsubscribe_resource(
+    mut m: McpManager,
+    server_name: str,
+    uri: str,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Process, http.Client } {
+    let srv_idx = match find_server_idx(m.servers.view_of(), server_name) {
+        .Some(idx) => idx,
+        .None => return .Err("Unknown MCP server: ${server_name}"),
+    }
+    let secure = to_secure_server_config(m.servers[srv_idx])
+    match move secure.transport {
+        .Stdio { command, args, env, cwd } => {
+            let spec = pi_mcp.stdio_client.StdioConnectSpec {
+                server_name: secure.name.clone(),
+                command: move command,
+                args: move args,
+                env: move env,
+                cwd: move cwd,
+                timeout_ms: secure.timeout_ms,
+            }
+            let client = pi_mcp.stdio_client.PersistentStdioClient.connect(move spec)?
+            let res = client.unsubscribe_resource(uri)
+            client.shutdown()
+            res
+        },
+        .Http { url, headers } => {
+            let http_client = prepare_http_client(m, secure.name, move url, move headers)
+            let res = http_client.unsubscribe_resource(uri)
+            save_http_session(mut m, secure.name, http_client)
             res
         },
     }
@@ -235,6 +457,376 @@ pub fn McpManager.shutdown(mut m: McpManager) needs { http.Client } {
     m.protocol_versions.clear()
     m.tools.clear()
     m.servers.clear()
+}
+
+pub fn InMemoryMcpClient.new(
+    server_name: str,
+    move endpoint: pi_mcp.transports.in_memory.InMemoryEndpoint,
+) -> InMemoryMcpClient {
+    InMemoryMcpClient {
+        server_name: server_name.clone(),
+        endpoint: move endpoint,
+    }
+}
+
+pub fn InMemoryMcpClient.with_roots(
+    mut c: InMemoryMcpClient,
+    move roots: Vec<pi_mcp.types.McpRoot>,
+) {
+    c.roots = move roots
+}
+
+pub fn InMemoryMcpClient.state(c: InMemoryMcpClient) -> pi_mcp.types.McpServerState {
+    c.state
+}
+
+pub fn InMemoryMcpClient.last_error(c: InMemoryMcpClient) -> Option<str> {
+    c.last_error.clone()
+}
+
+pub fn InMemoryMcpClient.capabilities(
+    c: InMemoryMcpClient,
+) -> pi_mcp.types.McpServerCapabilities {
+    c.capabilities.clone()
+}
+
+pub fn InMemoryMcpClient.take_notifications(
+    mut c: InMemoryMcpClient,
+) -> Vec<pi_mcp.types.McpServerNotification> {
+    std.mem.replace(mut c.notifications, [])
+}
+
+pub fn InMemoryMcpClient.connect(mut c: InMemoryMcpClient) -> Result<(), str> {
+    c.state = .Connecting
+    c.last_error = .None
+    c.protocol_version = .None
+    let init_id = allocate_in_memory_req_id(mut c)
+    let init_req = pi_mcp.protocol.build_rpc_request(
+        init_id,
+        "initialize",
+        .Some(pi_mcp.protocol.http_initialize_params_json()),
+    )
+    let init_val = match in_memory_send_and_receive(mut c, init_id, init_req) {
+        .Ok(val) => move val,
+        .Err(err) => {
+            let msg = pi_mcp.protocol.rpc_error_message(err)
+            c.state = .Failed
+            c.last_error = .Some(msg.clone())
+            return .Err(move msg)
+        },
+    }
+    let version = pi_ai.utils.json.json_str(init_val, "protocolVersion") ?? ""
+    if !pi_mcp.protocol.is_supported_protocol_version(version) {
+        let msg = "Missing or unsupported MCP protocol version"
+        c.state = .Failed
+        c.last_error = .Some(msg.clone())
+        return .Err(move msg)
+    }
+    c.protocol_version = .Some(move version)
+    c.capabilities = pi_mcp.protocol.parse_initialize_capabilities(init_val)
+    let notif = pi_mcp.protocol.build_rpc_notification("notifications/initialized", .None)
+    if c.endpoint.send(notif) is .Err(err) {
+        let msg = err.describe()
+        c.state = .Failed
+        c.last_error = .Some(msg.clone())
+        return .Err(move msg)
+    }
+    c.state = .Ready
+    .Ok(())
+}
+
+pub fn InMemoryMcpClient.ping(mut c: InMemoryMcpClient) -> Result<(), str> {
+    let req_id = allocate_in_memory_req_id(mut c)
+    let req = pi_mcp.protocol.build_ping_request(req_id)
+    match in_memory_send_and_receive(mut c, req_id, req) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(pi_mcp.protocol.rpc_error_message(err)),
+    }
+}
+
+pub fn InMemoryMcpClient.list_tools(
+    mut c: InMemoryMcpClient,
+) -> Result<Vec<pi_mcp.types.McpToolRecord>, str> {
+    list_all<pi_mcp.types.McpToolRecord>(.Tools) { cursor => c.list_tools_page(cursor) }
+}
+
+pub fn InMemoryMcpClient.list_tools_page(
+    mut c: InMemoryMcpClient,
+    cursor: Option<str>,
+) -> Result<pi_mcp.types.ListPage<pi_mcp.types.McpToolRecord>, str> {
+    in_memory_request_page<pi_mcp.types.McpToolRecord>(
+        mut c,
+        .Tools,
+        cursor,
+        pi_mcp.protocol.parse_tools_list,
+    )
+}
+
+pub fn InMemoryMcpClient.call_tool(
+    mut c: InMemoryMcpClient,
+    tool_name: str,
+    args_json: str,
+) -> pi_mcp.types.CallToolResult {
+    let params = match pi_mcp.protocol.build_call_tool_params(tool_name, args_json) {
+        .Ok(p) => move p,
+        .Err(msg) => return pi_mcp.types.CallToolResult.error(msg),
+    }
+    let req_id = allocate_in_memory_req_id(mut c)
+    let req = pi_mcp.protocol.build_rpc_request(req_id, "tools/call", .Some(move params))
+    match in_memory_send_and_receive(mut c, req_id, req) {
+        .Ok(res_val) => pi_mcp.protocol.parse_call_tool_result(res_val),
+        .Err(err) => pi_mcp.types.CallToolResult.error(pi_mcp.protocol.rpc_error_message(err)),
+    }
+}
+
+pub fn InMemoryMcpClient.list_resources(
+    mut c: InMemoryMcpClient,
+) -> Result<Vec<pi_mcp.types.McpResource>, str> {
+    list_all<pi_mcp.types.McpResource>(.Resources) { cursor => c.list_resources_page(cursor) }
+}
+
+pub fn InMemoryMcpClient.list_resources_page(
+    mut c: InMemoryMcpClient,
+    cursor: Option<str>,
+) -> Result<pi_mcp.types.ListPage<pi_mcp.types.McpResource>, str> {
+    in_memory_request_page<pi_mcp.types.McpResource>(
+        mut c,
+        .Resources,
+        cursor,
+        pi_mcp.protocol.parse_resources_list,
+    )
+}
+
+pub fn InMemoryMcpClient.list_resource_templates(
+    mut c: InMemoryMcpClient,
+) -> Result<Vec<pi_mcp.types.McpResourceTemplate>, str> {
+    list_all<pi_mcp.types.McpResourceTemplate>(.Templates) { cursor =>
+        c.list_resource_templates_page(cursor)
+    }
+}
+
+pub fn InMemoryMcpClient.list_resource_templates_page(
+    mut c: InMemoryMcpClient,
+    cursor: Option<str>,
+) -> Result<pi_mcp.types.ListPage<pi_mcp.types.McpResourceTemplate>, str> {
+    in_memory_request_page<pi_mcp.types.McpResourceTemplate>(
+        mut c,
+        .Templates,
+        cursor,
+        pi_mcp.protocol.parse_resource_templates_list,
+    )
+}
+
+pub fn InMemoryMcpClient.read_resource(
+    mut c: InMemoryMcpClient,
+    uri: str,
+) -> pi_mcp.types.ReadResourceResult {
+    let params = match pi_mcp.protocol.build_read_resource_params(uri) {
+        .Ok(p) => move p,
+        .Err(msg) => return pi_mcp.types.ReadResourceResult.error(c.server_name, uri, msg),
+    }
+    let req_id = allocate_in_memory_req_id(mut c)
+    let req = pi_mcp.protocol.build_rpc_request(req_id, "resources/read", .Some(move params))
+    match in_memory_send_and_receive(mut c, req_id, req) {
+        .Ok(res_val) => pi_mcp.protocol.parse_read_resource_result(c.server_name, uri, res_val),
+        .Err(err) => pi_mcp.types.ReadResourceResult.error(
+            c.server_name,
+            uri,
+            pi_mcp.protocol.rpc_error_message(err),
+        ),
+    }
+}
+
+pub fn InMemoryMcpClient.subscribe_resource(
+    mut c: InMemoryMcpClient,
+    uri: str,
+) -> Result<(), str> {
+    let req_id = allocate_in_memory_req_id(mut c)
+    let req = pi_mcp.protocol.build_subscribe_resource_request(req_id, uri)?
+    match in_memory_send_and_receive(mut c, req_id, req) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(pi_mcp.protocol.rpc_error_message(err)),
+    }
+}
+
+pub fn InMemoryMcpClient.unsubscribe_resource(
+    mut c: InMemoryMcpClient,
+    uri: str,
+) -> Result<(), str> {
+    let req_id = allocate_in_memory_req_id(mut c)
+    let req = pi_mcp.protocol.build_unsubscribe_resource_request(req_id, uri)?
+    match in_memory_send_and_receive(mut c, req_id, req) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(pi_mcp.protocol.rpc_error_message(err)),
+    }
+}
+
+pub fn InMemoryMcpClient.list_prompts(
+    mut c: InMemoryMcpClient,
+) -> Result<Vec<pi_mcp.types.McpPrompt>, str> {
+    paginate_all<pi_mcp.types.McpPrompt>("prompts/list") { cursor => c.list_prompts_page(cursor) }
+}
+
+pub fn InMemoryMcpClient.list_prompts_page(
+    mut c: InMemoryMcpClient,
+    cursor: Option<str>,
+) -> Result<pi_mcp.types.ListPage<pi_mcp.types.McpPrompt>, str> {
+    let id = allocate_in_memory_req_id(mut c)
+    let req = pi_mcp.protocol.build_prompts_list_request(id, cursor)
+    match in_memory_send_and_receive(mut c, id, req) {
+        .Ok(val) => pi_mcp.protocol.parse_prompts_list(c.server_name, val),
+        .Err(.MethodNotFound(_)) if cursor.is_none() => .Ok(pi_mcp.types.ListPage<pi_mcp.types.McpPrompt> { items: [] }),
+        .Err(err) => .Err(pi_mcp.protocol.rpc_error_message(err)),
+    }
+}
+
+pub fn InMemoryMcpClient.get_prompt(
+    mut c: InMemoryMcpClient,
+    name: str,
+    args_json: Option<str>,
+) -> pi_mcp.types.McpGetPromptResult {
+    let req_id = allocate_in_memory_req_id(mut c)
+    let req = match pi_mcp.protocol.build_get_prompt_request(req_id, name, args_json) {
+        .Ok(r) => move r,
+        .Err(msg) => return pi_mcp.types.McpGetPromptResult.error(c.server_name, name, msg),
+    }
+    match in_memory_send_and_receive(mut c, req_id, req) {
+        .Ok(res_val) => pi_mcp.protocol.parse_get_prompt_result(c.server_name, name, res_val),
+        .Err(err) => pi_mcp.types.McpGetPromptResult.error(
+            c.server_name,
+            name,
+            pi_mcp.protocol.rpc_error_message(err),
+        ),
+    }
+}
+
+pub fn InMemoryMcpClient.set_log_level(
+    mut c: InMemoryMcpClient,
+    level: pi_mcp.types.McpLogLevel,
+) -> Result<(), str> {
+    let req_id = allocate_in_memory_req_id(mut c)
+    let req = pi_mcp.protocol.build_set_log_level_request(req_id, level)
+    match in_memory_send_and_receive(mut c, req_id, req) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(pi_mcp.protocol.rpc_error_message(err)),
+    }
+}
+
+pub fn InMemoryMcpClient.send_cancelled(
+    mut c: InMemoryMcpClient,
+    request_id: u64,
+    reason: Option<str>,
+) -> Result<(), str> {
+    let notif = pi_mcp.protocol.build_cancelled_notification(request_id, reason)
+    match c.endpoint.send(notif) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(err.describe()),
+    }
+}
+
+pub fn InMemoryMcpClient.shutdown(move c: InMemoryMcpClient) {
+    let InMemoryMcpClient { endpoint, .. } = move c
+    endpoint.close()
+}
+
+priv fn allocate_in_memory_req_id(mut c: InMemoryMcpClient) -> u64 {
+    let id = c.next_req_id
+    c.next_req_id = c.next_req_id + 1u64
+    id
+}
+
+priv fn in_memory_request_page<T>(
+    mut c: InMemoryMcpClient,
+    method: pi_mcp.protocol.ListMethod,
+    cursor: Option<str>,
+    parse: (str, std.json.Value) -> Vec<T>,
+) -> Result<pi_mcp.types.ListPage<T>, str> {
+    let id = allocate_in_memory_req_id(mut c)
+    let req = pi_mcp.protocol.build_list_request(id, method, cursor)
+    let reply = in_memory_send_and_receive(mut c, id, req)
+    pi_mcp.protocol.decode_page<T>(method, cursor, move reply, c.server_name, parse)
+}
+
+priv fn in_memory_send_and_receive(
+    mut c: InMemoryMcpClient,
+    expected_id: u64,
+    req_json: str,
+) -> Result<std.json.Value, pi_mcp.protocol.RpcParseError> {
+    if c.endpoint.send(req_json) is .Err(err) {
+        c.state = .Closed
+        return .Err(.RemoteError { code: -32000i64, message: err.describe() })
+    }
+    let skipped = 0u64
+    while skipped < MAX_IN_MEMORY_SKIPPED {
+        skipped = skipped + 1u64
+        let msg = match c.endpoint.recv_timeout(c.timeout_ms) {
+            .Ok(line) => move line,
+            .Err(err) => {
+                if err is .Closed {
+                    c.state = .Closed
+                }
+                return .Err(.RemoteError { code: -32000i64, message: err.describe() })
+            },
+        }
+        if pi_mcp.protocol.response_matches_id(msg, expected_id) {
+            return pi_mcp.protocol.parse_rpc_result(msg)
+        }
+        if pi_mcp.protocol.parse_rpc_notification(msg) is .Some(notif) {
+            c.notifications.push(move notif)
+            continue
+        }
+        // Answer server-initiated requests (ping, roots/list) while awaiting our response.
+        try_answer_server_request(c, msg)
+    }
+    .Err(.RemoteError {
+        code: -32000i64,
+        message: "No matching JSON-RPC response from in-memory MCP server: ${c.server_name}",
+    })
+}
+
+priv fn try_answer_server_request(c: InMemoryMcpClient, raw_json: str) {
+    let doc = try { std.json.Value.parse(raw_json)? } catch {
+        std.json.Bad { .. } => return,
+    }
+    let .Some(method) = pi_ai.utils.json.json_str(doc, "method") else { return }
+    let .Some(id) = pi_ai.utils.json.json_u64(doc, "id") else { return }
+    if method == "ping" {
+        let _ = c.endpoint.send(pi_mcp.protocol.build_ping_response(id))
+    } else if method == "roots/list" {
+        let _ = c.endpoint.send(pi_mcp.protocol.build_roots_list_response(id, c.roots.view_of()))
+    } else {
+        let _ = c.endpoint.send(
+            pi_mcp.protocol.build_rpc_error_response(id, -32601i64, "Method not found: ${method}"),
+        )
+    }
+}
+
+priv fn prepare_http_client(
+    m: McpManager,
+    server_name: str,
+    move url: str,
+    move headers: Vec<pi_mcp.types.McpSecretPair>,
+) -> pi_mcp.http_client.HttpMcpClient {
+    let http_client = pi_mcp.http_client.HttpMcpClient.new(
+        pi_mcp.http_client.HttpConnectSpec {
+            server_name: server_name.clone(),
+            url: move url,
+            headers: move headers,
+        },
+    )
+    http_client.session_id = get_session_id(m, server_name)
+    http_client.protocol_version = m.protocol_versions.lookup(server_name)
+    http_client
+}
+
+priv fn save_http_session(
+    mut m: McpManager,
+    server_name: str,
+    http_client: pi_mcp.http_client.HttpMcpClient,
+) {
+    if http_client.session_id is .Some(sid) {
+        set_session_id(mut m, server_name, sid)
+    }
 }
 
 fn find_server_idx(servers: [McpServerConfig], name: str) -> Option<u64> {

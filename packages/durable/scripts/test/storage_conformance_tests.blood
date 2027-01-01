@@ -1,0 +1,289 @@
+// Storage conformance tests running shared assertions across MemStorage, WalStorage, and SqliteStorage (memory + file).
+namespace pi_durable.tests.storage_conformance
+
+test "storage conformance passes on MemStorage" {
+    provide { std.sys.Host } {
+        let report = pi_durable.testing.storage_conformance.run_mem_conformance()
+        assert report.all_passed()
+        assert report.passed_count() == 6u64
+    }
+}
+
+test "storage conformance passes on WalStorage in TempDir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_durable_conf_wal_")?
+        defer { try { tmp.close()? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") } }
+
+        let report = pi_durable.testing.storage_conformance.run_wal_conformance(tmp.path())?
+        assert report.all_passed()
+        assert report.passed_count() == 6u64
+    }
+}
+
+test "storage conformance passes on SqliteStorage memory database" {
+    provide { std.sys.Host } {
+        let report = pi_durable.testing.storage_conformance.run_sqlite_memory_conformance()?
+        assert report.all_passed()
+        assert report.passed_count() == 5u64
+    }
+}
+
+test "storage conformance passes on SqliteStorage file database with reopen persistence and migrations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_durable_conf_sqlite_")?
+        defer { try { tmp.close()? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") } }
+        let db_path = std.path.join(tmp.path(), "durable.sqlite")
+
+        let report = pi_durable.testing.storage_conformance.run_sqlite_file_conformance(db_path)?
+        assert report.all_passed()
+        assert report.passed_count() == 6u64
+
+        // Reopen existing file DB and verify schema migrations, entries, docs, tasks, and seq persisted across close.
+        let reopened = pi_durable.storage.sqlite.SqliteStorage.open_file(db_path)?
+        defer reopened.close()
+
+        assert reopened.schema_version()? == pi_durable.storage.sqlite.CURRENT_SCHEMA_VERSION
+        assert reopened.last_seq() > 0u64
+        assert reopened.has_conversation(1u64)?
+
+        let entries = reopened.load_entries(1u64)?
+        assert entries.len() == 4u64
+        assert entries[0].id == 101u64
+        assert entries[3].id == 104u64
+
+        let doc_snap = reopened.load_doc(77u64)?
+        assert doc_snap is .Some(_)
+        if doc_snap is .Some(snap) {
+            assert snap.state_json.contains("42")
+        }
+
+        let tasks = reopened.load_tasks(1u64)?
+        assert tasks.len() == 1u64
+        assert tasks[0].id == 501u64
+        assert tasks[0].status == .Completed
+    }
+}
+
+test "SqliteStorage v1 to v2 migration seeds next_seq from max existing row seq and preserves replay_document visibility" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_durable_v1_mig_")?
+        defer { try { tmp.close()? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") } }
+        let db_path = std.path.join(tmp.path(), "legacy_v1.sqlite")
+
+        // Create a v1 schema database (version = 1, no durable_meta) populated with pre-existing rows (seq >= 1).
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+
+            let _ = db.exec("""
+                CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE durable_conversations (
+                    id INTEGER PRIMARY KEY,
+                    seq INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE durable_entries (
+                    id INTEGER PRIMARY KEY,
+                    seq INTEGER NOT NULL,
+                    conversation_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL
+                );
+                CREATE TABLE durable_docs (
+                    doc_id INTEGER PRIMARY KEY,
+                    seq INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    owner_id INTEGER NOT NULL,
+                    doc_key TEXT,
+                    version INTEGER NOT NULL,
+                    snapshot_json TEXT NOT NULL
+                );
+                CREATE TABLE durable_doc_deltas (
+                    doc_id INTEGER NOT NULL,
+                    seq INTEGER NOT NULL,
+                    delta_json TEXT NOT NULL,
+                    PRIMARY KEY (doc_id, seq)
+                );
+                CREATE TABLE durable_tasks (
+                    id INTEGER PRIMARY KEY,
+                    seq INTEGER NOT NULL,
+                    conversation_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+            """)?
+            let _ = db.exec("INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (1, 'v1_core_tables', 0)")?
+
+            // Populate all five tables with seq values 1, 2, 5, 6, and 9.
+            let _ = db.exec("INSERT INTO durable_conversations (id, seq, title, created_at_ms) VALUES (1, 1, 'legacy', 100)")?
+
+            let entry_v1 = pi_durable.entries.user_entry(
+                10u64,
+                2u64,
+                1u64,
+                pi_ai.types.text_message(.User, "from-v1", 200i64),
+                200i64,
+            )
+            let entry_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(10i64),
+                bsqlite.OwnedVal.Int(2i64),
+                bsqlite.OwnedVal.Int(1i64),
+                bsqlite.OwnedVal.text("bloodypi.user"),
+                bsqlite.OwnedVal.text(pi_durable.entries.encode_entry_jsonl(entry_v1)),
+                bsqlite.OwnedVal.Int(200i64),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO durable_entries (id, seq, conversation_id, kind, record_json, timestamp_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                entry_params.view_of(),
+            )?
+
+            let snap_v1 = pi_durable.documents.DocSnapshot {
+                doc_id: 77u64,
+                address: pi_durable.documents.DocAddress {
+                    kind: "bloodypi.agent",
+                    scope: .Conversation,
+                    owner_id: 1u64,
+                    key: .None,
+                },
+                version: 1u64,
+                seq: 5u64,
+                state_json: "{\"count\":1,\"origin\":\"v1\"}",
+            }
+            let doc_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(77i64),
+                bsqlite.OwnedVal.Int(5i64),
+                bsqlite.OwnedVal.text("bloodypi.agent"),
+                bsqlite.OwnedVal.text("conversation"),
+                bsqlite.OwnedVal.Int(1i64),
+                bsqlite.OwnedVal.Null,
+                bsqlite.OwnedVal.Int(1i64),
+                bsqlite.OwnedVal.text(pi_durable.documents.encode_doc_snapshot_jsonl(snap_v1)),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO durable_docs (doc_id, seq, kind, scope, owner_id, doc_key, version, snapshot_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                doc_params.view_of(),
+            )?
+
+            let delta_v1 = pi_durable.documents.DocDelta {
+                doc_id: 77u64,
+                seq: 6u64,
+                ops: [.SetField { key: "from_v1_delta", value_json: "true" }],
+            }
+            let delta_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(77i64),
+                bsqlite.OwnedVal.Int(6i64),
+                bsqlite.OwnedVal.text(pi_durable.documents.encode_doc_delta_jsonl(delta_v1)),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO durable_doc_deltas (doc_id, seq, delta_json) VALUES (?, ?, ?)",
+                delta_params.view_of(),
+            )?
+
+            let task_v1 = pi_durable.tasks.new_task(500u64, "tool.run", 1u64, "{}", 300i64)
+            let task_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(500i64),
+                bsqlite.OwnedVal.Int(9i64),
+                bsqlite.OwnedVal.Int(1i64),
+                bsqlite.OwnedVal.text("tool.run"),
+                bsqlite.OwnedVal.text("pending"),
+                bsqlite.OwnedVal.text(pi_durable.tasks.encode_task_jsonl(task_v1)),
+                bsqlite.OwnedVal.Int(300i64),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO durable_tasks (id, seq, conversation_id, kind, status, record_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                task_params.view_of(),
+            )?
+        }
+
+        // Reopen with SqliteStorage to trigger v1 -> v2 migration.
+        let migrated = pi_durable.storage.sqlite.SqliteStorage.open_file(db_path)?
+        defer migrated.close()
+
+        assert migrated.schema_version()? == pi_durable.storage.sqlite.CURRENT_SCHEMA_VERSION
+        assert migrated.last_seq() == 9u64
+
+        // Post-migration delta and entry must receive strictly monotonic seq > 9.
+        let delta_seq = migrated.save_doc_delta(pi_durable.documents.DocDelta {
+            doc_id: 77u64,
+            seq: 0u64,
+            ops: [.SetField { key: "count", value_json: "2" }],
+        })?
+        assert delta_seq == 10u64
+
+        let entry_seq = migrated.append_entry(pi_durable.entries.assistant_entry(
+            11u64,
+            0u64,
+            1u64,
+            pi_ai.types.text_message(.Assistant, "after-v2", 400i64),
+            400i64,
+        ))?
+        assert entry_seq == 11u64
+        assert migrated.last_seq() == 11u64
+
+        // Entries are strictly ordered and preserve v1 + v2 seq monotonicity.
+        let entries = migrated.load_entries(1u64)?
+        assert entries.len() == 2u64
+        assert entries[0].id == 10u64 && entries[0].seq == 2u64
+        assert entries[1].id == 11u64 && entries[1].seq == 11u64
+        assert entries[1].seq > entries[0].seq
+
+        // replay_document via load_doc_state must apply both the v1 delta (seq 6) and v2 delta (seq 10) over snapshot (seq 5).
+        let state_opt = migrated.load_doc_state(77u64)?
+        assert state_opt is .Some(_)
+        if state_opt is .Some(state_json) {
+            let parsed = std.json.Value.parse(state_json)?
+            assert parsed.get_view("origin") is .Some(o) && o.as_str() == .Some("v1")
+            assert parsed.get_view("from_v1_delta") is .Some(f) && f.as_bool() == .Some(true)
+            assert parsed.get_view("count") is .Some(c) && c.as_i64() == .Some(2i64)
+        }
+    }
+}
+
+test "SqliteStorage allocates strictly monotonic sequence numbers across two open handles" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("durable-sqlite-two-handles-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "shared.db")
+
+        let s1 = pi_durable.storage.sqlite.SqliteStorage.open_file(db_path)?
+        defer s1.close()
+        let s2 = pi_durable.storage.sqlite.SqliteStorage.open_file(db_path)?
+        defer s2.close()
+
+        let snap_seq = s1.save_doc(pi_durable.documents.DocSnapshot {
+            doc_id: 99u64,
+            address: pi_durable.documents.DocAddress {
+                kind: "shared.state",
+                scope: .Session,
+                owner_id: 0u64,
+                key: .None,
+            },
+            version: 1u64,
+            seq: 0u64,
+            state_json: "{\"v\":1}",
+        })?
+        let delta_seq = s2.save_doc_delta(pi_durable.documents.DocDelta {
+            doc_id: 99u64,
+            seq: 0u64,
+            ops: [.SetField { key: "v", value_json: "2" }],
+        })?
+        assert snap_seq == 1u64
+        assert delta_seq == 2u64
+
+        let state_opt = s1.load_doc_state(99u64)?
+        assert state_opt is .Some(_)
+        if state_opt is .Some(state_json) {
+            let parsed = std.json.Value.parse(state_json)?
+            assert parsed.get_view("v") is .Some(v) && v.as_i64() == .Some(2i64)
+        }
+    }
+}

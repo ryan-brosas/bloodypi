@@ -1,0 +1,155 @@
+// OpenRouter OAuth PKCE flow with random callback path, manual paste race, and 30s key-exchange timeout.
+namespace pi_ai.auth.oauth.openrouter
+
+pub const AUTHORIZE_URL: str = "https://openrouter.ai/auth"
+pub const TOKEN_URL: str = "https://openrouter.ai/api/v1/auth/keys"
+pub const LOGIN_TIMEOUT_MS: u64 = 300_000u64
+pub const TOKEN_EXCHANGE_TIMEOUT_MS: u64 = 30_000u64
+
+/// Overridable OpenRouter OAuth endpoints.
+pub struct OpenRouterEndpoints {
+    pub authorize_url: str = AUTHORIZE_URL,
+    pub token_url: str = TOKEN_URL,
+}
+
+/// Extracts an authorization code from a pasted redirect URL, query string, or raw code.
+pub fn parse_authorization_input(input: str) -> Option<str> {
+    let value = input.trim()
+    if value.is_empty() {
+        return .None
+    }
+    if (try std.url.parse(value)) is .Ok(parsed_url) {
+        let q = match parsed_url.query {
+            .Some(qs) => "?${qs}",
+            .None => "",
+        }
+        let params = pi_ai.auth.oauth.callback_server.parse_query_params(q)
+        return match params.lookup("code") {
+            .Some(c) if !c.is_empty() => .Some(move c),
+            _ => .None,
+        }
+    }
+    if value.contains("code=") {
+        let params = pi_ai.auth.oauth.callback_server.parse_query_params("?${value}")
+        return match params.lookup("code") {
+            .Some(c) if !c.is_empty() => .Some(move c),
+            _ => .None,
+        }
+    }
+    .Some(move value)
+}
+
+/// Builds the OpenRouter PKCE authorization URL.
+pub fn build_authorize_url(
+    redirect_uri: str,
+    challenge: str,
+    endpoints: OpenRouterEndpoints = OpenRouterEndpoints {},
+) -> str {
+    let qs = pi_ai.auth.oauth.http.form_encode([
+        ("callback_url", redirect_uri.clone()),
+        ("code_challenge", challenge.clone()),
+        ("code_challenge_method", "S256"),
+    ])
+    "${endpoints.authorize_url}?${qs}"
+}
+
+/// Starts an ephemeral loopback callback server with a random `/oauth/callback/<token>` path
+/// (OpenRouter sends no `state`, so the secret path guards against stray loopback hits).
+pub fn start_callback_server(
+    env: Option<pi_ai.utils.provider_env.ProviderEnv> = .None,
+    timeout_ms: u64 = LOGIN_TIMEOUT_MS,
+) -> pi_ai.auth.oauth.callback_server.BoundCallbackServer needs { std.sys.Net, std.sys.Env, std.sys.Random } fails { pi_ai.auth.types.OAuthError } {
+    let host = pi_ai.auth.oauth.callback_server.resolve_callback_host(env)
+    let nonce = pi_ai.auth.oauth.pkce.random_hex(16u64)?
+    pi_ai.auth.oauth.callback_server.start_callback_server(pi_ai.auth.oauth.callback_server.CallbackServerConfig {
+        provider_name: "OpenRouter",
+        host: move host,
+        port: 0u16,
+        path: "/oauth/callback/${nonce}",
+        expected_state: .None,
+        timeout_ms: timeout_ms,
+    })?
+}
+
+/// Races the OpenRouter loopback callback server against manual user input on `manual_rx`.
+pub fn await_code_or_manual(
+    listener: std.os.Fd,
+    cfg: pi_ai.auth.oauth.callback_server.CallbackServerConfig,
+    manual_rx: std.sync.Channel<str>,
+    cancel: std.tasks.CancelToken,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { pi_ai.auth.types.OAuthError } {
+    match pi_ai.auth.oauth.callback_server.await_callback_or_manual(listener, cfg, manual_rx, cancel)? {
+        .Callback(cap) => cap.code,
+        .Manual(raw) => parse_authorization_input(raw)
+            ?? fail pi_ai.auth.types.OAuthError.InvalidResponse("Missing authorization code"),
+    }
+}
+
+/// Exchanges an OpenRouter PKCE code for a permanent API key with a 30-second timeout.
+pub fn exchange_code(
+    code: str,
+    verifier: str,
+    endpoints: OpenRouterEndpoints = OpenRouterEndpoints {},
+    timeout_ms: u64 = TOKEN_EXCHANGE_TIMEOUT_MS,
+) -> pi_ai.auth.types.OAuthToken needs { http.Client } fails { pi_ai.auth.types.OAuthError } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{")
+    pi_ai.utils.json.push_json_kv_str(mut body, "code", code, true)
+    pi_ai.utils.json.push_json_kv_str(mut body, "code_verifier", verifier, false)
+    pi_ai.utils.json.push_json_kv_str(mut body, "code_challenge_method", "S256", false)
+    body.push_str("}")
+
+    let resp = pi_ai.auth.oauth.http.http_post_json(
+        endpoints.token_url,
+        pi_ai.utils.json.bytes_to_str_lossy(move body),
+        [],
+        .Some(timeout_ms),
+    )?
+    let doc_opt = pi_ai.utils.json.parse_json_obj(resp.body)
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let detail = error_detail(doc_opt)
+        let suffix = if detail.is_empty() { "" } else { ": ${detail}" }
+        fail pi_ai.auth.types.OAuthError.HttpFailed(
+            "OpenRouter OAuth key exchange failed (HTTP ${resp.status})${suffix}",
+        )
+    }
+    let doc = doc_opt
+        ?? fail pi_ai.auth.types.OAuthError.InvalidResponse("OpenRouter OAuth returned invalid JSON")
+    let key = pi_ai.utils.json.json_str(doc, "key") ?? ""
+    if key.is_empty() {
+        fail pi_ai.auth.types.OAuthError.InvalidResponse("OpenRouter OAuth response carries no \"key\"")
+    }
+    pi_ai.auth.types.OAuthToken {
+        access: std.Redacted.new(move key),
+        refresh: std.Redacted.new(""),
+        expires: std.i64.MAX,
+    }
+}
+
+/// OpenRouter API keys are permanent and user-controlled; refresh returns the credential unchanged.
+pub fn refresh(token: pi_ai.auth.types.OAuthToken) -> pi_ai.auth.types.OAuthToken {
+    token.clone()
+}
+
+priv fn error_detail(doc_opt: Option<std.json.Value>) -> str {
+    let .Some(doc) = doc_opt else { return "" }
+    if pi_ai.utils.json.json_str(doc, "error_description") is .Some(s) {
+        let clean = pi_ai.auth.oauth.http.redact_error_text(s)
+        if !clean.is_empty() { return move clean }
+    }
+    if pi_ai.utils.json.json_str(doc, "message") is .Some(s) {
+        let clean = pi_ai.auth.oauth.http.redact_error_text(s)
+        if !clean.is_empty() { return move clean }
+    }
+    if doc.get_view("error") is .Some(ev) {
+        if ev.as_str() is .Some(s) {
+            let clean = pi_ai.auth.oauth.http.redact_error_text(s)
+            if !clean.is_empty() { return move clean }
+        }
+        if pi_ai.utils.json.json_str(ev, "message") is .Some(s) {
+            let clean = pi_ai.auth.oauth.http.redact_error_text(s)
+            if !clean.is_empty() { return move clean }
+        }
+    }
+    ""
+}

@@ -1,0 +1,535 @@
+// Daemon-backed `exec` and `cleanup` command runner (`DaemonCommands` and `DaemonCommandsExecutionEnv`).
+namespace pi_env.daemon_commands
+
+/// Maximum command timeout in milliseconds (matching upstream `2_147_483_647`).
+pub const MAX_TIMEOUT_MS: u64 = 2_147_483_647u64
+
+/// Command invocation form: shell string or direct argv array without shell parsing.
+@derive(std.Eq, std.Show)
+pub enum ExecCommand {
+    Shell { command: str },
+    Argv { argv: Vec<str> },
+}
+
+/// Configuration for `DaemonCommands`: optional shell override and inherited base environment.
+@derive(std.Eq, std.Show)
+pub struct DaemonCommandsOptions {
+    pub shell_path: Option<str> = .None,
+    pub shell_env: Vec<(str, str)> = [],
+}
+
+/// Per-command execution options matching upstream `ShellExecOptions`.
+@derive(std.Eq, std.Show)
+pub struct ShellExecOptions {
+    pub cwd: Option<str> = .None,
+    pub env: Vec<(str, str)> = [],
+    pub inherit_env: bool = true,
+    pub timeout_ms: Option<u64> = .None,
+    pub spill: Option<pi_env.local.shell_spill.ShellSpillOptions> = .None,
+    pub window: Option<pi_env.local.shell_spill.ShellOutputWindow> = .None,
+    pub abort_grace_ms: u64 = pi_env.connection.ABORT_GRACE_MS,
+}
+
+/// Typed execution error codes matching `upstream-pi/packages/durable/src/env/index.ts`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ExecutionErrorCode {
+    Aborted,
+    Timeout,
+    ShellUnavailable,
+    SpawnError,
+    CallbackError,
+    Unknown,
+}
+
+/// Structured command execution failure preserving `spill_path` and `exited` timing on timeout/abort.
+@derive(std.Eq, std.Show)
+pub struct ExecutionError {
+    pub code: ExecutionErrorCode,
+    pub message: str,
+    pub spill_path: Option<str> = .None,
+    pub exited: Option<pi_env.local.shell_spill.ShellExitedBeforeTimeout> = .None,
+}
+
+/// Tracks daemon `exec` requests for one execution environment and kills them via `mode: "kill"` on `cleanup`.
+pub struct DaemonCommands {
+    pub shell_path: Option<str> = .None,
+    pub shell_env: Vec<(str, str)> = [],
+    priv running: Vec<(u32, u64)> = [],
+}
+
+/// Local host filesystem paired with daemon-backed `exec` and `cleanup` over `Connection`.
+pub linear struct DaemonCommandsExecutionEnv {
+    pub cwd: str,
+    priv conn: pi_env.connection.Connection,
+    priv commands: DaemonCommands,
+}
+
+/// Create a `DaemonCommands` runner from `opts`.
+pub fn DaemonCommands.new(opts: DaemonCommandsOptions = DaemonCommandsOptions {}) -> DaemonCommands {
+    DaemonCommands {
+        shell_path: opts.shell_path.clone(),
+        shell_env: opts.shell_env.clone(),
+    }
+}
+
+/// Record a running `(request_id, session)` pair so `cleanup` can kill it without aborting.
+pub fn DaemonCommands.track_running(mut dc: DaemonCommands, id: u32, session: u64) {
+    dc.running.push((id, session))
+}
+
+/// Number of currently tracked in-flight daemon commands.
+pub fn DaemonCommands.running_count(dc: DaemonCommands) -> u64 {
+    dc.running.len()
+}
+
+/// Kill every running command tracked by `dc` using `Cancel { mode: "kill" }` so each settles with its killed status.
+pub fn DaemonCommands.cleanup(
+    mut dc: DaemonCommands,
+    mut conn: pi_env.connection.Connection,
+) {
+    let items = std.mem.replace(mut dc.running, [])
+    for i in 0u64..items.len() {
+        let (id, session) = items[i]
+        conn.kill(id, session)
+    }
+}
+
+/// Start an `exec` request asynchronously on `conn` and track its handle for `cleanup`.
+pub fn DaemonCommands.start_exec(
+    mut dc: DaemonCommands,
+    mut conn: pi_env.connection.Connection,
+    command: ExecCommand,
+    cwd: str,
+    opts: ShellExecOptions = ShellExecOptions {},
+) -> pi_env.connection.RequestHandle needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { ExecutionError } {
+    validate_timeout(opts.timeout_ms)?
+    let body = build_exec_json(dc, command, cwd, opts)
+    let handle = try {
+        conn.start_request("exec", body, pi_env.connection.RequestOptions {
+            timeout_ms: opts.timeout_ms,
+            abort_grace_ms: opts.abort_grace_ms,
+        })?
+    } catch {
+        err => fail map_remote_error(err, false, opts.timeout_ms)
+    }
+    dc.running.push((handle.id, handle.session))
+    handle
+}
+
+/// Execute `command` in `cwd` over `conn` with a cooperative `CancelToken`.
+pub fn DaemonCommands.exec_with_cancel(
+    mut dc: DaemonCommands,
+    mut conn: pi_env.connection.Connection,
+    command: ExecCommand,
+    cwd: str,
+    opts: ShellExecOptions,
+    cancel: Option<std.tasks.CancelToken>,
+    on_output: (str, pi_env.local.shell_spill.ShellOutputInfo) -> Result<(), str>,
+) -> pi_env.local.shell_spill.ShellExecResult needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ExecutionError } {
+    dc.exec(
+        mut conn,
+        command,
+        cwd,
+        opts,
+        || match cancel {
+            .Some(tok) => tok.is_cancelled() || std.tasks.scope_cancelled(),
+            .None => false,
+        },
+        on_output,
+    )?
+}
+
+/// Execute `command` in `cwd` over `conn`, streaming decoded output with optional windowing/spilling,
+/// honoring timeout vs abort vs callback-error precedence. Timer starts before `start_request`.
+pub fn DaemonCommands.exec(
+    mut dc: DaemonCommands,
+    mut conn: pi_env.connection.Connection,
+    command: ExecCommand,
+    cwd: str,
+    opts: ShellExecOptions,
+    is_cancelled: || -> bool,
+    on_output: (str, pi_env.local.shell_spill.ShellOutputInfo) -> Result<(), str>,
+) -> pi_env.local.shell_spill.ShellExecResult needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { ExecutionError } {
+    let timer = std.time.Timer.start()
+    dc.exec_with_timer(mut conn, command, cwd, opts, timer, is_cancelled, on_output)?
+}
+
+/// Execute `command` reusing an already-started `timer` (so callers can include `cwd()` resolution in the timeout).
+pub fn DaemonCommands.exec_with_timer(
+    mut dc: DaemonCommands,
+    mut conn: pi_env.connection.Connection,
+    command: ExecCommand,
+    cwd: str,
+    opts: ShellExecOptions,
+    timer: std.time.Timer,
+    is_cancelled: || -> bool,
+    on_output: (str, pi_env.local.shell_spill.ShellOutputInfo) -> Result<(), str>,
+) -> pi_env.local.shell_spill.ShellExecResult needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { ExecutionError } {
+    if is_cancelled() {
+        fail ExecutionError { code: .Aborted, message: "aborted" }
+    }
+    validate_timeout(opts.timeout_ms)?
+    if opts.timeout_ms is .Some(limit) {
+        if timer.elapsed_ms() >= limit {
+            fail ExecutionError { code: .Timeout, message: format_timeout_msg(opts.timeout_ms) }
+        }
+    }
+
+    let body = build_exec_json(dc, command, cwd, opts)
+    let handle = try {
+        conn.start_request("exec", body, pi_env.connection.RequestOptions {
+            timeout_ms: opts.timeout_ms,
+            abort_grace_ms: opts.abort_grace_ms,
+        })?
+    } catch {
+        err => fail map_remote_error(err, false, opts.timeout_ms)
+    }
+    let req_id = handle.id
+    let req_session = handle.session
+    dc.running.push((req_id, req_session))
+
+    let timed_out = false
+    let cancel_sent = false
+    let grace_timer = std.time.Timer.start()
+    let callback_err: Option<str> = .None
+    let slice_ms: u64 = 10u64
+
+    loop {
+        while conn.try_pop_event(req_id) is .Some(ev) {
+            if callback_err.is_none() {
+                if handle_output_event(move ev, on_output) is .Err(msg) {
+                    callback_err = .Some(move msg)
+                    if !cancel_sent {
+                        conn.cancel(req_id, req_session)
+                        cancel_sent = true
+                        grace_timer = std.time.Timer.start()
+                    }
+                }
+            }
+        }
+
+        let next = try {
+            conn.wait_next_event(req_id, 0u64)?
+        } catch {
+            err => {
+                untrack_running(mut dc, req_id)
+                if callback_err is .Some(msg) {
+                    fail ExecutionError { code: .CallbackError, message: move msg }
+                }
+                fail map_remote_error(err, timed_out, opts.timeout_ms)
+            }
+        }
+        match move next {
+            .Event(ev) => {
+                if callback_err.is_none() {
+                    if handle_output_event(move ev, on_output) is .Err(msg) {
+                        callback_err = .Some(move msg)
+                        if !cancel_sent {
+                            conn.cancel(req_id, req_session)
+                            cancel_sent = true
+                            grace_timer = std.time.Timer.start()
+                        }
+                    }
+                }
+                continue
+            }
+            .Done(reply) => {
+                untrack_running(mut dc, req_id)
+                if callback_err is .Some(msg) {
+                    fail ExecutionError { code: .CallbackError, message: move msg }
+                }
+                let exit_code = (pi_env.connection.json_opt_i64(reply.json, "exitCode") ?? 0i64).to_i32()
+                let spill_path = pi_env.connection.json_opt_str(reply.json, "spillPath")
+                return pi_env.local.shell_spill.ShellExecResult {
+                    exit_code: exit_code,
+                    spill_path: move spill_path,
+                }
+            }
+            .Timeout => {}
+        }
+
+        if !cancel_sent && is_cancelled() {
+            conn.cancel(req_id, req_session)
+            cancel_sent = true
+            grace_timer = std.time.Timer.start()
+        }
+        let elapsed_ms = timer.elapsed_ms()
+        if !cancel_sent {
+            if opts.timeout_ms is .Some(limit) {
+                if elapsed_ms >= limit {
+                    timed_out = true
+                    conn.cancel(req_id, req_session)
+                    cancel_sent = true
+                    grace_timer = std.time.Timer.start()
+                }
+            }
+        }
+        if cancel_sent && grace_timer.elapsed_ms() >= opts.abort_grace_ms {
+            untrack_running(mut dc, req_id)
+            if callback_err is .Some(msg) {
+                fail ExecutionError { code: .CallbackError, message: move msg }
+            }
+            if timed_out {
+                let msg = format_timeout_msg(opts.timeout_ms)
+                fail ExecutionError { code: .Timeout, message: move msg }
+            }
+            fail ExecutionError { code: .Aborted, message: "aborted" }
+        }
+
+        let step = if cancel_sent {
+            let g_elapsed = grace_timer.elapsed_ms()
+            let rem = if opts.abort_grace_ms > g_elapsed { opts.abort_grace_ms - g_elapsed } else { 1u64 }
+            if rem < slice_ms { rem } else { slice_ms }
+        } else if opts.timeout_ms is .Some(limit) {
+            let rem = if limit > elapsed_ms { limit - elapsed_ms } else { 1u64 }
+            if rem < slice_ms { rem } else { slice_ms }
+        } else {
+            slice_ms
+        }
+        let _ = try {
+            conn.pump_once(step)?
+        } catch {
+            err => {
+                untrack_running(mut dc, req_id)
+                if callback_err is .Some(msg) {
+                    fail ExecutionError { code: .CallbackError, message: move msg }
+                }
+                fail map_remote_error(err, timed_out, opts.timeout_ms)
+            }
+        }
+    }
+}
+
+/// Construct a `DaemonCommandsExecutionEnv` pairing local host files at `cwd` with daemon `exec`/`cleanup`.
+pub fn DaemonCommandsExecutionEnv.new(
+    cwd: str,
+    move conn: pi_env.connection.Connection,
+    opts: DaemonCommandsOptions = DaemonCommandsOptions {},
+) -> DaemonCommandsExecutionEnv {
+    DaemonCommandsExecutionEnv {
+        cwd: cwd.clone(),
+        conn: move conn,
+        commands: DaemonCommands.new(opts),
+    }
+}
+
+/// Read local file bytes relative to `env.cwd`.
+pub fn DaemonCommandsExecutionEnv.read_bytes(
+    env: DaemonCommandsExecutionEnv,
+    path: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    let resolved = resolve_local_path(env.cwd, path)
+    try {
+        std.sys.Fs.read(resolved)?
+    } catch {
+        err => fail pi_env.errors.EnvError.from_io(err)
+    }
+}
+
+/// Write local file bytes relative to `env.cwd`.
+pub fn DaemonCommandsExecutionEnv.write_bytes(
+    env: DaemonCommandsExecutionEnv,
+    path: str,
+    data: Vec<u8>,
+) needs { std.sys.Fs } fails { pi_env.errors.EnvError } {
+    let resolved = resolve_local_path(env.cwd, path)
+    try {
+        std.sys.Fs.write(resolved, data)?
+    } catch {
+        err => fail pi_env.errors.EnvError.from_io(err)
+    }
+}
+
+/// Run `command` through the daemon connection in `opts.cwd` (defaulting to `env.cwd`).
+pub fn DaemonCommandsExecutionEnv.exec(
+    mut env: DaemonCommandsExecutionEnv,
+    command: ExecCommand,
+    opts: ShellExecOptions,
+    is_cancelled: || -> bool,
+    on_output: (str, pi_env.local.shell_spill.ShellOutputInfo) -> Result<(), str>,
+) -> pi_env.local.shell_spill.ShellExecResult needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { ExecutionError } {
+    let timer = std.time.Timer.start()
+    let folder = match opts.cwd {
+        .Some(dir) => resolve_local_path(env.cwd, dir),
+        .None => env.cwd.clone(),
+    }
+    env.commands.exec_with_timer(mut env.conn, command, folder, opts, timer, is_cancelled, on_output)?
+}
+
+/// Kill all in-flight daemon commands started by `env`.
+pub fn DaemonCommandsExecutionEnv.cleanup(mut env: DaemonCommandsExecutionEnv) {
+    env.commands.cleanup(mut env.conn)
+}
+
+/// Close `env` and its underlying daemon connection.
+pub fn DaemonCommandsExecutionEnv.close(move env: DaemonCommandsExecutionEnv) needs { std.sys.Process } {
+    let DaemonCommandsExecutionEnv { cwd: _, conn, commands: _ } = move env
+    conn.close()
+}
+
+fn validate_timeout(timeout_ms: Option<u64>) -> () fails { ExecutionError } {
+    if timeout_ms is .Some(ms) {
+        if ms == 0u64 {
+            fail ExecutionError {
+                code: .Timeout,
+                message: "Invalid timeout: must be positive",
+            }
+        }
+        if ms > MAX_TIMEOUT_MS {
+            fail ExecutionError {
+                code: .Timeout,
+                message: "Invalid timeout: maximum is ${MAX_TIMEOUT_MS}ms",
+            }
+        }
+    }
+}
+
+fn build_exec_json(
+    dc: DaemonCommands,
+    command: ExecCommand,
+    cwd: str,
+    opts: ShellExecOptions,
+) -> std.json.Value {
+    let obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    match command {
+        .Shell { command: cmd } => obj.push("command", std.json.Value.Str { value: cmd.clone() }),
+        .Argv { argv } => {
+            let items = std.buf.new<std.json.Value>()
+            for i in 0u64..argv.len() {
+                items.push(std.json.Value.Str { value: argv[i].clone() })
+            }
+            obj.push("argv", std.json.Value.List { items: move items })
+        }
+    }
+    obj.push("cwd", std.json.Value.Str { value: cwd.clone() })
+
+    let merged: Map<str, str> = Map.new()
+    if opts.inherit_env {
+        for i in 0u64..dc.shell_env.len() {
+            let (k, v) = dc.shell_env[i]
+            merged.insert(k.clone(), v.clone())
+        }
+    }
+    for i in 0u64..opts.env.len() {
+        let (k, v) = opts.env[i]
+        merged.insert(k.clone(), v.clone())
+    }
+    let env_obj = std.json.ObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+    let env_keys = merged.keys_view()
+    for i in 0u64..env_keys.len() {
+        let k = env_keys[i]
+        if merged.lookup(k) is .Some(v) {
+            env_obj.push(k, std.json.Value.Str { value: move v })
+        }
+    }
+    obj.push("env", env_obj.finish())
+    obj.push("inheritEnv", std.json.Value.Bool { value: opts.inherit_env })
+
+    if dc.shell_path is .Some(sp) {
+        obj.push("shellPath", std.json.Value.Str { value: sp.clone() })
+    }
+    if opts.timeout_ms is .Some(ms) {
+        obj.push("timeoutMs", std.json.Value.from_u64(ms))
+    }
+    if opts.spill is .Some(sp) {
+        obj.push("spill", sp.to_json())
+    }
+    if opts.window is .Some(win) {
+        obj.push("window", win.to_json())
+    }
+    obj.finish()
+}
+
+fn handle_output_event(
+    move ev: pi_env.connection.EventFrame,
+    on_output: (str, pi_env.local.shell_spill.ShellOutputInfo) -> Result<(), str>,
+) -> Result<(), str> {
+    let kind = pi_env.connection.json_opt_str(ev.json, "kind") ?? ""
+    if kind != "output" {
+        return .Ok(())
+    }
+    let text = std.text.from_utf8_lossy(ev.payload.view_of())
+    if text.is_empty() {
+        return .Ok(())
+    }
+    let stream_str = pi_env.connection.json_opt_str(ev.json, "stream") ?? "stdout"
+    let stream = if stream_str == "stderr" {
+        pi_env.local.shell_spill.OutputStream.Stderr
+    } else {
+        pi_env.local.shell_spill.OutputStream.Stdout
+    }
+    let skipped: Option<pi_env.local.shell_spill.ShellOutputSkip> = match ev.json.get_view("skipped") {
+        .Some(v) => pi_env.local.shell_spill.ShellOutputSkip.from_json(v.to_owned()),
+        .None => .None,
+    }
+    on_output(text, pi_env.local.shell_spill.ShellOutputInfo { stream: stream, skipped: skipped })
+}
+
+fn map_remote_error(
+    err: pi_env.connection.RemoteError,
+    timed_out: bool,
+    timeout_ms: Option<u64>,
+) -> ExecutionError {
+    let spill_path = pi_env.connection.json_opt_str(err.fields, "spillPath")
+    let (code, message) = match err.code {
+        "timeout" => (ExecutionErrorCode.Timeout, format_timeout_msg(timeout_ms)),
+        "aborted" => if timed_out {
+            (ExecutionErrorCode.Timeout, format_timeout_msg(timeout_ms))
+        } else {
+            (ExecutionErrorCode.Aborted, "aborted")
+        },
+        "shell_unavailable" => (ExecutionErrorCode.ShellUnavailable, err.message.clone()),
+        "spawn_error" => (ExecutionErrorCode.SpawnError, err.message.clone()),
+        _ => (ExecutionErrorCode.Unknown, err.message.clone()),
+    }
+    let exited: Option<pi_env.local.shell_spill.ShellExitedBeforeTimeout> = if code == .Timeout {
+        let ec = pi_env.connection.json_opt_i64(err.fields, "exitCode")
+        let after = pi_env.connection.json_opt_u64(err.fields, "exitedAfterMs")
+        match (ec, after) {
+            (.Some(c), .Some(ms)) => .Some(
+                pi_env.local.shell_spill.ShellExitedBeforeTimeout { exit_code: c.to_i32(), after_ms: ms },
+            ),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    ExecutionError {
+        code: code,
+        message: move message,
+        spill_path: move spill_path,
+        exited: exited,
+    }
+}
+
+fn format_timeout_msg(timeout_ms: Option<u64>) -> str {
+    match timeout_ms {
+        .Some(ms) => "timeout:${ms}ms",
+        .None => "timeout",
+    }
+}
+
+fn untrack_running(mut dc: DaemonCommands, req_id: u32) {
+    let kept: Vec<(u32, u64)> = []
+    for i in 0u64..dc.running.len() {
+        let pair = dc.running[i]
+        if pair.0 != req_id {
+            kept.push(pair)
+        }
+    }
+    dc.running = move kept
+}
+
+fn resolve_local_path(cwd: str, path: str) -> str {
+    if std.path.is_abs(path) {
+        std.path.normalize(path)
+    } else {
+        std.path.normalize(std.path.join(cwd, path))
+    }
+}

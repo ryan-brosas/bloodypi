@@ -1,0 +1,440 @@
+// Integration tests for CompactionController, closure-safe compute_cut, calibrated budgets, pressure bands, headroom, carry, and cancel.
+namespace pi_bloodmode.tests.compaction.compaction_tests
+
+test "compute_cut never splits a tool_call_id call/result span across the cut boundary" {
+    // Layout:
+    // 0: User u1 (1000 tokens)
+    // 1: Assistant a1 with tool_call tc-span (1000 tokens)
+    // 2: User u-interleaved (500 tokens) -- sits INSIDE span [1..3]!
+    // 3: ToolResult r1 for tc-span (500 tokens)
+    // 4: User u2 (400 tokens) -- first closure-safe cut boundary after span [1..3]!
+    // 5: Assistant a2 (400 tokens)
+    let entries: Vec<pi_bloodmode.compaction.normalize.CompactionEntry> = [
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "u1", role: .User, text: "start", estimated_tokens_override: .Some(1_000u64) },
+        pi_bloodmode.compaction.normalize.CompactionEntry {
+            id: "a1",
+            role: .Assistant,
+            text: "calling tool",
+            tool_calls: [pi_bloodmode.compaction.normalize.ToolCallSpec { id: "tc-span", name: "read", path: .Some("a.blood") }],
+            estimated_tokens_override: .Some(1_000u64),
+        },
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "u-mid", role: .User, text: "interleaved steering", estimated_tokens_override: .Some(500u64) },
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "r1", role: .ToolResult, tool_call_id: "tc-span", tool_name: "read", text: "ok", estimated_tokens_override: .Some(500u64) },
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "u2", role: .User, text: "next turn", estimated_tokens_override: .Some(400u64) },
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "a2", role: .Assistant, text: "done", estimated_tokens_override: .Some(400u64) },
+    ]
+
+    // Tail budget 1900 would fit u-mid..a2 (1800 tokens), EXCEPT cutting at index 2 splits span [1..3]!
+    // So compute_cut MUST skip index 2 (splits span) and index 3 (ToolResult + splits span) and cut at index 4 ("u2").
+    let cut = pi_bloodmode.compaction.compute_cut(
+        entries.view_of(),
+        3_800u64,
+        .Some(pi_bloodmode.compaction.CompactionBudgetInput {
+            keep_recent_tokens: 1_900u64,
+        }),
+    )
+    match cut {
+        .Ok { first_kept_entry_id, boundary_index, retained_raw_tokens, .. } => {
+            assert first_kept_entry_id == "u2"
+            assert boundary_index == 4u64
+            assert retained_raw_tokens == 800u64
+        },
+        _ => assert false,
+    }
+}
+
+test "compute_cut keeps boundary strictly after previous compaction marker" {
+    let entries: Vec<pi_bloodmode.compaction.normalize.CompactionEntry> = [
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "e0", role: .User, text: "old 0", estimated_tokens_override: .Some(1_000u64) },
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "e1", role: .User, text: "kept from prior", estimated_tokens_override: .Some(1_000u64) },
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "e2", role: .Assistant, text: "kept reply", estimated_tokens_override: .Some(1_000u64) },
+        // Compaction marker at branch index 3 pointing back to first_kept_entry_id = "e1".
+        pi_bloodmode.compaction.normalize.CompactionEntry {
+            id: "c1",
+            role: .CompactionMarker,
+            first_kept_entry_id: "e1",
+            fabric_compaction_version: .Some(2u64),
+            text: "prior summary",
+            estimated_tokens_override: .Some(500u64),
+        },
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "e4", role: .User, text: "after marker 1", estimated_tokens_override: .Some(500u64) },
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "e5", role: .Assistant, text: "after marker reply", estimated_tokens_override: .Some(500u64) },
+    ]
+
+    // Even with a generous keep_recent_tokens = 2500 (which would fit e2..e5),
+    // e2 is at branch_index 2 <= marker index 3, so boundary MUST be strictly > 3 (i.e. e4 at index 4)!
+    let cut = pi_bloodmode.compaction.compute_cut(
+        entries.view_of(),
+        4_500u64,
+        .Some(pi_bloodmode.compaction.CompactionBudgetInput {
+            keep_recent_tokens: 2_500u64,
+        }),
+    )
+    match cut {
+        .Ok { first_kept_entry_id, boundary_index, .. } => {
+            assert boundary_index > 3u64
+            assert first_kept_entry_id == "e4"
+        },
+        _ => assert false,
+    }
+}
+
+test "calibrated token budget clamps by target_context_ratio, output_reserve_tokens, and 95% normal vs 90% overflow cap" {
+    let entries: Vec<pi_bloodmode.compaction.normalize.CompactionEntry> = [
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "u1", role: .User, text: "prompt", estimated_tokens_override: .Some(20_000u64) },
+        pi_bloodmode.compaction.normalize.CompactionEntry {
+            id: "a1",
+            role: .Assistant,
+            text: "work",
+            estimated_tokens_override: .Some(20_000u64),
+            usage_tokens: .Some(50_000u64),
+        },
+        pi_bloodmode.compaction.normalize.CompactionEntry { id: "u2", role: .User, text: "more", estimated_tokens_override: .Some(30_000u64) },
+    ]
+
+    // 1. Normal mode: 95% cap on tokens_before = 100_000 -> reduction_ceiling = 95_000;
+    //    target_context_ratio = 0.65 on window 200_000 -> occupancy_ceiling = 130_000.
+    let .Some(normal_b) = pi_bloodmode.compaction.plan_calibrated_budget(
+        entries.view_of(),
+        100_000u64,
+        pi_bloodmode.compaction.CompactionBudgetInput {
+            context_window: .Some(200_000u64),
+            target_context_ratio: .Some(0.65),
+            reserve_tokens: 16_384u64,
+            output_reserve_tokens: 0u64,
+            keep_recent_tokens: 80_000u64,
+            reason: .Manual,
+        },
+    ) else { assert false; return }
+    assert normal_b.reduction_ceiling_tokens == 95_000u64
+    assert normal_b.occupancy_ceiling_tokens == 130_000u64
+    assert normal_b.token_scale >= 1.5
+    assert normal_b.target_context_tokens == 95_000u64
+    assert normal_b.binding_constraint == .Reduction
+
+    // 2. Overflow mode: 90% evidence window AND 90% reduction cap tighten target strictly below normal!
+    let .Some(overflow_b) = pi_bloodmode.compaction.plan_calibrated_budget(
+        entries.view_of(),
+        100_000u64,
+        pi_bloodmode.compaction.CompactionBudgetInput {
+            context_window: .Some(200_000u64),
+            target_context_ratio: .Some(0.85),
+            reserve_tokens: 16_384u64,
+            output_reserve_tokens: 0u64,
+            keep_recent_tokens: 80_000u64,
+            reason: .Overflow,
+        },
+    ) else { assert false; return }
+    assert overflow_b.context_window == 90_000u64
+    assert overflow_b.reduction_ceiling_tokens == 90_000u64
+    assert overflow_b.target_context_tokens < normal_b.target_context_tokens
+
+    // 3. Tight output_reserve_tokens clamps via safe_ceiling (Reserve constraint).
+    let .Some(reserve_b) = pi_bloodmode.compaction.plan_calibrated_budget(
+        entries.view_of(),
+        100_000u64,
+        pi_bloodmode.compaction.CompactionBudgetInput {
+            context_window: .Some(120_000u64),
+            target_context_ratio: .Some(0.85),
+            reserve_tokens: 16_384u64,
+            output_reserve_tokens: 60_000u64,
+            keep_recent_tokens: 60_000u64,
+            reason: .Manual,
+        },
+    ) else { assert false; return }
+    // hard_ceiling = 120_000 - 60_000 = 60_000; safe_ceiling = floor(60_000 * 0.9) = 54_000.
+    assert reserve_b.safe_ceiling_tokens == 54_000u64
+    assert reserve_b.target_context_tokens == 54_000u64
+    assert reserve_b.binding_constraint == .Reserve
+}
+
+test "pressure reports Normal, Warn, Urgent bands, per-model thresholds, and headroom trigger override" {
+    let cfg = pi_bloodmode.config.CompactionConfig {
+        pressure_bands: pi_bloodmode.config.CompactionPressureBands { warn: 0.6, urgent: 0.8 },
+        output_reserve_tokens: 20_000u64,
+    }
+    cfg.thresholds.insert("anthropic/claude", 0.70)
+    cfg.token_thresholds.insert("openai/gpt-5", 75_000u64)
+    cfg.thresholds.insert("openai/gpt-5", 0.50)
+
+    let ctrl = pi_bloodmode.compaction.CompactionController.new(move cfg)
+
+    // Normal band (40% occupancy, 60_000 headroom >= 20_000 reserve).
+    let p_normal = ctrl.pressure(pi_bloodmode.compaction.ContextUsage {
+        tokens: .Some(40_000u64),
+        context_window: .Some(100_000u64),
+        model_key: .Some("anthropic/claude"),
+    })
+    assert p_normal.known
+    assert p_normal.band == .Normal
+    assert !p_normal.output_reserve_breached
+    assert p_normal.threshold_ratio == .Some(0.70)
+    assert p_normal.trigger.is_none()
+
+    // Warn band (72% occupancy -> >= 0.6 warn, < 0.8 urgent, >= 0.70 ratio threshold -> Ratio trigger).
+    let p_warn = ctrl.pressure(pi_bloodmode.compaction.ContextUsage {
+        tokens: .Some(72_000u64),
+        context_window: .Some(100_000u64),
+        model_key: .Some("anthropic/claude"),
+    })
+    assert p_warn.band == .Warn
+    assert p_warn.trigger == .Some(.Ratio)
+
+    // Token threshold takes precedence over ratio threshold for openai/gpt-5 (60_000 >= 50% ratio, < 75_000 token threshold).
+    let p_tok_defer = ctrl.pressure(pi_bloodmode.compaction.ContextUsage {
+        tokens: .Some(60_000u64),
+        context_window: .Some(100_000u64),
+        model_key: .Some("openai/gpt-5"),
+    })
+    assert p_tok_defer.threshold_tokens == .Some(75_000u64)
+    assert p_tok_defer.threshold_ratio.is_none()
+    assert p_tok_defer.trigger.is_none()
+
+    // Above token threshold -> Tokens trigger.
+    let p_tok_hit = ctrl.pressure(pi_bloodmode.compaction.ContextUsage {
+        tokens: .Some(76_000u64),
+        context_window: .Some(100_000u64),
+        model_key: .Some("openai/gpt-5"),
+    })
+    assert p_tok_hit.band == .Warn
+    assert p_tok_hit.trigger == .Some(.Tokens)
+
+    // Headroom trigger: even at 50% occupancy (below warn 0.6!) if window=30_000 and tokens=15_000,
+    // headroom=15_000 < output_reserve_tokens=20_000 -> forces Urgent band and Headroom trigger!
+    let p_headroom = ctrl.pressure(pi_bloodmode.compaction.ContextUsage {
+        tokens: .Some(15_000u64),
+        context_window: .Some(30_000u64),
+        model_key: .Some("openai/gpt-5"),
+    })
+    assert p_headroom.output_reserve_breached
+    assert p_headroom.band == .Urgent
+    assert p_headroom.trigger == .Some(.Headroom)
+}
+
+priv fn make_controller_test_entries() -> Vec<pi_bloodmode.compaction.normalize.CompactionEntry> {
+    [
+        pi_bloodmode.compaction.normalize.CompactionEntry {
+            id: "u1",
+            timestamp: "2026-12-31T10:00:00Z",
+            timestamp_ms: .Some(1_000_000i64),
+            role: .User,
+            text: "Implement deterministic compaction engine",
+            estimated_tokens_override: .Some(15_000u64),
+        },
+        pi_bloodmode.compaction.normalize.CompactionEntry {
+            id: "a1",
+            timestamp: "2026-12-31T10:01:00Z",
+            role: .Assistant,
+            text: "Editing compaction module",
+            thinking_blocks: 2u64,
+            tool_calls: [
+                pi_bloodmode.compaction.normalize.ToolCallSpec { id: "tc1", name: "edit", path: .Some("packages/bloodmode/src/compaction/lib.blood") },
+                pi_bloodmode.compaction.normalize.ToolCallSpec { id: "tc-lost", name: "read", path: .Some("packages/bloodmode/src/compaction/missing.blood") },
+            ],
+            estimated_tokens_override: .Some(15_000u64),
+        },
+        pi_bloodmode.compaction.normalize.CompactionEntry {
+            id: "r1",
+            role: .ToolResult,
+            tool_call_id: "tc1",
+            tool_name: "edit",
+            text: "applied",
+            estimated_tokens_override: .Some(5_000u64),
+        },
+        pi_bloodmode.compaction.normalize.CompactionEntry {
+            id: "r-orphan",
+            role: .ToolResult,
+            tool_call_id: "stray-id",
+            tool_name: "bash",
+            text: "orphan",
+            estimated_tokens_override: .Some(1_000u64),
+        },
+        pi_bloodmode.compaction.normalize.CompactionEntry {
+            id: "b1",
+            role: .BashExecution,
+            command: "blood test packages/bloodmode/scripts/test/compaction",
+            exit_code: .Some(1i64),
+            is_error: true,
+            text: "assertion failed",
+            estimated_tokens_override: .Some(15_000u64),
+        },
+        pi_bloodmode.compaction.normalize.CompactionEntry {
+            id: "u2",
+            timestamp: "2026-12-31T10:15:00Z",
+            timestamp_ms: .Some(1_900_000i64),
+            role: .User,
+            text: "Fix the failing assertion and re-verify",
+            estimated_tokens_override: .Some(3_000u64),
+        },
+    ]
+}
+
+test "CompactionController request, cancel, carry, threshold deferral, and end-to-end run_compaction" {
+    let cfg = pi_bloodmode.config.CompactionConfig {
+        target_context_ratio: 0.65,
+        output_reserve_tokens: 10_000u64,
+        repair_orphans: true,
+    }
+    cfg.token_thresholds.insert("anthropic/claude", 80_000u64)
+    let ctrl = pi_bloodmode.compaction.CompactionController.new(move cfg)
+
+    // 1. Advisory request validation & single replaceable slot + cancel.
+    assert ctrl.request(pi_bloodmode.compaction.CompactionRequest { seed: .Some("   ") }) is .Err(_)
+    let .Ok(p1) = ctrl.request(pi_bloodmode.compaction.CompactionRequest {
+        reason: .Some("phase 1"),
+        instructions: .Some("first instructions"),
+    }) else { assert false; return }
+    assert p1.requested_seq == 1u64
+
+    let .Ok(p2) = ctrl.request(pi_bloodmode.compaction.CompactionRequest {
+        reason: .Some("phase 2"),
+        instructions: .Some("focus on parser invariants"),
+        preserve: ["zero prose regexes", "verified cut gate"],
+        requested_by: "agent",
+        seed: .Some("Continue <phase> & verify"),
+    }) else { assert false; return }
+    assert p2.requested_seq == 2u64
+    assert ctrl.status().pending.is_some()
+
+    // Cancel clears pending without committing; second cancel returns false.
+    assert ctrl.cancel()
+    assert !ctrl.cancel()
+    assert ctrl.status().pending.is_none()
+    assert ctrl.status().last.is_none()
+
+    // Re-queue the request for the real compaction run.
+    let .Ok(_) = ctrl.request(pi_bloodmode.compaction.CompactionRequest {
+        reason: .Some("phase 2"),
+        instructions: .Some("focus on parser invariants"),
+        preserve: ["zero prose regexes"],
+        requested_by: "agent",
+        seed: .Some("Continue <phase> & verify"),
+    }) else { assert false; return }
+
+    // 2. Carry-forward focus notes persist across status & summary rendering.
+    let .Ok(carry_items) = ctrl.carry(pi_bloodmode.compaction.projections.CarryUpdate {
+        add: ["Do not modify sibling lanes", "Keep <= 32 KiB UTF-8"],
+    }) else { assert false; return }
+    assert carry_items.len() == 2u64
+    assert ctrl.status().carry_items == ["Do not modify sibling lanes", "Keep <= 32 KiB UTF-8"]
+
+    // 3. Threshold compaction below 80_000 tokens with ample headroom defers cleanly.
+    let deferred = ctrl.run_compaction(pi_bloodmode.compaction.CompactionRunInput {
+        entries: make_controller_test_entries(),
+        tokens_before: 50_000u64,
+        context_window: .Some(200_000u64),
+        model_key: .Some("anthropic/claude"),
+        reason: .Threshold,
+    })
+    assert deferred is .Deferred { .. }
+    // Pending request was NOT consumed by a deferred threshold check.
+    assert ctrl.status().pending.is_some()
+
+    // 4. Headroom breach overrides model threshold (window 58_000 - tokens 50_000 = 8_000 < 10_000 reserve)!
+    let res = ctrl.run_compaction(pi_bloodmode.compaction.CompactionRunInput {
+        entries: make_controller_test_entries(),
+        tokens_before: 50_000u64,
+        context_window: .Some(58_000u64),
+        model_key: .Some("anthropic/claude"),
+        reason: .Threshold,
+        reserve_tokens: 10_000u64,
+        keep_recent_tokens: 5_000u64,
+    })
+    match res {
+        .Compacted {
+            summary,
+            summary_bytes,
+            first_kept_entry_id,
+            erased_thinking_blocks,
+            repaired_dropped,
+            repaired_inserted,
+            failure_ledger,
+            user_staleness,
+            seed_message,
+            carry_count,
+            ..
+        } => {
+            assert summary_bytes == summary.len()
+            assert summary_bytes <= pi_bloodmode.compaction.render.MAX_COMPACTION_SUMMARY_BYTES
+            assert first_kept_entry_id == "u2"
+            assert erased_thinking_blocks == 2u64
+            assert repaired_dropped == 1u64
+            assert repaired_inserted == 1u64
+            assert carry_count == 2u64
+            assert failure_ledger.total >= 2u64
+            assert failure_ledger.total == failure_ledger.open + failure_ledger.aged + failure_ledger.settled
+            assert user_staleness is .Some(st) && st.seen
+            assert summary.contains("[Carry Forward]")
+            assert summary.contains("Do not modify sibling lanes")
+            assert summary.contains("[Compaction Request]")
+            assert summary.contains("zero prose regexes [preserve:0]")
+            assert summary.contains("Implement deterministic compaction engine")
+            assert summary.contains("packages/bloodmode/src/compaction/lib.blood")
+            assert summary.contains("blood test packages/bloodmode/scripts/test/compaction")
+            let .Some(seed_msg) = seed_message else { assert false; return }
+            assert seed_msg.contains("<fabric-compaction-seed>")
+            assert seed_msg.contains("Continue &lt;phase&gt; &amp; verify")
+        },
+        _ => assert false,
+    }
+
+    // Status updated: pending cleared, last committed, last_auto recorded as Headroom.
+    let st = ctrl.status()
+    assert st.pending.is_none()
+    let .Some(last) = st.last else { assert false; return }
+    assert last.state == .Committed
+    assert last.seeded
+    let .Some(auto_rec) = st.last_auto else { assert false; return }
+    assert auto_rec.trigger == .Headroom
+    assert auto_rec.committed
+}
+
+test "CompactionController defers for pi engine, cancels on empty input, and produces byte-identical summaries on replay" {
+    let pi_cfg = pi_bloodmode.config.CompactionConfig { engine: .Pi }
+    let pi_ctrl = pi_bloodmode.compaction.CompactionController.new(move pi_cfg)
+    assert pi_ctrl.run_compaction(pi_bloodmode.compaction.CompactionRunInput {
+        entries: make_controller_test_entries(),
+        tokens_before: 50_000u64,
+    }) is .Deferred { .. }
+
+    let empty_ctrl = pi_bloodmode.compaction.CompactionController.default()
+    let cancelled = empty_ctrl.run_compaction(pi_bloodmode.compaction.CompactionRunInput {
+        entries: [],
+        tokens_before: 10_000u64,
+    })
+    assert cancelled is .Cancelled { .. }
+    let .Some(last_cancel) = empty_ctrl.status().last else { assert false; return }
+    assert last_cancel.state == .Cancelled
+
+    // Byte-identical end-to-end determinism across two independent controllers on overflow compaction.
+    let c1 = pi_bloodmode.compaction.CompactionController.default()
+    let c2 = pi_bloodmode.compaction.CompactionController.default()
+    let out1 = c1.run_compaction(pi_bloodmode.compaction.CompactionRunInput {
+        entries: make_controller_test_entries(),
+        tokens_before: 60_000u64,
+        context_window: .Some(100_000u64),
+        reason: .Overflow,
+        reserve_tokens: 8_000u64,
+        keep_recent_tokens: 5_000u64,
+    })
+    let out2 = c2.run_compaction(pi_bloodmode.compaction.CompactionRunInput {
+        entries: make_controller_test_entries(),
+        tokens_before: 60_000u64,
+        context_window: .Some(100_000u64),
+        reason: .Overflow,
+        reserve_tokens: 8_000u64,
+        keep_recent_tokens: 5_000u64,
+    })
+    match (out1, out2) {
+        (.Compacted { summary: s1, budget: b1, .. }, .Compacted { summary: s2, budget: b2, .. }) => {
+            assert s1 == s2
+            assert s1.len() <= pi_bloodmode.compaction.render.MAX_COMPACTION_SUMMARY_BYTES
+            let .Some(bd1) = b1 else { assert false; return }
+            let .Some(bd2) = b2 else { assert false; return }
+            assert bd1.projected_tokens_after <= bd1.target_context_tokens
+            assert bd1.reduction_ceiling_tokens == 54_000u64
+            assert bd1.target_context_tokens == bd2.target_context_tokens
+        },
+        _ => assert false,
+    }
+}

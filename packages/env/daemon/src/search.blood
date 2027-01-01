@@ -1,0 +1,1456 @@
+// Background-indexed fuzzy file search (`searchOpen`/`searchQuery`) using `walk.Ignore` and `fuzzy`.
+namespace pi_env_daemon.search
+
+const DEFAULT_MAX_ENTRIES: u64 = 500_000u64
+const HIDDEN_COST: u32 = 3u32
+const DEFAULT_LIMIT: u64 = 20u64
+const MAX_LIMIT: u64 = 200u64
+const ROOT: u32 = 4_294_967_295u32
+const TIER: i64 = 1_000_000i64
+const EXACT: i64 = 3_000_000i64
+const GOOD_NAME_NUM: i64 = 3i64
+const GOOD_NAME_DEN: i64 = 4i64
+const GOOD_FOLDER_NUM: i64 = 9i64
+const GOOD_FOLDER_DEN: i64 = 10i64
+const NAME_MATCH_BONUS: i64 = 16i64
+const OUT: u8 = 255u8
+const DEFERRED_POLL_MS: i64 = 10i64
+
+/// Validated `searchOpen` specification ready to insert into `Searches` and start walking.
+pub struct SearchSpec {
+    pub root: str,
+    pub gitignore: bool,
+    pub exclude: Vec<str>,
+    pub defer_dirs: Vec<str>,
+    pub max_entries: u64,
+}
+
+/// Handle passed to `fork { pi_env_daemon.search.run_walker(walker) }`.
+pub linear struct SearchWalker {
+    priv searches: Searches,
+    priv handle: u64,
+}
+
+/// Search handle map plus shutdown latch so a late `searchOpen` cannot race stdin EOF.
+pub struct SearchRegistry {
+    map: Map<u64, SearchState>,
+    closed: bool,
+}
+
+/// Registry of active fuzzy search indexes keyed by server handle id.
+pub linear struct Searches {
+    priv map: std.sync.Shared<std.sync.Mutex<SearchRegistry>>,
+}
+
+struct SearchOptions {
+    gitignore: bool,
+    exclude: Vec<str>,
+    defer_dirs: Vec<str>,
+    max_entries: u64,
+}
+
+@derive(Copy)
+struct Entry {
+    parent: u32,
+    name_off: u32,
+    name_len: u16,
+    cost: u8,
+    dir: bool,
+}
+
+struct Corpus {
+    names: std.bytes.Bytes,
+    entries: Vec<Entry>,
+    truncated: bool,
+}
+
+struct IgnoreRuleFile {
+    base: str,
+    text: str,
+    tier: walk.Tier,
+}
+
+struct IgnoreChain {
+    top: str,
+    parent: u32,
+    files: Vec<IgnoreRuleFile>,
+}
+
+@derive(Copy)
+struct Pending {
+    focused: bool,
+    cost: u32,
+    seq: u64,
+    dir: u32,
+    ignore_id: u32,
+}
+
+struct SearchState {
+    root: str,
+    options: SearchOptions,
+    corpus: Corpus,
+    ignores: Vec<IgnoreChain>,
+    pending: Vec<Pending>,
+    deferred: Map<u32, u32>,
+    busy: u64,
+    focus: Option<u32>,
+    next_seq: u64,
+    stopped: bool,
+}
+
+const NO_IGNORE: u32 = 4_294_967_295u32
+
+/// Construct a `Searches` handle from its shared registry.
+pub fn Searches.from_raw(
+    move map: std.sync.Shared<std.sync.Mutex<SearchRegistry>>,
+) -> Searches {
+    Searches { map }
+}
+
+/// Extract the underlying shared registry from a `Searches` handle.
+pub fn Searches.into_raw(
+    move s: Searches,
+) -> std.sync.Shared<std.sync.Mutex<SearchRegistry>> {
+    let Searches { map } = move s
+    map
+}
+
+/// Create an empty `Searches` registry.
+pub fn Searches.new() -> Searches {
+    Searches {
+        map: std.sync.Shared.new_mutex<SearchRegistry>(SearchRegistry {
+            map: Map.new<u64, SearchState>(),
+            closed: false,
+        }),
+    }
+}
+
+/// Duplicate a handle to the shared `Searches` registry.
+pub fn Searches.share(s: Searches) -> Searches {
+    Searches { map: s.map.share() }
+}
+
+/// Release one handle to the shared `Searches` registry.
+pub fn Searches.release(move s: Searches) {
+    let Searches { map } = move s
+    std.sync.Shared.release_mutex(move map)
+}
+
+/// Validate `searchOpen { path, gitignore?, exclude?, defer?, maxEntries? }` before handle allocation.
+pub fn prepare(json: std.json.Value) -> SearchSpec needs { std.sys.Fs } fails { pi_env_daemon.frame.Failure } {
+    let root = pi_env_daemon.frame.json_str(json, "path") ?? {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "missing field path")
+    }
+    let st = try {
+        std.sys.Fs.stat(root)?
+    } catch {
+        err => fail pi_env_daemon.fs.io_failure(err, "scandir", root)
+    }
+    if st.kind != .Dir {
+        fail pi_env_daemon.frame.Failure.new("ENOTDIR", "ENOTDIR: not a directory, scandir '${root}'")
+            .with_path(root)
+    }
+    let gitignore = pi_env_daemon.frame.json_bool(json, "gitignore") ?? true
+    let exclude = parse_string_list(json, "exclude")?
+    let defer_dirs = parse_string_list(json, "defer")?
+    let max_entries = parse_max_entries(json)?
+    SearchSpec {
+        root,
+        gitignore,
+        exclude,
+        defer_dirs,
+        max_entries,
+    }
+}
+
+/// Register `spec` under `handle` and return its background `SearchWalker`, or `.None` after shutdown.
+pub fn start(searches: Searches, handle: u64, move spec: SearchSpec) -> Option<SearchWalker> needs { std.sys.Fs } {
+    let ignores: Vec<IgnoreChain> = []
+    let root_ig = if spec.gitignore {
+        inherited_ignore_id(spec.root, mut ignores)
+    } else {
+        NO_IGNORE
+    }
+    let pending: Vec<Pending> = []
+    heap_push(mut pending, Pending {
+        focused: false,
+        cost: 0u32,
+        seq: 0u64,
+        dir: ROOT,
+        ignore_id: root_ig,
+    })
+    let state = SearchState {
+        root: spec.root.clone(),
+        options: SearchOptions {
+            gitignore: spec.gitignore,
+            exclude: spec.exclude,
+            defer_dirs: spec.defer_dirs,
+            max_entries: spec.max_entries,
+        },
+        corpus: Corpus {
+            names: std.bytes.Bytes.new(),
+            entries: [],
+            truncated: false,
+        },
+        ignores,
+        pending,
+        deferred: Map.new<u32, u32>(),
+        busy: 0u64,
+        focus: .None,
+        next_seq: 1u64,
+        stopped: false,
+    }
+    let inserted = std.sync.Shared.with_mutex(searches.map) { mut reg =>
+        if reg.closed {
+            false
+        } else {
+            reg.map.insert(handle, state)
+            true
+        }
+    }
+    if inserted {
+        .Some(SearchWalker {
+            searches: Searches.share(searches),
+            handle,
+        })
+    } else {
+        .None
+    }
+}
+
+/// Stop and remove a single search handle (idempotent).
+pub fn Searches.close(searches: Searches, handle: u64) {
+    std.sync.Shared.with_mutex(searches.map) { mut reg =>
+        if reg.map.remove(handle) is .Some(st) {
+            let cur = st
+            cur.stopped = true
+            let _ = cur
+        }
+    }
+}
+
+/// Stop and remove all open searches (call before joining walker tasks on EOF).
+pub fn Searches.close_all(searches: Searches) {
+    std.sync.Shared.with_mutex(searches.map) { mut reg =>
+        reg.closed = true
+        let ids: Vec<u64> = []
+        for k in reg.map.keys_view() {
+            ids.push(k)
+        }
+        for id in ids {
+            let _ = reg.map.remove(id)
+        }
+    }
+}
+
+/// Answer `searchQuery { handle, query, limit? }` against entries indexed so far.
+pub fn Searches.query(
+    searches: Searches,
+    handle: u64,
+    json: std.json.Value,
+) -> std.json.Value fails { pi_env_daemon.frame.Failure } {
+    let text = pi_env_daemon.frame.json_str(json, "query") ?? {
+        fail pi_env_daemon.frame.Failure.new("EINVAL", "missing field query")
+    }
+    let limit = parse_limit(json)?
+    let cleaned = if text.starts_with("./") {
+        text[2u64..text.len()].clone()
+    } else {
+        text
+    }
+    let result: Result<std.json.Value, pi_env_daemon.frame.Failure> = std.sync.Shared.with_mutex(searches.map) { mut reg =>
+        match reg.map.remove(handle) {
+            .None => Result.Err(pi_env_daemon.frame.Failure.new("EBADF", "not a search handle")),
+            .Some(st) => {
+                let cur = st
+                if cur.stopped {
+                    Result.Err(pi_env_daemon.frame.Failure.new("EBADF", "not a search handle"))
+                } else {
+                    let reply = evaluate_query(mut cur, cleaned, limit)
+                    reg.map.insert(handle, cur)
+                    Result.Ok(reply)
+                }
+            }
+        }
+    }
+    match result {
+        .Ok(v) => v,
+        .Err(f) => fail f,
+    }
+}
+
+/// Drive one search's background walk until completed (with no deferred dirs left) or closed.
+pub fn run_walker(
+    move walker: SearchWalker,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let SearchWalker { searches, handle } = move walker
+    loop {
+        let work = take_next_dir(searches, handle)
+        match work {
+            .Done => break,
+            .Wait => {
+                std.tasks.sleep(std.time.millis(DEFERRED_POLL_MS)) catch {
+                    std.tasks.Cancelled { .. } => break,
+                }
+            }
+            .Dir { dir_path, dir_idx, cost, ignore_id, gitignore, exclude, defer_dirs, ignore_chain } => {
+                let (found, next_chain) = scan_dir(
+                    dir_path,
+                    gitignore,
+                    exclude.view_of(),
+                    defer_dirs.view_of(),
+                    ignore_chain,
+                )
+                let keep_going = commit_dir(searches, handle, dir_idx, cost, ignore_id, found, move next_chain)
+                if !keep_going {
+                    break
+                }
+            }
+        }
+    }
+    Searches.release(move searches)
+}
+
+enum WalkStep {
+    Done,
+    Wait,
+    Dir {
+        dir_path: str,
+        dir_idx: u32,
+        cost: u32,
+        ignore_id: u32,
+        gitignore: bool,
+        exclude: Vec<str>,
+        defer_dirs: Vec<str>,
+        ignore_chain: Option<IgnoreChain>,
+    },
+}
+
+struct Found {
+    name: str,
+    kind: FoundKind,
+    extra_cost: u32,
+}
+
+@derive(Copy, Eq)
+enum FoundKind {
+    File,
+    Dir,
+    Deferred,
+}
+
+fn take_next_dir(searches: Searches, handle: u64) -> WalkStep {
+    std.sync.Shared.with_mutex(searches.map) { mut reg =>
+        match reg.map.remove(handle) {
+            .None => WalkStep.Done,
+            .Some(st) => {
+                let cur = st
+                if cur.stopped {
+                    WalkStep.Done
+                } else if cur.pending.is_empty() {
+                    if cur.busy == 0u64 && cur.deferred.len() == 0u64 {
+                        reg.map.insert(handle, cur)
+                        WalkStep.Done
+                    } else {
+                        reg.map.insert(handle, cur)
+                        WalkStep.Wait
+                    }
+                } else {
+                    let pending = heap_pop(mut cur.pending)
+                    cur.busy += 1u64
+                    let dir_path = if pending.dir == ROOT {
+                        cur.root.clone()
+                    } else {
+                        let rel = corpus_path(cur.corpus, pending.dir, ROOT)
+                        std.path.join(cur.root, rel)
+                    }
+                    let ignore_chain = build_ignore_chain(cur.ignores.view_of(), pending.ignore_id)
+                    let step = WalkStep.Dir {
+                        dir_path,
+                        dir_idx: pending.dir,
+                        cost: pending.cost,
+                        ignore_id: pending.ignore_id,
+                        gitignore: cur.options.gitignore,
+                        exclude: cur.options.exclude.clone(),
+                        defer_dirs: cur.options.defer_dirs.clone(),
+                        ignore_chain,
+                    }
+                    reg.map.insert(handle, cur)
+                    step
+                }
+            }
+        }
+    }
+}
+
+fn commit_dir(
+    searches: Searches,
+    handle: u64,
+    dir_idx: u32,
+    parent_cost: u32,
+    parent_ignore_id: u32,
+    found: Vec<Found>,
+    move next_chain: Option<IgnoreChain>,
+) -> bool {
+    std.sync.Shared.with_mutex(searches.map) { mut reg =>
+        match reg.map.remove(handle) {
+            .None => false,
+            .Some(st) => {
+                let cur = st
+                if cur.busy > 0u64 {
+                    cur.busy -= 1u64
+                }
+                if cur.stopped {
+                    false
+                } else {
+                    let next_ig_id = match move next_chain {
+                        .Some(chain) => {
+                            let id = cur.ignores.len().to_u32()
+                            cur.ignores.push(move chain)
+                            id
+                        }
+                        .None => parent_ignore_id,
+                    }
+                    let room = if cur.options.max_entries > cur.corpus.entries.len() {
+                        cur.options.max_entries - cur.corpus.entries.len()
+                    } else {
+                        0u64
+                    }
+                    let count = if found.len() < room { found.len() } else { room }
+                    let i: u64 = 0u64
+                    while i < count {
+                        let f = found[i]
+                        let name_off = cur.corpus.names.len().to_u32()
+                        let raw_len = f.name.len()
+                        let name_len = if raw_len > 65_535u64 { 65_535u16 } else { raw_len.to_u16() }
+                        cur.corpus.names.push_str(f.name)
+                        let raw_cost = parent_cost + 1u32 + f.extra_cost
+                        let cost_u8 = if raw_cost > 255u32 { 255u8 } else { raw_cost.to_u8() }
+                        let idx = cur.corpus.entries.len().to_u32()
+                        cur.corpus.entries.push(Entry {
+                            parent: dir_idx,
+                            name_off,
+                            name_len,
+                            cost: cost_u8,
+                            dir: f.kind != .File,
+                        })
+                        if f.kind == .Dir {
+                            let focused = match cur.focus {
+                                .Some(fid) => corpus_below(cur.corpus, idx, fid),
+                                .None => false,
+                            }
+                            let seq = cur.next_seq
+                            cur.next_seq += 1u64
+                            heap_push(mut cur.pending, Pending {
+                                focused,
+                                cost: raw_cost,
+                                seq,
+                                dir: idx,
+                                ignore_id: next_ig_id,
+                            })
+                        } else if f.kind == .Deferred {
+                            cur.deferred.insert(idx, next_ig_id)
+                        }
+                        i += 1u64
+                    }
+                    if count < found.len() {
+                        cur.corpus.truncated = true
+                        cur.pending.clear()
+                        cur.deferred = Map.new<u32, u32>()
+                    }
+                    let keep = !cur.pending.is_empty() || cur.busy > 0u64 || cur.deferred.len() > 0u64
+                    reg.map.insert(handle, cur)
+                    keep
+                }
+            }
+        }
+    }
+}
+
+fn scan_dir(
+    dir_path: str,
+    gitignore: bool,
+    exclude: [str],
+    defer_dirs: [str],
+    ignore_chain: Option<IgnoreChain>,
+) -> (Vec<Found>, Option<IgnoreChain>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir_path) catch {
+        std.sys.IoError { .. } => return ([], .None),
+    }
+    let has_git = false
+    if gitignore {
+        for e in entries {
+            if e.name == ".git" {
+                has_git = true
+                break
+            }
+        }
+    }
+    let added_chain: Option<IgnoreChain> = .None
+    let active_ig: Option<walk.Ignore> = .None
+    let active_top = ""
+    if gitignore {
+        let base_files: Vec<IgnoreRuleFile> = []
+        let top = ""
+        if has_git {
+            top = dir_path.clone()
+            let ex_path = std.path.join(dir_path, ".git/info/exclude")
+            if read_text_opt(ex_path) is .Some(ex_text) {
+                base_files.push(IgnoreRuleFile {
+                    base: "",
+                    text: ex_text,
+                    tier: .Exclude,
+                })
+            }
+        } else if ignore_chain is .Some(ch) {
+            top = ch.top.clone()
+            base_files = ch.files.clone()
+        }
+        if !top.is_empty() {
+            let gi_path = std.path.join(dir_path, ".gitignore")
+            if read_text_opt(gi_path) is .Some(gi_text) {
+                let rel_base = rel_from(top, dir_path)
+                base_files.push(IgnoreRuleFile {
+                    base: rel_base,
+                    text: gi_text,
+                    tier: .Gitignore,
+                })
+                added_chain = .Some(IgnoreChain {
+                    top: top.clone(),
+                    parent: NO_IGNORE,
+                    files: base_files.clone(),
+                })
+            } else if has_git {
+                added_chain = .Some(IgnoreChain {
+                    top: top.clone(),
+                    parent: NO_IGNORE,
+                    files: base_files.clone(),
+                })
+            }
+            let ig = walk.Ignore.empty()
+            for rf in base_files {
+                ig.add_tiered(rf.base, .UnderRoot, rf.text, rf.tier)
+            }
+            active_ig = .Some(ig)
+            active_top = top
+        }
+    }
+    let found: Vec<Found> = []
+    for e in entries {
+        if e.name == ".git" || is_excluded(exclude, e.name) {
+            continue
+        }
+        let is_dir = e.kind == .Dir
+        if active_ig is .Some(ig) {
+            let full = std.path.join(dir_path, e.name)
+            let rel = rel_from(active_top, full)
+            let ek: walk.EntryKind = if is_dir { .Dir } else { .File }
+            if ig.ignored(rel, ek) {
+                continue
+            }
+        }
+        let kind = if !is_dir {
+            FoundKind.File
+        } else if is_deferred(defer_dirs, e.name) {
+            FoundKind.Deferred
+        } else {
+            FoundKind.Dir
+        }
+        let extra_cost = if e.name.starts_with(".") { HIDDEN_COST } else { 0u32 }
+        found.push(Found { name: e.name.clone(), kind, extra_cost })
+    }
+    found.sort_by(|a, b| compare_str_bytes(a.name, b.name))
+    (found, added_chain)
+}
+
+fn evaluate_query(mut st: SearchState, text: str, limit: u64) -> std.json.Value {
+    let (scope, rest) = resolve_scope(st.corpus, text)
+    apply_focus(mut st, scope)
+    let complete = st.pending.is_empty() && st.busy == 0u64
+    let found = if rest.is_empty() {
+        list_children(st.corpus, scope, limit)
+    } else {
+        rank_entries(st.corpus, scope, rest, limit)
+    }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let terms = fuzzy.parse_terms(rest, .Fuzzy)
+    let items = std.buf.new<std.json.Value>()
+    for pair in found {
+        let (idx, by_name) = pair
+        let entry = st.corpus.entries[idx.to_u64()]
+        let path = corpus_path(st.corpus, idx, ROOT)
+        let marks = compute_marks(st.corpus, path, scope, terms.view_of(), by_name, mut matcher)
+        let obj = pi_env_daemon.frame.new_obj()
+        pi_env_daemon.frame.obj_str(mut obj, "path", path)
+        pi_env_daemon.frame.obj_bool(mut obj, "dir", entry.dir)
+        if !marks.is_empty() {
+            let m_items = std.buf.new<std.json.Value>()
+            for m in marks {
+                m_items.push(std.json.Value.from_u64(m.to_u64()))
+            }
+            obj.push("marks", std.json.Value.List { items: move m_items })
+        }
+        items.push(obj.finish())
+    }
+    let out = pi_env_daemon.frame.new_obj()
+    out.push("matches", std.json.Value.List { items: move items })
+    pi_env_daemon.frame.obj_u64(mut out, "scanned", st.corpus.entries.len())
+    pi_env_daemon.frame.obj_bool(mut out, "complete", complete)
+    pi_env_daemon.frame.obj_bool(mut out, "truncated", st.corpus.truncated)
+    out.finish()
+}
+
+fn apply_focus(mut st: SearchState, scope: u32) {
+    let next_focus: Option<u32> = if scope != ROOT { .Some(scope) } else { .None }
+    if st.focus != next_focus {
+        st.focus = next_focus
+        let old = std.mem.replace(mut st.pending, [])
+        for item in old {
+            let focused = match next_focus {
+                .Some(fid) => corpus_below(st.corpus, item.dir, fid),
+                .None => false,
+            }
+            heap_push(mut st.pending, Pending {
+                focused,
+                cost: item.cost,
+                seq: item.seq,
+                dir: item.dir,
+                ignore_id: item.ignore_id,
+            })
+        }
+    }
+    if scope != ROOT {
+        if st.deferred.remove(scope) is .Some(ig_id) {
+            let cost = st.corpus.entries[scope.to_u64()].cost.to_u32()
+            let seq = st.next_seq
+            st.next_seq += 1u64
+            heap_push(mut st.pending, Pending {
+                focused: true,
+                cost,
+                seq,
+                dir: scope,
+                ignore_id: ig_id,
+            })
+        }
+    }
+}
+
+fn resolve_scope(corpus: Corpus, text: str) -> (u32, str) {
+    let slash_opt = last_byte(text, 47u8)
+    let .Some(slash) = slash_opt else {
+        return (ROOT, text.clone())
+    }
+    let at = ROOT
+    let rest = text
+    let prefix = text[0u64..slash].clone()
+    let segs = prefix.split("/")
+    for seg in segs {
+        if seg.is_empty() {
+            break
+        }
+        let exact: Option<u32> = .None
+        let folded: Option<u32> = .None
+        let i: u64 = 0u64
+        while i < corpus.entries.len() {
+            let e = corpus.entries[i]
+            if e.parent == at && e.dir {
+                let name = corpus_name(corpus, i.to_u32())
+                if name == seg {
+                    exact = .Some(i.to_u32())
+                    break
+                }
+                if folded.is_none() && std.text.eq_ignore_ascii_case(name, seg) {
+                    folded = .Some(i.to_u32())
+                }
+            }
+            i += 1u64
+        }
+        let found_opt: Option<u32> = match exact {
+            .Some(v) => .Some(v),
+            .None => folded,
+        }
+        let .Some(found) = found_opt else {
+            break
+        }
+        at = found
+        let start = seg.len()
+        while start < rest.len() && rest.byte(start) == 47u8 {
+            start += 1u64
+        }
+        rest = rest[start..rest.len()]
+    }
+    (at, rest.clone())
+}
+
+fn list_children(corpus: Corpus, scope: u32, limit: u64) -> Vec<(u32, bool)> {
+    let found: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < corpus.entries.len() {
+        if corpus.entries[i].parent == scope {
+            found.push(i.to_u32())
+        }
+        i += 1u64
+    }
+    found.sort_by(|a, b| compare_child(corpus, a, b))
+    let cap = if found.len() < limit { found.len() } else { limit }
+    let out: Vec<(u32, bool)> = Vec.with_capacity(cap)
+    let j: u64 = 0u64
+    while j < cap {
+        out.push((found[j], false))
+        j += 1u64
+    }
+    out
+}
+
+fn compare_child(corpus: Corpus, a: u32, b: u32) -> Ordering {
+    let ea = corpus.entries[a.to_u64()]
+    let eb = corpus.entries[b.to_u64()]
+    if ea.dir != eb.dir {
+        return if ea.dir { .Less } else { .Greater }
+    }
+    let na = corpus_name(corpus, a)
+    let nb = corpus_name(corpus, b)
+    let ha = na.starts_with(".")
+    let hb = nb.starts_with(".")
+    if ha != hb {
+        return if ha { .Greater } else { .Less }
+    }
+    compare_str_bytes(std.text.lower(na), std.text.lower(nb))
+}
+
+struct Candidate {
+    score: i64,
+    cost: u8,
+    name: str,
+    idx: u32,
+}
+
+fn rank_entries(corpus: Corpus, scope: u32, text: str, limit: u64) -> Vec<(u32, bool)> {
+    let terms = fuzzy.parse_terms(text, .Fuzzy)
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let single_name_word: Option<str> = if terms.len() == 1u64 && terms[0u64].kind is .Fuzzy && !terms[0u64].negate && !text.contains("/") {
+        .Some(terms[0u64].text.clone())
+    } else {
+        .None
+    }
+    let name_folded = ""
+    let name_len: u64 = 0u64
+    let good_name: i64 = 0i64
+    let good_folder: i64 = 0i64
+    if single_name_word is .Some(nw) {
+        name_folded = std.text.lower(nw)
+        name_len = nw.len()
+        let perfect = matcher.score_only(nw, nw) ?? 0i64
+        good_name = perfect * GOOD_NAME_NUM / GOOD_NAME_DEN
+        good_folder = perfect * GOOD_FOLDER_NUM / GOOD_FOLDER_DEN
+    }
+    let plain_words: Option<Vec<Vec<u8>>> = build_plain_ascii_words(terms.view_of())
+    let word_count: u64 = match plain_words {
+        .Some(ws) => ws.len(),
+        .None => 0u64,
+    }
+    let progress: Vec<u8> = if word_count > 0u64 {
+        Vec.filled<u8>(corpus.entries.len() * word_count, OUT)
+    } else {
+        []
+    }
+    let best: Vec<Candidate> = []
+    let best_folder: Option<Candidate> = .None
+
+    let idx: u64 = 0u64
+    while idx < corpus.entries.len() {
+        let entry = corpus.entries[idx]
+        let name = corpus_name(corpus, idx.to_u32())
+        let inherited = false
+        if plain_words is .Some(words) {
+            let at = idx * word_count
+            if entry.parent == scope {
+                let w: u64 = 0u64
+                while w < word_count {
+                    progress[at + w] = advance_word(0u8, name, words[w].view_of())
+                    w += 1u64
+                }
+            } else if entry.parent == ROOT || progress[entry.parent.to_u64() * word_count] == OUT {
+                idx += 1u64
+                continue
+            } else {
+                let from = entry.parent.to_u64() * word_count
+                let all_parent_done = true
+                let w: u64 = 0u64
+                while w < word_count {
+                    let prev = progress[from + w]
+                    if prev.to_u64() != words[w].len() {
+                        all_parent_done = false
+                    }
+                    let after_sep = advance_word(prev, "/", words[w].view_of())
+                    progress[at + w] = advance_word(after_sep, name, words[w].view_of())
+                    w += 1u64
+                }
+                inherited = all_parent_done
+            }
+            let all_matched = true
+            let w: u64 = 0u64
+            while w < word_count {
+                if progress[at + w].to_u64() != words[w].len() {
+                    all_matched = false
+                    break
+                }
+                w += 1u64
+            }
+            if !all_matched {
+                idx += 1u64
+                continue
+            }
+        } else if scope != ROOT && !corpus_below(corpus, entry.parent, scope) {
+            idx += 1u64
+            continue
+        }
+
+        let score: i64 = 0i64
+        if !inherited {
+            let rel_path = corpus_path(corpus, idx.to_u32(), scope)
+            let s_opt = score_terms(terms.view_of(), rel_path, mut matcher)
+            let .Some(s) = s_opt else {
+                idx += 1u64
+                continue
+            }
+            score = s
+        }
+
+        if single_name_word is .Some(nw) {
+            let named = classify_name(name, nw, name_folded, name_len, good_name, good_folder, entry.dir, mut matcher)
+            match named {
+                .Exact => {
+                    let top_score = EXACT - 2i64 * entry.cost.to_i64() + 1i64
+                    if entry.dir {
+                        offer_folder(mut best_folder, Candidate { score: top_score, cost: entry.cost, name: name.clone(), idx: idx.to_u32() })
+                    } else {
+                        score = top_score
+                    }
+                }
+                .Starts => {
+                    let top_score = EXACT - 2i64 * entry.cost.to_i64()
+                    if entry.dir {
+                        offer_folder(mut best_folder, Candidate { score: top_score, cost: entry.cost, name: name.clone(), idx: idx.to_u32() })
+                    } else {
+                        score = top_score
+                    }
+                }
+                .Good(ns) => {
+                    score = TIER + ns
+                }
+                .Weak(ns) => {
+                    if !entry.dir && !inherited {
+                        let boosted = ns + NAME_MATCH_BONUS
+                        if boosted > score {
+                            score = boosted
+                        }
+                    }
+                }
+                .No => {}
+            }
+        }
+        if !inherited || score >= TIER {
+            offer_top(mut best, Candidate { score, cost: entry.cost, name: name.clone(), idx: idx.to_u32() }, limit)
+        }
+        idx += 1u64
+    }
+
+    if best_folder is .Some(folder) {
+        let kept: Vec<Candidate> = []
+        for c in best {
+            if c.idx != folder.idx {
+                kept.push(Candidate {
+                    score: c.score,
+                    cost: c.cost,
+                    name: c.name.clone(),
+                    idx: c.idx,
+                })
+            }
+        }
+        best = kept
+        offer_top(mut best, move folder, limit)
+    }
+    best.sort_by(|a, b| compare_candidate(a, b))
+    let out: Vec<(u32, bool)> = Vec.with_capacity(best.len())
+    for c in best {
+        out.push((c.idx, c.score >= TIER))
+    }
+    out
+}
+
+@derive(Copy)
+enum NameMatch {
+    Exact,
+    Starts,
+    Good(i64),
+    Weak(i64),
+    No,
+}
+
+fn classify_name(
+    name: str,
+    needle: str,
+    folded_needle: str,
+    needle_len: u64,
+    good_name: i64,
+    good_folder: i64,
+    is_dir: bool,
+    mut matcher: fuzzy.Matcher,
+) -> NameMatch {
+    let score_opt = matcher.score_only(needle, name)
+    let .Some(s) = score_opt else {
+        return .No
+    }
+    let stem = name_stem(name)
+    if name.len() == needle_len || (stem.len() == needle_len && matcher.score_only(needle, stem).is_some()) {
+        return .Exact
+    }
+    if std.text.lower(name).starts_with(folded_needle) {
+        return .Starts
+    }
+    let threshold = if is_dir { good_folder } else { good_name }
+    if s >= threshold {
+        .Good(s)
+    } else {
+        .Weak(s)
+    }
+}
+
+fn name_stem(name: str) -> str {
+    let i: u64 = 1u64
+    while i < name.len() {
+        if name.byte(i) == 46u8 {
+            return name[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    name.clone()
+}
+
+fn score_terms(
+    terms: [fuzzy.Term],
+    hay: str,
+    mut matcher: fuzzy.Matcher,
+) -> Option<i64> {
+    if terms.len() == 0u64 {
+        return .Some(0i64)
+    }
+    let total: i64 = 0i64
+    for term in terms {
+        let matched: Option<i64> = match term.kind {
+            .Fuzzy => matcher.score_only(term.text, hay),
+            .Exact => {
+                let slot = fuzzy.AnchorSlot.new(term.text, .Fold)
+                matcher.anchored_score(slot, hay, .Exact)
+            }
+            .Boundary => {
+                let slot = fuzzy.AnchorSlot.new(term.text, .Fold)
+                matcher.anchored_score(slot, hay, .Boundary)
+            }
+            .Prefix => {
+                let slot = fuzzy.AnchorSlot.new(term.text, .Fold)
+                matcher.anchored_score(slot, hay, .Prefix)
+            }
+            .Suffix => {
+                let slot = fuzzy.AnchorSlot.new(term.text, .Fold)
+                matcher.anchored_score(slot, hay, .Suffix)
+            }
+            .Whole => {
+                let slot = fuzzy.AnchorSlot.new(term.text, .Fold)
+                matcher.anchored_score(slot, hay, .Whole)
+            }
+        }
+        if term.negate {
+            if matched.is_some() {
+                return .None
+            }
+        } else {
+            let .Some(s) = matched else {
+                return .None
+            }
+            total += s
+        }
+    }
+    .Some(total)
+}
+
+fn build_plain_ascii_words(terms: [fuzzy.Term]) -> Option<Vec<Vec<u8>>> {
+    if terms.len() == 0u64 {
+        return .None
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(terms.len())
+    for term in terms {
+        if !(term.kind is .Fuzzy) || term.negate || term.text.len() >= OUT.to_u64() {
+            return .None
+        }
+        if !std.bytes.is_ascii(term.text) {
+            return .None
+        }
+        let lower: Vec<u8> = Vec.with_capacity(term.text.len())
+        let i: u64 = 0u64
+        while i < term.text.len() {
+            lower.push(std.text.ascii_lower(term.text.byte(i)))
+            i += 1u64
+        }
+        out.push(lower)
+    }
+    .Some(out)
+}
+
+fn advance_word(done: u8, text: str, word: [u8]) -> u8 {
+    let cur = done.to_u64()
+    let i: u64 = 0u64
+    while i < text.len() && cur < word.len() {
+        if std.text.ascii_lower(text.byte(i)) == word[cur] {
+            cur += 1u64
+        }
+        i += 1u64
+    }
+    cur.to_u8()
+}
+
+fn compute_marks(
+    corpus: Corpus,
+    path: str,
+    scope: u32,
+    terms: [fuzzy.Term],
+    by_name: bool,
+    mut matcher: fuzzy.Matcher,
+) -> Vec<u32> {
+    let below_bytes: u64 = if scope == ROOT {
+        0u64
+    } else {
+        corpus_path(corpus, scope, ROOT).len() + 1u64
+    }
+    let byte_hits: Vec<u64> = []
+    let pos: u64 = 0u64
+    while pos < below_bytes && pos < path.len() {
+        let dec = std.text.decode_char(path, pos)
+        byte_hits.push(pos)
+        pos += if dec.len > 0u64 { dec.len } else { 1u64 }
+    }
+    let name_start = match last_byte(path, 47u8) {
+        .Some(slash) => slash + 1u64,
+        .None => 0u64,
+    }
+    let start_byte = if by_name && terms.len() == 1u64 && terms[0u64].kind is .Fuzzy && !terms[0u64].negate {
+        if name_start > below_bytes { name_start } else { below_bytes }
+    } else {
+        below_bytes
+    }
+    if start_byte < path.len() {
+        let hay = path[start_byte..path.len()]
+        for term in terms {
+            if term.negate {
+                continue
+            }
+            if term.kind is .Fuzzy {
+                if matcher.match_indices(term.text, hay) is .Some(m) {
+                    for p in m.positions {
+                        byte_hits.push(start_byte + p)
+                    }
+                }
+            } else {
+                let anchor: fuzzy.Anchor = match term.kind {
+                    .Exact => .Exact,
+                    .Boundary => .Boundary,
+                    .Prefix => .Prefix,
+                    .Suffix => .Suffix,
+                    .Whole => .Whole,
+                    .Fuzzy => .Exact,
+                }
+                let slot = fuzzy.AnchorSlot.new(term.text, .Fold)
+                if matcher.anchored_span(slot, hay, anchor) is .Some(span) {
+                    let cur = span.start
+                    while cur < span.end && cur < hay.len() {
+                        let dec = std.text.decode_char(hay, cur)
+                        byte_hits.push(start_byte + cur)
+                        cur += if dec.len > 0u64 { dec.len } else { 1u64 }
+                    }
+                }
+            }
+        }
+    }
+    byte_hits.sort()
+    let dedup: Vec<u64> = []
+    for h in byte_hits {
+        if dedup.is_empty() || dedup[dedup.len() - 1u64] != h {
+            dedup.push(h)
+        }
+    }
+    // Map byte offsets to UTF-16 code-unit offsets (matching JS client string indices).
+    let offsets: Vec<u32> = []
+    let hit_i: u64 = 0u64
+    let byte_i: u64 = 0u64
+    let u16_off: u32 = 0u32
+    while byte_i < path.len() && hit_i < dedup.len() {
+        let dec = std.text.decode_char(path, byte_i)
+        let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        while hit_i < dedup.len() && dedup[hit_i] >= byte_i && dedup[hit_i] < byte_i + step {
+            if offsets.is_empty() || offsets[offsets.len() - 1u64] != u16_off {
+                offsets.push(u16_off)
+            }
+            hit_i += 1u64
+        }
+        let cp: u32 = dec.c
+        u16_off += if cp >= 0x10000u32 { 2u32 } else { 1u32 }
+        byte_i += step
+    }
+    offsets
+}
+
+fn offer_top(mut best: Vec<Candidate>, move cand: Candidate, limit: u64) {
+    if limit == 0u64 {
+        return
+    }
+    if best.len() < limit {
+        best.push(move cand)
+        return
+    }
+    let worst_i: u64 = 0u64
+    let i: u64 = 1u64
+    while i < best.len() {
+        if compare_candidate(best[i], best[worst_i]) == .Greater {
+            worst_i = i
+        }
+        i += 1u64
+    }
+    if compare_candidate(cand, best[worst_i]) == .Less {
+        best[worst_i] = move cand
+    }
+}
+
+fn offer_folder(mut slot: Option<Candidate>, move cand: Candidate) {
+    match slot {
+        .None => {
+            slot = .Some(move cand)
+        }
+        .Some(prev) => {
+            if compare_candidate(cand, prev) == .Less {
+                slot = .Some(move cand)
+            }
+        }
+    }
+}
+
+fn compare_candidate(a: Candidate, b: Candidate) -> Ordering {
+    if a.score != b.score {
+        return if a.score > b.score { .Less } else { .Greater }
+    }
+    if a.cost != b.cost {
+        return if a.cost < b.cost { .Less } else { .Greater }
+    }
+    let nc = compare_str_bytes(a.name, b.name)
+    if nc != .Equal {
+        return nc
+    }
+    if a.idx < b.idx {
+        .Less
+    } else if a.idx > b.idx {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+fn corpus_name(corpus: Corpus, idx: u32) -> str {
+    let e = corpus.entries[idx.to_u64()]
+    let start = e.name_off.to_u64()
+    let end = start + e.name_len.to_u64()
+    std.text.from_utf8_slice(corpus.names.view_range(start, end)) ?? ""
+}
+
+fn corpus_path(corpus: Corpus, idx: u32, from: u32) -> str {
+    let chain: Vec<u32> = []
+    let at = idx
+    while at != from && at != ROOT {
+        chain.push(at)
+        at = corpus.entries[at.to_u64()].parent
+    }
+    let out = ""
+    let i = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !out.is_empty() {
+            out.push("/")
+        }
+        out.push(corpus_name(corpus, chain[i]))
+    }
+    out
+}
+
+fn corpus_below(corpus: Corpus, idx: u32, dir: u32) -> bool {
+    let at = idx
+    while at != ROOT {
+        if at == dir {
+            return true
+        }
+        at = corpus.entries[at.to_u64()].parent
+    }
+    dir == ROOT
+}
+
+fn inherited_ignore_id(root: str, mut ignores: Vec<IgnoreChain>) -> u32 needs { std.sys.Fs } {
+    let cur = root.clone()
+    let ancestors: Vec<str> = []
+    let top_opt: Option<str> = .None
+    loop {
+        let p_opt: Option<str> = try {
+            Option<str>.Some(std.path.parent(cur)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        let .Some(parent) = p_opt else { break }
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        ancestors.push(parent.clone())
+        let git_path = std.path.join(parent, ".git")
+        if (try std.sys.Fs.exists(git_path)).unwrap_or(false) {
+            top_opt = .Some(parent)
+            break
+        }
+        cur = parent
+    }
+    let .Some(top) = top_opt else {
+        return NO_IGNORE
+    }
+    let files: Vec<IgnoreRuleFile> = []
+    let ex_path = std.path.join(top, ".git/info/exclude")
+    if read_text_opt(ex_path) is .Some(ex_text) {
+        files.push(IgnoreRuleFile {
+            base: "",
+            text: ex_text,
+            tier: .Exclude,
+        })
+    }
+    let i = ancestors.len()
+    while i > 0u64 {
+        i -= 1u64
+        let dir = ancestors[i]
+        let gi_path = std.path.join(dir, ".gitignore")
+        if read_text_opt(gi_path) is .Some(gi_text) {
+            files.push(IgnoreRuleFile {
+                base: rel_from(top, dir),
+                text: gi_text,
+                tier: .Gitignore,
+            })
+        }
+    }
+    let id = ignores.len().to_u32()
+    ignores.push(IgnoreChain { top, parent: NO_IGNORE, files })
+    id
+}
+
+fn build_ignore_chain(ignores: [IgnoreChain], id: u32) -> Option<IgnoreChain> {
+    if id == NO_IGNORE || id.to_u64() >= ignores.len() {
+        return .None
+    }
+    let _ = ignores[id.to_u64()].parent
+    .Some(IgnoreChain {
+        top: ignores[id.to_u64()].top.clone(),
+        parent: NO_IGNORE,
+        files: ignores[id.to_u64()].files.clone(),
+    })
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(txt)
+}
+
+fn rel_from(top: str, path: str) -> str {
+    if path == top {
+        return ""
+    }
+    let prefix = if top.ends_with("/") { top.clone() } else { "${top}/" }
+    if path.starts_with(prefix) {
+        return path[prefix.len()..path.len()].clone()
+    }
+    path.clone()
+}
+
+fn is_excluded(exclude: [str], name: str) -> bool {
+    for ex in exclude {
+        if !ex.is_empty() && ex == name {
+            return true
+        }
+    }
+    false
+}
+
+fn is_deferred(defer_dirs: [str], name: str) -> bool {
+    for pat in defer_dirs {
+        if pat.starts_with("*") {
+            if name.ends_with(pat[1u64..pat.len()]) {
+                return true
+            }
+        } else if pat == name {
+            return true
+        }
+    }
+    false
+}
+
+fn pending_less(a: Pending, b: Pending) -> bool {
+    if a.focused != b.focused {
+        return a.focused
+    }
+    if a.cost != b.cost {
+        return a.cost < b.cost
+    }
+    a.seq < b.seq
+}
+
+fn heap_push(mut heap: Vec<Pending>, move item: Pending) {
+    let idx = heap.len()
+    heap.push(move item)
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        if pending_less(heap[idx], heap[parent]) {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+fn heap_pop(mut heap: Vec<Pending>) -> Pending {
+    let top = heap[0u64]
+    let last_idx = heap.len() - 1u64
+    let last = heap[last_idx]
+    let _ = heap.pop() catch {
+        std.NotFound { .. } => return top,
+    }
+    if last_idx > 0u64 {
+        heap[0u64] = last
+        let idx: u64 = 0u64
+        loop {
+            let left = idx * 2u64 + 1u64
+            if left >= heap.len() {
+                break
+            }
+            let right = left + 1u64
+            let best = if right < heap.len() && pending_less(heap[right], heap[left]) {
+                right
+            } else {
+                left
+            }
+            if pending_less(heap[best], heap[idx]) {
+                let tmp = heap[idx]
+                heap[idx] = heap[best]
+                heap[best] = tmp
+                idx = best
+            } else {
+                break
+            }
+        }
+    }
+    top
+}
+
+fn parse_string_list(json: std.json.Value, key: str) -> Vec<str> fails { pi_env_daemon.frame.Failure } {
+    match json.get_view(key) {
+        .None => [],
+        .Some(v) => {
+            if v.is_null() {
+                return []
+            }
+            if !v.is_array() {
+                fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field ${key}")
+            }
+            let out: Vec<str> = Vec.with_capacity(v.len())
+            let i: u64 = 0u64
+            while i < v.len() {
+                let item = v.at_view(i) ?? {
+                    fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field ${key}")
+                }
+                let s = item.as_str() ?? {
+                    fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field ${key}")
+                }
+                out.push(s)
+                i += 1u64
+            }
+            out
+        }
+    }
+}
+
+fn parse_max_entries(json: std.json.Value) -> u64 fails { pi_env_daemon.frame.Failure } {
+    match json.get_view("maxEntries") {
+        .None => DEFAULT_MAX_ENTRIES,
+        .Some(v) => {
+            if v.is_null() {
+                return DEFAULT_MAX_ENTRIES
+            }
+            let n = v.as_u64() ?? {
+                fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field maxEntries")
+            }
+            if n == 0u64 {
+                fail pi_env_daemon.frame.Failure.new("EINVAL", "maxEntries must be positive")
+            }
+            let cap = (ROOT - 1u32).to_u64()
+            if n < cap { n } else { cap }
+        }
+    }
+}
+
+fn parse_limit(json: std.json.Value) -> u64 fails { pi_env_daemon.frame.Failure } {
+    let raw = match json.get_view("limit") {
+        .None => DEFAULT_LIMIT,
+        .Some(v) => {
+            if v.is_null() {
+                DEFAULT_LIMIT
+            } else {
+                v.as_u64() ?? {
+                    fail pi_env_daemon.frame.Failure.new("EINVAL", "invalid field limit")
+                }
+            }
+        }
+    }
+    if raw < 1u64 {
+        1u64
+    } else if raw > MAX_LIMIT {
+        MAX_LIMIT
+    } else {
+        raw
+    }
+}
+
+fn compare_str_bytes(a: str, b: str) -> Ordering {
+    let limit = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < limit {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return if ba < bb { .Less } else { .Greater }
+        }
+        i += 1u64
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+fn last_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}

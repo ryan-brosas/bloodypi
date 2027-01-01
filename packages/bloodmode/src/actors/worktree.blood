@@ -1,0 +1,694 @@
+// Managed Git worktree lifecycle planning, retention policy, and Linux/Docker bind-mount removal safety guard.
+namespace pi_bloodmode.actors.worktree
+
+pub const DEFAULT_WORKTREE_ROOT: str = ".bloodypi/worktrees"
+pub const DEFAULT_BRANCH_TEMPLATE: str = "bloodypi/{name}-{id8}"
+pub const MAX_CHANGED_FILES: u64 = 500u64
+pub const PROC_SELF_MOUNTINFO_PATH: str = "/proc/self/mountinfo"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WorktreeCleanupPolicy {
+    Manual,
+    OnClose,
+    OnSettle,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CleanupTrigger {
+    OnSettle,
+    OnClose,
+    Explicit { force: bool, delete_branch: bool },
+}
+
+@derive(Eq, Show)
+pub struct MountInfoEntry {
+    pub mount_id: str,
+    pub parent_id: str,
+    pub dev_major_minor: str,
+    pub root: str,
+    pub mount_point: str,
+    pub fs_type: str,
+    pub mount_source: str,
+}
+
+@derive(Eq, Show)
+pub enum MountGuardVerdict {
+    Safe,
+    BlockedMount {
+        worktree_path: str,
+        mount_point: str,
+        reason: str,
+    },
+    InvalidPath {
+        reason: str,
+    },
+    ProbeFailed {
+        reason: str,
+    },
+}
+
+@derive(Eq, Show)
+pub struct WorktreeLease {
+    pub id: str,
+    pub repo_root: str,
+    pub path: str,
+    pub cwd: str,
+    pub branch: str,
+    pub base_ref: Option<str> = .None,
+    pub cleanup_policy: WorktreeCleanupPolicy = .OnSettle,
+    pub created_at_ms: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct WorktreePlan {
+    pub lease: WorktreeLease,
+    pub git_add_args: Vec<str>,
+    pub exclude_entry: str,
+}
+
+@derive(Eq, Show)
+pub struct WorktreeStateSnapshot {
+    pub exists: bool,
+    pub current_branch: Option<str> = .None,
+    pub head_ref: Option<str> = .None,
+    pub dirty_files: u64 = 0u64,
+    pub untracked_files: u64 = 0u64,
+    pub commits_ahead: u64 = 0u64,
+    pub diff_error: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub enum WorktreeRetentionDecision {
+    Remove { delete_branch: bool },
+    Retain { reason: str },
+    BlockedMount { mount_point: str, reason: str },
+    BlockedUnsafePath { reason: str },
+}
+
+pub struct WorktreeManager {
+    pub default_root: str = DEFAULT_WORKTREE_ROOT,
+    pub default_cleanup: WorktreeCleanupPolicy = .OnSettle,
+    priv leases: Map<str, WorktreeLease>,
+}
+
+// --- Path & branch validation ---
+
+pub fn WorktreeCleanupPolicy.as_str(p: WorktreeCleanupPolicy) -> str {
+    match p {
+        .Manual => "manual",
+        .OnClose => "on-close",
+        .OnSettle => "on-settle",
+    }
+}
+
+pub fn WorktreeCleanupPolicy.parse(raw: str) -> Result<WorktreeCleanupPolicy, str> {
+    match raw {
+        "manual" => .Ok(.Manual),
+        "on-close" | "on_close" => .Ok(.OnClose),
+        "on-settle" | "on_settle" => .Ok(.OnSettle),
+        _ => .Err("invalid worktree cleanup policy '${raw}'"),
+    }
+}
+
+/// Validates a non-empty repository-relative worktree root without traversal or `.git` segments.
+pub fn normalize_worktree_root(root: str) -> Result<str, str> {
+    let trimmed = root.trim()
+    if trimmed.is_empty() || trimmed.starts_with("/") || trimmed.starts_with("\\") {
+        return .Err("worktree root must be a nonempty relative directory")
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 || b == ':' {
+            return .Err("worktree root contains forbidden control or colon characters")
+        }
+    }
+    let normalized_sep = trimmed.replace("\\", "/")
+    let raw_parts = normalized_sep.split("/")
+    let clean: Vec<str> = []
+    for i in 0u64..raw_parts.len() {
+        let part = raw_parts[i]
+        if part.is_empty() || part == "." || part == ".." {
+            return .Err("worktree root cannot contain empty, '.', or '..' segments")
+        }
+        let last = part.byte(part.len() - 1u64)
+        if last == '.' || last == ' ' {
+            return .Err("worktree root segment cannot end with '.' or space")
+        }
+        if std.text.ascii_lower_str(part) == ".git" {
+            return .Err("worktree root cannot contain '.git' component")
+        }
+        clean.push(part.clone())
+    }
+    .Ok(std.text.join(clean, "/"))
+}
+
+pub fn is_valid_worktree_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128u64 { return false }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Computes `<repo_root>/<worktree_root>/<id>` (default `<repo_root>/.bloodypi/worktrees/<id>`).
+pub fn worktree_path_for(
+    repo_root: str,
+    id: str,
+    custom_root: Option<str> = .None,
+) -> Result<str, str> {
+    if repo_root.trim().is_empty() || !is_absolute_posix(repo_root) {
+        return .Err("repo_root must be an absolute path")
+    }
+    if !is_valid_worktree_id(id) {
+        return .Err("invalid worktree id '${id}': expected [A-Za-z0-9_-]+")
+    }
+    let rel_root = normalize_worktree_root(custom_root ?? DEFAULT_WORKTREE_ROOT)?
+    let norm_repo = std.path.normalize(repo_root)
+    .Ok(std.path.normalize(std.path.join(std.path.join(norm_repo, rel_root), id)))
+}
+
+/// Rejects any worktree path outside `repo_root` or traversing an existing symlink ancestor/leaf.
+pub fn validate_worktree_path_safe(repo_root: str, worktree_path: str) -> Result<(), str>
+    needs { std.sys.Fs } {
+    if !is_absolute_posix(repo_root) || !is_absolute_posix(worktree_path) {
+        return .Err("worktree and repo paths must be absolute")
+    }
+    let norm_repo = std.path.normalize(repo_root)
+    let norm_wt = std.path.normalize(worktree_path)
+    if norm_wt == norm_repo || !is_path_inside(norm_repo, norm_wt) {
+        return .Err("worktree path must be strictly inside its Git root")
+    }
+    let prefix = if norm_repo == "/" { "/" } else { "${norm_repo}/" }
+    let rel = norm_wt[prefix.len()..norm_wt.len()].clone()
+    let parts = rel.split("/")
+    let cur = norm_repo.clone()
+    for i in 0u64..parts.len() {
+        if parts[i].is_empty() { continue }
+        cur = std.path.join(cur, parts[i])
+        match try { std.sys.Fs.lstat(cur)? } {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    return .Err("worktree path contains a symlink: ${cur}")
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {},
+            .Err(_) => return .Err("failed to lstat worktree path component: ${cur}"),
+        }
+    }
+    .Ok(())
+}
+
+/// Renders a branch name from `{name}`, `{id}`, and `{id8}` placeholders and validates safety.
+pub fn render_branch_name(
+    template: Option<str>,
+    name: str,
+    id: str,
+) -> Result<str, str> {
+    if !is_valid_worktree_id(id) {
+        return .Err("invalid worktree id '${id}'")
+    }
+    let slug = safe_branch_label(name)
+    let id8 = if id.len() > 8u64 { id[0u64..8u64].clone() } else { id.clone() }
+    let tmpl = template ?? DEFAULT_BRANCH_TEMPLATE
+    let rendered = tmpl
+        .replace("{name}", slug)
+        .replace("{id8}", id8)
+        .replace("{id}", id)
+    if rendered.is_empty()
+        || rendered.starts_with("-")
+        || rendered.contains("{")
+        || rendered.contains("}")
+        || rendered.contains("..")
+        || rendered.contains(" ")
+        || rendered.ends_with("/")
+        || rendered.ends_with(".lock") {
+        return .Err("invalid worktree branch name '${rendered}'")
+    }
+    .Ok(move rendered)
+}
+
+// --- Linux /proc/self/mountinfo & Docker bind-mount removal guard ---
+
+/// Unescapes `/proc/self/mountinfo` 3-digit octal sequences (e.g. `\040` -> space, `\134` -> `\`).
+pub fn unescape_mountinfo_field(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\\' && i + 3u64 < n {
+            let d0 = raw.byte(i + 1u64)
+            let d1 = raw.byte(i + 2u64)
+            let d2 = raw.byte(i + 3u64)
+            if is_octal_digit(d0) && is_octal_digit(d1) && is_octal_digit(d2) {
+                let val = ((d0 - '0').to_u64() * 64u64)
+                    + ((d1 - '0').to_u64() * 8u64)
+                    + (d2 - '0').to_u64()
+                if val <= 255u64 {
+                    out.push_byte(val.to_u8())
+                    i += 4u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+/// Parses Linux `/proc/self/mountinfo` lines into structured `MountInfoEntry` records.
+pub fn parse_mountinfo(content: str) -> Vec<MountInfoEntry> {
+    let out: Vec<MountInfoEntry> = []
+    let lines = content.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let fields = split_spaces(line)
+        // Minimum mountinfo fields: id parent dev root mountpoint opts - fstype source superopts
+        if fields.len() < 10u64 { continue }
+        let sep_idx: Option<u64> = .None
+        for j in 6u64..fields.len() {
+            if fields[j] == "-" {
+                sep_idx = .Some(j)
+                break
+            }
+        }
+        let .Some(sep) = sep_idx else { continue }
+        if sep + 2u64 >= fields.len() { continue }
+        out.push(MountInfoEntry {
+            mount_id: fields[0u64].clone(),
+            parent_id: fields[1u64].clone(),
+            dev_major_minor: fields[2u64].clone(),
+            root: unescape_mountinfo_field(fields[3u64]),
+            mount_point: unescape_mountinfo_field(fields[4u64]),
+            fs_type: unescape_mountinfo_field(fields[sep + 1u64]),
+            mount_source: unescape_mountinfo_field(fields[sep + 2u64]),
+        })
+    }
+    out
+}
+
+/// Translates Docker Desktop VM-side mount source paths (Linux/WSL2 `/run/desktop/mnt/host/...`,
+/// `/host_mnt/...`) into host-native candidate paths.
+pub fn normalize_docker_mount_paths(mount_path: str) -> Vec<str> {
+    let trimmed = mount_path.trim()
+    if trimmed.is_empty() { return [] }
+    let out: Vec<str> = [trimmed.clone()]
+    let prefixes: Vec<str> = ["/run/desktop/mnt/host/", "/host_mnt/"]
+    for i in 0u64..prefixes.len() {
+        let pfx = prefixes[i]
+        if trimmed.starts_with(pfx) && trimmed.len() > pfx.len() {
+            let tail = trimmed[pfx.len()..trimmed.len()]
+            let drive = tail.byte(0u64)
+            let is_letter = (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')
+            if is_letter && (tail.len() == 1u64 || tail.byte(1u64) == '/') {
+                let first_letter = tail[0u64..1u64].clone()
+                let low = std.text.ascii_lower_str(first_letter)
+                let rest = if tail.len() > 2u64 { tail[2u64..tail.len()].clone() } else { "" }
+                let translated = if rest.is_empty() { "/mnt/${low}" } else { "/mnt/${low}/${rest}" }
+                if !out.contains(translated) {
+                    out.push(move translated)
+                }
+            } else if pfx == "/host_mnt/" {
+                let direct = "/${tail}"
+                if !out.contains(direct) {
+                    out.push(move direct)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pure mount-safety evaluation against parsed `/proc/self/mountinfo` text and optional Docker bind mounts.
+/// Refuses removal whenever:
+/// 1. Any mount point in `mountinfo` sits at or beneath `worktree_path` (removing would cross an active mount).
+/// 2. Any bind mount (`root != "/"`) in `mountinfo` has its backing source at or beneath `worktree_path`.
+/// 3. Any Docker bind-mount source overlaps `worktree_path` (equal, ancestor, or descendant, ignoring `/`).
+pub fn check_mount_safe_against(
+    worktree_path: str,
+    mountinfo_text: str,
+    extra_docker_mounts: Vec<str> = [],
+) -> MountGuardVerdict {
+    let trimmed = worktree_path.trim()
+    if trimmed.is_empty() || !is_absolute_posix(trimmed) {
+        return .InvalidPath { reason: "worktree path must be an absolute path" }
+    }
+    let norm_wt = std.path.normalize(trimmed)
+    if norm_wt == "/" {
+        return .InvalidPath { reason: "refusing worktree removal on filesystem root '/'" }
+    }
+
+    let entries = parse_mountinfo(mountinfo_text)
+    // Index root-mounted devices (`root == "/"`) so bind mounts on separate partitions resolve to host paths.
+    let dev_roots = Map.new<str, str>()
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.root == "/" && is_absolute_posix(e.mount_point) {
+            if !dev_roots.contains(e.dev_major_minor) {
+                dev_roots.insert(e.dev_major_minor.clone(), std.path.normalize(e.mount_point))
+            }
+        }
+    }
+
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if !is_absolute_posix(e.mount_point) { continue }
+        let mp = std.path.normalize(e.mount_point)
+        if mp == "/" { continue }
+        // Rule 1: Any mount at or inside the worktree blocks removal unconditionally.
+        if is_path_inside(norm_wt, mp) {
+            return .BlockedMount {
+                worktree_path: norm_wt.clone(),
+                mount_point: mp.clone(),
+                reason: "Refusing worktree removal: active mount at '${mp}' is inside worktree '${norm_wt}'",
+            }
+        }
+        // Rule 2: A bind mount (`root != "/"`) whose source path is at or inside the worktree blocks removal.
+        if !e.root.is_empty() && e.root != "/" && is_absolute_posix(e.root) {
+            let norm_root = std.path.normalize(e.root)
+            if is_path_inside(norm_wt, norm_root) {
+                return .BlockedMount {
+                    worktree_path: norm_wt.clone(),
+                    mount_point: mp.clone(),
+                    reason: "Refusing worktree removal: bind mount '${mp}' sources '${norm_root}' inside '${norm_wt}'",
+                }
+            }
+            if dev_roots.lookup(e.dev_major_minor) is .Some(dev_base) {
+                if dev_base != "/" {
+                    let host_src = std.path.normalize("${dev_base}${norm_root}")
+                    if is_path_inside(norm_wt, host_src) {
+                        return .BlockedMount {
+                            worktree_path: norm_wt.clone(),
+                            mount_point: mp.clone(),
+                            reason: "Refusing worktree removal: bind mount '${mp}' sources '${host_src}' inside '${norm_wt}'",
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Rule 3: Docker container bind-mount sources overlapping worktree in either direction (excluding `/`).
+    for i in 0u64..extra_docker_mounts.len() {
+        let candidates = normalize_docker_mount_paths(extra_docker_mounts[i])
+        for j in 0u64..candidates.len() {
+            let cand = candidates[j]
+            if !is_absolute_posix(cand) { continue }
+            let norm_mount = std.path.normalize(cand)
+            if norm_mount == "/" { continue }
+            if is_path_inside(norm_wt, norm_mount) || is_path_inside(norm_mount, norm_wt) {
+                return .BlockedMount {
+                    worktree_path: norm_wt.clone(),
+                    mount_point: norm_mount.clone(),
+                    reason: "Refusing worktree removal: '${norm_wt}' overlaps Docker bind mount '${norm_mount}'",
+                }
+            }
+        }
+    }
+
+    .Safe
+}
+
+/// Live Linux/Docker mount safety check reading `/proc/self/mountinfo` (failing closed on unreadable procfs).
+pub fn check_mount_safe_to_remove(
+    worktree_path: str,
+    extra_docker_mounts: Vec<str> = [],
+) -> MountGuardVerdict needs { std.sys.Fs } {
+    if worktree_path.trim().is_empty() || !is_absolute_posix(worktree_path.trim()) {
+        return .InvalidPath { reason: "worktree path must be an absolute path" }
+    }
+    let canonical = resolve_best_canonical(worktree_path.trim())
+    let mountinfo_opt: Option<str> = try { std.sys.Fs.read_text(PROC_SELF_MOUNTINFO_PATH)? }
+    let mountinfo_text = match mountinfo_opt {
+        .Some(text) => text,
+        .None => {
+            let exists = try { std.sys.Fs.exists(PROC_SELF_MOUNTINFO_PATH)? } catch {
+                std.sys.IoError { .. } => return .ProbeFailed {
+                    reason: "unable to stat ${PROC_SELF_MOUNTINFO_PATH}; failing closed",
+                },
+            }
+            if exists {
+                return .ProbeFailed {
+                    reason: "unable to read ${PROC_SELF_MOUNTINFO_PATH}; failing closed",
+                }
+            }
+            ""
+        },
+    }
+    check_mount_safe_against(canonical, mountinfo_text, extra_docker_mounts)
+}
+
+// --- WorktreeManager ---
+
+pub fn WorktreeManager.new(
+    default_root: str = DEFAULT_WORKTREE_ROOT,
+    default_cleanup: WorktreeCleanupPolicy = .OnSettle,
+) -> WorktreeManager {
+    WorktreeManager {
+        default_root: default_root.clone(),
+        default_cleanup: default_cleanup,
+        leases: Map.new<str, WorktreeLease>(),
+    }
+}
+
+/// Plans and registers a safe managed worktree lease at `<repo>/.bloodypi/worktrees/<id>`.
+pub fn WorktreeManager.plan_create(
+    mut mgr: WorktreeManager,
+    id: str,
+    repo_root: str,
+    name: str,
+    base_ref: Option<str> = .None,
+    custom_root: Option<str> = .None,
+    branch_template: Option<str> = .None,
+    cleanup_policy: Option<WorktreeCleanupPolicy> = .None,
+    now_ms: u64 = 0u64,
+) -> Result<WorktreePlan, str> needs { std.sys.Fs } {
+    if mgr.leases.contains(id) {
+        return .Err("worktree lease already active for '${id}'")
+    }
+    let rel_root = normalize_worktree_root(custom_root ?? mgr.default_root)?
+    let wt_path = worktree_path_for(repo_root, id, .Some(rel_root.clone()))?
+    validate_worktree_path_safe(repo_root, wt_path)?
+    let branch = render_branch_name(branch_template, name, id)?
+    let lease = WorktreeLease {
+        id: id.clone(),
+        repo_root: std.path.normalize(repo_root),
+        path: wt_path.clone(),
+        cwd: wt_path.clone(),
+        branch: branch.clone(),
+        base_ref: base_ref.clone(),
+        cleanup_policy: cleanup_policy ?? mgr.default_cleanup,
+        created_at_ms: now_ms,
+    }
+    let start_point = base_ref ?? "HEAD"
+    let git_add_args: Vec<str> = [
+        "worktree",
+        "add",
+        "-b",
+        branch.clone(),
+        wt_path.clone(),
+        start_point.clone(),
+    ]
+    let exclude_entry = "${rel_root}/"
+    mgr.leases.insert(id.clone(), lease.clone())
+    .Ok(WorktreePlan {
+        lease: move lease,
+        git_add_args: move git_add_args,
+        exclude_entry: move exclude_entry,
+    })
+}
+
+pub fn WorktreeManager.get_lease(mgr: WorktreeManager, id: str) -> Option<WorktreeLease> {
+    mgr.leases.lookup(id)
+}
+
+pub fn WorktreeManager.list_leases(mgr: WorktreeManager) -> Vec<WorktreeLease> {
+    let out: Vec<WorktreeLease> = []
+    for pair in mgr.leases.entries() {
+        out.push(pair.1.clone())
+    }
+    out
+}
+
+pub fn WorktreeManager.mark_removed(mut mgr: WorktreeManager, id: str) -> bool {
+    mgr.leases.remove(id).is_some()
+}
+
+/// True only when the leased worktree exists, has no dirty/untracked files, no commits ahead
+/// of `base_ref`, no diff error, and still owns its created branch. Fails closed otherwise.
+pub fn is_clean_worktree(lease: WorktreeLease, snap: WorktreeStateSnapshot) -> bool {
+    if !snap.exists || snap.diff_error.is_some() {
+        return false
+    }
+    if snap.dirty_files > 0u64 || snap.untracked_files > 0u64 || snap.commits_ahead > 0u64 {
+        return false
+    }
+    let .Some(expected_base) = lease.base_ref else {
+        return false
+    }
+    if snap.head_ref != .Some(expected_base.clone()) {
+        return false
+    }
+    snap.current_branch == .Some(lease.branch.clone())
+}
+
+/// Plans whether a leased worktree may be removed or must be retained, enforcing
+/// dirty/committed retention policies, symlink safety, and Linux/Docker mount guards.
+pub fn WorktreeManager.plan_retention(
+    mgr: WorktreeManager,
+    id: str,
+    snap: WorktreeStateSnapshot,
+    trigger: CleanupTrigger,
+    mountinfo_override: Option<str> = .None,
+    extra_docker_mounts: Vec<str> = [],
+) -> Result<WorktreeRetentionDecision, str> needs { std.sys.Fs } {
+    let .Some(lease) = mgr.leases.lookup(id) else {
+        return .Err("unknown worktree lease: ${id}")
+    }
+    let clean = is_clean_worktree(lease, snap)
+    let delete_branch = match trigger {
+        .OnSettle => {
+            if lease.cleanup_policy == .Manual {
+                return .Ok(.Retain { reason: "retained under manual worktree cleanup policy" })
+            }
+            if lease.cleanup_policy == .OnClose {
+                return .Ok(.Retain { reason: "cleanup deferred until session close" })
+            }
+            if !clean {
+                return .Ok(.Retain { reason: retention_reason(lease, snap) })
+            }
+            true
+        },
+        .OnClose => {
+            if lease.cleanup_policy == .Manual {
+                return .Ok(.Retain { reason: "retained under manual worktree cleanup policy" })
+            }
+            if !clean {
+                return .Ok(.Retain { reason: retention_reason(lease, snap) })
+            }
+            true
+        },
+        .Explicit { force, delete_branch } => {
+            if !force && !clean {
+                return .Ok(.Retain { reason: retention_reason(lease, snap) })
+            }
+            if delete_branch && snap.exists && snap.current_branch != .Some(lease.branch.clone()) {
+                return .Ok(.Retain { reason: "refusing branch delete: worktree branch ownership changed" })
+            }
+            delete_branch
+        },
+    }
+
+    if validate_worktree_path_safe(lease.repo_root, lease.path) is .Err(reason) {
+        return .Ok(.BlockedUnsafePath { reason: move reason })
+    }
+
+    let mount_verdict = match mountinfo_override {
+        .Some(text) => check_mount_safe_against(lease.path, text, extra_docker_mounts),
+        .None => check_mount_safe_to_remove(lease.path, extra_docker_mounts),
+    }
+    match move mount_verdict {
+        .Safe => .Ok(.Remove { delete_branch: delete_branch }),
+        .BlockedMount { mount_point, reason, .. } => .Ok(.BlockedMount {
+            mount_point: move mount_point,
+            reason: move reason,
+        }),
+        .InvalidPath { reason } => .Ok(.BlockedUnsafePath { reason: move reason }),
+        .ProbeFailed { reason } => .Ok(.BlockedMount {
+            mount_point: PROC_SELF_MOUNTINFO_PATH,
+            reason: move reason,
+        }),
+    }
+}
+
+// --- Private helpers ---
+
+priv fn retention_reason(lease: WorktreeLease, snap: WorktreeStateSnapshot) -> str {
+    if !snap.exists {
+        return "worktree directory no longer exists"
+    }
+    if snap.diff_error is .Some(err) {
+        return "worktree inspection failed: ${err}"
+    }
+    if snap.dirty_files > 0u64 || snap.untracked_files > 0u64 {
+        return "retaining dirty worktree (${snap.dirty_files} modified, ${snap.untracked_files} untracked)"
+    }
+    if snap.commits_ahead > 0u64 || snap.head_ref != lease.base_ref {
+        return "retaining committed worktree (${snap.commits_ahead} commit(s) ahead of base)"
+    }
+    if snap.current_branch != .Some(lease.branch.clone()) {
+        return "retaining worktree: branch ownership changed"
+    }
+    "retaining worktree: missing base ref"
+}
+
+priv fn safe_branch_label(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    let out: str = ""
+    let last_dash = true
+    for i in 0u64..lower.len() {
+        if out.len() >= 30u64 { break }
+        let b = lower.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push(lower[i..i + 1u64])
+            last_dash = false
+        } else if !last_dash {
+            out.push("-")
+            last_dash = true
+        }
+    }
+    while !out.is_empty() && out.byte(out.len() - 1u64) == '-' {
+        out = out[0u64..(out.len() - 1u64)].clone()
+    }
+    if out.is_empty() { "agent" } else { out }
+}
+
+priv fn is_octal_digit(b: u8) -> bool {
+    b >= '0' && b <= '7'
+}
+
+priv fn split_spaces(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+            i += 1u64
+        }
+        let start = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' {
+            i += 1u64
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_absolute_posix(p: str) -> bool {
+    !p.is_empty() && p.byte(0u64) == '/'
+}
+
+priv fn is_path_inside(root: str, target: str) -> bool {
+    let nr = std.path.normalize(root)
+    let nt = std.path.normalize(target)
+    if nr == nt { return true }
+    if nr == "/" { return is_absolute_posix(nt) }
+    nt.starts_with("${nr}/")
+}
+
+priv fn resolve_best_canonical(target: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(target)) is .Ok(resolved) {
+        return std.path.normalize(resolved)
+    }
+    std.path.normalize(target)
+}

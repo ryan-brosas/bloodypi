@@ -6,7 +6,7 @@ Docs stay coupled to code. Every change to behavior, public APIs, CLI flags, or 
 
 1. **Same-change updates:** When adding, changing, or removing a public symbol, CLI flag, RPC command, or package boundary, update [docs/README.md](README.md), [docs/slices.md](slices.md), and [README.md](../README.md) in the same change.
 2. **Plain-word grep:** Before finishing a behavior change, grep `README.md`, `AGENTS.md`, and `docs/` for plain-word descriptions of the old behavior (for example `"6 packages"`, `"$PWD"`, `"51/51"`), not just API symbol names. Stale prose rarely contains the renamed symbol.
-3. **Symbol-not-line citations:** Cite files by path and symbol name (for example `packages/ai/src/client.blood` (`stream_cancellable`)), never by line numbers. Line numbers rot on every edit.
+3. **Symbol-not-line citations:** Cite files by path and symbol name (for example `packages/ai/src/models.blood` (`stream_cancellable`)), never by line numbers. Line numbers rot on every edit.
 4. **Why, not history:** Comments and docs explain *why* a rule or invariant exists (cost, race, capability boundary). Do not record ticket IDs, session numbers, or review rounds in source or doc prose.
 5. **Cold-reader check:** Re-read every modified file top to bottom before running final checks. If a reader has to jump around to follow it, reorder or simplify.
 

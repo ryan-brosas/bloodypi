@@ -1,0 +1,455 @@
+// Regression tests for AWS Bedrock binary EventStream framing, CRC validation, credential resolution, and loopback streaming.
+namespace pi_ai.bedrock_eventstream_tests
+
+priv fn reactor_cfg() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+}
+
+priv fn make_bedrock_model(base_url: str) -> pi_ai.model_types.ChatModel {
+    pi_ai.model_types.ChatModel {
+        id: "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        name: "Claude 3.5 Sonnet Bedrock",
+        api: .BedrockConverseStream,
+        api_raw: "bedrock-converse-stream",
+        provider: "amazon-bedrock",
+        base_url: base_url.clone(),
+        reasoning: true,
+        context_window: 200000u64,
+        max_tokens: 4096u64,
+        cost: pi_ai.model_types.ModelCostRates {
+            input: 3.0,
+            output: 15.0,
+            cache_read: 0.3,
+            cache_write: 3.75,
+        },
+    }
+}
+
+test "bedrock_eventstream round-trips all 10 AWS header types across split byte chunks" {
+    let uuid_bytes: [u8; 16] = [
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8,
+        0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8,
+    ]
+    let headers: Vec<pi_ai.api.bedrock_eventstream.EventStreamHeader> = [
+        pi_ai.api.bedrock_eventstream.EventStreamHeader { name: "h_true", value: .Bool(true) },
+        pi_ai.api.bedrock_eventstream.EventStreamHeader { name: "h_false", value: .Bool(false) },
+        pi_ai.api.bedrock_eventstream.EventStreamHeader { name: "h_byte", value: .Byte(-42i8) },
+        pi_ai.api.bedrock_eventstream.EventStreamHeader { name: "h_short", value: .Short(-1234i16) },
+        pi_ai.api.bedrock_eventstream.EventStreamHeader { name: "h_int", value: .Int(-987654i32) },
+        pi_ai.api.bedrock_eventstream.EventStreamHeader { name: "h_long", value: .Long(-123456789012i64) },
+        pi_ai.api.bedrock_eventstream.EventStreamHeader { name: "h_bytes", value: .Bytes([0xdeu8, 0xadu8, 0xbeu8, 0xefu8]) },
+        pi_ai.api.bedrock_eventstream.EventStreamHeader { name: ":event-type", value: .Str("contentBlockDelta") },
+        pi_ai.api.bedrock_eventstream.EventStreamHeader { name: "h_ts", value: .Timestamp(1_735_689_600_000i64) },
+        pi_ai.api.bedrock_eventstream.EventStreamHeader { name: "h_uuid", value: .Uuid(uuid_bytes) },
+    ]
+    let payload_bytes = std.bytes.of_str("{\"ok\":true}")
+    let wire = pi_ai.api.bedrock_eventstream.encode_frame(headers.view_of(), payload_bytes.view_of())
+
+    // Feed 3 bytes at a time to exercise incremental buffering across prelude/header/payload/CRC boundaries.
+    let parser = pi_ai.api.bedrock_eventstream.Parser.new()
+    let frames: Vec<pi_ai.api.bedrock_eventstream.EventStreamFrame> = []
+    let pos = 0u64
+    while pos < wire.len() {
+        let end = std.num.min(pos + 3u64, wire.len())
+        let keep = parser.feed(wire.view_of()[pos..end], |frame| {
+            frames.push(frame.clone())
+            true
+        })?
+        assert keep
+        pos = end
+    }
+    parser.finish()?
+
+    assert frames.len() == 1u64
+    let got_headers = frames[0u64].headers.clone()
+    assert got_headers.len() == headers.len()
+    for i in 0u64..headers.len() {
+        assert got_headers[i] == headers[i]
+    }
+    assert frames[0u64].event_type() == .Some("contentBlockDelta")
+    assert frames[0u64].payload_text()? == "{\"ok\":true}"
+}
+
+test "bedrock_eventstream rejects corrupted prelude CRC, corrupted message CRC, invalid lengths, and truncated EOF" {
+    let valid = pi_ai.api.bedrock_eventstream.encode_event_frame("messageStart", "{\"role\":\"assistant\"}")
+
+    // 1. Corrupt prelude CRC byte (byte 11).
+    let bad_prelude = valid.clone()
+    bad_prelude[11u64] = bad_prelude[11u64] ^ 0xFFu8
+    let p1 = pi_ai.api.bedrock_eventstream.Parser.new()
+    let res1: Result<bool, pi_ai.api.bedrock_eventstream.EventStreamError> = try {
+        .Ok(p1.feed(bad_prelude.view_of(), |_f| true)?)
+    } catch {
+        e => .Err(move e),
+    }
+    assert res1 is .Err(.PreludeCrcMismatch { .. })
+
+    // 2. Corrupt message CRC byte (last byte).
+    let bad_msg_crc = valid.clone()
+    let last = bad_msg_crc.len() - 1u64
+    bad_msg_crc[last] = bad_msg_crc[last] ^ 0x01u8
+    let p2 = pi_ai.api.bedrock_eventstream.Parser.new()
+    let res2: Result<bool, pi_ai.api.bedrock_eventstream.EventStreamError> = try {
+        .Ok(p2.feed(bad_msg_crc.view_of(), |_f| true)?)
+    } catch {
+        e => .Err(move e),
+    }
+    assert res2 is .Err(.MessageCrcMismatch { .. })
+
+    // 3. Corrupt payload byte without updating message CRC -> MessageCrcMismatch.
+    let bad_payload = valid.clone()
+    let mid = bad_payload.len() - 6u64
+    bad_payload[mid] = bad_payload[mid] ^ 0x20u8
+    let p3 = pi_ai.api.bedrock_eventstream.Parser.new()
+    let res3: Result<bool, pi_ai.api.bedrock_eventstream.EventStreamError> = try {
+        .Ok(p3.feed(bad_payload.view_of(), |_f| true)?)
+    } catch {
+        e => .Err(move e),
+    }
+    assert res3 is .Err(.MessageCrcMismatch { .. })
+
+    // 4. Truncated frame fails on finish().
+    let truncated = valid.slice(0u64, valid.len() - 5u64)
+    let p4 = pi_ai.api.bedrock_eventstream.Parser.new()
+    assert p4.feed(truncated.view_of(), |_f| true)?
+    let res4: Result<(), pi_ai.api.bedrock_eventstream.EventStreamError> = try {
+        p4.finish()?
+        .Ok(())
+    } catch {
+        e => .Err(move e),
+    }
+    assert res4 is .Err(.TruncatedFrame { .. })
+
+    // 5. Invalid total_len < 16 fails InvalidFrameLength.
+    let tiny: Vec<u8> = [0u8, 0u8, 0u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let p5 = pi_ai.api.bedrock_eventstream.Parser.new()
+    let res5: Result<bool, pi_ai.api.bedrock_eventstream.EventStreamError> = try {
+        .Ok(p5.feed(tiny.view_of(), |_f| true)?)
+    } catch {
+        e => .Err(move e),
+    }
+    assert res5 is .Err(.InvalidFrameLength { .. })
+
+    // 6. Oversized frame rejected by max_frame_bytes.
+    let p6 = pi_ai.api.bedrock_eventstream.Parser.with_max_frame_bytes(24u64)
+    let res6: Result<bool, pi_ai.api.bedrock_eventstream.EventStreamError> = try {
+        .Ok(p6.feed(valid.view_of(), |_f| true)?)
+    } catch {
+        e => .Err(move e),
+    }
+    assert res6 is .Err(.FrameTooLarge { .. })
+}
+
+test "bedrock.Decoder decodes binary EventStream events and exception frames" {
+    let model = make_bedrock_model("https://bedrock-runtime.us-east-1.amazonaws.com")
+    let dec = pi_ai.api.bedrock.Decoder.new(model, 100i64)
+
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(pi_ai.api.bedrock_eventstream.encode_event_frame("messageStart", "{\"role\":\"assistant\"}").view_of())
+    wire.push_bytes(pi_ai.api.bedrock_eventstream.encode_event_frame(
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"plan\"}}}",
+    ).view_of())
+    wire.push_bytes(pi_ai.api.bedrock_eventstream.encode_event_frame(
+        "contentBlockStop",
+        "{\"contentBlockIndex\":0}",
+    ).view_of())
+    wire.push_bytes(pi_ai.api.bedrock_eventstream.encode_event_frame(
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":1,\"delta\":{\"text\":\"Binary Hello\"}}",
+    ).view_of())
+    wire.push_bytes(pi_ai.api.bedrock_eventstream.encode_event_frame(
+        "contentBlockStop",
+        "{\"contentBlockIndex\":1}",
+    ).view_of())
+    wire.push_bytes(pi_ai.api.bedrock_eventstream.encode_event_frame(
+        "contentBlockStart",
+        "{\"contentBlockIndex\":2,\"start\":{\"toolUse\":{\"toolUseId\":\"tu_bin\",\"name\":\"read\"}}}",
+    ).view_of())
+    wire.push_bytes(pi_ai.api.bedrock_eventstream.encode_event_frame(
+        "contentBlockDelta",
+        "{\"contentBlockIndex\":2,\"delta\":{\"toolUse\":{\"input\":\"{\\\"file\\\":\\\"x\\\"}\"}}}",
+    ).view_of())
+    wire.push_bytes(pi_ai.api.bedrock_eventstream.encode_event_frame(
+        "contentBlockStop",
+        "{\"contentBlockIndex\":2}",
+    ).view_of())
+    wire.push_bytes(pi_ai.api.bedrock_eventstream.encode_event_frame(
+        "messageStop",
+        "{\"stopReason\":\"tool_use\"}",
+    ).view_of())
+    wire.push_bytes(pi_ai.api.bedrock_eventstream.encode_event_frame(
+        "metadata",
+        "{\"usage\":{\"inputTokens\":40,\"outputTokens\":12,\"cacheReadInputTokens\":5,\"totalTokens\":52}}",
+    ).view_of())
+
+    let parser = pi_ai.api.bedrock_eventstream.Parser.new()
+    let saw_start = false
+    let saw_done = false
+    let text_chunks = 0u64
+    let _ = parser.feed(wire.view_of(), |frame| {
+        dec.feed_eventstream_frame(frame, |delta, _u| {
+            match delta {
+                .Start => { saw_start = true },
+                .TextDelta { .. } => { text_chunks += 1u64 },
+                .Done { .. } => { saw_done = true },
+                _ => (),
+            }
+        })
+        !dec.finished
+    })?
+    parser.finish()?
+
+    let msg = dec.finish()
+    assert saw_start && saw_done
+    assert text_chunks == 1u64
+    assert msg.stop_reason == .Some(.ToolUse)
+    assert msg.raw_stop_reason == .Some("tool_use")
+    assert pi_ai.types.message_plain_text(msg) == "Binary Hello"
+    if msg.usage is .Some(u) {
+        assert u.input == 40u64
+        assert u.output == 12u64
+        assert u.cache_read == 5u64
+        assert u.total_tokens == 52u64
+    } else {
+        assert false
+    }
+
+    // Exception frame terminates stream with .Error and exception details.
+    let exc_dec = pi_ai.api.bedrock.Decoder.new(model, 200i64)
+    let exc_wire = pi_ai.api.bedrock_eventstream.encode_exception_frame(
+        "throttlingException",
+        "{\"message\":\"Too many requests\"}",
+    )
+    let exc_parser = pi_ai.api.bedrock_eventstream.Parser.new()
+    let saw_err_delta = false
+    let _ = exc_parser.feed(exc_wire.view_of(), |frame| {
+        exc_dec.feed_eventstream_frame(frame, |delta, _u| {
+            if delta is .Error { .. } { saw_err_delta = true }
+        })
+        !exc_dec.finished
+    })?
+    let exc_msg = exc_dec.finish()
+    assert saw_err_delta
+    assert exc_msg.stop_reason == .Some(.Error)
+    assert exc_msg.raw_stop_reason == .Some("throttlingException")
+    if exc_msg.error_message is .Some(em) {
+        assert em.contains("throttlingException") && em.contains("Too many requests")
+    } else {
+        assert false
+    }
+}
+
+test "client.stream decodes live loopback application/vnd.amazon.eventstream binary chunks and rejects bad CRC" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let f1 = pi_ai.api.bedrock_eventstream.encode_event_frame("messageStart", "{\"role\":\"assistant\"}")
+        let f2 = pi_ai.api.bedrock_eventstream.encode_event_frame(
+            "contentBlockDelta",
+            "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"Live \"}}",
+        )
+        let f3 = pi_ai.api.bedrock_eventstream.encode_event_frame(
+            "contentBlockDelta",
+            "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"EventStream\"}}",
+        )
+        let f4 = pi_ai.api.bedrock_eventstream.encode_event_frame("contentBlockStop", "{\"contentBlockIndex\":0}")
+        let f5 = pi_ai.api.bedrock_eventstream.encode_event_frame("messageStop", "{\"stopReason\":\"end_turn\"}")
+        let f6 = pi_ai.api.bedrock_eventstream.encode_event_frame(
+            "metadata",
+            "{\"usage\":{\"inputTokens\":11,\"outputTokens\":7,\"totalTokens\":18}}",
+        )
+
+        let combined = std.bytes.Bytes.new()
+        combined.push_bytes(f1.view_of())
+        combined.push_bytes(f2.view_of())
+        combined.push_bytes(f3.view_of())
+        combined.push_bytes(f4.view_of())
+        combined.push_bytes(f5.view_of())
+        combined.push_bytes(f6.view_of())
+        let payload_vec = std.bytes.Bytes.into_vec(move combined)
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server_task = fork {
+                // Request 1: valid binary EventStream split mid-frame across TCP sends.
+                let conn1 = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn1)
+                let req1 = std.bytes.Bytes.new()
+                let _ = try { std.sys.Net.recv(conn1, mut req1)? } catch { std.sys.IoError { .. } => 0u64 }
+                let head1 = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nConnection: close\r\n\r\n"
+                let _ = std.sys.Net.send(conn1, head1)?
+                let split_at = payload_vec.len() / 2u64
+                let _ = std.sys.Net.send(conn1, payload_vec.view_of()[0u64..split_at])?
+                let _ = std.sys.Net.send(conn1, payload_vec.view_of()[split_at..payload_vec.len()])?
+
+                // Request 2: binary EventStream with bad message CRC.
+                let conn2 = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn2)
+                let req2 = std.bytes.Bytes.new()
+                let _ = try { std.sys.Net.recv(conn2, mut req2)? } catch { std.sys.IoError { .. } => 0u64 }
+                let bad_frame = pi_ai.api.bedrock_eventstream.encode_event_frame(
+                    "contentBlockDelta",
+                    "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"corrupt\"}}",
+                )
+                bad_frame[bad_frame.len() - 1u64] = bad_frame[bad_frame.len() - 1u64] ^ 0xFFu8
+                let head2 = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nConnection: close\r\n\r\n"
+                let _ = std.sys.Net.send(conn2, head2)?
+                let _ = std.sys.Net.send(conn2, bad_frame.view_of())?
+            }
+
+            let model = make_bedrock_model("http://127.0.0.1:${port}")
+            let ctx = pi_ai.types.ModelContext {
+                messages: [pi_ai.types.text_message(.User, "hello", 1i64)],
+            }
+            let opts = pi_ai.model_types.StreamOptions {
+                api_key: .Some("bedrock-bearer-tok"),
+                max_retries: 0u64,
+            }
+
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg()) } {
+                let models = pi_ai.models.Models.new()
+                defer models.close()
+                let deltas: Vec<str> = []
+                let msg1 = models.stream(model, ctx, opts, |delta, _u| {
+                    if delta is .TextDelta { delta: piece, .. } {
+                        deltas.push(piece.clone())
+                    }
+                    true
+                })
+                assert msg1.stop_reason == .Some(.Stop)
+                assert pi_ai.types.message_plain_text(msg1) == "Live EventStream"
+                assert deltas.len() == 2u64
+                if msg1.usage is .Some(u) {
+                    assert u.input == 11u64 && u.output == 7u64 && u.total_tokens == 18u64
+                } else {
+                    assert false
+                }
+
+                let msg2 = models.stream(model, ctx, opts, |_d, _u| true)
+                assert msg2.stop_reason == .Some(.Error)
+                if msg2.error_message is .Some(em) {
+                    assert em.contains("CRC32 mismatch")
+                } else {
+                    assert false
+                }
+            }
+            server_task.join()?
+        }
+    }
+}
+
+test "AWS default credential resolution covers bearer token, profile INI, env keys, ECS, and web identity" {
+    assert pi_ai.api.bedrock.format_amz_date(1_735_689_600i64) == "20250101T000000Z"
+
+    let ini = """
+# comment
+[default]
+aws_access_key_id = AKIA_DEFAULT
+aws_secret_access_key = SECRET_DEFAULT
+
+[profile staging]
+aws_access_key_id = AKIA_STAGE ; inline comment
+aws_secret_access_key = SECRET_STAGE
+aws_session_token = TOK_STAGE
+"""
+    let parsed_stage = pi_ai.api.bedrock.parse_aws_credentials_ini(ini, "staging")
+    assert parsed_stage is .Some(c)
+        && c.access_key_id == "AKIA_STAGE"
+        && c.secret_access_key.expose() == "SECRET_STAGE"
+        && c.session_token is .Some(st)
+        && st.expose() == "TOK_STAGE"
+
+    let cfg_ini = """
+[default]
+region = us-east-1
+
+[profile staging]
+region = eu-central-1
+"""
+    assert pi_ai.api.bedrock.parse_aws_config_region(cfg_ini, "staging") == .Some("eu-central-1")
+    assert pi_ai.api.bedrock.parse_aws_config_region(cfg_ini, "default") == .Some("us-east-1")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-creds-")?
+        defer tmp.close_quiet()
+        let creds_path = std.path.join(tmp.path(), "credentials")
+        let config_path = std.path.join(tmp.path(), "config")
+        std.sys.write_text(creds_path, ini)?
+        std.sys.write_text(config_path, cfg_ini)?
+
+        // 1. AWS_BEARER_TOKEN_BEDROCK wins over env keys and profile.
+        let r_bearer = pi_ai.api.bedrock.resolve_default_aws_credentials(
+            .None,
+            [
+                ("AWS_BEARER_TOKEN_BEDROCK", "br-tok-123"),
+                ("AWS_ACCESS_KEY_ID", "AKIA_ENV"),
+                ("AWS_SECRET_ACCESS_KEY", "SEC_ENV"),
+            ],
+        )
+        assert r_bearer is .Some(.BearerToken { token, source })
+            && token.expose() == "br-tok-123"
+            && source == "AWS_BEARER_TOKEN_BEDROCK"
+
+        // 2. Explicit AWS_PROFILE resolves from shared credentials + config region.
+        let r_prof = pi_ai.api.bedrock.resolve_default_aws_credentials(
+            .None,
+            [
+                ("AWS_PROFILE", "staging"),
+                ("AWS_SHARED_CREDENTIALS_FILE", creds_path.clone()),
+                ("AWS_CONFIG_FILE", config_path.clone()),
+            ],
+        )
+        assert r_prof is .Some(.StaticSigV4 { creds, aws_region, source })
+            && creds.access_key_id == "AKIA_STAGE"
+            && aws_region == .Some("eu-central-1")
+            && source == "AWS_PROFILE"
+
+        // 3. Env access keys resolve with session token.
+        let r_env = pi_ai.api.bedrock.resolve_default_aws_credentials(
+            .None,
+            [
+                ("AWS_ACCESS_KEY_ID", "AKIA_ENV"),
+                ("AWS_SECRET_ACCESS_KEY", "SEC_ENV"),
+                ("AWS_SESSION_TOKEN", "SESS_ENV"),
+                ("AWS_REGION", "ap-northeast-1"),
+            ],
+        )
+        assert r_env is .Some(.StaticSigV4 { creds, aws_region, .. })
+            && creds.access_key_id == "AKIA_ENV"
+            && creds.session_token is .Some(st)
+            && st.expose() == "SESS_ENV"
+            && aws_region == .Some("ap-northeast-1")
+
+        // 4. ECS metadata detection when no static credentials exist.
+        let missing_creds = std.path.join(tmp.path(), "nonexistent-creds")
+        let r_ecs = pi_ai.api.bedrock.resolve_default_aws_credentials(
+            .None,
+            [
+                ("AWS_SHARED_CREDENTIALS_FILE", missing_creds.clone()),
+                ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/abc"),
+            ],
+        )
+        assert r_ecs is .Some(.EcsMetadata { relative_uri, .. })
+            && relative_uri == .Some("/v2/credentials/abc")
+
+        // 5. Web identity token file detection.
+        let r_wid = pi_ai.api.bedrock.resolve_default_aws_credentials(
+            .None,
+            [
+                ("AWS_SHARED_CREDENTIALS_FILE", missing_creds),
+                ("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/secrets/token"),
+                ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/bedrock"),
+            ],
+        )
+        assert r_wid is .Some(.WebIdentity { token_file, role_arn, .. })
+            && token_file == "/var/run/secrets/token"
+            && role_arn == .Some("arn:aws:iam::123456789012:role/bedrock")
+    }
+}
