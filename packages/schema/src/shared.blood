@@ -1,8 +1,81 @@
-// Owns bounded compiled regex caching and pattern matching helpers shared across pi_schema.
+// Owns compiled regex helpers, compact zero-heap ECMA-262 ASCII matchers, pattern translation, and bounded pattern caching.
 namespace pi_schema.shared
 
 /// Default maximum number of compiled patterns retained by a PatternCache.
 pub const DEFAULT_PATTERN_CACHE_CAPACITY: u64 = 256u64
+
+/// Derives a deterministic 128-bit `SipKey` from seed metadata when callers omit `CompileOptions.sip_key`.
+/// Pure (`needs {}`); untrusted multi-tenant callers should pass `std.crypto.SipKey.random()?` instead.
+@overflow(wrap)
+pub fn default_sip_key(seed_text: str, seed_len: u64) -> std.crypto.SipKey {
+    let b: [u8] = seed_text
+    let k0: u64 = 14695981039346656037u64 ^ seed_len
+    let k1: u64 = 11400714819323198485u64 ^ (b.len() * 7046029254386353131u64)
+    let limit = if b.len() < 64u64 { b.len() } else { 64u64 }
+    for i in 0u64..limit {
+        k0 = (k0 ^ b[i].to_u64()) * 1099511628211u64
+        k1 = (k1 ^ (b[b.len() - 1u64 - i].to_u64() + i)) * 1099511628211u64
+    }
+    let key: [u8; 16] = [
+        k0.to_u8(), (k0 >> 8u64).to_u8(), (k0 >> 16u64).to_u8(), (k0 >> 24u64).to_u8(),
+        (k0 >> 32u64).to_u8(), (k0 >> 40u64).to_u8(), (k0 >> 48u64).to_u8(), (k0 >> 56u64).to_u8(),
+        k1.to_u8(), (k1 >> 8u64).to_u8(), (k1 >> 16u64).to_u8(), (k1 >> 24u64).to_u8(),
+        (k1 >> 32u64).to_u8(), (k1 >> 40u64).to_u8(), (k1 >> 48u64).to_u8(), (k1 >> 56u64).to_u8(),
+    ]
+    std.crypto.SipKey.from_bytes(key)
+}
+
+/// Compact (24B) compiled ECMA-262 regex descriptor; RE2 matchers live out-of-line in `CompiledPlan.re2_matchers`.
+@derive(Copy)
+pub enum CompiledRegex {
+    Re2 {
+        idx: u32,
+    },
+    AsciiDate,
+    AsciiUuid,
+    AsciiHex6,
+    AsciiClass {
+        lo: u64,
+        hi: u64,
+        allow_empty: bool,
+    },
+}
+
+/// Output of `CompiledRegex.compile_ecma`: either a compact zero-heap specialization or an RE2 matcher to store out-of-line.
+pub enum CompiledRegexResult {
+    Fast {
+        pat: CompiledRegex,
+    },
+    Re2 {
+        matcher: regex.Matcher,
+    },
+}
+
+/// Compiles an ECMA-262 `pattern` into a zero-heap ASCII fast matcher when provably identical, or RE2 otherwise.
+pub fn CompiledRegex.compile_ecma(pattern: str) -> Result<CompiledRegexResult, str> {
+    if try_compile_fast_ascii(pattern) is .Some(fast) {
+        return .Ok(.Fast { pat: fast })
+    }
+    let m = compile_ecma_pattern(pattern)?
+    .Ok(.Re2 { matcher: move m })
+}
+
+/// Tests whether `s` matches `r` without heap allocation or copying.
+pub fn CompiledRegex.is_match_str(r: CompiledRegex, re2_matchers: [regex.Matcher], s: str) -> bool {
+    let bytes: [u8] = s
+    r.is_match_bytes(re2_matchers, bytes)
+}
+
+/// Tests whether UTF-8 byte slice `b` matches `r` without heap allocation or copying.
+pub fn CompiledRegex.is_match_bytes(r: CompiledRegex, re2_matchers: [regex.Matcher], b: [u8]) -> bool {
+    match r {
+        .Re2 { idx } => regex.is_match_bytes(re2_matchers[idx.to_u64()], b),
+        .AsciiDate => match_ascii_date(b),
+        .AsciiUuid => match_ascii_uuid(b),
+        .AsciiHex6 => match_ascii_hex6(b),
+        .AsciiClass { lo, hi, allow_empty } => match_ascii_class(b, lo, hi, allow_empty),
+    }
+}
 
 /// Bounded FIFO cache of compiled `regex.Matcher` instances keyed by raw pattern source.
 pub struct PatternCache {
@@ -16,6 +89,11 @@ pub struct PatternCache {
 
 /// Creates a PatternCache with the default bounded capacity (`DEFAULT_PATTERN_CACHE_CAPACITY`).
 pub fn PatternCache.new() -> PatternCache {
+    PatternCache.with_capacity(DEFAULT_PATTERN_CACHE_CAPACITY)
+}
+
+/// Creates an empty PatternCache with default bounded capacity (allocates nothing until first miss).
+pub fn PatternCache.empty() -> PatternCache {
     PatternCache.with_capacity(DEFAULT_PATTERN_CACHE_CAPACITY)
 }
 
@@ -45,7 +123,13 @@ pub fn PatternCache.is_invalid(c: PatternCache, pattern: str) -> bool {
     c.invalid.contains(pattern)
 }
 
-/// Compiles `pattern` with Unicode mode first, falling back to byte mode for legacy escapes.
+/// Tests whether `s` matches a pre-compiled `Matcher` without allocating or copying bytes.
+pub fn is_match_matcher(m: regex.Matcher, s: str) -> bool {
+    regex.is_match(m, s)
+}
+
+/// Compiles raw RE2 `pattern` with Unicode mode first, falling back to byte mode for legacy escapes.
+/// Kept untranslated so `format: "regex"` preserves strict RE2 syntax validation.
 pub fn compile_pattern(pattern: str) -> Result<regex.Matcher, str> {
     let compiled = try {
         let m = regex.Matcher.compile(pattern, regex.CompileOptions { unicode: true })?
@@ -63,14 +147,32 @@ pub fn compile_pattern(pattern: str) -> Result<regex.Matcher, str> {
     move compiled
 }
 
+/// Compiles an ECMA-262 JSON Schema `pattern` / `patternProperties` regex via RE2 translation.
+pub fn compile_ecma_pattern(pattern: str) -> Result<regex.Matcher, str> {
+    let translated = translate_ecma_pattern(pattern)
+    let compiled = try {
+        let m = regex.Matcher.compile(translated, regex.CompileOptions { unicode: true })?
+        Result<regex.Matcher, str>.Ok(move m)
+    } catch {
+        regex.Refused { .. } => {
+            try {
+                let fallback = regex.Matcher.compile(translated, regex.CompileOptions { unicode: false })?
+                Result<regex.Matcher, str>.Ok(move fallback)
+            } catch {
+                regex.Refused { .. } => Result<regex.Matcher, str>.Err("invalid regex pattern: $pattern"),
+            }
+        },
+    }
+    move compiled
+}
+
 /// Tests whether `input` matches `pattern` without modifying a cache.
 pub fn matches_pattern_uncached(pattern: str, input: str) -> Result<bool, str> {
     let matcher = compile_pattern(pattern)?
-    let bytes = std.bytes.of_str(input)
-    .Ok(matcher.is_match_bytes_at(bytes.view_of(), 0u64))
+    .Ok(regex.is_match(matcher, input))
 }
 
-/// Ensures `pattern` is compiled and stored in `c` (evicting the oldest entry when full).
+/// Ensures `pattern` is compiled via ECMA-262 translation and stored in `c` (evicting the oldest entry when full).
 pub fn PatternCache.precompile(mut c: PatternCache, pattern: str) -> Result<(), str> {
     if c.entries.contains(pattern) {
         c.hits += 1u64
@@ -81,7 +183,7 @@ pub fn PatternCache.precompile(mut c: PatternCache, pattern: str) -> Result<(), 
         return .Err("invalid regex pattern: $pattern")
     }
     c.misses += 1u64
-    match compile_pattern(pattern) {
+    match compile_ecma_pattern(pattern) {
         .Ok(matcher) => {
             insert_bounded(mut c, pattern, move matcher)
             .Ok(())
@@ -93,7 +195,7 @@ pub fn PatternCache.precompile(mut c: PatternCache, pattern: str) -> Result<(), 
     }
 }
 
-/// Looks up `pattern` in `c`, compiling and caching it on a miss, and returns an owned `Matcher`.
+/// Looks up `pattern` in `c`, compiling via ECMA-262 translation on a miss, and returns an owned `Matcher`.
 pub fn PatternCache.get_or_compile(mut c: PatternCache, pattern: str) -> Result<regex.Matcher, str> {
     if c.entries.get_view(pattern) is .Some(v) {
         c.hits += 1u64
@@ -104,7 +206,7 @@ pub fn PatternCache.get_or_compile(mut c: PatternCache, pattern: str) -> Result<
         return .Err("invalid regex pattern: $pattern")
     }
     c.misses += 1u64
-    match compile_pattern(pattern) {
+    match compile_ecma_pattern(pattern) {
         .Ok(matcher) => {
             let out = matcher.clone()
             insert_bounded(mut c, pattern, move matcher)
@@ -117,22 +219,20 @@ pub fn PatternCache.get_or_compile(mut c: PatternCache, pattern: str) -> Result<
     }
 }
 
-/// Matches `input` against `pattern` using `c`, borrowing the cached matcher on hits without cloning.
+/// Matches `input` against ECMA-262 `pattern` using `c`, borrowing the cached matcher on hits without cloning.
 pub fn PatternCache.is_match_mut(mut c: PatternCache, pattern: str, input: str) -> Result<bool, str> {
     if c.entries.get_view(pattern) is .Some(v) {
         c.hits += 1u64
-        let bytes = std.bytes.of_str(input)
-        return .Ok(v.is_match_bytes_at(bytes.view_of(), 0u64))
+        return .Ok(regex.is_match(v, input))
     }
     if c.invalid.contains(pattern) {
         c.hits += 1u64
         return .Err("invalid regex pattern: $pattern")
     }
     c.misses += 1u64
-    match compile_pattern(pattern) {
+    match compile_ecma_pattern(pattern) {
         .Ok(matcher) => {
-            let bytes = std.bytes.of_str(input)
-            let matched = matcher.is_match_bytes_at(bytes.view_of(), 0u64)
+            let matched = regex.is_match(matcher, input)
             insert_bounded(mut c, pattern, move matcher)
             .Ok(matched)
         },
@@ -143,16 +243,54 @@ pub fn PatternCache.is_match_mut(mut c: PatternCache, pattern: str, input: str) 
     }
 }
 
-/// Matches `input` against `pattern` using a read-only `PatternCache`, falling back to compiling on miss.
+/// Matches `input` against ECMA-262 `pattern` using a read-only `PatternCache`, falling back to compiling on miss.
 pub fn PatternCache.is_match(c: PatternCache, pattern: str, input: str) -> Result<bool, str> {
     if c.entries.get_view(pattern) is .Some(v) {
-        let bytes = std.bytes.of_str(input)
-        return .Ok(v.is_match_bytes_at(bytes.view_of(), 0u64))
+        return .Ok(regex.is_match(v, input))
     }
     if c.invalid.contains(pattern) {
         return .Err("invalid regex pattern: $pattern")
     }
-    matches_pattern_uncached(pattern, input)
+    let matcher = compile_ecma_pattern(pattern)?
+    .Ok(regex.is_match(matcher, input))
+}
+
+/// Compiles ECMA-262 `pattern` for a `CompiledPlan`, returning zero-heap ASCII matchers without populating `c`.
+pub fn PatternCache.compile_ecma_for_plan(mut c: PatternCache, pattern: str) -> Result<CompiledRegexResult, str> {
+    if try_compile_fast_ascii(pattern) is .Some(fast) {
+        return .Ok(.Fast { pat: fast })
+    }
+    if c.entries.get_view(pattern) is .Some(v) {
+        c.hits += 1u64
+        return .Ok(.Re2 { matcher: v.to_owned() })
+    }
+    if c.invalid.contains(pattern) {
+        c.hits += 1u64
+        return .Err("invalid regex pattern: $pattern")
+    }
+    c.misses += 1u64
+    match compile_ecma_pattern(pattern) {
+        .Ok(matcher) => {
+            let out = matcher.clone()
+            insert_bounded(mut c, pattern, move matcher)
+            .Ok(.Re2 { matcher: move out })
+        },
+        .Err(msg) => {
+            let _ = c.invalid.insert(pattern.clone())
+            .Err(move msg)
+        },
+    }
+}
+
+/// Tests `input` against ECMA-262 `pattern` using zero-heap ASCII fast matchers or `c`, returning `on_invalid` on bad regex.
+pub fn PatternCache.match_ecma(mut c: PatternCache, pattern: str, input: str, on_invalid: bool) -> bool {
+    if try_compile_fast_ascii(pattern) is .Some(fast) {
+        return fast.is_match_str([], input)
+    }
+    match c.is_match_mut(pattern, input) {
+        .Ok(matched) => matched,
+        .Err(_) => on_invalid,
+    }
 }
 
 priv fn insert_bounded(mut c: PatternCache, pattern: str, move matcher: regex.Matcher) {
@@ -163,4 +301,277 @@ priv fn insert_bounded(mut c: PatternCache, pattern: str, move matcher: regex.Ma
     }
     c.order.push(pattern.clone())
     c.entries.insert(pattern.clone(), move matcher)
+}
+
+// -----------------------------------------------------------------------------
+// Provably ECMA-262-equivalent zero-heap ASCII matchers
+// -----------------------------------------------------------------------------
+
+priv fn try_compile_fast_ascii(pattern: str) -> Option<CompiledRegex> {
+    match pattern {
+        "^\\d{4}-\\d{2}-\\d{2}$" => .Some(.AsciiDate),
+        "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" => .Some(.AsciiDate),
+        "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" => .Some(.AsciiUuid),
+        "^#[0-9a-f]{6}$" => .Some(.AsciiHex6),
+        _ => parse_anchored_ascii_class(pattern),
+    }
+}
+
+// Matches only `^[<ascii-set>]+$` and `^[<ascii-set>]*$` with positive ASCII members so semantics match ECMA-262 identically.
+priv fn parse_anchored_ascii_class(pattern: str) -> Option<CompiledRegex> {
+    let n = pattern.len()
+    if n < 6u64 || pattern.byte(0u64) != 94u8 || pattern.byte(1u64) != 91u8 || pattern.byte(n - 1u64) != 36u8 {
+        return .None
+    }
+    let quant = pattern.byte(n - 2u64)
+    let allow_empty = if quant == 43u8 {
+        false
+    } else if quant == 42u8 {
+        true
+    } else {
+        return .None
+    }
+    if pattern.byte(n - 3u64) != 93u8 || pattern.byte(2u64) == 94u8 {
+        return .None
+    }
+    let end = n - 3u64
+    let lo = 0u64
+    let hi = 0u64
+    let i = 2u64
+    while i < end {
+        let b = pattern.byte(i)
+        if b >= 128u8 || b == 91u8 || b == 93u8 {
+            return .None
+        }
+        if b == 92u8 {
+            if i + 1u64 >= end {
+                return .None
+            }
+            let esc = pattern.byte(i + 1u64)
+            if esc == 100u8 {
+                set_ascii_range(mut lo, mut hi, 48u8, 57u8)
+                i += 2u64
+            } else if esc == 119u8 {
+                set_ascii_range(mut lo, mut hi, 48u8, 57u8)
+                set_ascii_range(mut lo, mut hi, 65u8, 90u8)
+                set_ascii_bit(mut lo, mut hi, 95u8)
+                set_ascii_range(mut lo, mut hi, 97u8, 122u8)
+                i += 2u64
+            } else if esc == 45u8 || esc == 46u8 || esc == 95u8 || esc == 47u8 || esc == 92u8 {
+                set_ascii_bit(mut lo, mut hi, esc)
+                i += 2u64
+            } else {
+                return .None
+            }
+        } else if i + 2u64 < end && pattern.byte(i + 1u64) == 45u8 {
+            let r_end = pattern.byte(i + 2u64)
+            if r_end >= 128u8 || r_end == 92u8 || r_end == 93u8 || r_end == 91u8 || b > r_end {
+                return .None
+            }
+            set_ascii_range(mut lo, mut hi, b, r_end)
+            i += 3u64
+        } else {
+            set_ascii_bit(mut lo, mut hi, b)
+            i += 1u64
+        }
+    }
+    .Some(.AsciiClass { lo: lo, hi: hi, allow_empty: allow_empty })
+}
+
+priv fn set_ascii_bit(mut lo: u64, mut hi: u64, b: u8) {
+    if b < 64u8 {
+        lo = lo | (1u64 << b.to_u64())
+    } else {
+        hi = hi | (1u64 << (b - 64u8).to_u64())
+    }
+}
+
+priv fn set_ascii_range(mut lo: u64, mut hi: u64, a: u8, b: u8) {
+    let cur = a
+    while cur <= b {
+        set_ascii_bit(mut lo, mut hi, cur)
+        if cur == 127u8 {
+            break
+        }
+        cur += 1u8
+    }
+}
+
+priv fn match_ascii_class(b: [u8], lo: u64, hi: u64, allow_empty: bool) -> bool {
+    let n = b.len()
+    if n == 0u64 {
+        return allow_empty
+    }
+    for i in 0u64..n {
+        let ch = b[i]
+        if ch >= 128u8 {
+            return false
+        }
+        let ok = if ch < 64u8 {
+            ((lo >> ch.to_u64()) & 1u64) != 0u64
+        } else {
+            ((hi >> (ch - 64u8).to_u64()) & 1u64) != 0u64
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_digit(ch: u8) -> bool {
+    ch >= 48u8 && ch <= 57u8
+}
+
+priv fn is_lower_hex(ch: u8) -> bool {
+    (ch >= 48u8 && ch <= 57u8) || (ch >= 97u8 && ch <= 102u8)
+}
+
+priv fn match_ascii_date(b: [u8]) -> bool {
+    if b.len() != 10u64 || b[4u64] != 45u8 || b[7u64] != 45u8 {
+        return false
+    }
+    is_ascii_digit(b[0u64])
+        && is_ascii_digit(b[1u64])
+        && is_ascii_digit(b[2u64])
+        && is_ascii_digit(b[3u64])
+        && is_ascii_digit(b[5u64])
+        && is_ascii_digit(b[6u64])
+        && is_ascii_digit(b[8u64])
+        && is_ascii_digit(b[9u64])
+}
+
+priv fn match_ascii_hex6(b: [u8]) -> bool {
+    if b.len() != 7u64 || b[0u64] != 35u8 {
+        return false
+    }
+    for i in 1u64..7u64 {
+        if !is_lower_hex(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_ascii_uuid(b: [u8]) -> bool {
+    if b.len() != 36u64 || b[8u64] != 45u8 || b[13u64] != 45u8 || b[18u64] != 45u8 || b[23u64] != 45u8 {
+        return false
+    }
+    for i in 0u64..36u64 {
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            continue
+        }
+        if !is_lower_hex(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// -----------------------------------------------------------------------------
+// ECMA-262 -> RE2 escape translation
+// -----------------------------------------------------------------------------
+
+const ECMA_SPACE_INNER: str = "\\t\\n\\x0b\\x0c\\r \\xa0\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}\\x{feff}"
+const ECMA_NON_SPACE_INNER: str = "\\x00-\\x08\\x0e-\\x1f\\x21-\\x9f\\xa1-\\x{167f}\\x{1681}-\\x{1fff}\\x{200b}-\\x{2027}\\x{202a}-\\x{202e}\\x{2030}-\\x{205e}\\x{2060}-\\x{2fff}\\x{3001}-\\x{fefe}\\x{ff00}-\\x{10ffff}"
+const ECMA_NON_DIGIT_INNER: str = "\\x00-\\x2f\\x3a-\\x{10ffff}"
+const ECMA_NON_WORD_INNER: str = "\\x00-\\x2f\\x3a-\\x40\\x5b-\\x5e\\x60\\x7b-\\x{10ffff}"
+
+priv fn translate_ecma_pattern(pattern: str) -> str {
+    let n = pattern.len()
+    let out = ""
+    let i: u64 = 0u64
+    let in_class = false
+    let class_start = false
+    while i < n {
+        let b = pattern.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            class_start = false
+            let next = pattern.byte(i + 1u64)
+            if next == 100u8 {
+                out.push(if in_class { "0-9" } else { "[0-9]" })
+                i += 2u64
+            } else if next == 68u8 {
+                out.push(if in_class { ECMA_NON_DIGIT_INNER } else { "[^0-9]" })
+                i += 2u64
+            } else if next == 119u8 {
+                out.push(if in_class { "0-9A-Za-z_" } else { "[0-9A-Za-z_]" })
+                i += 2u64
+            } else if next == 87u8 {
+                out.push(if in_class { ECMA_NON_WORD_INNER } else { "[^0-9A-Za-z_]" })
+                i += 2u64
+            } else if next == 115u8 {
+                if in_class {
+                    out.push(ECMA_SPACE_INNER)
+                } else {
+                    out.push("[")
+                    out.push(ECMA_SPACE_INNER)
+                    out.push("]")
+                }
+                i += 2u64
+            } else if next == 83u8 {
+                if in_class {
+                    out.push(ECMA_NON_SPACE_INNER)
+                } else {
+                    out.push("[^")
+                    out.push(ECMA_SPACE_INNER)
+                    out.push("]")
+                }
+                i += 2u64
+            } else if next == 99u8 && i + 2u64 < n && is_ascii_letter(pattern.byte(i + 2u64)) {
+                let code = pattern.byte(i + 2u64) & 31u8
+                out.push("\\x")
+                out.push(hex_byte(code))
+                i += 3u64
+            } else if (next == 112u8 || next == 80u8) && pattern[i..n].starts_with(if next == 112u8 { "\\p{digit}" } else { "\\P{digit}" }) {
+                out.push(if next == 112u8 { "\\p{Nd}" } else { "\\P{Nd}" })
+                i += 9u64
+            } else {
+                let end = i + 2u64
+                if end < n && !pattern.is_char_boundary(end) {
+                    let dec = std.text.decode_char(pattern, i + 1u64)
+                    end = i + 1u64 + dec.len
+                }
+                out.push(pattern[i..end])
+                i = end
+            }
+        } else if b == 91u8 && !in_class {
+            in_class = true
+            class_start = true
+            out.push("[")
+            i += 1u64
+        } else if b == 94u8 && in_class && class_start {
+            class_start = false
+            out.push("^")
+            i += 1u64
+        } else if b == 93u8 && in_class && !class_start {
+            in_class = false
+            out.push("]")
+            i += 1u64
+        } else {
+            class_start = false
+            let end = i + 1u64
+            if end < n && !pattern.is_char_boundary(end) {
+                let dec = std.text.decode_char(pattern, i)
+                end = i + dec.len
+            }
+            out.push(pattern[i..end])
+            i = end
+        }
+    }
+    move out
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn hex_byte(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = ((v >> 4u8) & 15u8).to_u64()
+    let lo = (v & 15u8).to_u64()
+    let out = ""
+    out.push(digits[hi..(hi + 1u64)])
+    out.push(digits[lo..(lo + 1u64)])
+    move out
 }

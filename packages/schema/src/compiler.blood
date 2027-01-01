@@ -1,127 +1,539 @@
-// Owns schema compilation (`compile`, `CompileOptions`, `CompiledSchema`) with pre-indexed resolution, cached regexes, fast boolean checks, lazy diagnostics, and optional 3-pass coercion.
+// Owns schema compilation into the compact flat-arena CompiledPlan with direct-AST fast path, lazy Resolver, zero-DOM byte checks, and `@derive(std.JsonSchema)` bridge.
 namespace pi_schema.compiler
-
-/// Maximum schema graph walk depth during compile-time reachability validation.
-const MAX_COMPILE_DEPTH: u64 = 128u64
 
 /// Options controlling `compile()` behavior.
 pub struct CompileOptions {
-    /// Draft dialect override. When `.None`, uses `schema.draft` (defaulting to Draft 2020-12).
+    /// Draft dialect override. When `.None`, detects `$schema` on raw schemas or uses `schema.draft`.
     pub draft: Option<pi_schema.types.SchemaDraft> = .None,
     /// When `true` and `formats` is `.None`, asserts all 21 built-in JSON Schema string formats.
-    /// When `false` and `formats` is `.None`, `format` is treated as annotation-only per Draft 2020-12.
     pub assert_formats: bool = false,
     /// Optional explicit format registry (supports custom formats and/or disabling built-ins).
     pub formats: Option<pi_schema.formats.FormatRegistry> = .None,
-    /// External remote or meta-schema documents keyed by URI for cross-document `$ref` resolution.
+    /// External legacy AST schema documents keyed by URI for cross-document `$ref` resolution.
     pub schemas: Map<str, pi_schema.types.Schema> = Map.new<str, pi_schema.types.Schema>(),
-    /// Policy for unresolved `$ref` / `$dynamicRef` targets: `.Fail` returns compile error; `.Reject` fails values at that node.
+    /// External raw JSON schema documents keyed by URI (preferred over `schemas` on key collision).
+    pub raw_schemas: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+    /// Policy for unresolved `$ref` / `$dynamicRef` targets: `.Fail` returns compile error; `.Reject` compiles to `false`.
     pub unresolved_refs: pi_schema.types.UnresolvedRefPolicy = .Fail,
     /// Enables 3-pass coercion on `CompiledSchema.parse()`.
     pub coerce: bool = false,
+    /// Optional secret SipHash key for DoS-resistant internal hash tables (`OpenObject`, large `enum`/`TaggedUnion`, `Annotations`, `Resolver`).
+    /// When `.None`, a pure deterministic key is derived lazily only when a table is constructed; untrusted multi-tenant callers should pass `std.crypto.SipKey.random()?`.
+    pub sip_key: Option<std.crypto.SipKey> = .None,
 }
 
-/// A compiled JSON Schema with pre-indexed reference resolution, pre-compiled regex cache, fast `check()`, lazy `errors()`, and optional `parse()` coercion.
+/// A compiled JSON Schema backed by a compact flat-arena `CompiledPlan`, lazy raw schema retention, and optional coercion.
 pub struct CompiledSchema {
-    pub root: pi_schema.types.Schema,
-    pub ctx: pi_schema.validator.ValidationContext,
+    pub plan: pi_schema.checks.CompiledPlan,
+    pub raw_schema: Option<std.json.Value>,
+    pub raw_schema_json: str,
+    pub draft: pi_schema.types.SchemaDraft,
+    pub formats: pi_schema.formats.FormatRegistry,
+    pub raw_schemas: Map<str, std.json.Value>,
+    pub unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
     pub coerce_enabled: bool,
 }
 
-/// Compiles `schema` with `opts`, eagerly pre-indexing resources/anchors, validating reachable references, and pre-compiling regex patterns.
+/// Converts AST `schema` via `to_json_value` and compiles it into a `CompiledSchema` without cloning the resulting DOM.
 pub fn compile(
     schema: pi_schema.types.Schema,
     opts: CompileOptions,
 ) -> Result<CompiledSchema, str> {
-    let effective_draft = opts.draft ?? schema.draft
-    let effective_root = match opts.draft {
-        .Some(forced) if forced != schema.draft => match schema.raw_json {
-            .Some(raw_val) => pi_schema.resolver.parse_raw_schema_value_with_draft(raw_val, forced)?,
-            .None => schema.clone(),
-        },
-        _ => schema.clone(),
-    }
-
-    let format_reg = match opts.formats {
-        .Some(reg) => reg.clone(),
-        .None => if opts.assert_formats {
-            pi_schema.formats.FormatRegistry.builtin()
-        } else {
-            pi_schema.formats.FormatRegistry.empty()
-        },
-    }
-
-    let resolver = pi_schema.resolver.Resolver.from_schema_with_options(
-        effective_root,
-        effective_draft,
-        opts.schemas,
-        opts.unresolved_refs,
-    )
-    let patterns = pi_schema.shared.PatternCache.new()
-    let visited_refs = Set.new<str>()
-    prepare_node(
-        effective_root,
-        resolver.root_base,
-        false,
-        effective_draft,
-        mut resolver,
-        mut patterns,
-        mut visited_refs,
-        0u64,
-    )?
-
-    let ctx = pi_schema.validator.ValidationContext {
-        resolver: move resolver,
-        patterns: move patterns,
-        formats: move format_reg,
-        draft: effective_draft,
-        smart_unions: true,
-    }
+    let raw = pi_schema.builders.to_json_value(schema)
+    let draft = opts.draft ?? schema.draft
+    let format_reg = resolve_format_registry(opts)
+    let merged_schemas = merge_raw_schemas(opts.schemas, opts.raw_schemas)
+    let plan = compile_sub_value_keyed(raw, draft, format_reg, merged_schemas, opts.unresolved_refs, opts.sip_key)?
     .Ok(CompiledSchema {
-        root: move effective_root,
-        ctx: move ctx,
+        plan: move plan,
+        raw_schema: .Some(move raw),
+        raw_schema_json: "",
+        draft: draft,
+        formats: move format_reg,
+        raw_schemas: move merged_schemas,
+        unresolved_refs: opts.unresolved_refs,
         coerce_enabled: opts.coerce,
     })
 }
 
-/// Parses a raw JSON Schema string and compiles it with `opts`.
+/// Converts AST `schema` and compiles it using shared regex cache `cache`, restoring `cache` on both success and failure.
+pub fn compile_with_cache(
+    schema: pi_schema.types.Schema,
+    opts: CompileOptions,
+    mut cache: pi_schema.shared.PatternCache,
+) -> Result<CompiledSchema, str> {
+    let raw = pi_schema.builders.to_json_value(schema)
+    let draft = opts.draft ?? schema.draft
+    let format_reg = resolve_format_registry(opts)
+    let merged_schemas = merge_raw_schemas(opts.schemas, opts.raw_schemas)
+    let plan = compile_sub_value_with_cache(raw, draft, format_reg, merged_schemas, opts.unresolved_refs, opts.sip_key, mut cache)?
+    .Ok(CompiledSchema {
+        plan: move plan,
+        raw_schema: .Some(move raw),
+        raw_schema_json: "",
+        draft: draft,
+        formats: move format_reg,
+        raw_schemas: move merged_schemas,
+        unresolved_refs: opts.unresolved_refs,
+        coerce_enabled: opts.coerce,
+    })
+}
+
+/// Parses a raw JSON Schema string and compiles it while retaining only the compact JSON source string.
 pub fn compile_raw(
     schema_json: str,
     opts: CompileOptions,
 ) -> Result<CompiledSchema, str> {
-    let parsed = match opts.draft {
-        .Some(d) => pi_schema.resolver.parse_raw_schema_with_draft(schema_json, d)?,
-        .None => pi_schema.resolver.parse_raw_schema(schema_json)?,
+    let val = std.json.Value.parse(schema_json) catch {
+        std.json.Bad { .. } => { return .Err("invalid JSON schema input") },
     }
-    compile(parsed, opts)
+    if !is_valid_schema_val(val) {
+        return .Err("A schema must be an object or a boolean")
+    }
+    let draft = opts.draft ?? detect_draft(val, .Draft202012)
+    let format_reg = resolve_format_registry(opts)
+    let merged_schemas = merge_raw_schemas(opts.schemas, opts.raw_schemas)
+    let plan = compile_sub_value_keyed(val, draft, format_reg, merged_schemas, opts.unresolved_refs, opts.sip_key)?
+    .Ok(CompiledSchema {
+        plan: move plan,
+        raw_schema: .None,
+        raw_schema_json: schema_json.clone(),
+        draft: draft,
+        formats: move format_reg,
+        raw_schemas: move merged_schemas,
+        unresolved_refs: opts.unresolved_refs,
+        coerce_enabled: opts.coerce,
+    })
 }
 
-/// Parses a raw JSON Schema value and compiles it with `opts`.
+/// Parses a raw JSON Schema string and compiles it using shared regex cache `cache`, restoring `cache` on both success and failure.
+pub fn compile_raw_with_cache(
+    schema_json: str,
+    opts: CompileOptions,
+    mut cache: pi_schema.shared.PatternCache,
+) -> Result<CompiledSchema, str> {
+    let val = std.json.Value.parse(schema_json) catch {
+        std.json.Bad { .. } => { return .Err("invalid JSON schema input") },
+    }
+    if !is_valid_schema_val(val) {
+        return .Err("A schema must be an object or a boolean")
+    }
+    let draft = opts.draft ?? detect_draft(val, .Draft202012)
+    let format_reg = resolve_format_registry(opts)
+    let merged_schemas = merge_raw_schemas(opts.schemas, opts.raw_schemas)
+    let plan = compile_sub_value_with_cache(val, draft, format_reg, merged_schemas, opts.unresolved_refs, opts.sip_key, mut cache)?
+    .Ok(CompiledSchema {
+        plan: move plan,
+        raw_schema: .None,
+        raw_schema_json: schema_json.clone(),
+        draft: draft,
+        formats: move format_reg,
+        raw_schemas: move merged_schemas,
+        unresolved_refs: opts.unresolved_refs,
+        coerce_enabled: opts.coerce,
+    })
+}
+
+/// Compiles a borrowed raw JSON Schema `std.json.Value`, storing a compact encoded string for lazy explain/coerce.
 pub fn compile_raw_value(
     val: std.json.Value,
     opts: CompileOptions,
 ) -> Result<CompiledSchema, str> {
-    let parsed = match opts.draft {
-        .Some(d) => pi_schema.resolver.parse_raw_schema_value_with_draft(val, d)?,
-        .None => pi_schema.resolver.parse_raw_schema_value(val)?,
+    if !is_valid_schema_val(val) {
+        return .Err("A schema must be an object or a boolean")
     }
-    compile(parsed, opts)
+    let draft = opts.draft ?? detect_draft(val, .Draft202012)
+    let format_reg = resolve_format_registry(opts)
+    let merged_schemas = merge_raw_schemas(opts.schemas, opts.raw_schemas)
+    let plan = compile_sub_value_keyed(val, draft, format_reg, merged_schemas, opts.unresolved_refs, opts.sip_key)?
+    .Ok(CompiledSchema {
+        plan: move plan,
+        raw_schema: .None,
+        raw_schema_json: val.encode(),
+        draft: draft,
+        formats: move format_reg,
+        raw_schemas: move merged_schemas,
+        unresolved_refs: opts.unresolved_refs,
+        coerce_enabled: opts.coerce,
+    })
+}
+
+/// Compiles a borrowed raw JSON Schema `std.json.Value` using shared regex cache `cache`, restoring `cache` on both success and failure.
+pub fn compile_raw_value_with_cache(
+    val: std.json.Value,
+    opts: CompileOptions,
+    mut cache: pi_schema.shared.PatternCache,
+) -> Result<CompiledSchema, str> {
+    if !is_valid_schema_val(val) {
+        return .Err("A schema must be an object or a boolean")
+    }
+    let draft = opts.draft ?? detect_draft(val, .Draft202012)
+    let format_reg = resolve_format_registry(opts)
+    let merged_schemas = merge_raw_schemas(opts.schemas, opts.raw_schemas)
+    let plan = compile_sub_value_with_cache(val, draft, format_reg, merged_schemas, opts.unresolved_refs, opts.sip_key, mut cache)?
+    .Ok(CompiledSchema {
+        plan: move plan,
+        raw_schema: .None,
+        raw_schema_json: val.encode(),
+        draft: draft,
+        formats: move format_reg,
+        raw_schemas: move merged_schemas,
+        unresolved_refs: opts.unresolved_refs,
+        coerce_enabled: opts.coerce,
+    })
+}
+
+/// Compiles an owned raw JSON Schema `std.json.Value` without cloning or re-encoding it.
+pub fn compile_raw_value_owned(
+    move val: std.json.Value,
+    opts: CompileOptions,
+) -> Result<CompiledSchema, str> {
+    if !is_valid_schema_val(val) {
+        return .Err("A schema must be an object or a boolean")
+    }
+    let draft = opts.draft ?? detect_draft(val, .Draft202012)
+    let format_reg = resolve_format_registry(opts)
+    let merged_schemas = merge_raw_schemas(opts.schemas, opts.raw_schemas)
+    let plan = compile_sub_value_keyed(val, draft, format_reg, merged_schemas, opts.unresolved_refs, opts.sip_key)?
+    .Ok(CompiledSchema {
+        plan: move plan,
+        raw_schema: .Some(move val),
+        raw_schema_json: "",
+        draft: draft,
+        formats: move format_reg,
+        raw_schemas: move merged_schemas,
+        unresolved_refs: opts.unresolved_refs,
+        coerce_enabled: opts.coerce,
+    })
+}
+
+/// Compiles an owned raw JSON Schema `std.json.Value` using shared regex cache `cache`, restoring `cache` on both success and failure.
+pub fn compile_raw_value_owned_with_cache(
+    move val: std.json.Value,
+    opts: CompileOptions,
+    mut cache: pi_schema.shared.PatternCache,
+) -> Result<CompiledSchema, str> {
+    if !is_valid_schema_val(val) {
+        return .Err("A schema must be an object or a boolean")
+    }
+    let draft = opts.draft ?? detect_draft(val, .Draft202012)
+    let format_reg = resolve_format_registry(opts)
+    let merged_schemas = merge_raw_schemas(opts.schemas, opts.raw_schemas)
+    let plan = compile_sub_value_with_cache(val, draft, format_reg, merged_schemas, opts.unresolved_refs, opts.sip_key, mut cache)?
+    .Ok(CompiledSchema {
+        plan: move plan,
+        raw_schema: .Some(move val),
+        raw_schema_json: "",
+        draft: draft,
+        formats: move format_reg,
+        raw_schemas: move merged_schemas,
+        unresolved_refs: opts.unresolved_refs,
+        coerce_enabled: opts.coerce,
+    })
+}
+
+/// Compiles the Draft 2020-12 schema emitted by `T.json_schema()` (`@derive(std.JsonSchema)`).
+pub fn compile_type<T: std.JsonSchema>(opts: CompileOptions) -> Result<CompiledSchema, str> {
+    compile_raw_value_owned(T.json_schema(), opts)
+}
+
+/// Validates `value` directly against `T.json_schema()`.
+pub fn check_type<T: std.JsonSchema>(value: std.json.Value) -> bool {
+    match compile_type<T>(CompileOptions { assert_formats: true }) {
+        .Ok(c) => c.check(value),
+        .Err(_) => false,
+    }
+}
+
+/// Validates `value` against `T.json_schema()`, returning structured `ValidationResult` diagnostics on failure.
+pub fn validate_type<T: std.JsonSchema>(value: std.json.Value) -> pi_schema.types.ValidationResult {
+    let compiled = match compile_type<T>(CompileOptions { assert_formats: true }) {
+        .Ok(c) => move c,
+        .Err(msg) => {
+            return pi_schema.types.invalid_result([
+                pi_schema.types.ValidationError {
+                    path: "",
+                    keyword: "schema",
+                    message: move msg,
+                },
+            ])
+        },
+    }
+    match compiled.validate(value) {
+        .Ok { .. } => pi_schema.types.valid_result(),
+        .Err { errors } => pi_schema.types.invalid_result(move errors),
+    }
+}
+
+/// Validates raw `json_text` against compiled schema `c`, then decodes into `T`.
+pub fn decode_validated<T: std.Json + std.JsonSchema>(
+    c: CompiledSchema,
+    json_text: str,
+) -> Result<T, Vec<pi_schema.types.ValidationError>> {
+    let bytes: [u8] = json_text
+    let doc = std.json.Doc.new()
+    if !c.check_bytes_into(bytes, mut doc) {
+        return .Err(c.errors_json(json_text))
+    }
+    let decoded = try {
+        let v = std.json.decode<T>(json_text)?
+        Result<T, Vec<pi_schema.types.ValidationError>>.Ok(move v)
+    } catch {
+        std.json.Bad { .. } => Result<T, Vec<pi_schema.types.ValidationError>>.Err([
+            pi_schema.types.ValidationError {
+                path: "",
+                keyword: "json",
+                message: "invalid JSON input for target type",
+            },
+        ]),
+    }
+    move decoded
+}
+
+/// Compiles a standalone raw JSON Schema subvalue into a `CompiledPlan` (direct-AST fast path when `$ref`/`$id`/`$anchor`/`$dynamic*`-free).
+pub fn compile_sub_value(
+    val: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+) -> Result<pi_schema.checks.CompiledPlan, str> {
+    compile_sub_value_keyed(val, draft, formats, raw_schemas, unresolved_refs, .None)
+}
+
+/// Compiles a standalone raw JSON Schema subvalue returning both its `CompiledPlan` and a `SchemaLoc -> node_id` map (for `CoercePlan`).
+pub fn compile_with_loc_map(
+    val: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+) -> Result<(pi_schema.checks.CompiledPlan, Map<pi_schema.resolver.SchemaLoc, u32>), str> {
+    let empty: Vec<pi_schema.shared.PatternCache> = []
+    match run_compile_pass_with_locs(val, draft, formats, raw_schemas, unresolved_refs, .None, false, false, pi_schema.resolver.DEFAULT_BASE, mut empty) {
+        .Ok((plan, _, locs)) => .Ok((move plan, move locs)),
+        .Err(.Restart) => match run_compile_pass_with_locs(val, draft, formats, raw_schemas, unresolved_refs, .None, true, false, pi_schema.resolver.DEFAULT_BASE, mut empty) {
+            .Ok((plan, _, locs)) => .Ok((move plan, move locs)),
+            .Err(.Restart) => .Err("unexpected dynamic restart"),
+            .Err(.Msg { text }) => .Err(move text),
+        },
+        .Err(.Msg { text }) => .Err(move text),
+    }
+}
+
+/// Reusable stateful compiler backing `pi_schema.pool.SchemaPool` without moving `CompiledPlan` (which contains function pointers).
+pub struct PoolCompiler {
+    priv c: Compiler,
+}
+
+/// Creates a reusable `PoolCompiler` sharing one hybrid compact `CompiledPlan` slab across schemas.
+pub fn PoolCompiler.new(
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    sip_key_opt: Option<std.crypto.SipKey>,
+) -> PoolCompiler {
+    let empty: Vec<pi_schema.shared.PatternCache> = []
+    PoolCompiler {
+        c: new_compiler(.None, draft, formats, sip_key_opt, false, mut empty),
+    }
+}
+
+/// Compiles `val` into `pc`'s shared plan slab without running `compact_vec`, returning `(root_node_id, pull_safe)`.
+pub fn PoolCompiler.compile_value(
+    mut pc: PoolCompiler,
+    val: std.json.Value,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+) -> Result<(u32, bool), str> {
+    if !is_valid_schema_val(val) {
+        return .Err("A schema must be an object or a boolean")
+    }
+    pc.c.loc_to_node = Map.new<pi_schema.resolver.SchemaLoc, u32>()
+    pc.c.loc_to_ann = Map.new<pi_schema.resolver.SchemaLoc, u32>()
+    let start_nodes = pc.c.plan.nodes.len()
+    let res = if !needs_resolver(val) {
+        pc.c.r = .None
+        compile_direct_val(mut pc.c, val)
+    } else {
+        let key = get_sip_key(mut pc.c, pi_schema.resolver.DEFAULT_BASE, raw_schemas.len())
+        let resolver = pi_schema.resolver.Resolver.new_with_base_and_key(val, pi_schema.resolver.DEFAULT_BASE, pc.c.draft, raw_schemas, unresolved_refs, key)
+        pc.c.r = .Some(move resolver)
+        compile_loc(mut pc.c, pi_schema.resolver.Resolver.root_loc(), pi_schema.resolver.DEFAULT_BASE)
+    }
+    pc.c.r = .None
+    let rid = match res {
+        .Ok(id) => id,
+        .Err(.Msg { text }) => { return .Err(move text) },
+        .Err(.Restart) => { return .Err("dynamic schemas are not supported in SchemaPool") },
+    }
+    let pull_safe = (rid < pi_schema.checks.FIRST_CUSTOM_NODE || (rid - pi_schema.checks.FIRST_CUSTOM_NODE).to_u64() >= start_nodes)
+        && compute_pull_safe_range(pc.c.plan, start_nodes)
+    .Ok((rid, pull_safe))
+}
+
+/// Evaluates `root_id` in `pc`'s shared plan slab against a borrowed `std.json.Value`.
+pub fn PoolCompiler.check(pc: PoolCompiler, root_id: u32, value: std.json.Value) -> bool {
+    pi_schema.checks.eval_node(pc.c.plan, root_id, value)
+}
+
+/// Evaluates `root_id` in `pc`'s shared plan slab against raw UTF-8 JSON bytes via `Pull` (when `pull_safe`) or `doc`.
+pub fn PoolCompiler.check_bytes_into(
+    pc: PoolCompiler,
+    root_id: u32,
+    pull_safe: bool,
+    bytes: [u8],
+    mut doc: std.json.Doc,
+) -> bool {
+    if pull_safe {
+        let scratch = std.bytes.Bytes.new()
+        let p = std.json.Pull.new(bytes)
+        match pi_schema.checks.eval_pull_node_root(pc.c.plan, root_id, mut p, mut scratch) {
+            .Valid => { return true },
+            .Invalid => { return false },
+            .Fallback => {},
+        }
+    }
+    pi_schema.checks.eval_doc_node_into(pc.c.plan, root_id, bytes, mut doc)
+}
+
+priv fn compile_sub_value_keyed(
+    val: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+    sip_key_opt: Option<std.crypto.SipKey>,
+) -> Result<pi_schema.checks.CompiledPlan, str> {
+    let empty: Vec<pi_schema.shared.PatternCache> = []
+    compile_sub_value_inner(val, draft, formats, raw_schemas, unresolved_refs, sip_key_opt, mut empty)
+}
+
+priv fn compile_sub_value_with_cache(
+    val: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+    sip_key_opt: Option<std.crypto.SipKey>,
+    mut cache: pi_schema.shared.PatternCache,
+) -> Result<pi_schema.checks.CompiledPlan, str> {
+    let slot: Vec<pi_schema.shared.PatternCache> = []
+    slot.push(std.mem.replace(mut cache, pi_schema.shared.PatternCache.empty()))
+    let res = compile_sub_value_inner(val, draft, formats, raw_schemas, unresolved_refs, sip_key_opt, mut slot)
+    let restored = slot.pop() catch {
+        NotFound { .. } => pi_schema.shared.PatternCache.empty(),
+    }
+    cache = move restored
+    move res
+}
+
+priv fn compile_sub_value_inner(
+    val: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+    sip_key_opt: Option<std.crypto.SipKey>,
+    mut shared_opt: Vec<pi_schema.shared.PatternCache>,
+) -> Result<pi_schema.checks.CompiledPlan, str> {
+    if !needs_resolver(val) {
+        return match compile_direct_only(val, draft, formats, sip_key_opt, mut shared_opt) {
+            .Ok(plan) => .Ok(move plan),
+            .Err(.Restart) => .Err("unexpected dynamic restart"),
+            .Err(.Msg { text }) => .Err(move text),
+        }
+    }
+    match run_compile_pass(val, draft, formats, raw_schemas, unresolved_refs, sip_key_opt, false, false, pi_schema.resolver.DEFAULT_BASE, mut shared_opt) {
+        .Ok((plan, _)) => .Ok(move plan),
+        .Err(.Restart) => match run_compile_pass(val, draft, formats, raw_schemas, unresolved_refs, sip_key_opt, true, false, pi_schema.resolver.DEFAULT_BASE, mut shared_opt) {
+            .Ok((plan, _)) => .Ok(move plan),
+            .Err(.Restart) => .Err("unexpected dynamic restart"),
+            .Err(.Msg { text }) => .Err(move text),
+        },
+        .Err(.Msg { text }) => .Err(move text),
+    }
+}
+
+/// Compiles a standalone raw JSON Schema subvalue as an annotating node starting from `base`.
+pub fn compile_ann_sub_value(
+    val: std.json.Value,
+    base: str,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+) -> Result<(pi_schema.checks.CompiledPlan, u32), str> {
+    let empty: Vec<pi_schema.shared.PatternCache> = []
+    match run_compile_pass(val, draft, formats, raw_schemas, unresolved_refs, .None, false, true, base, mut empty) {
+        .Ok(res) => .Ok(move res),
+        .Err(.Restart) => match run_compile_pass(val, draft, formats, raw_schemas, unresolved_refs, .None, true, true, base, mut empty) {
+            .Ok(res) => .Ok(move res),
+            .Err(.Restart) => .Err("unexpected dynamic restart"),
+            .Err(.Msg { text }) => .Err(move text),
+        },
+        .Err(.Msg { text }) => .Err(move text),
+    }
 }
 
 /// Fast boolean validation: returns `true` iff `value` satisfies the compiled schema.
 pub fn CompiledSchema.check(c: CompiledSchema, value: std.json.Value) -> bool {
-    pi_schema.validator.check_with_context(c.root, value, c.ctx)
+    pi_schema.checks.eval_plan(c.plan, value)
 }
 
-/// Parses `json_text` and runs fast boolean validation.
+/// Validates raw UTF-8 JSON bytes using streaming `Pull` when `pull_safe`, otherwise `std.json.Doc`.
+pub fn CompiledSchema.check_bytes(c: CompiledSchema, bytes: [u8]) -> bool {
+    let doc = std.json.Doc.new()
+    pi_schema.checks.eval_raw_bytes_into(c.plan, bytes, mut doc)
+}
+
+/// Validates raw UTF-8 JSON bytes reusing `doc`'s buffers (always resetting `doc` before returning).
+pub fn CompiledSchema.check_bytes_into(c: CompiledSchema, bytes: [u8], mut doc: std.json.Doc) -> bool {
+    pi_schema.checks.eval_raw_bytes_into(c.plan, bytes, mut doc)
+}
+
+/// Runs fast raw-byte validation directly against JSON text.
 pub fn CompiledSchema.check_json(c: CompiledSchema, json_text: str) -> bool {
-    let parsed = std.json.Value.parse(json_text) catch {
-        std.json.Bad { .. } => { return false },
-    }
-    c.check(parsed)
+    let bytes: [u8] = json_text
+    c.check_bytes(bytes)
 }
 
-/// Lazy diagnostic validation: returns `[]` immediately when `check(value)` passes, otherwise explains every failing keyword.
+/// Fast zero-alloc validation of raw binary bytes against `type: "bytes"` schemas.
+pub fn CompiledSchema.check_binary(c: CompiledSchema, data: [u8]) -> bool {
+    pi_schema.checks.eval_binary_plan(c.plan, data)
+}
+
+/// Lazy diagnostic validation for raw binary bytes: returns `[]` immediately when `check_binary(data)` passes.
+pub fn CompiledSchema.errors_binary(
+    c: CompiledSchema,
+    data: [u8],
+) -> Vec<pi_schema.types.ValidationError> {
+    if c.check_binary(data) {
+        return []
+    }
+    let raw = load_raw_schema(c)
+    pi_schema.explain.explain_binary_compiled(
+        raw,
+        c.draft,
+        c.formats,
+        c.raw_schemas,
+        c.unresolved_refs,
+        data,
+    )
+}
+
+/// Creates a reusable `Explainer` backed by this compiled schema's raw DOM, dialect, formats, and resources.
+pub fn CompiledSchema.explainer(c: CompiledSchema) -> pi_schema.explain.Explainer {
+    let raw = load_raw_schema(c)
+    pi_schema.explain.Explainer.new(raw, c.draft, c.formats, c.raw_schemas, c.unresolved_refs)
+}
+
+/// Creates a reusable `Coercer` backed by this compiled schema's raw DOM, dialect, formats, and resources.
+pub fn CompiledSchema.coercer(c: CompiledSchema) -> pi_schema.coerce.Coercer {
+    let raw = load_raw_schema(c)
+    pi_schema.coerce.Coercer.new(raw, c.draft, c.formats, c.raw_schemas, c.unresolved_refs)
+}
+
+/// Lazy diagnostic validation: returns `[]` immediately when `check(value)` passes.
 pub fn CompiledSchema.errors(
     c: CompiledSchema,
     value: std.json.Value,
@@ -129,18 +541,7 @@ pub fn CompiledSchema.errors(
     if c.check(value) {
         return []
     }
-    let res = pi_schema.validator.validate_with_context(c.root, value, c.ctx)
-    if res.errors.is_empty() {
-        return [
-            pi_schema.types.ValidationError {
-                path: "$",
-                keyword: "schema",
-                message: "value failed schema validation",
-                json_pointer_path: "",
-            },
-        ]
-    }
-    move res.errors
+    explain_with_lazy_raw(c, value)
 }
 
 /// Parses `json_text` and returns validation diagnostics (`[]` on success).
@@ -152,10 +553,9 @@ pub fn CompiledSchema.errors_json(
         std.json.Bad { .. } => {
             return [
                 pi_schema.types.ValidationError {
-                    path: "$",
+                    path: "",
                     keyword: "json",
                     message: "invalid JSON input",
-                    json_pointer_path: "",
                 },
             ]
         },
@@ -163,7 +563,7 @@ pub fn CompiledSchema.errors_json(
     c.errors(parsed)
 }
 
-/// Validates `value` without coercion, returning `.Ok { value }` or `.Err { errors }`.
+/// Validates `value` without coercion in a single `check()` call on success or lazy explain on failure.
 pub fn CompiledSchema.validate(
     c: CompiledSchema,
     value: std.json.Value,
@@ -171,7 +571,7 @@ pub fn CompiledSchema.validate(
     if c.check(value) {
         .Ok { value: value.clone() }
     } else {
-        .Err { errors: c.errors(value) }
+        .Err { errors: explain_with_lazy_raw(c, value) }
     }
 }
 
@@ -185,10 +585,9 @@ pub fn CompiledSchema.validate_json(
             return .Err {
                 errors: [
                     pi_schema.types.ValidationError {
-                        path: "$",
+                        path: "",
                         keyword: "json",
                         message: "invalid JSON input",
-                        json_pointer_path: "",
                     },
                 ],
             }
@@ -199,7 +598,28 @@ pub fn CompiledSchema.validate_json(
 
 /// Coerces `value` towards the compiled schema using all 3 coercion passes.
 pub fn CompiledSchema.coerce(c: CompiledSchema, value: std.json.Value) -> std.json.Value {
-    pi_schema.coerce.coerce_with_context(c.root, value, c.ctx)
+    let raw = load_raw_schema(c)
+    pi_schema.coerce.coerce_compiled(
+        raw,
+        c.draft,
+        c.formats,
+        c.raw_schemas,
+        c.unresolved_refs,
+        value,
+    )
+}
+
+/// Runs only TypeBox `convertOnly` coercion (Pass 2) against the compiled schema.
+pub fn CompiledSchema.convert_only(c: CompiledSchema, value: std.json.Value) -> std.json.Value {
+    let raw = load_raw_schema(c)
+    pi_schema.coerce.convert_only_compiled(
+        raw,
+        c.draft,
+        c.formats,
+        c.raw_schemas,
+        c.unresolved_refs,
+        value,
+    )
 }
 
 /// Coerces `value` when `coerce: true` was set in `CompileOptions`, then validates it.
@@ -221,10 +641,9 @@ pub fn CompiledSchema.parse_json(
             return .Err {
                 errors: [
                     pi_schema.types.ValidationError {
-                        path: "$",
+                        path: "",
                         keyword: "json",
                         message: "invalid JSON input",
-                        json_pointer_path: "",
                     },
                 ],
             }
@@ -233,227 +652,2368 @@ pub fn CompiledSchema.parse_json(
     c.parse(parsed)
 }
 
-/// Returns the number of regex patterns pre-compiled into `c`'s bounded pattern cache.
+/// Returns the number of compiled regex entries stored in `c`'s plan.
 pub fn CompiledSchema.pattern_cache_len(c: CompiledSchema) -> u64 {
-    c.ctx.patterns.len()
+    c.plan.regexes.len()
+}
+
+/// Returns the retained raw schema DOM, parsing compact JSON lazily when stored as `raw_schema_json`.
+pub fn CompiledSchema.raw_schema_value(c: CompiledSchema) -> std.json.Value {
+    load_raw_schema(c)
+}
+
+priv fn load_raw_schema(c: CompiledSchema) -> std.json.Value {
+    match c.raw_schema {
+        .Some(v) => v.clone(),
+        .None => std.json.Value.parse(c.raw_schema_json) catch {
+            std.json.Bad { .. } => std.json.Value.Bool { value: false },
+        },
+    }
+}
+
+priv fn explain_with_lazy_raw(
+    c: CompiledSchema,
+    value: std.json.Value,
+) -> Vec<pi_schema.types.ValidationError> {
+    let raw = load_raw_schema(c)
+    pi_schema.explain.explain_compiled(
+        raw,
+        c.draft,
+        c.formats,
+        c.raw_schemas,
+        c.unresolved_refs,
+        value,
+    )
 }
 
 // -----------------------------------------------------------------------------
-// Compile-time reachability walk: pre-compile regexes & resolve reachable refs
+// Compile-time state, side-arena builders, and direct-AST detection
 // -----------------------------------------------------------------------------
 
-priv fn prepare_node(
-    schema: pi_schema.types.Schema,
-    current_base: str,
-    base_already_resolved: bool,
+priv enum CompileErr {
+    Restart,
+    Msg { text: str },
+}
+
+priv struct Compiler {
+    r: Option<pi_schema.resolver.Resolver>,
+    loc_to_node: Map<pi_schema.resolver.SchemaLoc, u32>,
+    loc_to_ann: Map<pi_schema.resolver.SchemaLoc, u32>,
     draft: pi_schema.types.SchemaDraft,
-    mut resolver: pi_schema.resolver.Resolver,
-    mut patterns: pi_schema.shared.PatternCache,
-    mut visited_refs: Set<str>,
-    depth: u64,
-) -> Result<(), str> {
-    if depth > MAX_COMPILE_DEPTH {
-        return .Ok(())
+    formats: pi_schema.formats.FormatRegistry,
+    sip_key_opt: Option<std.crypto.SipKey>,
+    dynamic: bool,
+    plan: pi_schema.checks.CompiledPlan,
+    shared_patterns: Vec<pi_schema.shared.PatternCache>,
+    regex_map: Map<str, u32>,
+    uri_map: Map<str, u32>,
+    used_scope_uris: Vec<u32>,
+    used_scope_set: Set<u32>,
+    needed_dyn_names: Vec<str>,
+    needed_dyn_set: Set<str>,
+    needed_dyn_ann_names: Vec<str>,
+    needed_dyn_ann_set: Set<str>,
+    always_id: u32,
+    never_id: u32,
+    str_id: u32,
+    num_id: u32,
+    int_id: u32,
+    bool_id: u32,
+    null_id: u32,
+    arr_id: u32,
+    obj_id: u32,
+    ann_true_id: u32,
+    ann_false_id: u32,
+}
+
+priv fn resolve_format_registry(opts: CompileOptions) -> pi_schema.formats.FormatRegistry {
+    match opts.formats {
+        .Some(reg) => reg.clone(),
+        .None => if opts.assert_formats {
+            pi_schema.formats.FormatRegistry.builtin()
+        } else {
+            pi_schema.formats.FormatRegistry.empty()
+        },
     }
-    let b = if base_already_resolved {
-        current_base.clone()
+}
+
+priv fn merge_raw_schemas(
+    legacy: Map<str, pi_schema.types.Schema>,
+    raw: Map<str, std.json.Value>,
+) -> Map<str, std.json.Value> {
+    if legacy.len() == 0u64 {
+        return raw.clone()
+    }
+    let out = raw.clone()
+    let keys = legacy.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if !out.contains(k) {
+            if legacy.get_view(k) is .Some(s) {
+                out.insert(k.clone(), pi_schema.builders.to_json_value(s))
+            }
+        }
+    }
+    move out
+}
+
+priv fn detect_draft(
+    val: std.json.Value,
+    fallback: pi_schema.types.SchemaDraft,
+) -> pi_schema.types.SchemaDraft {
+    if val.get_view("$$schema") is .Some(.Str { value: uri }) {
+        if uri.contains("draft-07") || uri.contains("draft/7") {
+            return .Draft7
+        }
+        if uri.contains("2020-12") {
+            return .Draft202012
+        }
+    }
+    fallback
+}
+
+priv fn is_valid_schema_val(val: std.json.Value) -> bool {
+    val is .Bool { .. } || val is .Object { .. }
+}
+
+// Fast recursive scan to skip Resolver/SchemaLoc/Map setup on `$ref`-free schemas.
+priv fn needs_resolver(val: std.json.Value) -> bool {
+    let .Object { keys, values } = val else {
+        return false
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "$$ref" || k == "$$dynamicRef" || k == "$$id" || k == "$$anchor" || k == "$$dynamicAnchor" || k == "unevaluatedProperties" || k == "unevaluatedItems" {
+            return true
+        }
+        match values[i] {
+            .Object { values: mv, .. } => {
+                if pi_schema.resolver.is_map_schema_keyword(k) {
+                    for j in 0u64..mv.len() {
+                        if needs_resolver(mv[j]) {
+                            return true
+                        }
+                    }
+                } else if pi_schema.resolver.is_single_schema_keyword(k) {
+                    if needs_resolver(values[i]) {
+                        return true
+                    }
+                }
+            },
+            .List { items } => {
+                if pi_schema.resolver.is_array_schema_keyword(k) {
+                    for j in 0u64..items.len() {
+                        if needs_resolver(items[j]) {
+                            return true
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn new_compiler(
+    move resolver_opt: Option<pi_schema.resolver.Resolver>,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    sip_key_opt: Option<std.crypto.SipKey>,
+    dynamic: bool,
+    mut shared_opt: Vec<pi_schema.shared.PatternCache>,
+) -> Compiler {
+    let plan = pi_schema.checks.CompiledPlan.empty()
+    new_compiler_with_plan(move plan, move resolver_opt, draft, formats, sip_key_opt, dynamic, mut shared_opt)
+}
+
+priv fn new_compiler_with_plan(
+    move plan: pi_schema.checks.CompiledPlan,
+    move resolver_opt: Option<pi_schema.resolver.Resolver>,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    sip_key_opt: Option<std.crypto.SipKey>,
+    dynamic: bool,
+    mut shared_opt: Vec<pi_schema.shared.PatternCache>,
+) -> Compiler {
+    plan.dynamic = dynamic
+    let sp: Vec<pi_schema.shared.PatternCache> = if shared_opt.is_empty() {
+        []
     } else {
-        resolver.base_for(schema, current_base)
+        std.mem.replace(mut shared_opt, [])
     }
+    Compiler {
+        r: move resolver_opt,
+        loc_to_node: Map.new<pi_schema.resolver.SchemaLoc, u32>(),
+        loc_to_ann: Map.new<pi_schema.resolver.SchemaLoc, u32>(),
+        draft: draft,
+        formats: formats.clone(),
+        sip_key_opt: sip_key_opt,
+        dynamic: dynamic,
+        plan: move plan,
+        shared_patterns: move sp,
+        regex_map: Map.new<str, u32>(),
+        uri_map: Map.new<str, u32>(),
+        used_scope_uris: [],
+        used_scope_set: Set.new<u32>(),
+        needed_dyn_names: [],
+        needed_dyn_set: Set.new<str>(),
+        needed_dyn_ann_names: [],
+        needed_dyn_ann_set: Set.new<str>(),
+        always_id: 0u32,
+        never_id: 1u32,
+        str_id: 2u32,
+        num_id: 3u32,
+        int_id: 4u32,
+        bool_id: 5u32,
+        null_id: 6u32,
+        arr_id: 7u32,
+        obj_id: 8u32,
+        ann_true_id: 0u32,
+        ann_false_id: 1u32,
+    }
+}
 
-    if draft == .Draft7 {
-        if schema.kind is .Ref { target } {
-            return prepare_ref(target, b, draft, mut resolver, mut patterns, mut visited_refs, depth)
+priv fn get_sip_key(mut c: Compiler, seed_text: str, seed_len: u64) -> std.crypto.SipKey {
+    match c.sip_key_opt {
+        .Some(k) => k,
+        .None => {
+            let k = pi_schema.shared.default_sip_key(seed_text, seed_len)
+            c.sip_key_opt = .Some(k)
+            k
+        },
+    }
+}
+
+priv fn finalize_plan(move c: Compiler) -> pi_schema.checks.CompiledPlan {
+    compact_vec(mut c.plan.nodes)
+    compact_vec(mut c.plan.props)
+    compact_vec(mut c.plan.node_ids)
+    compact_vec(mut c.plan.regexes)
+    compact_vec(mut c.plan.str_buf)
+    compact_vec(mut c.plan.str_checks)
+    compact_vec(mut c.plan.num_bounds)
+    compact_vec(mut c.plan.lists)
+    compact_vec(mut c.plan.enum_strs)
+    c.plan.pull_safe = compute_pull_safe_range(c.plan, 0u64)
+    move c.plan
+}
+
+priv fn ensure_rare(mut c: Compiler) {
+    if c.plan.rare.is_empty() {
+        let one: Vec<pi_schema.checks.RareTables> = Vec.with_capacity<pi_schema.checks.RareTables>(1u64)
+        one.push(pi_schema.checks.RareTables.empty())
+        c.plan.rare = move one
+    }
+}
+
+priv fn compute_pull_safe_range(plan: pi_schema.checks.CompiledPlan, start_idx: u64) -> bool {
+    if !plan.rare.is_empty() && !plan.rare[0u64].dyn_data.is_empty() {
+        return false
+    }
+    for i in start_idx..plan.nodes.len() {
+        if !node_is_pull_safe(plan, plan.nodes[i]) {
+            return false
         }
     }
+    true
+}
 
-    match schema.kind {
-        .String { pattern, .. } => {
-            if pattern is .Some(pat) {
-                let _ = patterns.precompile(pat)
-            }
-        },
-        .Array { items, prefix_items, contains, unevaluated_items, .. } => {
-            if items is .Some(it) {
-                prepare_node(it.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            }
-            for i in 0u64..prefix_items.len() {
-                prepare_node(prefix_items[i], b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            }
-            if contains is .Some(c) {
-                prepare_node(c.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            }
-            if draft != .Draft7 {
-                if unevaluated_items is .Some(ui) {
-                    prepare_node(ui.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-                }
-            }
-        },
-        .Object {
-            properties,
-            pattern_properties,
-            additional_properties,
-            property_names,
-            dependent_schemas,
-            unevaluated_properties,
-            ..
-        } => {
-            for i in 0u64..properties.len() {
-                prepare_node(properties[i].schema, b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            }
-            for i in 0u64..pattern_properties.len() {
-                let _ = patterns.precompile(pattern_properties[i].name)
-                prepare_node(
-                    pattern_properties[i].schema,
-                    b,
-                    false,
-                    draft,
-                    mut resolver,
-                    mut patterns,
-                    mut visited_refs,
-                    depth + 1u64,
-                )?
-            }
-            if additional_properties is .Schema { schema: extra } {
-                prepare_node(extra.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            }
-            if property_names is .Some(pn) {
-                prepare_node(pn.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            }
-            for i in 0u64..dependent_schemas.len() {
-                prepare_node(
-                    dependent_schemas[i].1,
-                    b,
-                    false,
-                    draft,
-                    mut resolver,
-                    mut patterns,
-                    mut visited_refs,
-                    depth + 1u64,
-                )?
-            }
-            if draft != .Draft7 {
-                if unevaluated_properties is .Some(up) {
-                    prepare_node(up.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-                }
-            }
-        },
-        .Ref { target } => {
-            prepare_ref(target, b, draft, mut resolver, mut patterns, mut visited_refs, depth)?
-        },
-        .DynamicRef { target } => {
-            if draft != .Draft7 {
-                prepare_dynamic_ref(target, b, draft, mut resolver, mut patterns, mut visited_refs, depth)?
-            }
-        },
-        .OneOf { schemas } => {
-            for i in 0u64..schemas.len() {
-                prepare_node(schemas[i], b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            }
-        },
-        .AnyOf { schemas } => {
-            for i in 0u64..schemas.len() {
-                prepare_node(schemas[i], b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            }
-        },
-        .AllOf { schemas, .. } => {
-            for i in 0u64..schemas.len() {
-                prepare_node(schemas[i], b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            }
-        },
-        .Not { schema: inner } => {
-            prepare_node(inner.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-        },
-        .Conditional { cond, then_schema, else_schema } => {
-            prepare_node(cond.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            if then_schema is .Some(ts) {
-                prepare_node(ts.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            }
-            if else_schema is .Some(es) {
-                prepare_node(es.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-            }
-        },
-        _ => {},
+priv fn leaf_is_pull_safe(leaf: pi_schema.checks.LeafCheck) -> bool {
+    match leaf {
+        .ConstRareNum { .. } | .EnumPrims { .. } => false,
+        _ => true,
     }
+}
 
-    if draft != .Draft7 {
-        if schema.unevaluated_properties is .Some(up) {
-            prepare_node(up.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+priv fn node_is_pull_safe(plan: pi_schema.checks.CompiledPlan, node: pi_schema.checks.CheckNode) -> bool {
+    match node {
+        .Always | .Never | .Indirect { .. } | .StringCheck { .. } | .NumberCheck { .. } | .GuardObject { .. } | .GuardArray { .. } | .Length { .. } | .PropertyCount { .. } | .ConstStr { .. } | .ConstI64 { .. } | .EnumStrs { .. } => true,
+        .Leaf { leaf } => leaf_is_pull_safe(leaf),
+        .DeclaredObject { props, .. } => {
+            if props.len > 64u32 {
+                return false
+            }
+            let ps = props.start.to_u64()
+            let pe = ps + props.len.to_u64()
+            for i in ps..pe {
+                if !leaf_is_pull_safe(plan.props[i].leaf) {
+                    return false
+                }
+            }
+            true
+        },
+        .List { list_id } | .Items { list_id } => match plan.lists[list_id.to_u64()].rest {
+            .Some(leaf) => leaf_is_pull_safe(leaf),
+            .None => true,
+        },
+        _ => false,
+    }
+}
+
+priv fn compact_vec<T: std.Storable>(mut v: Vec<T>) {
+    let n = v.len()
+    if n == 0u64 || v.cap() == n {
+        return
+    }
+    let out: Vec<T> = Vec.with_capacity<T>(n)
+    let old = std.mem.replace(mut v, [])
+    old.drain_with { move x => out.push(move x) }
+    v = move out
+}
+
+priv fn compile_direct_only(
+    root: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    sip_key_opt: Option<std.crypto.SipKey>,
+    mut shared_opt: Vec<pi_schema.shared.PatternCache>,
+) -> Result<pi_schema.checks.CompiledPlan, CompileErr> {
+    let c = new_compiler(.None, draft, formats, sip_key_opt, false, mut shared_opt)
+    let res = compile_direct_val(mut c, root)
+    if !c.shared_patterns.is_empty() {
+        shared_opt = std.mem.replace(mut c.shared_patterns, [])
+    }
+    let rid = res?
+    c.plan.root = rid
+    .Ok(finalize_plan(move c))
+}
+
+priv fn compile_direct_val(mut c: Compiler, val: std.json.Value) -> Result<u32, CompileErr> {
+    match val {
+        .Bool { value: true } => { return .Ok(c.always_id) },
+        .Bool { value: false } => { return .Ok(c.never_id) },
+        .Object { .. } => {
+            if bare_type_id(c, val) is .Some(bid) {
+                return .Ok(bid)
+            }
+        },
+        _ => { return .Err(.Msg { text: "A schema must be an object or a boolean" }) },
+    }
+    compile_plain(mut c, val, .None, "")
+}
+
+// -----------------------------------------------------------------------------
+// Resolver-backed compile path (handles `$ref`, `$id`, `$anchor`, `$dynamicRef`, `unevaluated*`)
+// -----------------------------------------------------------------------------
+
+priv fn run_compile_pass(
+    root: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+    sip_key_opt: Option<std.crypto.SipKey>,
+    dynamic: bool,
+    ann_mode: bool,
+    base: str,
+    mut shared_opt: Vec<pi_schema.shared.PatternCache>,
+) -> Result<(pi_schema.checks.CompiledPlan, u32), CompileErr> {
+    let (plan, entry_id, _) = run_compile_pass_with_locs(root, draft, formats, raw_schemas, unresolved_refs, sip_key_opt, dynamic, ann_mode, base, mut shared_opt)?
+    .Ok((move plan, entry_id))
+}
+
+priv fn run_compile_pass_with_locs(
+    root: std.json.Value,
+    draft: pi_schema.types.SchemaDraft,
+    formats: pi_schema.formats.FormatRegistry,
+    raw_schemas: Map<str, std.json.Value>,
+    unresolved_refs: pi_schema.types.UnresolvedRefPolicy,
+    sip_key_opt: Option<std.crypto.SipKey>,
+    dynamic: bool,
+    ann_mode: bool,
+    base: str,
+    mut shared_opt: Vec<pi_schema.shared.PatternCache>,
+) -> Result<(pi_schema.checks.CompiledPlan, u32, Map<pi_schema.resolver.SchemaLoc, u32>), CompileErr> {
+    let key = sip_key_opt ?? pi_schema.shared.default_sip_key(base, raw_schemas.len())
+    let resolver = pi_schema.resolver.Resolver.new_with_base_and_key(root, base, draft, raw_schemas, unresolved_refs, key)
+    let c = new_compiler(
+        move (.Some(move resolver)),
+        draft,
+        formats,
+        .Some(key),
+        dynamic,
+        mut shared_opt,
+    )
+    if dynamic || ann_mode {
+        ensure_dyn_data(mut c)
+    }
+    let root_loc = pi_schema.resolver.Resolver.root_loc()
+    let entry_res = if ann_mode {
+        match compile_ann(mut c, root_loc, base) {
+            .Ok(aid) => {
+                let root_node = push_node(mut c, .WithFreshAnnotations { ann_id: aid })
+                c.plan.root = root_node
+                Result<u32, CompileErr>.Ok(aid)
+            },
+            .Err(e) => Result<u32, CompileErr>.Err(move e),
         }
-        if schema.unevaluated_items is .Some(ui) {
-            prepare_node(ui.view(), b, false, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
+    } else {
+        match compile_loc(mut c, root_loc, base) {
+            .Ok(rid) => {
+                c.plan.root = rid
+                Result<u32, CompileErr>.Ok(rid)
+            },
+            .Err(e) => Result<u32, CompileErr>.Err(move e),
+        }
+    }
+    let entry_id = match entry_res {
+        .Ok(id) => id,
+        .Err(e) => {
+            if !c.shared_patterns.is_empty() {
+                shared_opt = std.mem.replace(mut c.shared_patterns, [])
+            }
+            return .Err(move e)
+        },
+    }
+    if c.dynamic {
+        if populate_dynamic_anchors(mut c) is .Err(e) {
+            if !c.shared_patterns.is_empty() {
+                shared_opt = std.mem.replace(mut c.shared_patterns, [])
+            }
+            return .Err(move e)
+        }
+    }
+    if !c.shared_patterns.is_empty() {
+        shared_opt = std.mem.replace(mut c.shared_patterns, [])
+    }
+    let locs = std.mem.replace(mut c.loc_to_node, Map.new<pi_schema.resolver.SchemaLoc, u32>())
+    .Ok((finalize_plan(move c), entry_id, move locs))
+}
+
+priv fn ensure_dyn_data(mut c: Compiler) {
+    ensure_rare(mut c)
+    if c.plan.rare[0u64].dyn_data.is_empty() {
+        let ann_nodes: Vec<pi_schema.annotations.AnnotatingNode> = []
+        ann_nodes.push(.True)
+        ann_nodes.push(.False)
+        c.plan.rare[0u64].dyn_data.push(pi_schema.checks.DynamicData {
+            ann_nodes: move ann_nodes,
+            uris: [],
+            dynamic_anchors: Map.new<(u32, str), u32>(),
+            dynamic_ann_anchors: Map.new<(u32, str), u32>(),
+        })
+    }
+}
+
+priv fn populate_dynamic_anchors(mut c: Compiler) -> Result<(), CompileErr> {
+    let progressed = true
+    while progressed {
+        progressed = false
+        let uri_count = c.used_scope_uris.len()
+        let dyn_count = c.needed_dyn_names.len()
+        for ui in 0u64..uri_count {
+            let uri_id = c.used_scope_uris[ui]
+            let uri = dyn_uri_at(c, uri_id)
+            for ni in 0u64..dyn_count {
+                if compile_one_dyn_anchor(mut c, uri_id, uri, ni, false)? {
+                    progressed = true
+                }
+            }
+        }
+        let uri_count2 = c.used_scope_uris.len()
+        let dyn_ann_count = c.needed_dyn_ann_names.len()
+        for ui in 0u64..uri_count2 {
+            let uri_id = c.used_scope_uris[ui]
+            let uri = dyn_uri_at(c, uri_id)
+            for ni in 0u64..dyn_ann_count {
+                if compile_one_dyn_anchor(mut c, uri_id, uri, ni, true)? {
+                    progressed = true
+                }
+            }
         }
     }
     .Ok(())
 }
 
-priv fn prepare_ref(
-    target: str,
-    b: str,
-    draft: pi_schema.types.SchemaDraft,
-    mut resolver: pi_schema.resolver.Resolver,
-    mut patterns: pi_schema.shared.PatternCache,
-    mut visited_refs: Set<str>,
-    depth: u64,
-) -> Result<(), str> {
-    let uri = pi_schema.resolver.resolve_uri(target, b)
-    if visited_refs.contains(uri) {
-        return .Ok(())
+priv fn dyn_uri_at(c: Compiler, uri_id: u32) -> str {
+    if !c.plan.rare.is_empty() && !c.plan.rare[0u64].dyn_data.is_empty() {
+        c.plan.rare[0u64].dyn_data[0u64].uris[uri_id.to_u64()].clone()
+    } else {
+        ""
     }
-    let _ = visited_refs.insert(move uri)
-    let (resolved, target_base) = resolver.resolve_mut(target, b)?
-    if resolver.is_unresolved(target, b) {
-        return .Ok(())
-    }
-    prepare_node(resolved, target_base, true, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)
 }
 
-priv fn prepare_dynamic_ref(
-    target: str,
-    b: str,
-    draft: pi_schema.types.SchemaDraft,
-    mut resolver: pi_schema.resolver.Resolver,
-    mut patterns: pi_schema.shared.PatternCache,
-    mut visited_refs: Set<str>,
-    depth: u64,
-) -> Result<(), str> {
-    let uri = pi_schema.resolver.resolve_uri(target, b)
-    let key = "dyn:${uri}"
-    if visited_refs.contains(key) {
-        return .Ok(())
+priv fn compile_one_dyn_anchor(
+    mut c: Compiler,
+    uri_id: u32,
+    uri: str,
+    name_idx: u64,
+    is_ann: bool,
+) -> Result<bool, CompileErr> {
+    let name = if is_ann { c.needed_dyn_ann_names[name_idx].clone() } else { c.needed_dyn_names[name_idx].clone() }
+    let key = (uri_id, name.clone())
+    let already = if !c.plan.rare.is_empty() && !c.plan.rare[0u64].dyn_data.is_empty() {
+        if is_ann { c.plan.rare[0u64].dyn_data[0u64].dynamic_ann_anchors.contains(key) } else { c.plan.rare[0u64].dyn_data[0u64].dynamic_anchors.contains(key) }
+    } else {
+        true
     }
-    let _ = visited_refs.insert(move key)
-    let (initial, initial_base, bookended) = resolver.resolve_dynamic_initial_mut(target, b)?
-    if resolver.is_unresolved(target, b) {
-        return .Ok(())
+    if already {
+        return .Ok(false)
     }
-    prepare_node(initial, initial_base, true, draft, mut resolver, mut patterns, mut visited_refs, depth + 1u64)?
-    // When bookended, also prepare any matching `$dynamicAnchor` already registered across loaded resources.
-    if bookended is .Some(anchor_name) {
-        let suffix = "#${anchor_name}"
-        let targets: Vec<(pi_schema.types.Schema, str)> = []
-        for i in 0u64..resolver.dynamic_anchors.len() {
-            if resolver.dynamic_anchors[i].0.ends_with(suffix) {
-                let ab = if i < resolver.dynamic_anchor_bases.len() {
-                    resolver.dynamic_anchor_bases[i].1.clone()
+    let anchor_key = uri.clone()
+    anchor_key.push("#")
+    anchor_key.push(name)
+    let target_opt: Option<(pi_schema.resolver.SchemaLoc, str)> = match c.r {
+        .Some(res) => match res.dynamic_anchors.get_view_str(anchor_key) {
+            .Some(tl_v) => {
+                let tl = tl_v.to_owned()
+                let tb = match res.base_of.get_view(tl) {
+                    .Some(bv) => bv.to_owned(),
+                    .None => uri.clone(),
+                }
+                .Some((move tl, move tb))
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let .Some((target_loc, target_base)) = target_opt else {
+        return .Ok(false)
+    }
+    let target_id = if is_ann {
+        compile_ann(mut c, target_loc, target_base)?
+    } else {
+        compile_loc(mut c, target_loc, target_base)?
+    }
+    if !c.plan.rare.is_empty() && !c.plan.rare[0u64].dyn_data.is_empty() {
+        if is_ann {
+            c.plan.rare[0u64].dyn_data[0u64].dynamic_ann_anchors.insert(move key, target_id)
+        } else {
+            c.plan.rare[0u64].dyn_data[0u64].dynamic_anchors.insert(move key, target_id)
+        }
+    }
+    .Ok(true)
+}
+
+// -----------------------------------------------------------------------------
+// Side-arena push helpers
+// -----------------------------------------------------------------------------
+
+priv fn push_node(mut c: Compiler, move node: pi_schema.checks.CheckNode) -> u32 {
+    let id = pi_schema.checks.FIRST_CUSTOM_NODE + c.plan.nodes.len().to_u32()
+    c.plan.nodes.push(move node)
+    id
+}
+
+priv fn push_ann(mut c: Compiler, move node: pi_schema.annotations.AnnotatingNode) -> u32 {
+    ensure_dyn_data(mut c)
+    let id = c.plan.rare[0u64].dyn_data[0u64].ann_nodes.len().to_u32()
+    c.plan.rare[0u64].dyn_data[0u64].ann_nodes.push(move node)
+    id
+}
+
+priv fn push_ids(mut c: Compiler, ids: [u32]) -> pi_schema.checks.Span {
+    let start = c.plan.node_ids.len().to_u32()
+    for i in 0u64..ids.len() {
+        c.plan.node_ids.push(ids[i])
+    }
+    pi_schema.checks.Span { start: start, len: ids.len().to_u32() }
+}
+
+priv fn push_buf_str(mut c: Compiler, s: str) -> (u32, u32) {
+    let off = c.plan.str_buf.len().to_u32()
+    let b: [u8] = s
+    let ln = b.len().to_u32()
+    for i in 0u64..b.len() {
+        c.plan.str_buf.push(b[i])
+    }
+    (off, ln)
+}
+
+priv fn push_enum_strs(mut c: Compiler, items: [std.json.Value]) -> pi_schema.checks.Span {
+    let start = c.plan.enum_strs.len().to_u32()
+    let count: u32 = 0u32
+    for i in 0u64..items.len() {
+        if items[i] is .Str { value: s } {
+            let (off, ln) = push_buf_str(mut c, s)
+            c.plan.enum_strs.push(pi_schema.checks.Span { start: off, len: ln })
+            count += 1u32
+        }
+    }
+    pi_schema.checks.Span { start: start, len: count }
+}
+
+priv fn push_rare_strs_slice(mut c: Compiler, xs: [str]) -> pi_schema.checks.Span {
+    if xs.is_empty() {
+        return pi_schema.checks.Span { start: 0u32, len: 0u32 }
+    }
+    ensure_rare(mut c)
+    let start = c.plan.rare[0u64].strs.len().to_u32()
+    for i in 0u64..xs.len() {
+        c.plan.rare[0u64].strs.push(xs[i].clone())
+    }
+    pi_schema.checks.Span { start: start, len: xs.len().to_u32() }
+}
+
+priv fn push_rare_str_list_arena(mut c: Compiler, items: [std.json.Value]) -> pi_schema.checks.Span {
+    if items.is_empty() {
+        return pi_schema.checks.Span { start: 0u32, len: 0u32 }
+    }
+    ensure_rare(mut c)
+    let start = c.plan.rare[0u64].strs.len().to_u32()
+    let count: u32 = 0u32
+    for i in 0u64..items.len() {
+        if items[i] is .Str { value: s } {
+            c.plan.rare[0u64].strs.push(s.clone())
+            count += 1u32
+        }
+    }
+    pi_schema.checks.Span { start: start, len: count }
+}
+
+priv fn push_val(mut c: Compiler, move v: std.json.Value) -> u32 {
+    ensure_rare(mut c)
+    let id = c.plan.rare[0u64].values.len().to_u32()
+    c.plan.rare[0u64].values.push(move v)
+    id
+}
+
+priv fn push_vals(mut c: Compiler, vals: [std.json.Value]) -> pi_schema.checks.Span {
+    if vals.is_empty() {
+        return pi_schema.checks.Span { start: 0u32, len: 0u32 }
+    }
+    ensure_rare(mut c)
+    let start = c.plan.rare[0u64].values.len().to_u32()
+    for i in 0u64..vals.len() {
+        c.plan.rare[0u64].values.push(vals[i].clone())
+    }
+    pi_schema.checks.Span { start: start, len: vals.len().to_u32() }
+}
+
+priv fn push_bound(mut c: Compiler, move b: pi_schema.checks.NumBound) -> u32 {
+    ensure_rare(mut c)
+    let id = c.plan.rare[0u64].bounds.len().to_u32()
+    c.plan.rare[0u64].bounds.push(move b)
+    id
+}
+
+priv fn push_range(mut c: Compiler, min: u64, max: Option<u64>) -> u32 {
+    ensure_rare(mut c)
+    let id = c.plan.rare[0u64].ranges.len().to_u32()
+    c.plan.rare[0u64].ranges.push(pi_schema.checks.U64Range { min: min, max: max })
+    id
+}
+
+priv fn push_format_fn(mut c: Compiler, f: fn(str) -> bool) -> u32 {
+    ensure_rare(mut c)
+    let id = c.plan.rare[0u64].format_fns.len().to_u32()
+    c.plan.rare[0u64].format_fns.push(f)
+    id
+}
+
+priv fn push_if(mut c: Compiler, cond: u32, then_node: u32, else_node: u32) -> u32 {
+    ensure_rare(mut c)
+    let id = c.plan.rare[0u64].ifs.len().to_u32()
+    c.plan.rare[0u64].ifs.push(pi_schema.checks.IfData { cond: cond, then_node: then_node, else_node: else_node })
+    id
+}
+
+priv fn push_list(
+    mut c: Compiler,
+    guard: pi_schema.checks.Guard,
+    min: u64,
+    max: Option<u64>,
+    prefix: [u32],
+    rest: Option<pi_schema.checks.LeafCheck>,
+) -> u32 {
+    let p_span = push_ids(mut c, prefix)
+    let min_u = if min >= pi_schema.checks.NO_IDX.to_u64() { pi_schema.checks.NO_IDX - 1u32 } else { min.to_u32() }
+    let (has_max, max_u) = match max {
+        .Some(mx) if mx < pi_schema.checks.NO_IDX.to_u64() => (true, mx.to_u32()),
+        _ => (false, 0u32),
+    }
+    let id = c.plan.lists.len().to_u32()
+    c.plan.lists.push(pi_schema.checks.CompactListData {
+        guard: guard,
+        has_max: has_max,
+        min: min_u,
+        max: max_u,
+        prefix: p_span,
+        rest: rest,
+    })
+    id
+}
+
+priv fn intern_uri(mut c: Compiler, uri: str) -> u32 {
+    if c.uri_map.get_view(uri) is .Some(id) {
+        return id
+    }
+    ensure_dyn_data(mut c)
+    let id = c.plan.rare[0u64].dyn_data[0u64].uris.len().to_u32()
+    c.plan.rare[0u64].dyn_data[0u64].uris.push(uri.clone())
+    c.uri_map.insert(uri.clone(), id)
+    id
+}
+
+priv fn record_scope_uri(mut c: Compiler, uri: str) -> u32 {
+    let id = intern_uri(mut c, uri)
+    if c.used_scope_set.insert(id) {
+        c.used_scope_uris.push(id)
+    }
+    id
+}
+
+priv fn intern_regex(mut c: Compiler, pattern: str) -> Result<u32, CompileErr> {
+    intern_regex_for(mut c, pattern, "pattern")
+}
+
+priv fn intern_regex_for(mut c: Compiler, pattern: str, keyword: str) -> Result<u32, CompileErr> {
+    if c.regex_map.get_view(pattern) is .Some(id) {
+        return .Ok(id)
+    }
+    let compiled_re = if !c.shared_patterns.is_empty() {
+        c.shared_patterns[0u64].compile_ecma_for_plan(pattern)
+    } else {
+        pi_schema.shared.CompiledRegex.compile_ecma(pattern)
+    }
+    let res = match compiled_re {
+        .Ok(r) => move r,
+        .Err(msg) => {
+            let err_msg = if keyword == "patternProperties" {
+                "invalid patternProperties regex: $pattern"
+            } else {
+                move msg
+            }
+            return .Err(.Msg { text: move err_msg })
+        },
+    }
+    let desc = match res {
+        .Fast { pat } => pat,
+        .Re2 { matcher } => {
+            if c.plan.re2_matchers.is_empty() {
+                // `regex.Matcher` is 3,144B; size initial slot to 1 so single-RE2 schemas avoid 4x over-allocation and compact_vec copy.
+                let one: Vec<regex.Matcher> = Vec.with_capacity<regex.Matcher>(1u64)
+                c.plan.re2_matchers = move one
+            }
+            let re2_idx = c.plan.re2_matchers.len().to_u32()
+            c.plan.re2_matchers.push(move matcher)
+            pi_schema.shared.CompiledRegex.Re2 { idx: re2_idx }
+        },
+    }
+    let id = c.plan.regexes.len().to_u32()
+    c.plan.regexes.push(desc)
+    c.regex_map.insert(pattern.clone(), id)
+    .Ok(id)
+}
+
+priv fn bare_type_id(c: Compiler, val: std.json.Value) -> Option<u32> {
+    let .Object { keys, values } = val else {
+        return .None
+    }
+    let type_name: Option<str> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "type" {
+            match values[i] {
+                .Str { value: ts } => { type_name = .Some(ts.clone()) },
+                _ => { return .None },
+            }
+        } else if !is_neutral_keyword(k) {
+            return .None
+        }
+    }
+    match type_name {
+        .None => .Some(c.always_id),
+        .Some(t) => match t {
+            "string" => .Some(c.str_id),
+            "number" => .Some(c.num_id),
+            "integer" => .Some(c.int_id),
+            "boolean" => .Some(c.bool_id),
+            "null" => .Some(c.null_id),
+            "array" => .Some(c.arr_id),
+            "object" => .Some(c.obj_id),
+            _ => .None,
+        },
+    }
+}
+
+priv fn bare_type_bit_of_id(c: Compiler, id: u32) -> u32 {
+    if id == c.str_id {
+        pi_schema.checks.TYPE_STRING
+    } else if id == c.num_id {
+        pi_schema.checks.TYPE_NUMBER
+    } else if id == c.int_id {
+        pi_schema.checks.TYPE_INTEGER
+    } else if id == c.bool_id {
+        pi_schema.checks.TYPE_BOOLEAN
+    } else if id == c.null_id {
+        pi_schema.checks.TYPE_NULL
+    } else if id == c.arr_id {
+        pi_schema.checks.TYPE_ARRAY
+    } else if id == c.obj_id {
+        pi_schema.checks.TYPE_OBJECT
+    } else {
+        0u32
+    }
+}
+
+priv fn bare_leaf_of_id(id: u32) -> pi_schema.checks.LeafCheck {
+    match id {
+        0u32 => .Always,
+        1u32 => .Never,
+        2u32 => .String,
+        3u32 => .Number,
+        4u32 => .Integer,
+        5u32 => .Bool,
+        6u32 => .Null,
+        7u32 => .Array,
+        _ => .Object,
+    }
+}
+
+priv fn leaf_of_node(mut c: Compiler, node_id: u32) -> pi_schema.checks.LeafCheck {
+    if node_id < pi_schema.checks.FIRST_CUSTOM_NODE {
+        return bare_leaf_of_id(node_id)
+    }
+    match c.plan.nodes[(node_id - pi_schema.checks.FIRST_CUSTOM_NODE).to_u64()] {
+        .Always => .Always,
+        .Never => .Never,
+        .Leaf { leaf } => leaf,
+        .StringCheck { str_check_id } => {
+            let sc = c.plan.str_checks[str_check_id.to_u64()]
+            if !sc.strict {
+                .Node { node_id: node_id }
+            } else if sc.regex_id == pi_schema.checks.NO_IDX && sc.format_id == pi_schema.checks.NO_IDX {
+                .StrBounds { min: sc.min, max: sc.max }
+            } else if sc.min == 0u32 && sc.max == pi_schema.checks.NO_IDX && sc.regex_id != pi_schema.checks.NO_IDX && sc.format_id == pi_schema.checks.NO_IDX {
+                .StrPattern { regex_id: sc.regex_id }
+            } else if sc.min == 0u32 && sc.max == pi_schema.checks.NO_IDX && sc.regex_id == pi_schema.checks.NO_IDX && sc.format_id != pi_schema.checks.NO_IDX {
+                .StrFormat { format_id: sc.format_id }
+            } else {
+                .Node { node_id: node_id }
+            }
+        },
+        .NumberCheck { num_id } => {
+            let nb = c.plan.num_bounds[num_id.to_u64()]
+            if nb.mode != 0u8 && (nb.flags & 16u8) == 0u8 {
+                .NumBounds { num_id: num_id }
+            } else {
+                .Node { node_id: node_id }
+            }
+        },
+        .ConstStr { off, len } => .ConstStr { off: off, len: len },
+        .ConstI64 { lo, hi } => .ConstI64 { lo: lo, hi: hi },
+        .EnumStrs { span } => .EnumStrs { span: span },
+        .Const { val_id, bound_id } => {
+            if c.plan.rare.is_empty() {
+                return .Node { node_id: node_id }
+            }
+            match c.plan.rare[0u64].values[val_id.to_u64()] {
+                .Bool { value: b } => .ConstBool { value: b },
+                .Null => .ConstNull,
+                .Number { .. } => if bound_id != pi_schema.checks.NO_IDX {
+                    .ConstRareNum { bound_id: bound_id }
                 } else {
-                    b.clone()
-                }
-                targets.push((resolver.dynamic_anchors[i].1.clone(), move ab))
+                    .Node { node_id: node_id }
+                },
+                _ => .Node { node_id: node_id },
             }
+        },
+        .Enum { enum_id } => {
+            if c.plan.rare.is_empty() {
+                return .Node { node_id: node_id }
+            }
+            let ed = c.plan.rare[0u64].enums[enum_id.to_u64()]
+            if ed.str_set.is_none() && ed.objs.len == 0u32 && ed.prims.len <= 8u32 {
+                .EnumPrims { vals: ed.prims }
+            } else {
+                .Node { node_id: node_id }
+            }
+        },
+        _ => .Node { node_id: node_id },
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Resolver-backed recursive compilation
+// -----------------------------------------------------------------------------
+
+priv fn res_base_for(mut c: Compiler, loc: pi_schema.resolver.SchemaLoc, base: str) -> str {
+    let taken = std.mem.replace(mut c.r, .None)
+    match taken {
+        .Some(res) => {
+            let out = res.base_for(loc, base)
+            c.r = .Some(move res)
+            move out
+        },
+        .None => base.clone(),
+    }
+}
+
+priv fn res_resolve(mut c: Compiler, ref_str: str, base: str) -> Result<pi_schema.resolver.Resolved, CompileErr> {
+    let taken = std.mem.replace(mut c.r, .None)
+    match taken {
+        .Some(res) => {
+            let r = res.resolve(ref_str, base)
+            c.r = .Some(move res)
+            match r {
+                .Ok(ok) => .Ok(move ok),
+                .Err(msg) => .Err(.Msg { text: move msg }),
+            }
+        },
+        .None => .Err(.Msg { text: "internal error: missing resolver" }),
+    }
+}
+
+priv fn res_get_cloned(c: Compiler, loc: pi_schema.resolver.SchemaLoc) -> Option<std.json.Value> {
+    match c.r {
+        .Some(res) => res.get_cloned(loc),
+        .None => .None,
+    }
+}
+
+priv fn compile_loc(
+    mut c: Compiler,
+    loc: pi_schema.resolver.SchemaLoc,
+    base: str,
+) -> Result<u32, CompileErr> {
+    if c.loc_to_node.get_view(loc) is .Some(cached) {
+        return .Ok(cached)
+    }
+    let quick_hit: Option<u32> = match c.r {
+        .Some(res) => match res.get_view(loc) {
+            .Some(.Bool { value: true }) => .Some(c.always_id),
+            .Some(.Bool { value: false }) => .Some(c.never_id),
+            .Some(v) if v is .Object { .. } => bare_type_id(c, v),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    if quick_hit is .Some(qid) {
+        c.loc_to_node.insert(loc.clone(), qid)
+        return .Ok(qid)
+    }
+    let .Some(node_v) = res_get_cloned(c, loc) else {
+        return .Err(.Msg { text: "internal error: missing schema location" })
+    }
+    if !(node_v is .Object { .. }) {
+        return .Err(.Msg { text: "A schema must be an object or a boolean" })
+    }
+    let slot_id = push_node(mut c, .Indirect { target: 0u32 })
+    c.loc_to_node.insert(loc.clone(), slot_id)
+    let node_base = res_base_for(mut c, loc, base)
+    let built_id = build_node(mut c, node_v, loc, node_base)?
+    if resolves_indirect_cycle(c.plan.nodes, slot_id, built_id) {
+        return .Err(.Msg { text: "cyclic $$ref exceeded maximum depth" })
+    }
+    c.plan.nodes[(slot_id - pi_schema.checks.FIRST_CUSTOM_NODE).to_u64()] = .Indirect { target: built_id }
+    c.loc_to_node.insert(loc.clone(), built_id)
+    .Ok(built_id)
+}
+
+priv fn resolves_indirect_cycle(nodes: [pi_schema.checks.CheckNode], slot_id: u32, start: u32) -> bool {
+    let cur = start
+    let steps = 0u64
+    let limit = nodes.len() + 1u64
+    while steps < limit {
+        if cur == slot_id {
+            return true
         }
-        for i in 0u64..targets.len() {
-            prepare_node(
-                targets[i].0,
-                targets[i].1,
-                true,
-                draft,
-                mut resolver,
-                mut patterns,
-                mut visited_refs,
-                depth + 1u64,
-            )?
+        if cur < pi_schema.checks.FIRST_CUSTOM_NODE {
+            return false
+        }
+        match nodes[(cur - pi_schema.checks.FIRST_CUSTOM_NODE).to_u64()] {
+            .Indirect { target } => {
+                cur = target
+                steps += 1u64
+            },
+            _ => { return false },
+        }
+    }
+    true
+}
+
+priv fn resolves_ann_indirect_cycle(nodes: [pi_schema.annotations.AnnotatingNode], slot_id: u32, start: u32) -> bool {
+    let cur = start
+    let steps = 0u64
+    let limit = nodes.len() + 1u64
+    while steps < limit {
+        if cur == slot_id {
+            return true
+        }
+        match nodes[cur.to_u64()] {
+            .Indirect { target } => {
+                cur = target
+                steps += 1u64
+            },
+            _ => { return false },
+        }
+    }
+    true
+}
+
+priv fn compile_child(mut c: Compiler, parent_loc: pi_schema.resolver.SchemaLoc, seg: str, base: str) -> Result<u32, CompileErr> {
+    compile_loc(
+        mut c,
+        pi_schema.resolver.SchemaLoc { doc_id: parent_loc.doc_id, ptr: pi_schema.resolver.append_pointer(parent_loc.ptr, seg) },
+        base,
+    )
+}
+
+priv fn compile_idx_child(mut c: Compiler, parent_loc: pi_schema.resolver.SchemaLoc, arr_key: str, idx: u64, base: str) -> Result<u32, CompileErr> {
+    let ptr = pi_schema.resolver.append_pointer(parent_loc.ptr, arr_key)
+    ptr.push("/$idx")
+    compile_loc(mut c, pi_schema.resolver.SchemaLoc { doc_id: parent_loc.doc_id, ptr: move ptr }, base)
+}
+
+priv fn compile_map_child(mut c: Compiler, parent_loc: pi_schema.resolver.SchemaLoc, map_key: str, entry_key: str, base: str) -> Result<u32, CompileErr> {
+    let mp = pi_schema.resolver.append_pointer(parent_loc.ptr, map_key)
+    compile_loc(mut c, pi_schema.resolver.SchemaLoc { doc_id: parent_loc.doc_id, ptr: pi_schema.resolver.append_pointer(mp, entry_key) }, base)
+}
+
+priv fn compile_child_val(
+    mut c: Compiler,
+    val: std.json.Value,
+    loc_opt: Option<pi_schema.resolver.SchemaLoc>,
+    seg: str,
+    base: str,
+) -> Result<u32, CompileErr> {
+    match loc_opt {
+        .Some(loc) => compile_child(mut c, loc, seg, base),
+        .None => compile_direct_val(mut c, val),
+    }
+}
+
+priv fn compile_idx_child_val(
+    mut c: Compiler,
+    val: std.json.Value,
+    loc_opt: Option<pi_schema.resolver.SchemaLoc>,
+    arr_key: str,
+    idx: u64,
+    base: str,
+) -> Result<u32, CompileErr> {
+    match loc_opt {
+        .Some(loc) => compile_idx_child(mut c, loc, arr_key, idx, base),
+        .None => compile_direct_val(mut c, val),
+    }
+}
+
+priv fn compile_map_child_val(
+    mut c: Compiler,
+    val: std.json.Value,
+    loc_opt: Option<pi_schema.resolver.SchemaLoc>,
+    map_key: str,
+    entry_key: str,
+    base: str,
+) -> Result<u32, CompileErr> {
+    match loc_opt {
+        .Some(loc) => compile_map_child(mut c, loc, map_key, entry_key, base),
+        .None => compile_direct_val(mut c, val),
+    }
+}
+
+priv fn build_node(mut c: Compiler, val: std.json.Value, loc: pi_schema.resolver.SchemaLoc, base: str) -> Result<u32, CompileErr> {
+    if c.draft == .Draft7 {
+        if obj_str(val, "$$ref") is .Some(ref_str) {
+            return compile_ref(mut c, ref_str, base)
+        }
+    }
+    if c.draft != .Draft7 && (val.get_view("unevaluatedProperties").is_some() || val.get_view("unevaluatedItems").is_some()) {
+        let ann_id = compile_ann(mut c, loc, base)?
+        return .Ok(push_node(mut c, .WithFreshAnnotations { ann_id: ann_id }))
+    }
+    let plain_id = compile_plain(mut c, val, .Some(loc.clone()), base)?
+    if c.dynamic && is_res(mut c, loc, base) {
+        let uri_id = record_scope_uri(mut c, base)
+        return .Ok(push_node(mut c, .Scoped { uri_id: uri_id, inner: plain_id }))
+    }
+    .Ok(plain_id)
+}
+
+priv fn is_res(mut c: Compiler, loc: pi_schema.resolver.SchemaLoc, base: str) -> bool {
+    let taken = std.mem.replace(mut c.r, .None)
+    match taken {
+        .Some(res) => {
+            let out = res.is_resource(loc, base)
+            c.r = .Some(move res)
+            out
+        },
+        .None => false,
+    }
+}
+
+priv fn compile_plain(mut c: Compiler, val: std.json.Value, loc_opt: Option<pi_schema.resolver.SchemaLoc>, base: str) -> Result<u32, CompileErr> {
+    let parts: Vec<u32> = []
+    let types_opt = extract_type_list(val)
+    let single: Option<str> = match types_opt {
+        .Some(ts) if ts.len() == 1u64 => .Some(ts[0u64].clone()),
+        _ => .None,
+    }
+    let is_bytes = single == .Some("bytes")
+    let is_str = single == .Some("string")
+    let is_num = single == .Some("number")
+    let is_int = single == .Some("integer")
+    let is_arr = single == .Some("array")
+    let is_obj = single == .Some("object")
+
+    let type_in_group = false
+    if is_bytes {
+        let raw_min = opt_u64_num(val, "minLength") ?? 0u64
+        let min_b = if raw_min >= pi_schema.checks.NO_IDX.to_u64() {
+            pi_schema.checks.NO_IDX - 1u32
+        } else {
+            raw_min.to_u32()
+        }
+        let max_b = match opt_u64_max(val, "maxLength") {
+            .Some(mx) if mx < pi_schema.checks.NO_IDX.to_u64() => mx.to_u32(),
+            _ => pi_schema.checks.NO_IDX,
+        }
+        parts.push(push_node(mut c, .Bytes { min: min_b, max: max_b }))
+        type_in_group = true
+    } else {
+        let str_node = compile_string_group(mut c, val, is_str)?
+        if str_node is .Some(sid) {
+            parts.push(sid)
+        }
+        let num_mode: u8 = if is_num { 1u8 } else if is_int { 2u8 } else { 0u8 }
+        let num_node = compile_number_group(mut c, val, num_mode)
+        if num_node is .Some(nid) {
+            parts.push(nid)
+        }
+        let obj_node = compile_object_group(mut c, val, loc_opt, base, is_obj)?
+        if obj_node is .Some(oid) {
+            parts.push(oid)
+        }
+        let arr_node = compile_array_group(mut c, val, loc_opt, base, is_arr)?
+        if arr_node is .Some(aid) {
+            parts.push(aid)
+        }
+        type_in_group = (is_str && str_node.is_some())
+            || ((is_num || is_int) && num_node.is_some())
+            || (is_obj && obj_node.is_some())
+            || (is_arr && arr_node.is_some())
+    }
+    if types_opt is .Some(ts) && !type_in_group {
+        let type_id = compile_type_check(mut c, ts)
+        let new_parts: Vec<u32> = []
+        new_parts.push(type_id)
+        for i in 0u64..parts.len() {
+            new_parts.push(parts[i])
+        }
+        parts = move new_parts
+    }
+    compile_in_place(mut c, val, loc_opt, base, mut parts)?
+    .Ok(make_and(mut c, move parts))
+}
+
+priv fn make_and(mut c: Compiler, move parts: Vec<u32>) -> u32 {
+    if parts.is_empty() {
+        c.always_id
+    } else if parts.len() == 1u64 {
+        parts[0u64]
+    } else {
+        let span = push_ids(mut c, parts)
+        push_node(mut c, .And { ids: span })
+    }
+}
+
+priv fn compile_type_check(mut c: Compiler, types: [str]) -> u32 {
+    if types.len() == 1u64 {
+        return match types[0u64] {
+            "string" => c.str_id,
+            "number" => c.num_id,
+            "integer" => c.int_id,
+            "boolean" => c.bool_id,
+            "null" => c.null_id,
+            "array" => c.arr_id,
+            "object" => c.obj_id,
+            _ => c.never_id,
+        }
+    }
+    let mask = pi_schema.checks.type_mask(types)
+    push_node(mut c, .Leaf { leaf: .TypeMask { mask: mask } })
+}
+
+priv fn compile_const(mut c: Compiler, cv: std.json.Value) -> u32 {
+    match cv {
+        .Str { value: s } => {
+            let (off, ln) = push_buf_str(mut c, s)
+            push_node(mut c, .ConstStr { off: off, len: ln })
+        },
+        .Bool { value: b } => push_node(mut c, .Leaf { leaf: .ConstBool { value: b } }),
+        .Null => push_node(mut c, .Leaf { leaf: .ConstNull }),
+        .Number { value: num } => {
+            let nb = pi_schema.checks.NumBound.from_text(num.text)
+            if nb.i is .Some(iv) {
+                push_node(mut c, .ConstI64 { lo: pi_schema.checks.i64_lo(iv), hi: pi_schema.checks.i64_hi(iv) })
+            } else {
+                let bound_id = push_bound(mut c, move nb)
+                let val_id = push_val(mut c, cv.clone())
+                push_node(mut c, .Const { val_id: val_id, bound_id: bound_id })
+            }
+        },
+        _ => {
+            let val_id = push_val(mut c, cv.clone())
+            push_node(mut c, .Const { val_id: val_id, bound_id: pi_schema.checks.NO_IDX })
+        },
+    }
+}
+
+priv fn compile_in_place(mut c: Compiler, val: std.json.Value, loc_opt: Option<pi_schema.resolver.SchemaLoc>, base: str, mut parts: Vec<u32>) -> Result<(), CompileErr> {
+    if val.get_view("enum") is .Some(.List { items }) {
+        parts.push(compile_enum(mut c, std.buf.view_of(items)))
+    }
+    if val.get_view("const") is .Some(cv) {
+        parts.push(compile_const(mut c, cv))
+    }
+    if val.get_view("allOf") is .Some(.List { items }) {
+        let all_parts: Vec<u32> = []
+        for i in 0u64..items.len() {
+            all_parts.push(compile_idx_child_val(mut c, items[i], loc_opt, "allOf", i, base)?)
+        }
+        parts.push(make_and(mut c, move all_parts))
+    }
+    if val.get_view("anyOf") is .Some(.List { items }) {
+        parts.push(compile_union(mut c, std.buf.view_of(items), loc_opt, "anyOf", base, false)?)
+    }
+    if val.get_view("oneOf") is .Some(.List { items }) {
+        parts.push(compile_union(mut c, std.buf.view_of(items), loc_opt, "oneOf", base, true)?)
+    }
+    if val.get_view("not") is .Some(nv) {
+        let inner = compile_child_val(mut c, nv, loc_opt, "not", base)?
+        parts.push(push_node(mut c, .Not { inner: inner }))
+    }
+    if val.get_view("if") is .Some(iv) && (val.get_view("then").is_some() || val.get_view("else").is_some()) {
+        let cond = compile_child_val(mut c, iv, loc_opt, "if", base)?
+        let then_n = match val.get_view("then") {
+            .Some(tv) => compile_child_val(mut c, tv, loc_opt, "then", base)?,
+            .None => c.always_id,
+        }
+        let else_n = match val.get_view("else") {
+            .Some(ev) => compile_child_val(mut c, ev, loc_opt, "else", base)?,
+            .None => c.always_id,
+        }
+        let if_id = push_if(mut c, cond, then_n, else_n)
+        parts.push(push_node(mut c, .If { if_id: if_id }))
+    }
+    if loc_opt.is_some() {
+        if obj_str(val, "$$ref") is .Some(ref_str) {
+            parts.push(compile_ref(mut c, ref_str, base)?)
+        }
+        if c.draft != .Draft7 {
+            if obj_str(val, "$$dynamicRef") is .Some(dref) {
+                parts.push(compile_dynamic_ref(mut c, dref, base)?)
+            }
         }
     }
     .Ok(())
+}
+
+priv fn compile_enum(mut c: Compiler, items: [std.json.Value]) -> u32 {
+    let prims: Vec<std.json.Value> = []
+    let objs: Vec<std.json.Value> = []
+    let str_count: u64 = 0u64
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Str { .. } => {
+                str_count += 1u64
+                prims.push(items[i].clone())
+            },
+            .Null | .Bool { .. } | .Number { .. } => { prims.push(items[i].clone()) },
+            .List { .. } | .Object { .. } => { objs.push(items[i].clone()) },
+        }
+    }
+    if str_count == items.len() && str_count <= 8u64 {
+        let span = push_enum_strs(mut c, items)
+        return push_node(mut c, .EnumStrs { span: span })
+    }
+    let str_set: Option<std.SecureMap<str, ()>> = if str_count > 8u64 && str_count == prims.len() {
+        let key = get_sip_key(mut c, "enum", str_count)
+        let set = std.SecureMap.with_key<str, ()>(key)
+        for i in 0u64..prims.len() {
+            if prims[i] is .Str { value: s } {
+                set.insert(s.clone(), ())
+            }
+        }
+        .Some(move set)
+    } else {
+        .None
+    }
+    let p_span = push_vals(mut c, prims)
+    let o_span = push_vals(mut c, objs)
+    ensure_rare(mut c)
+    let enum_id = c.plan.rare[0u64].enums.len().to_u32()
+    c.plan.rare[0u64].enums.push(pi_schema.checks.EnumData { prims: p_span, str_set: move str_set, objs: o_span })
+    push_node(mut c, .Enum { enum_id: enum_id })
+}
+
+priv fn finish_union(mut c: Compiler, branch_ids: [u32], exactly_one: bool) -> u32 {
+    if exactly_one {
+        let span = push_ids(mut c, branch_ids)
+        return push_node(mut c, .OneOf { ids: span })
+    }
+    let mask = 0u32
+    let rest: Vec<u32> = []
+    for i in 0u64..branch_ids.len() {
+        let bit = bare_type_bit_of_id(c, branch_ids[i])
+        if bit != 0u32 {
+            mask = mask | bit
+        } else {
+            rest.push(branch_ids[i])
+        }
+    }
+    if mask == 0u32 {
+        let span = push_ids(mut c, rest)
+        push_node(mut c, .AnyOf { ids: span })
+    } else if rest.is_empty() {
+        push_node(mut c, .Leaf { leaf: .TypeMask { mask: mask } })
+    } else {
+        let span = push_ids(mut c, rest)
+        push_node(mut c, .MaskedAny { mask: mask, rest: span })
+    }
+}
+
+priv fn compile_union(mut c: Compiler, branches: [std.json.Value], loc_opt: Option<pi_schema.resolver.SchemaLoc>, kw: str, base: str, exactly_one: bool) -> Result<u32, CompileErr> {
+    if try_const_union(mut c, branches, exactly_one) is .Some(cid) {
+        return .Ok(cid)
+    }
+    match loc_opt {
+        .Some(loc) => {
+            if try_tagged_union(mut c, branches, loc, kw, base)? is .Some(tid) {
+                return .Ok(tid)
+            }
+        },
+        .None => {
+            if try_tagged_union_vals(branches) is .Some((disc_key, tags, all_str)) {
+                let t_branches: Vec<pi_schema.checks.TaggedBranch> = []
+                for bi in 0u64..branches.len() {
+                    let nid = compile_direct_val(mut c, branches[bi])?
+                    t_branches.push(make_tagged_branch(mut c, tags[bi], nid))
+                }
+                return .Ok(finish_tagged_union(mut c, move disc_key, move t_branches, all_str))
+            }
+        },
+    }
+    let branch_ids: Vec<u32> = []
+    for i in 0u64..branches.len() {
+        branch_ids.push(compile_idx_child_val(mut c, branches[i], loc_opt, kw, i, base)?)
+    }
+    .Ok(finish_union(mut c, branch_ids, exactly_one))
+}
+
+priv fn try_const_union(mut c: Compiler, branches: [std.json.Value], exactly_one: bool) -> Option<u32> {
+    let prims: Vec<std.json.Value> = []
+    let str_count = 0u64
+    for i in 0u64..branches.len() {
+        let .Object { keys, values } = branches[i] else {
+            return .None
+        }
+        let found_const: Option<std.json.Value> = .None
+        for j in 0u64..keys.len() {
+            let k = keys[j]
+            if k == "const" {
+                found_const = .Some(values[j].clone())
+            } else if !is_neutral_keyword(k) {
+                return .None
+            }
+        }
+        let .Some(cv) = found_const else {
+            return .None
+        }
+        if cv is .List { .. } || cv is .Object { .. } {
+            return .None
+        }
+        if exactly_one {
+            for p in 0u64..prims.len() {
+                if pi_schema.checks.deep_equal(prims[p], cv) {
+                    return .None
+                }
+            }
+        }
+        if cv is .Str { .. } {
+            str_count += 1u64
+        }
+        prims.push(move cv)
+    }
+    if str_count == prims.len() && str_count <= 8u64 {
+        let span = push_enum_strs(mut c, prims)
+        return .Some(push_node(mut c, .EnumStrs { span: span }))
+    }
+    let str_set: Option<std.SecureMap<str, ()>> = if str_count > 8u64 && str_count == prims.len() {
+        let key = get_sip_key(mut c, "const_union", str_count)
+        let set = std.SecureMap.with_key<str, ()>(key)
+        for i in 0u64..prims.len() {
+            if prims[i] is .Str { value: s } {
+                set.insert(s.clone(), ())
+            }
+        }
+        .Some(move set)
+    } else {
+        .None
+    }
+    let p_span = push_vals(mut c, prims)
+    ensure_rare(mut c)
+    let enum_id = c.plan.rare[0u64].enums.len().to_u32()
+    c.plan.rare[0u64].enums.push(pi_schema.checks.EnumData { prims: p_span, str_set: move str_set, objs: pi_schema.checks.Span { start: 0u32, len: 0u32 } })
+    .Some(push_node(mut c, .Enum { enum_id: enum_id }))
+}
+
+priv fn try_tagged_union_vals(resolved_vals: [std.json.Value]) -> Option<(str, Vec<std.json.Value>, bool)> {
+    if resolved_vals.len() < 2u64 {
+        return .None
+    }
+    let .Some(.Object { keys: first_keys, .. }) = resolved_vals[0u64].get_view("properties") else {
+        return .None
+    }
+    for ki in 0u64..first_keys.len() {
+        let disc_key = first_keys[ki].clone()
+        let tags: Vec<std.json.Value> = []
+        let all_str = true
+        let ok = true
+        for bi in 0u64..resolved_vals.len() {
+            match extract_tag_const(resolved_vals[bi], disc_key) {
+                .Some(tv) => {
+                    for prev in 0u64..tags.len() {
+                        if pi_schema.checks.deep_equal(tags[prev], tv) {
+                            ok = false
+                            break
+                        }
+                    }
+                    if !ok {
+                        break
+                    }
+                    if !(tv is .Str { .. }) {
+                        all_str = false
+                    }
+                    tags.push(move tv)
+                },
+                .None => {
+                    ok = false
+                    break
+                },
+            }
+        }
+        if ok {
+            return .Some((move disc_key, move tags, all_str))
+        }
+    }
+    .None
+}
+
+priv fn make_tagged_branch(mut c: Compiler, tv: std.json.Value, node_id: u32) -> pi_schema.checks.TaggedBranch {
+    match tv {
+        .Str { value: s } => {
+            let (off, ln) = push_buf_str(mut c, s)
+            let first = if ln > 0u32 { s.byte(0u64) } else { 0u8 }
+            pi_schema.checks.TaggedBranch {
+                tag_str_off: off,
+                tag_str_len: ln,
+                first_byte: first,
+                tag_bool: .None,
+                tag_null: false,
+                tag_bound_id: pi_schema.checks.NO_IDX,
+                node_id: node_id,
+            }
+        },
+        .Bool { value: bv } => pi_schema.checks.TaggedBranch {
+            tag_str_off: pi_schema.checks.NO_IDX,
+            tag_str_len: 0u32,
+            first_byte: 0u8,
+            tag_bool: .Some(bv),
+            tag_null: false,
+            tag_bound_id: pi_schema.checks.NO_IDX,
+            node_id: node_id,
+        },
+        .Null => pi_schema.checks.TaggedBranch {
+            tag_str_off: pi_schema.checks.NO_IDX,
+            tag_str_len: 0u32,
+            first_byte: 0u8,
+            tag_bool: .None,
+            tag_null: true,
+            tag_bound_id: pi_schema.checks.NO_IDX,
+            node_id: node_id,
+        },
+        .Number { value: nv } => {
+            let bid = push_bound(mut c, pi_schema.checks.NumBound.from_text(nv.text))
+            pi_schema.checks.TaggedBranch {
+                tag_str_off: pi_schema.checks.NO_IDX,
+                tag_str_len: 0u32,
+                first_byte: 0u8,
+                tag_bool: .None,
+                tag_null: false,
+                tag_bound_id: bid,
+                node_id: node_id,
+            }
+        },
+        _ => pi_schema.checks.TaggedBranch {
+            tag_str_off: pi_schema.checks.NO_IDX,
+            tag_str_len: 0u32,
+            first_byte: 0u8,
+            tag_bool: .None,
+            tag_null: false,
+            tag_bound_id: pi_schema.checks.NO_IDX,
+            node_id: node_id,
+        },
+    }
+}
+
+priv fn finish_tagged_union(mut c: Compiler, move disc_key: str, move t_branches: Vec<pi_schema.checks.TaggedBranch>, all_str: bool) -> u32 {
+    let str_map: Option<std.SecureMap<str, u32>> = if all_str && t_branches.len() > 8u64 {
+        let key = get_sip_key(mut c, disc_key, t_branches.len())
+        let m = std.SecureMap.with_key<str, u32>(key)
+        let sb = c.plan.str_buf.view_of()
+        for bi in 0u64..t_branches.len() {
+            let br = t_branches[bi]
+            if br.tag_str_off != pi_schema.checks.NO_IDX {
+                let st = br.tag_str_off.to_u64()
+                if (try std.text.from_utf8_slice(sb[st..(st + br.tag_str_len.to_u64())])) is .Ok(ks) {
+                    m.insert(move ks, br.node_id)
+                }
+            }
+        }
+        .Some(move m)
+    } else {
+        .None
+    }
+    ensure_rare(mut c)
+    let tid = c.plan.rare[0u64].tagged_unions.len().to_u32()
+    c.plan.rare[0u64].tagged_unions.push(pi_schema.checks.TaggedUnionData {
+        key: move disc_key,
+        branches: move t_branches,
+        str_map: move str_map,
+        all_str: all_str,
+    })
+    push_node(mut c, .TaggedUnion { tagged_id: tid })
+}
+
+priv fn try_tagged_union(mut c: Compiler, branches: [std.json.Value], loc: pi_schema.resolver.SchemaLoc, kw: str, base: str) -> Result<Option<u32>, CompileErr> {
+    if branches.len() < 2u64 {
+        return .Ok(.None)
+    }
+    let resolved_vals: Vec<std.json.Value> = []
+    for i in 0u64..branches.len() {
+        let b = branches[i]
+        let .Object { keys, .. } = b else {
+            return .Ok(.None)
+        }
+        if keys.len() == 1u64 && keys[0u64] == "$$ref" {
+            let .Some(ref_str) = obj_str(b, "$$ref") else {
+                return .Ok(.None)
+            }
+            let b_loc_ptr = pi_schema.resolver.append_pointer(loc.ptr, kw)
+            b_loc_ptr.push("/$i")
+            let b_loc = pi_schema.resolver.SchemaLoc { doc_id: loc.doc_id, ptr: move b_loc_ptr }
+            let b_base = res_base_for(mut c, b_loc, base)
+            let resolved = res_resolve(mut c, ref_str, b_base)?
+            let .Some(rv) = res_get_cloned(c, resolved.loc) else { return .Ok(.None) }
+            if !(rv is .Object { .. }) {
+                return .Ok(.None)
+            }
+            resolved_vals.push(move rv)
+        } else {
+            resolved_vals.push(b.clone())
+        }
+    }
+    let .Some((disc_key, tags, all_str)) = try_tagged_union_vals(resolved_vals) else {
+        return .Ok(.None)
+    }
+    let t_branches: Vec<pi_schema.checks.TaggedBranch> = []
+    for bi in 0u64..branches.len() {
+        let nid = compile_idx_child(mut c, loc, kw, bi, base)?
+        t_branches.push(make_tagged_branch(mut c, tags[bi], nid))
+    }
+    .Ok(.Some(finish_tagged_union(mut c, move disc_key, move t_branches, all_str)))
+}
+
+priv fn extract_tag_const(branch: std.json.Value, key: str) -> Option<std.json.Value> {
+    if obj_str(branch, "type") != .Some("object") {
+        return .None
+    }
+    let has_req = false
+    if branch.get_view("required") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value: s } && s == key {
+                has_req = true
+                break
+            }
+        }
+    }
+    if !has_req {
+        return .None
+    }
+    let .Some(props_v) = branch.get_view("properties") else { return .None }
+    let .Some(prop_v) = props_v.get_view(key) else { return .None }
+    let .Some(cv) = prop_v.get_view("const") else { return .None }
+    if cv is .List { .. } || cv is .Object { .. } {
+        return .None
+    }
+    .Some(cv.to_owned())
+}
+
+priv fn compile_ref(mut c: Compiler, ref_str: str, base: str) -> Result<u32, CompileErr> {
+    let target = res_resolve(mut c, ref_str, base)?
+    let node_id = compile_loc(mut c, target.loc, target.base)?
+    if c.dynamic && target.base != base {
+        let uri_id = record_scope_uri(mut c, target.base)
+        return .Ok(push_node(mut c, .Scoped { uri_id: uri_id, inner: node_id }))
+    }
+    .Ok(node_id)
+}
+
+priv fn bookended(mut c: Compiler, ref_str: str, base: str) -> Result<Option<(pi_schema.resolver.Resolved, str)>, CompileErr> {
+    let initial = res_resolve(mut c, ref_str, base)?
+    let uri = pi_schema.resolver.resolve_uri(ref_str, base)
+    let doc = pi_schema.resolver.document_of(uri)
+    let name = if uri.len() > doc.len() { uri[(doc.len() + 1u64)..uri.len()].clone() } else { "" }
+    let anchored = match c.r {
+        .Some(res) => match res.get_view(initial.loc) {
+            .Some(iv) => obj_str(iv, "$$dynamicAnchor") == .Some(name.clone()),
+            .None => false,
+        },
+        .None => false,
+    }
+    if name.is_empty() || name.starts_with("/") || !anchored {
+        return .Ok(.None)
+    }
+    if !c.dynamic {
+        return .Err(.Restart)
+    }
+    .Ok(.Some((move initial, move name)))
+}
+
+priv fn compile_dynamic_ref(mut c: Compiler, ref_str: str, base: str) -> Result<u32, CompileErr> {
+    let .Some((initial, name)) = bookended(mut c, ref_str, base)? else {
+        return compile_ref(mut c, ref_str, base)
+    }
+    if c.needed_dyn_set.insert(name.clone()) {
+        c.needed_dyn_names.push(name.clone())
+    }
+    let fallback = compile_loc(mut c, initial.loc, initial.base)?
+    let (name_off, name_len) = push_buf_str(mut c, name)
+    .Ok(push_node(mut c, .DynamicRef { name_off: name_off, name_len: name_len, fallback: fallback }))
+}
+
+priv fn compile_string_group(mut c: Compiler, val: std.json.Value, strict: bool) -> Result<Option<u32>, CompileErr> {
+    let min_raw = opt_u64_num(val, "minLength") ?? 0u64
+    let min_u = if min_raw >= pi_schema.checks.NO_IDX.to_u64() { pi_schema.checks.NO_IDX - 1u32 } else { min_raw.to_u32() }
+    let max_u = match opt_u64_max(val, "maxLength") {
+        .Some(mx) if mx < pi_schema.checks.NO_IDX.to_u64() => mx.to_u32(),
+        _ => pi_schema.checks.NO_IDX,
+    }
+    let regex_id = match obj_str(val, "pattern") {
+        .Some(pat) => intern_regex(mut c, pat)?,
+        .None => pi_schema.checks.NO_IDX,
+    }
+    let format_id = match obj_str(val, "format") {
+        .Some(fname) => match c.formats.resolve(fname) {
+            .Some(f) => push_format_fn(mut c, f),
+            .None => pi_schema.checks.NO_IDX,
+        },
+        .None => pi_schema.checks.NO_IDX,
+    }
+    if min_u == 0u32 && max_u == pi_schema.checks.NO_IDX && regex_id == pi_schema.checks.NO_IDX && format_id == pi_schema.checks.NO_IDX {
+        return .Ok(.None)
+    }
+    let sc_id = c.plan.str_checks.len().to_u32()
+    c.plan.str_checks.push(pi_schema.checks.CompactStrCheck {
+        strict: strict,
+        min: min_u,
+        max: max_u,
+        regex_id: regex_id,
+        format_id: format_id,
+    })
+    .Ok(.Some(push_node(mut c, .StringCheck { str_check_id: sc_id })))
+}
+
+priv fn opt_bound_i64(val: std.json.Value, key: str) -> (bool, i64) {
+    match val.get_view(key) {
+        .Some(.Number { value: num }) => match pi_schema.checks.NumBound.from_text(num.text).i {
+            .Some(i) => (true, i),
+            .None => (false, 0i64),
+        },
+        _ => (false, 0i64),
+    }
+}
+
+priv fn compile_number_group(mut c: Compiler, val: std.json.Value, mode: u8) -> Option<u32> {
+    let has_min = val.get_view("minimum") is .Some(.Number { .. })
+    let has_max = val.get_view("maximum") is .Some(.Number { .. })
+    let has_xmin = val.get_view("exclusiveMinimum") is .Some(.Number { .. })
+    let has_xmax = val.get_view("exclusiveMaximum") is .Some(.Number { .. })
+    let has_mult = val.get_view("multipleOf") is .Some(.Number { .. })
+    if !has_min && !has_max && !has_xmin && !has_xmax && !has_mult {
+        return .None
+    }
+    let can_inline = !has_mult && !(has_min && has_xmin) && !(has_max && has_xmax)
+    if can_inline {
+        let flags: u8 = 0u8
+        let lo: i64 = 0i64
+        let hi: i64 = 0i64
+        let ok = true
+        if has_min {
+            let (lok, lv) = opt_bound_i64(val, "minimum")
+            if lok {
+                flags = flags | 1u8
+                lo = lv
+            } else {
+                ok = false
+            }
+        } else if has_xmin {
+            let (lok, lv) = opt_bound_i64(val, "exclusiveMinimum")
+            if lok {
+                flags = flags | 3u8
+                lo = lv
+            } else {
+                ok = false
+            }
+        }
+        if has_max {
+            let (hok, hv) = opt_bound_i64(val, "maximum")
+            if hok {
+                flags = flags | 4u8
+                hi = hv
+            } else {
+                ok = false
+            }
+        } else if has_xmax {
+            let (hok, hv) = opt_bound_i64(val, "exclusiveMaximum")
+            if hok {
+                flags = flags | 12u8
+                hi = hv
+            } else {
+                ok = false
+            }
+        }
+        if ok {
+            let nid = c.plan.num_bounds.len().to_u32()
+            c.plan.num_bounds.push(pi_schema.checks.CompactNumBounds {
+                lo: lo,
+                hi: hi,
+                mode: mode,
+                flags: flags,
+                rare_id: pi_schema.checks.NO_IDX,
+            })
+            return .Some(push_node(mut c, .NumberCheck { num_id: nid }))
+        }
+    }
+    let min = opt_bound_idx(mut c, val, "minimum")
+    let max = opt_bound_idx(mut c, val, "maximum")
+    let xmin = opt_bound_idx(mut c, val, "exclusiveMinimum")
+    let xmax = opt_bound_idx(mut c, val, "exclusiveMaximum")
+    let mult = opt_bound_idx(mut c, val, "multipleOf")
+    ensure_rare(mut c)
+    let rare_id = c.plan.rare[0u64].num_bounds.len().to_u32()
+    c.plan.rare[0u64].num_bounds.push(pi_schema.checks.NumBoundsData {
+        mode: mode,
+        min: min,
+        max: max,
+        xmin: xmin,
+        xmax: xmax,
+        multiple_of: mult,
+    })
+    let nid = c.plan.num_bounds.len().to_u32()
+    c.plan.num_bounds.push(pi_schema.checks.CompactNumBounds {
+        lo: 0i64,
+        hi: 0i64,
+        mode: mode,
+        flags: 16u8,
+        rare_id: rare_id,
+    })
+    .Some(push_node(mut c, .NumberCheck { num_id: nid }))
+}
+
+priv fn compile_object_group(mut c: Compiler, val: std.json.Value, loc_opt: Option<pi_schema.resolver.SchemaLoc>, base: str, strict: bool) -> Result<Option<u32>, CompileErr> {
+    let only_core = val.get_view("propertyNames").is_none()
+        && val.get_view("minProperties").is_none()
+        && val.get_view("maxProperties").is_none()
+        && val.get_view("dependentRequired").is_none()
+        && val.get_view("dependentSchemas").is_none()
+        && val.get_view("dependencies").is_none()
+    let guard: pi_schema.checks.Guard = if only_core {
+        if strict { .Strict } else { .Loose }
+    } else {
+        .None
+    }
+    let core = compile_object_core(mut c, val, loc_opt, base, guard)?
+    if core.is_some() && only_core {
+        return .Ok(core)
+    }
+    let parts: Vec<u32> = []
+    if core is .Some(cid) {
+        parts.push(cid)
+    }
+    if val.get_view("propertyNames") is .Some(pnv) {
+        let pn_id = compile_child_val(mut c, pnv, loc_opt, "propertyNames", base)?
+        parts.push(push_node(mut c, .PropertyNames { check: pn_id }))
+    }
+    let min_p = opt_u64_num(val, "minProperties")
+    let max_p = opt_u64_max(val, "maxProperties")
+    if min_p.is_some() || max_p.is_some() {
+        let rid = push_range(mut c, min_p ?? 0u64, max_p)
+        parts.push(push_node(mut c, .PropertyCount { range_id: rid }))
+    }
+    let dep_req_start = if c.plan.rare.is_empty() { 0u32 } else { c.plan.rare[0u64].dep_required.len().to_u32() }
+    let dep_sch_start = if c.plan.rare.is_empty() { 0u32 } else { c.plan.rare[0u64].dep_schemas.len().to_u32() }
+    if c.draft != .Draft7 {
+        if val.get_view("dependentRequired") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                if values[i] is .List { items } {
+                    let reqs = push_rare_str_list_arena(mut c, std.buf.view_of(items))
+                    ensure_rare(mut c)
+                    c.plan.rare[0u64].dep_required.push(pi_schema.checks.DepRequiredEntry { trigger: keys[i].clone(), reqs: reqs })
+                }
+            }
+        }
+        if val.get_view("dependentSchemas") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                let sid = compile_map_child_val(mut c, values[i], loc_opt, "dependentSchemas", keys[i], base)?
+                ensure_rare(mut c)
+                c.plan.rare[0u64].dep_schemas.push(pi_schema.checks.DepSchemaEntry { trigger: keys[i].clone(), node_id: sid })
+            }
+        }
+    }
+    if val.get_view("dependencies") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            match values[i] {
+                .List { items } => {
+                    let reqs = push_rare_str_list_arena(mut c, std.buf.view_of(items))
+                    ensure_rare(mut c)
+                    c.plan.rare[0u64].dep_required.push(pi_schema.checks.DepRequiredEntry { trigger: keys[i].clone(), reqs: reqs })
+                },
+                _ => {
+                    let sid = compile_map_child_val(mut c, values[i], loc_opt, "dependencies", keys[i], base)?
+                    ensure_rare(mut c)
+                    c.plan.rare[0u64].dep_schemas.push(pi_schema.checks.DepSchemaEntry { trigger: keys[i].clone(), node_id: sid })
+                },
+            }
+        }
+    }
+    let dep_req_len = (if c.plan.rare.is_empty() { 0u32 } else { c.plan.rare[0u64].dep_required.len().to_u32() }) - dep_req_start
+    if dep_req_len > 0u32 {
+        parts.push(push_node(mut c, .DependentRequired { span: pi_schema.checks.Span { start: dep_req_start, len: dep_req_len } }))
+    }
+    let dep_sch_len = (if c.plan.rare.is_empty() { 0u32 } else { c.plan.rare[0u64].dep_schemas.len().to_u32() }) - dep_sch_start
+    if dep_sch_len > 0u32 {
+        parts.push(push_node(mut c, .DependentSchemas { span: pi_schema.checks.Span { start: dep_sch_start, len: dep_sch_len } }))
+    }
+    if parts.is_empty() {
+        return .Ok(if strict { .Some(c.obj_id) } else { .None })
+    }
+    let inner = make_and(mut c, move parts)
+    .Ok(.Some(push_node(mut c, .GuardObject { inner: inner, strict: strict })))
+}
+
+priv fn compile_object_core(mut c: Compiler, val: std.json.Value, loc_opt: Option<pi_schema.resolver.SchemaLoc>, base: str, guard: pi_schema.checks.Guard) -> Result<Option<u32>, CompileErr> {
+    let props_view = val.get_view("properties")
+    let pats_view = val.get_view("patternProperties")
+    let req_list = collect_unique_required(val)
+    let add_v = val.get_view("additionalProperties")
+    let add_absent_or_true = match add_v {
+        .None => true,
+        .Some(.Bool { value: true }) => true,
+        .Some(_) => false,
+    }
+    let add_is_false = add_v is .Some(.Bool { value: false })
+    let n_keys = match props_view {
+        .Some(.Object { keys, .. }) => keys.len(),
+        _ => 0u64,
+    }
+    let has_pats = match pats_view {
+        .Some(.Object { keys, .. }) => keys.len() > 0u64,
+        _ => false,
+    }
+    if n_keys == 0u64 && req_list.is_empty() && !has_pats && add_absent_or_true {
+        return .Ok(.None)
+    }
+    let props_start = c.plan.props.len()
+    if n_keys > 0u64 {
+        c.plan.props.reserve(n_keys)
+        for _ in 0u64..n_keys {
+            c.plan.props.push(pi_schema.checks.DeclaredProp { key: "", leaf: .Always, required: false })
+        }
+    }
+    let props_span = pi_schema.checks.Span { start: props_start.to_u32(), len: n_keys.to_u32() }
+    let req_count = 0u32
+    if props_view is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let child_id = compile_map_child_val(mut c, values[i], loc_opt, "properties", k, base)?
+            let leaf = leaf_of_node(mut c, child_id)
+            let is_req = vec_contains_str(req_list, k)
+            if is_req {
+                req_count += 1u32
+            }
+            c.plan.props[props_start + i] = pi_schema.checks.DeclaredProp { key: k.clone(), leaf: leaf, required: is_req }
+        }
+    }
+    let extra_req: Vec<str> = []
+    for i in 0u64..req_list.len() {
+        let found = for pi in 0u64..n_keys {
+            if c.plan.props[props_start + pi].key == req_list[i] {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            extra_req.push(req_list[i].clone())
+        }
+    }
+    if !has_pats && extra_req.is_empty() && (add_absent_or_true || add_is_false) {
+        return .Ok(.Some(push_node(mut c, .DeclaredObject {
+            props: props_span,
+            required_count: req_count,
+            closed: add_is_false,
+            guard: guard,
+        })))
+    }
+    let key = get_sip_key(mut c, base, n_keys)
+    let known = std.SecureMap.with_key<str, ()>(key)
+    for pi in 0u64..n_keys {
+        known.insert(c.plan.props[props_start + pi].key.clone(), ())
+    }
+    let er_span = push_rare_strs_slice(mut c, extra_req)
+    let patterns: Vec<pi_schema.checks.PatternCheck> = []
+    if pats_view is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let rid = intern_regex_for(mut c, keys[i], "patternProperties")?
+            let nid = compile_map_child_val(mut c, values[i], loc_opt, "patternProperties", keys[i], base)?
+            patterns.push(pi_schema.checks.PatternCheck { regex_id: rid, node_id: nid })
+        }
+    }
+    let additional = if add_absent_or_true {
+        pi_schema.checks.NO_IDX
+    } else {
+        match add_v {
+            .Some(av) => compile_child_val(mut c, av, loc_opt, "additionalProperties", base)?,
+            .None => pi_schema.checks.NO_IDX,
+        }
+    }
+    ensure_rare(mut c)
+    let open_id = c.plan.rare[0u64].open_objects.len().to_u32()
+    c.plan.rare[0u64].open_objects.push(pi_schema.checks.OpenObjectData {
+        props: props_span,
+        known: move known,
+        extra_required: er_span,
+        patterns: move patterns,
+        additional: additional,
+        guard: guard,
+    })
+    .Ok(.Some(push_node(mut c, .OpenObject { open_id: open_id })))
+}
+
+priv fn compile_array_group(mut c: Compiler, val: std.json.Value, loc_opt: Option<pi_schema.resolver.SchemaLoc>, base: str, strict: bool) -> Result<Option<u32>, CompileErr> {
+    let prefix: Vec<u32> = []
+    let rest_opt: Option<u32> = .None
+    if val.get_view("items") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            prefix.push(compile_idx_child_val(mut c, items[i], loc_opt, "items", i, base)?)
+        }
+        if val.get_view("additionalItems") is .Some(av) && !(av is .Bool { value: true }) {
+            rest_opt = .Some(compile_child_val(mut c, av, loc_opt, "additionalItems", base)?)
+        }
+    } else {
+        if c.draft != .Draft7 {
+            if val.get_view("prefixItems") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    prefix.push(compile_idx_child_val(mut c, items[i], loc_opt, "prefixItems", i, base)?)
+                }
+            }
+        }
+        if val.get_view("items") is .Some(iv) && !(iv is .Bool { value: true }) {
+            rest_opt = .Some(compile_child_val(mut c, iv, loc_opt, "items", base)?)
+        }
+    }
+    let rest_leaf: Option<pi_schema.checks.LeafCheck> = match rest_opt {
+        .Some(rid) => .Some(leaf_of_node(mut c, rid)),
+        .None => .None,
+    }
+    let min_i = opt_u64_num(val, "minItems")
+    let max_i = opt_u64_max(val, "maxItems")
+    let has_contains = val.get_view("contains").is_some()
+    let has_unique = val.get_view("uniqueItems") is .Some(.Bool { value: true })
+    if !has_contains && !has_unique && (!prefix.is_empty() || rest_leaf.is_some()) {
+        let guard: pi_schema.checks.Guard = if strict { .Strict } else { .Loose }
+        let lid = push_list(mut c, guard, min_i ?? 0u64, max_i, prefix, rest_leaf)
+        return .Ok(.Some(push_node(mut c, .List { list_id: lid })))
+    }
+    let parts: Vec<u32> = []
+    if !prefix.is_empty() || rest_leaf.is_some() {
+        let lid = push_list(mut c, .None, 0u64, .None, prefix, rest_leaf)
+        parts.push(push_node(mut c, .Items { list_id: lid }))
+    }
+    if min_i.is_some() || max_i.is_some() {
+        let rid = push_range(mut c, min_i ?? 0u64, max_i)
+        parts.push(push_node(mut c, .Length { range_id: rid }))
+    }
+    if val.get_view("contains") is .Some(cv) {
+        let cid = compile_child_val(mut c, cv, loc_opt, "contains", base)?
+        let min_c = if c.draft == .Draft7 { 1u64 } else { opt_u64_num(val, "minContains") ?? 1u64 }
+        let max_c: Option<u64> = if c.draft == .Draft7 { .None } else { opt_u64_max(val, "maxContains") }
+        ensure_rare(mut c)
+        let contains_id = c.plan.rare[0u64].contains.len().to_u32()
+        c.plan.rare[0u64].contains.push(pi_schema.checks.ContainsData { check: cid, min: min_c, max: max_c })
+        parts.push(push_node(mut c, .Contains { contains_id: contains_id }))
+    }
+    if has_unique {
+        parts.push(push_node(mut c, .UniqueItems))
+    }
+    if parts.is_empty() {
+        return .Ok(if strict { .Some(c.arr_id) } else { .None })
+    }
+    let inner = make_and(mut c, move parts)
+    .Ok(.Some(push_node(mut c, .GuardArray { inner: inner, strict: strict })))
+}
+
+// -----------------------------------------------------------------------------
+// Annotating check compiler (only reached below `unevaluatedProperties`/`unevaluatedItems`)
+// -----------------------------------------------------------------------------
+
+priv fn compile_ann(mut c: Compiler, loc: pi_schema.resolver.SchemaLoc, base: str) -> Result<u32, CompileErr> {
+    if c.loc_to_ann.get_view(loc) is .Some(cached) {
+        return .Ok(cached)
+    }
+    let .Some(node_v) = res_get_cloned(c, loc) else {
+        return .Err(.Msg { text: "internal error: missing schema location" })
+    }
+    match node_v {
+        .Bool { value: true } => {
+            c.loc_to_ann.insert(loc.clone(), c.ann_true_id)
+            return .Ok(c.ann_true_id)
+        },
+        .Bool { value: false } => {
+            c.loc_to_ann.insert(loc.clone(), c.ann_false_id)
+            return .Ok(c.ann_false_id)
+        },
+        .Object { .. } => {},
+        _ => { return .Err(.Msg { text: "A schema must be an object or a boolean" }) },
+    }
+    let slot_id = push_ann(mut c, .Indirect { target: 0u32 })
+    c.loc_to_ann.insert(loc.clone(), slot_id)
+    let node_base = res_base_for(mut c, loc, base)
+    let built_id = build_ann(mut c, node_v, loc, node_base)?
+    let cyc = !c.plan.rare.is_empty() && !c.plan.rare[0u64].dyn_data.is_empty() && resolves_ann_indirect_cycle(c.plan.rare[0u64].dyn_data[0u64].ann_nodes, slot_id, built_id)
+    if cyc {
+        return .Err(.Msg { text: "cyclic $$ref exceeded maximum depth" })
+    }
+    if !c.plan.rare.is_empty() && !c.plan.rare[0u64].dyn_data.is_empty() {
+        c.plan.rare[0u64].dyn_data[0u64].ann_nodes[slot_id.to_u64()] = .Indirect { target: built_id }
+    }
+    c.loc_to_ann.insert(loc.clone(), built_id)
+    .Ok(built_id)
+}
+
+priv fn compile_ann_child(mut c: Compiler, parent_loc: pi_schema.resolver.SchemaLoc, seg: str, base: str) -> Result<u32, CompileErr> {
+    compile_ann(mut c, pi_schema.resolver.SchemaLoc { doc_id: parent_loc.doc_id, ptr: pi_schema.resolver.append_pointer(parent_loc.ptr, seg) }, base)
+}
+
+priv fn compile_ann_idx_child(mut c: Compiler, parent_loc: pi_schema.resolver.SchemaLoc, arr_key: str, idx: u64, base: str) -> Result<u32, CompileErr> {
+    let ptr = pi_schema.resolver.append_pointer(parent_loc.ptr, arr_key)
+    ptr.push("/$idx")
+    compile_ann(mut c, pi_schema.resolver.SchemaLoc { doc_id: parent_loc.doc_id, ptr: move ptr }, base)
+}
+
+priv fn compile_ann_map_child(mut c: Compiler, parent_loc: pi_schema.resolver.SchemaLoc, map_key: str, entry_key: str, base: str) -> Result<u32, CompileErr> {
+    let mp = pi_schema.resolver.append_pointer(parent_loc.ptr, map_key)
+    compile_ann(mut c, pi_schema.resolver.SchemaLoc { doc_id: parent_loc.doc_id, ptr: pi_schema.resolver.append_pointer(mp, entry_key) }, base)
+}
+
+priv fn build_ann(mut c: Compiler, val: std.json.Value, loc: pi_schema.resolver.SchemaLoc, base: str) -> Result<u32, CompileErr> {
+    let .Object { keys, values } = val else {
+        return .Err(.Msg { text: "internal error: expected schema object" })
+    }
+    let rest_keys: buf<str> = std.buf.new<str>()
+    let rest_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let annotates = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if is_annotating_keyword(k) {
+            annotates = true
+        } else {
+            std.buf.push(mut rest_keys, k.clone())
+            std.buf.push(mut rest_vals, values[i].clone())
+        }
+    }
+    let rest_obj = std.json.Value.Object { keys: move rest_keys, values: move rest_vals }
+    let plain_id = compile_plain(mut c, rest_obj, .Some(loc.clone()), base)?
+    let parts: Vec<u32> = []
+    if annotates {
+        compile_ann_parts(mut c, val, loc, base, mut parts)?
+    }
+    let all_id = if parts.is_empty() {
+        push_ann(mut c, .Ignore { plain: plain_id })
+    } else {
+        push_ann(mut c, .All { plain: plain_id, parts: move parts })
+    }
+    let own_id = if val.get_view("unevaluatedProperties").is_some() || val.get_view("unevaluatedItems").is_some() {
+        push_ann(mut c, .Isolate { inner: all_id })
+    } else {
+        all_id
+    }
+    if c.dynamic && is_res(mut c, loc, base) {
+        let uri_id = record_scope_uri(mut c, base)
+        return .Ok(push_ann(mut c, .Scoped { uri_id: uri_id, inner: own_id }))
+    }
+    .Ok(own_id)
+}
+
+priv fn compile_ann_parts(mut c: Compiler, val: std.json.Value, loc: pi_schema.resolver.SchemaLoc, base: str, mut parts: Vec<u32>) -> Result<(), CompileErr> {
+    if val.get_view("properties").is_some() || val.get_view("patternProperties").is_some() || val.get_view("additionalProperties").is_some() {
+        let props: Vec<pi_schema.annotations.AnnProp> = []
+        let declared = Set.new<str>()
+        if val.get_view("properties") is .Some(.Object { keys, .. }) {
+            for i in 0u64..keys.len() {
+                let k = keys[i].clone()
+                let _ = declared.insert(k.clone())
+                let cid = compile_map_child(mut c, loc, "properties", k, base)?
+                props.push(pi_schema.annotations.AnnProp { key: move k, check: cid })
+            }
+        }
+        let patterns: Vec<pi_schema.annotations.AnnPattern> = []
+        if val.get_view("patternProperties") is .Some(.Object { keys, .. }) {
+            for i in 0u64..keys.len() {
+                let pk = keys[i].clone()
+                let rid = intern_regex_for(mut c, pk, "patternProperties")?
+                let cid = compile_map_child(mut c, loc, "patternProperties", pk, base)?
+                patterns.push(pi_schema.annotations.AnnPattern { regex_id: rid, check: cid })
+            }
+        }
+        let additional: Option<u32> = if val.get_view("additionalProperties").is_some() {
+            .Some(compile_child(mut c, loc, "additionalProperties", base)?)
+        } else {
+            .None
+        }
+        parts.push(push_ann(mut c, .Object { props: move props, declared: move declared, patterns: move patterns, additional: additional }))
+    }
+    if val.get_view("prefixItems").is_some() || val.get_view("items").is_some() || val.get_view("contains").is_some() {
+        let prefix: Vec<u32> = []
+        let rest: Option<u32> = .None
+        if val.get_view("prefixItems") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                prefix.push(compile_idx_child(mut c, loc, "prefixItems", i, base)?)
+            }
+            if val.get_view("items").is_some() {
+                rest = .Some(compile_child(mut c, loc, "items", base)?)
+            }
+        } else if val.get_view("items") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                prefix.push(compile_idx_child(mut c, loc, "items", i, base)?)
+            }
+            if val.get_view("additionalItems").is_some() {
+                rest = .Some(compile_child(mut c, loc, "additionalItems", base)?)
+            }
+        } else if val.get_view("items").is_some() {
+            rest = .Some(compile_child(mut c, loc, "items", base)?)
+        }
+        let contains: Option<u32> = if val.get_view("contains").is_some() {
+            .Some(compile_child(mut c, loc, "contains", base)?)
+        } else {
+            .None
+        }
+        let min_c = opt_u64_num(val, "minContains") ?? 1u64
+        let max_c = opt_u64_max(val, "maxContains")
+        parts.push(push_ann(mut c, .Array { prefix: move prefix, rest: rest, contains: contains, min_contains: min_c, max_contains: max_c }))
+    }
+    if val.get_view("allOf") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            parts.push(compile_ann_idx_child(mut c, loc, "allOf", i, base)?)
+        }
+    }
+    if val.get_view("anyOf") is .Some(.List { items }) {
+        let branches: Vec<u32> = []
+        for i in 0u64..items.len() {
+            branches.push(compile_ann_idx_child(mut c, loc, "anyOf", i, base)?)
+        }
+        parts.push(push_ann(mut c, .Any { branches: move branches, exactly_one: false }))
+    }
+    if val.get_view("oneOf") is .Some(.List { items }) {
+        let branches: Vec<u32> = []
+        for i in 0u64..items.len() {
+            branches.push(compile_ann_idx_child(mut c, loc, "oneOf", i, base)?)
+        }
+        parts.push(push_ann(mut c, .Any { branches: move branches, exactly_one: true }))
+    }
+    if val.get_view("if").is_some() {
+        let cond = compile_ann_child(mut c, loc, "if", base)?
+        let then_n: Option<u32> = if val.get_view("then").is_some() { .Some(compile_ann_child(mut c, loc, "then", base)?) } else { .None }
+        let else_n: Option<u32> = if val.get_view("else").is_some() { .Some(compile_ann_child(mut c, loc, "else", base)?) } else { .None }
+        parts.push(push_ann(mut c, .If { cond: cond, then_node: then_n, else_node: else_n }))
+    }
+    if obj_str(val, "$$ref") is .Some(ref_str) {
+        parts.push(compile_ann_ref(mut c, ref_str, base)?)
+    }
+    if obj_str(val, "$$dynamicRef") is .Some(dref) {
+        parts.push(compile_ann_dynamic_ref(mut c, dref, base)?)
+    }
+    if val.get_view("dependentSchemas") is .Some(.Object { keys, .. }) {
+        for i in 0u64..keys.len() {
+            let k = keys[i].clone()
+            let inner = compile_ann_map_child(mut c, loc, "dependentSchemas", k, base)?
+            parts.push(push_ann(mut c, .Dependent { key: move k, inner: inner }))
+        }
+    }
+    if val.get_view("unevaluatedProperties").is_some() {
+        let check = compile_child(mut c, loc, "unevaluatedProperties", base)?
+        parts.push(push_ann(mut c, .UnevaluatedProperties { check: check }))
+    }
+    if val.get_view("unevaluatedItems").is_some() {
+        let check = compile_child(mut c, loc, "unevaluatedItems", base)?
+        parts.push(push_ann(mut c, .UnevaluatedItems { check: check }))
+    }
+    .Ok(())
+}
+
+priv fn compile_ann_ref(mut c: Compiler, ref_str: str, base: str) -> Result<u32, CompileErr> {
+    let target = res_resolve(mut c, ref_str, base)?
+    let ann_id = compile_ann(mut c, target.loc, target.base)?
+    if c.dynamic && target.base != base {
+        let uri_id = record_scope_uri(mut c, target.base)
+        return .Ok(push_ann(mut c, .Scoped { uri_id: uri_id, inner: ann_id }))
+    }
+    .Ok(ann_id)
+}
+
+priv fn compile_ann_dynamic_ref(mut c: Compiler, ref_str: str, base: str) -> Result<u32, CompileErr> {
+    let .Some((initial, name)) = bookended(mut c, ref_str, base)? else {
+        return compile_ann_ref(mut c, ref_str, base)
+    }
+    if c.needed_dyn_ann_set.insert(name.clone()) {
+        c.needed_dyn_ann_names.push(name.clone())
+    }
+    let fallback = compile_ann(mut c, initial.loc, initial.base)?
+    .Ok(push_ann(mut c, .DynamicRef { name: move name, fallback: fallback }))
+}
+
+// -----------------------------------------------------------------------------
+// Keyword classification and JSON extraction helpers
+// -----------------------------------------------------------------------------
+
+priv fn is_neutral_keyword(k: str) -> bool {
+    match k {
+        "$$schema"
+        | "$$comment"
+        | "title"
+        | "description"
+        | "default"
+        | "examples"
+        | "deprecated"
+        | "readOnly"
+        | "writeOnly"
+        | "$$defs"
+        | "definitions"
+        | "contentEncoding"
+        | "contentMediaType"
+        | "minContains"
+        | "maxContains"
+        | "$$vocabulary" => true,
+        _ => false,
+    }
+}
+
+priv fn is_annotating_keyword(k: str) -> bool {
+    match k {
+        "properties"
+        | "patternProperties"
+        | "additionalProperties"
+        | "prefixItems"
+        | "items"
+        | "additionalItems"
+        | "contains"
+        | "minContains"
+        | "maxContains"
+        | "allOf"
+        | "anyOf"
+        | "oneOf"
+        | "if"
+        | "then"
+        | "else"
+        | "$$ref"
+        | "$$dynamicRef"
+        | "dependentSchemas"
+        | "unevaluatedProperties"
+        | "unevaluatedItems" => true,
+        _ => false,
+    }
+}
+
+priv fn obj_str(val: std.json.Value, key: str) -> Option<str> {
+    match val.get_view(key) {
+        .Some(.Str { value: s }) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+priv fn extract_type_list(val: std.json.Value) -> Option<Vec<str>> {
+    match val.get_view("type") {
+        .Some(.Str { value: s }) => .Some([s.clone()]),
+        .Some(.List { items }) => {
+            let out: Vec<str> = []
+            for i in 0u64..items.len() {
+                if items[i] is .Str { value: s } {
+                    out.push(s.clone())
+                }
+            }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn collect_unique_required(val: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if val.get_view("required") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value: rk } {
+                if !vec_contains_str(out, rk) {
+                    out.push(rk.clone())
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_bound_idx(mut c: Compiler, val: std.json.Value, key: str) -> u32 {
+    match val.get_view(key) {
+        .Some(.Number { value: num }) => push_bound(mut c, pi_schema.checks.NumBound.from_text(num.text)),
+        _ => pi_schema.checks.NO_IDX,
+    }
+}
+
+priv fn opt_u64_num(val: std.json.Value, key: str) -> Option<u64> {
+    let .Some(.Number { value: num }) = val.get_view(key) else {
+        return .None
+    }
+    if pi_schema.checks.extract_i64(std.json.Value.Number { value: num.clone() }) is .Some(i) && i >= 0i64 {
+        return .Some(i.to_u64())
+    }
+    try {
+        let f = std.num.parse_f64(num.text)?
+        if f >= 0.0 && pi_schema.checks.is_finite_f64(f) {
+            if f >= 18446744073709551615.0 { .Some(std.u64.MAX) } else { .Some(f.to_u64()) }
+        } else {
+            .None
+        }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn opt_u64_max(val: std.json.Value, key: str) -> Option<u64> {
+    let .Some(.Number { value: num }) = val.get_view(key) else {
+        return .None
+    }
+    if pi_schema.checks.extract_i64(std.json.Value.Number { value: num.clone() }) is .Some(i) && i >= 0i64 {
+        return .Some(i.to_u64())
+    }
+    try {
+        let f = std.num.parse_f64(num.text)?
+        if f >= 0.0 && pi_schema.checks.is_finite_f64(f) {
+            if f >= 18446744073709551615.0 { .None } else { .Some(f.to_u64()) }
+        } else {
+            .None
+        }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
 }
