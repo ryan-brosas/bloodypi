@@ -1,259 +1,514 @@
-// Owns thread-safe McpOAuthTokenStore serializing concurrent token refreshes across HTTP 401s.
+// Owns OAuth state store, refresh-lock server store, and stateful McpOAuthProvider.
 namespace pi_mcp.oauth.provider
 
-priv struct TokenStoreState {
-    server_url: str,
-    token_endpoint: Option<str> = .None,
-    client_id: Option<str> = .None,
-    client_secret: Option<std.Redacted<str>> = .None,
-    resource: Option<str> = .None,
-    auth_methods_supported: Vec<str> = [],
-    token: Option<pi_mcp.oauth.types.McpOAuthToken> = .None,
-    generation: u64 = 0u64,
-    refresh_count: u64 = 0u64,
+@derive(Copy, Eq, Show)
+pub enum CredentialInvalidationKind {
+    All,
+    Client,
+    Tokens,
+    Verifier,
+    Discovery,
 }
 
-priv struct RefreshSnapshot {
-    token_endpoint: str,
-    client_id: str,
-    client_secret: Option<std.Redacted<str>>,
-    refresh_token: std.Redacted<str>,
-    resource: Option<str>,
-    existing_scope: Option<str>,
-    auth_methods_supported: Vec<str>,
+/// Persisted OAuth state for a single MCP server URL (`upstream-pi/packages/mcp/src/oauth/provider.ts`).
+pub struct McpOAuthState {
+    pub server_url: str,
+    pub client_information: Option<pi_mcp.oauth.types.OAuthClientInfo> = .None,
+    pub tokens: Option<pi_mcp.oauth.types.McpOAuthToken> = .None,
+    pub tokens_expire_at_ms: Option<i64> = .None,
+    pub code_verifier: Option<std.Redacted<str>> = .None,
+    pub oauth_state: Option<str> = .None,
+    pub discovery: Option<pi_mcp.oauth.types.OAuthDiscoveryState> = .None,
 }
 
-priv enum RefreshCheck {
-    AlreadyRefreshed(pi_mcp.oauth.types.McpOAuthToken),
-    NeedsRefresh(RefreshSnapshot),
-    Unavailable(str),
-}
-
-// Holds per-server OAuth tokens behind Shared<Mutex<...>> and serializes refreshes on a dedicated gate
-// so concurrent 401s with rotating refresh tokens perform exactly one refresh and share the new token.
-pub struct McpOAuthTokenStore {
-    priv state: std.sync.Shared<std.sync.Mutex<TokenStoreState>>,
-    priv refresh_gate: std.sync.Shared<std.sync.Mutex<u64>>,
-}
-
-pub fn McpOAuthTokenStore.new(server_url: str) -> McpOAuthTokenStore {
-    McpOAuthTokenStore {
-        state: std.sync.Shared.new_mutex(TokenStoreState {
-            server_url: server_url.clone(),
-        }),
-        refresh_gate: std.sync.Shared.new_mutex(0u64),
+pub fn McpOAuthState.clone_state(s: McpOAuthState) -> McpOAuthState {
+    let tok_copy: Option<pi_mcp.oauth.types.McpOAuthToken> = match s.tokens {
+        .Some(t) => .Some(t.clone_token()),
+        .None => .None,
+    }
+    McpOAuthState {
+        server_url: s.server_url.clone(),
+        client_information: pi_mcp.oauth.types.clone_opt_client_info(s.client_information),
+        tokens: move tok_copy,
+        tokens_expire_at_ms: s.tokens_expire_at_ms,
+        code_verifier: pi_mcp.oauth.types.clone_opt_redacted(s.code_verifier),
+        oauth_state: s.oauth_state.clone(),
+        discovery: pi_mcp.oauth.types.clone_opt_discovery_state(s.discovery),
     }
 }
 
-pub fn McpOAuthTokenStore.with_config(
-    server_url: str,
-    token_endpoint: str,
-    client_id: str,
-    client_secret: Option<std.Redacted<str>> = .None,
-    resource: Option<str> = .None,
-    auth_methods_supported: Vec<str> = [],
-) -> McpOAuthTokenStore {
-    McpOAuthTokenStore {
-        state: std.sync.Shared.new_mutex(TokenStoreState {
-            server_url: server_url.clone(),
-            token_endpoint: .Some(token_endpoint.clone()),
-            client_id: .Some(client_id.clone()),
-            client_secret: pi_mcp.oauth.types.clone_opt_redacted(client_secret),
-            resource: resource.clone(),
-            auth_methods_supported: pi_mcp.oauth.types.clone_str_vec(auth_methods_supported.view_of()),
-        }),
-        refresh_gate: std.sync.Shared.new_mutex(0u64),
+/// Shareable handle storing one MCP server's `McpOAuthState` in memory.
+pub struct McpOAuthStateStore {
+    priv inner: std.sync.Shared<std.sync.Mutex<Option<McpOAuthState>>>,
+}
+
+pub fn McpOAuthStateStore.new() -> McpOAuthStateStore {
+    McpOAuthStateStore {
+        inner: std.sync.Shared.new_mutex(Option<McpOAuthState>.None),
     }
 }
 
-pub fn McpOAuthTokenStore.share(s: McpOAuthTokenStore) -> McpOAuthTokenStore {
-    McpOAuthTokenStore {
-        state: s.state.share(),
-        refresh_gate: s.refresh_gate.share(),
-    }
+pub fn McpOAuthStateStore.share(s: McpOAuthStateStore) -> McpOAuthStateStore {
+    McpOAuthStateStore { inner: s.inner.share() }
 }
 
-pub fn McpOAuthTokenStore.close(move s: McpOAuthTokenStore) {
-    std.sync.Shared.release_mutex(move s.state)
-    std.sync.Shared.release_mutex(move s.refresh_gate)
+pub fn McpOAuthStateStore.close(move s: McpOAuthStateStore) {
+    std.sync.Shared.release_mutex(move s.inner)
 }
 
-pub fn McpOAuthTokenStore.server_url(s: McpOAuthTokenStore) -> str {
-    std.sync.Shared.with_mutex(s.state) { st => st.server_url.clone() }
-}
-
-pub fn McpOAuthTokenStore.configure_client(
-    s: McpOAuthTokenStore,
-    token_endpoint: str,
-    client_id: str,
-    client_secret: Option<std.Redacted<str>>,
-    resource: Option<str>,
-    auth_methods_supported: Vec<str> = [],
-) {
-    std.sync.Shared.with_mutex(s.state) { mut st =>
-        st.token_endpoint = .Some(token_endpoint.clone())
-        st.client_id = .Some(client_id.clone())
-        st.client_secret = pi_mcp.oauth.types.clone_opt_redacted(client_secret)
-        st.resource = resource.clone()
-        st.auth_methods_supported = pi_mcp.oauth.types.clone_str_vec(auth_methods_supported.view_of())
-    }
-}
-
-pub fn McpOAuthTokenStore.set_token(
-    s: McpOAuthTokenStore,
-    move token: pi_mcp.oauth.types.McpOAuthToken,
-) {
-    std.sync.Shared.with_mutex(s.state) { mut st =>
-        st.token = .Some(move token)
-        st.generation = st.generation + 1u64
-    }
-}
-
-pub fn McpOAuthTokenStore.clear_token(s: McpOAuthTokenStore) {
-    std.sync.Shared.with_mutex(s.state) { mut st =>
-        st.token = .None
-        st.generation = st.generation + 1u64
-    }
-}
-
-pub fn McpOAuthTokenStore.current_token(
-    s: McpOAuthTokenStore,
-) -> Option<pi_mcp.oauth.types.McpOAuthToken> {
-    std.sync.Shared.with_mutex(s.state) { st =>
-        match st.token {
-            .Some(tok) => .Some(tok.clone_token()),
+pub fn McpOAuthStateStore.load(s: McpOAuthStateStore) -> Option<McpOAuthState> {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        match st {
+            .Some(val) => .Some(val.clone_state()),
             .None => .None,
         }
     }
 }
 
-pub fn McpOAuthTokenStore.access_token(s: McpOAuthTokenStore) -> Option<std.Redacted<str>> {
-    std.sync.Shared.with_mutex(s.state) { st =>
-        match st.token {
-            .Some(tok) => .Some(pi_mcp.oauth.types.clone_redacted(tok.access_token)),
-            .None => .None,
-        }
+pub fn McpOAuthStateStore.save(s: McpOAuthStateStore, move state: McpOAuthState) {
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        st = .Some(move state)
     }
 }
 
-pub fn McpOAuthTokenStore.refresh_count(s: McpOAuthTokenStore) -> u64 {
-    std.sync.Shared.with_mutex(s.state) { st => st.refresh_count }
+pub fn McpOAuthStateStore.clear(s: McpOAuthStateStore) {
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        st = .None
+    }
 }
 
-pub fn McpOAuthTokenStore.get_valid_access_token(
-    s: McpOAuthTokenStore,
-    skew_ms: i64 = 30_000i64,
-) -> Result<std.Redacted<str>, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock } {
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-    let current = s.current_token()
-    match current {
-        .Some(tok) => {
-            if !tok.is_expired(now_ms, skew_ms) {
-                return .Ok(pi_mcp.oauth.types.clone_redacted(tok.access_token))
-            }
-            if tok.refresh_token.is_none() {
-                return .Err(.RefreshFailed("Access token expired and no refresh token is stored"))
-            }
-            let refreshed = s.refresh_token_serialized(.Some(pi_mcp.oauth.types.clone_redacted(tok.access_token)))?
-            .Ok(move refreshed.access_token)
+/// In-memory `McpOAuthStateStore` matching upstream `MemoryOAuthStateStore`.
+pub struct MemoryOAuthStateStore {
+    pub store: McpOAuthStateStore,
+}
+
+pub fn MemoryOAuthStateStore.new() -> MemoryOAuthStateStore {
+    MemoryOAuthStateStore { store: McpOAuthStateStore.new() }
+}
+
+pub fn MemoryOAuthStateStore.share(s: MemoryOAuthStateStore) -> MemoryOAuthStateStore {
+    MemoryOAuthStateStore { store: s.store.share() }
+}
+
+pub fn MemoryOAuthStateStore.close(move s: MemoryOAuthStateStore) {
+    s.store.close()
+}
+
+pub fn MemoryOAuthStateStore.load(s: MemoryOAuthStateStore) -> Option<McpOAuthState> {
+    s.store.load()
+}
+
+pub fn MemoryOAuthStateStore.save(s: MemoryOAuthStateStore, move state: McpOAuthState) {
+    s.store.save(move state)
+}
+
+/// Per-server state store paired with a refresh lock guarding rotating refresh tokens.
+pub struct McpOAuthServerStore {
+    priv state_store: McpOAuthStateStore,
+    priv refresh_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    priv lock_busy: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub fn McpOAuthServerStore.new(move state_store: McpOAuthStateStore) -> McpOAuthServerStore {
+    McpOAuthServerStore {
+        state_store: move state_store,
+        refresh_lock: std.sync.Shared.new_mutex(0u64),
+        lock_busy: std.sync.Shared.new(std.sync.Atomic.new(false)),
+    }
+}
+
+pub fn McpOAuthServerStore.memory() -> McpOAuthServerStore {
+    McpOAuthServerStore.new(McpOAuthStateStore.new())
+}
+
+pub fn McpOAuthServerStore.share(s: McpOAuthServerStore) -> McpOAuthServerStore {
+    McpOAuthServerStore {
+        state_store: s.state_store.share(),
+        refresh_lock: s.refresh_lock.share(),
+        lock_busy: s.lock_busy.share(),
+    }
+}
+
+pub fn McpOAuthServerStore.close(move s: McpOAuthServerStore) {
+    s.state_store.close()
+    std.sync.Shared.release_mutex(move s.refresh_lock)
+    std.sync.Shared.release(move s.lock_busy)
+}
+
+pub fn McpOAuthServerStore.load(s: McpOAuthServerStore) -> Option<McpOAuthState> {
+    s.state_store.load()
+}
+
+pub fn McpOAuthServerStore.save(s: McpOAuthServerStore, move state: McpOAuthState) {
+    s.state_store.save(move state)
+}
+
+pub fn McpOAuthServerStore.state_store(s: McpOAuthServerStore) -> McpOAuthStateStore {
+    s.state_store.share()
+}
+
+pub fn McpOAuthServerStore.set_lock_busy(s: McpOAuthServerStore, busy: bool) {
+    std.sync.Shared.with(s.lock_busy) { flag => flag.store(busy, .SeqCst) }
+}
+
+pub fn McpOAuthServerStore.is_lock_busy(s: McpOAuthServerStore) -> bool {
+    std.sync.Shared.with(s.lock_busy) { flag => flag.load(.SeqCst) }
+}
+
+/// Exposes the server store's refresh mutex for callers running effectful refresh flows under lock.
+pub fn McpOAuthServerStore.refresh_lock(
+    s: McpOAuthServerStore,
+) -> view std.sync.Shared<std.sync.Mutex<u64>> from { s } {
+    s.refresh_lock
+}
+
+pub struct McpOAuthProviderOptions {
+    pub server_url: str,
+    pub redirect_url: str,
+    pub client_metadata: pi_mcp.oauth.types.OAuthClientMetadata,
+    pub client_id: Option<str> = .None,
+    pub client_secret: Option<std.Redacted<str>> = .None,
+    pub client_registration: pi_mcp.oauth.client_settings.ClientRegistrationMode = .Auto,
+    pub cimd_docs: Option<pi_mcp.oauth.client_settings.McpClientMetadataDocuments> = .None,
+}
+
+/// Stateful OAuth provider isolated to one exact MCP server URL (`upstream-pi/packages/mcp/src/oauth/provider.ts`).
+pub struct McpOAuthProvider {
+    priv server_url: str,
+    pub redirect_url: str,
+    pub client_metadata: pi_mcp.oauth.types.OAuthClientMetadata,
+    priv configured_client: Option<pi_mcp.oauth.types.OAuthClientInfo>,
+    priv store: McpOAuthStateStore,
+    priv client_registration: pi_mcp.oauth.client_settings.ClientRegistrationMode,
+    priv cimd_docs: Option<pi_mcp.oauth.client_settings.McpClientMetadataDocuments>,
+    priv offers_cimd: bool,
+    priv write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    priv redirect_slot: std.sync.Shared<std.sync.Mutex<Option<str>>>,
+}
+
+/// Builds an `McpOAuthProvider` from `settings` and `store`, matching `createOAuthClientProvider`.
+pub fn create_oauth_client_provider(
+    server_url: str,
+    move store: McpOAuthStateStore,
+    settings: pi_mcp.oauth.client_settings.McpOAuthSettings,
+    client_name: str,
+    cimd_docs: Option<pi_mcp.oauth.client_settings.McpClientMetadataDocuments>,
+    redirect_url: str,
+) -> McpOAuthProvider {
+    let resolved_name = match settings.client_name {
+        .Some(n) if !n.is_empty() => n.clone(),
+        _ => client_name.clone(),
+    }
+    let meta = pi_mcp.oauth.types.OAuthClientMetadata {
+        client_name: .Some(move resolved_name),
+        scope: settings.scope.clone(),
+    }
+    McpOAuthProvider.new(
+        McpOAuthProviderOptions {
+            server_url: server_url.clone(),
+            redirect_url: redirect_url.clone(),
+            client_metadata: move meta,
+            client_id: settings.client_id.clone(),
+            client_secret: pi_mcp.oauth.types.clone_opt_redacted(settings.client_secret),
+            client_registration: settings.client_registration,
+            cimd_docs: match cimd_docs {
+                .Some(d) => .Some(d.clone_docs()),
+                .None => .None,
+            },
         },
-        .None => .Err(.RefreshFailed("No MCP OAuth token is stored")),
+        move store,
+    )
+}
+
+pub fn McpOAuthProvider.new(
+    options: McpOAuthProviderOptions,
+    move store: McpOAuthStateStore,
+) -> McpOAuthProvider {
+    let canonical_server = match pi_mcp.oauth.discovery.resource_url_from_server_url(options.server_url) {
+        .Ok(u) => move u,
+        .Err(_) => options.server_url.clone(),
+    }
+    let redirect_url = options.redirect_url.clone()
+    let meta = options.client_metadata.clone_meta()
+    if meta.redirect_uris.is_empty() {
+        meta.redirect_uris = [redirect_url.clone()]
+    }
+    if meta.grant_types.is_empty() {
+        meta.grant_types = ["authorization_code", "refresh_token"]
+    }
+    if meta.response_types.is_empty() {
+        meta.response_types = ["code"]
+    }
+    if meta.token_endpoint_auth_method.is_none() {
+        meta.token_endpoint_auth_method = if options.client_secret.is_some() {
+            .Some("client_secret_post")
+        } else {
+            .Some("none")
+        }
+    }
+    let configured_client: Option<pi_mcp.oauth.types.OAuthClientInfo> = match options.client_id {
+        .Some(cid) if !cid.is_empty() => .Some(pi_mcp.oauth.types.OAuthClientInfo {
+            client_id: cid.clone(),
+            client_secret: pi_mcp.oauth.types.clone_opt_redacted(options.client_secret),
+        }),
+        _ => .None,
+    }
+    let synth_settings = pi_mcp.oauth.client_settings.McpOAuthSettings {
+        client_id: match configured_client {
+            .Some(c) => .Some(c.client_id.clone()),
+            .None => .None,
+        },
+        client_name: meta.client_name.clone(),
+        client_registration: options.client_registration,
+    }
+    let offers_cimd = pi_mcp.oauth.client_settings.offers_client_metadata_document(
+        synth_settings,
+        match options.cimd_docs {
+            .Some(d) => .Some(d.clone_docs()),
+            .None => .None,
+        },
+        redirect_url,
+    )
+    McpOAuthProvider {
+        server_url: move canonical_server,
+        redirect_url: move redirect_url,
+        client_metadata: move meta,
+        configured_client: move configured_client,
+        store: move store,
+        client_registration: options.client_registration,
+        cimd_docs: match options.cimd_docs {
+            .Some(d) => .Some(d.clone_docs()),
+            .None => .None,
+        },
+        offers_cimd: offers_cimd,
+        write_lock: std.sync.Shared.new_mutex(0u64),
+        redirect_slot: std.sync.Shared.new_mutex(Option<str>.None),
     }
 }
 
-pub fn McpOAuthTokenStore.refresh_on_unauthorized(
-    s: McpOAuthTokenStore,
-    stale_access_token: Option<std.Redacted<str>>,
-    www_authenticate: Option<str> = .None,
-) -> Result<std.Redacted<str>, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock } {
-    if www_authenticate is .Some(hdr) {
-        if pi_mcp.oauth.discovery.parse_www_authenticate(hdr) is .Some(ch) {
-            if ch.error == .Some("insufficient_scope") {
-                return .Err(.RefreshFailed("Server requires additional scope; interactive sign-in required"))
-            }
-        }
+pub fn McpOAuthProvider.share(p: McpOAuthProvider) -> McpOAuthProvider {
+    McpOAuthProvider {
+        server_url: p.server_url.clone(),
+        redirect_url: p.redirect_url.clone(),
+        client_metadata: p.client_metadata.clone_meta(),
+        configured_client: pi_mcp.oauth.types.clone_opt_client_info(p.configured_client),
+        store: p.store.share(),
+        client_registration: p.client_registration,
+        cimd_docs: match p.cimd_docs {
+            .Some(d) => .Some(d.clone_docs()),
+            .None => .None,
+        },
+        offers_cimd: p.offers_cimd,
+        write_lock: p.write_lock.share(),
+        redirect_slot: p.redirect_slot.share(),
     }
-    let refreshed = s.refresh_token_serialized(stale_access_token)?
-    .Ok(move refreshed.access_token)
 }
 
-pub fn McpOAuthTokenStore.refresh_token_serialized(
-    s: McpOAuthTokenStore,
-    stale_access_token: Option<std.Redacted<str>>,
-) -> Result<pi_mcp.oauth.types.McpOAuthToken, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock } {
-    // Fast path: a late 401 for an already-replaced token reuses the fresh grant without locking refresh_gate.
-    let (seen_gen, fast_hit) = std.sync.Shared.with_mutex(s.state) { st =>
-        let hit: Option<pi_mcp.oauth.types.McpOAuthToken> = match (stale_access_token, st.token) {
-            (.Some(stale), .Some(cur)) if !cur.access_token.eq_str(stale.expose()) => {
-                .Some(cur.clone_token())
-            },
-            _ => .None,
-        }
-        (st.generation, move hit)
-    }
-    if fast_hit is .Some(fresh) {
-        return .Ok(move fresh)
-    }
+pub fn McpOAuthProvider.close(move p: McpOAuthProvider) {
+    p.store.close()
+    std.sync.Shared.release_mutex(move p.write_lock)
+    std.sync.Shared.release_mutex(move p.redirect_slot)
+}
 
-    // Lock order is strictly refresh_gate -> state so concurrent readers never block on network I/O.
-    std.sync.Shared.with_mutex(s.refresh_gate) { mut gate_seq =>
-        let decision = std.sync.Shared.with_mutex(s.state) { st =>
-            match st.token {
-                .None => RefreshCheck.Unavailable("No MCP OAuth token is stored"),
-                .Some(cur) => {
-                    if stale_access_token is .Some(stale) {
-                        if !cur.access_token.eq_str(stale.expose()) {
-                            return RefreshCheck.AlreadyRefreshed(cur.clone_token())
-                        }
-                    } else if st.generation != seen_gen {
-                        return RefreshCheck.AlreadyRefreshed(cur.clone_token())
-                    }
-                    let rt = match cur.refresh_token {
-                        .Some(r) => pi_mcp.oauth.types.clone_redacted(r),
-                        .None => return RefreshCheck.Unavailable("No refresh token is stored"),
-                    }
-                    let ep = match st.token_endpoint {
-                        .Some(e) if !e.is_empty() => e.clone(),
-                        _ => return RefreshCheck.Unavailable("Missing OAuth token endpoint"),
-                    }
-                    let cid = match st.client_id {
-                        .Some(c) if !c.is_empty() => c.clone(),
-                        _ => return RefreshCheck.Unavailable("Missing OAuth client_id"),
-                    }
-                    RefreshCheck.NeedsRefresh(RefreshSnapshot {
-                        token_endpoint: move ep,
-                        client_id: move cid,
-                        client_secret: pi_mcp.oauth.types.clone_opt_redacted(st.client_secret),
-                        refresh_token: move rt,
-                        resource: st.resource.clone(),
-                        existing_scope: cur.scope.clone(),
-                        auth_methods_supported: pi_mcp.oauth.types.clone_str_vec(st.auth_methods_supported.view_of()),
-                    })
-                },
-            }
-        }
-        match move decision {
-            .AlreadyRefreshed(fresh) => .Ok(move fresh),
-            .Unavailable(msg) => .Err(.RefreshFailed(move msg)),
-            .NeedsRefresh(snap) => {
-                let new_tok = pi_mcp.oauth.flow.refresh_access_token(pi_mcp.oauth.flow.RefreshTokenRequest {
-                    token_endpoint: snap.token_endpoint,
-                    client_id: snap.client_id,
-                    client_secret: move snap.client_secret,
-                    refresh_token: move snap.refresh_token,
-                    resource: move snap.resource,
-                    existing_scope: move snap.existing_scope,
-                    auth_methods_supported: move snap.auth_methods_supported,
-                })?
-                let out = new_tok.clone_token()
-                std.sync.Shared.with_mutex(s.state) { mut st =>
-                    st.token = .Some(move new_tok)
-                    st.generation = st.generation + 1u64
-                    st.refresh_count = st.refresh_count + 1u64
-                }
-                gate_seq = gate_seq + 1u64
-                .Ok(move out)
+pub fn McpOAuthProvider.server_url(p: McpOAuthProvider) -> str {
+    p.server_url.clone()
+}
+
+pub fn McpOAuthProvider.store(p: McpOAuthProvider) -> McpOAuthStateStore {
+    p.store.share()
+}
+
+pub fn McpOAuthProvider.state(
+    p: McpOAuthProvider,
+) -> Result<str, pi_mcp.oauth.errors.McpOAuthError> needs { std.sys.Random } {
+    let cur = load_own(p)
+    if cur.oauth_state is .Some(existing) && !existing.is_empty() {
+        return .Ok(move existing)
+    }
+    let generated = try { pi_ai.auth.oauth.dispatch.generate_state()? } catch {
+        _ => return .Err(.Io("Failed to generate random OAuth state")),
+    }
+    let saved = std.sync.Shared.with_mutex(p.write_lock) { mut seq =>
+        let st = own_state(p.server_url, p.store.load())
+        let chosen = match st.oauth_state {
+            .Some(existing) if !existing.is_empty() => existing.clone(),
+            _ => {
+                st.oauth_state = .Some(generated.clone())
+                p.store.save(move st)
+                seq = seq + 1u64
+                generated.clone()
             },
         }
+        move chosen
+    }
+    .Ok(move saved)
+}
+
+pub fn McpOAuthProvider.peek_state(p: McpOAuthProvider) -> Option<str> {
+    load_own(p).oauth_state
+}
+
+pub fn McpOAuthProvider.client_information(
+    p: McpOAuthProvider,
+) -> Option<pi_mcp.oauth.types.OAuthClientInfo> {
+    match p.configured_client {
+        .Some(c) => .Some(pi_mcp.oauth.types.clone_client_info(c)),
+        .None => load_own(p).client_information,
+    }
+}
+
+pub fn McpOAuthProvider.save_client_information(
+    p: McpOAuthProvider,
+    info: pi_mcp.oauth.types.OAuthClientInfo,
+) {
+    if p.configured_client.is_some() {
+        return
+    }
+    std.sync.Shared.with_mutex(p.write_lock) { mut seq =>
+        let st = own_state(p.server_url, p.store.load())
+        st.client_information = .Some(pi_mcp.oauth.types.clone_client_info(info))
+        p.store.save(move st)
+        seq = seq + 1u64
+    }
+}
+
+pub fn McpOAuthProvider.tokens(p: McpOAuthProvider) -> Option<pi_mcp.oauth.types.McpOAuthToken> {
+    load_own(p).tokens
+}
+
+pub fn McpOAuthProvider.save_tokens(p: McpOAuthProvider, tokens: pi_mcp.oauth.types.McpOAuthToken) {
+    std.sync.Shared.with_mutex(p.write_lock) { mut seq =>
+        let st = own_state(p.server_url, p.store.load())
+        st.tokens_expire_at_ms = tokens.expires_at_ms
+        st.tokens = .Some(tokens.clone_token())
+        p.store.save(move st)
+        seq = seq + 1u64
+    }
+}
+
+pub fn McpOAuthProvider.save_code_verifier(p: McpOAuthProvider, verifier: std.Redacted<str>) {
+    std.sync.Shared.with_mutex(p.write_lock) { mut seq =>
+        let st = own_state(p.server_url, p.store.load())
+        st.code_verifier = .Some(pi_mcp.oauth.types.clone_redacted(verifier))
+        p.store.save(move st)
+        seq = seq + 1u64
+    }
+}
+
+pub fn McpOAuthProvider.code_verifier(
+    p: McpOAuthProvider,
+) -> Result<std.Redacted<str>, pi_mcp.oauth.errors.McpOAuthError> {
+    match load_own(p).code_verifier {
+        .Some(v) if !v.expose().is_empty() => .Ok(move v),
+        _ => .Err(.TokenExchangeFailed("No OAuth PKCE code verifier is stored")),
+    }
+}
+
+pub fn McpOAuthProvider.save_discovery_state(
+    p: McpOAuthProvider,
+    discovery: pi_mcp.oauth.types.OAuthDiscoveryState,
+) {
+    std.sync.Shared.with_mutex(p.write_lock) { mut seq =>
+        let st = own_state(p.server_url, p.store.load())
+        st.discovery = .Some(pi_mcp.oauth.types.clone_discovery_state(discovery))
+        p.store.save(move st)
+        seq = seq + 1u64
+    }
+}
+
+pub fn McpOAuthProvider.discovery_state(
+    p: McpOAuthProvider,
+) -> Option<pi_mcp.oauth.types.OAuthDiscoveryState> {
+    load_own(p).discovery
+}
+
+pub fn McpOAuthProvider.invalidate_credentials(
+    p: McpOAuthProvider,
+    kind: CredentialInvalidationKind,
+) {
+    std.sync.Shared.with_mutex(p.write_lock) { mut seq =>
+        let st = own_state(p.server_url, p.store.load())
+        if kind == .All || kind == .Client {
+            st.client_information = .None
+        }
+        if kind == .All || kind == .Tokens {
+            st.tokens = .None
+            st.tokens_expire_at_ms = .None
+        }
+        if kind == .All || kind == .Verifier {
+            st.code_verifier = .None
+        }
+        if kind == .All || kind == .Discovery {
+            st.discovery = .None
+        }
+        if kind == .All {
+            st.oauth_state = .None
+        }
+        p.store.save(move st)
+        seq = seq + 1u64
+    }
+}
+
+pub fn McpOAuthProvider.redirect_to_authorization(p: McpOAuthProvider, url: str) {
+    std.sync.Shared.with_mutex(p.redirect_slot) { mut slot =>
+        slot = .Some(url.clone())
+    }
+}
+
+pub fn McpOAuthProvider.take_redirect_url(p: McpOAuthProvider) -> Option<str> {
+    std.sync.Shared.with_mutex(p.redirect_slot) { mut slot =>
+        let out = slot.clone()
+        slot = .None
+        move out
+    }
+}
+
+/// Chooses the Client ID Metadata Document for this provider, enforcing `cimd` mode checks.
+pub fn McpOAuthProvider.client_metadata_document(
+    p: McpOAuthProvider,
+    metadata: Option<pi_mcp.oauth.types.AuthServerMetadata>,
+) -> Result<Option<pi_mcp.oauth.client_settings.CimdSelection>, pi_mcp.oauth.errors.McpOAuthError> {
+    if !p.offers_cimd {
+        return .Ok(.None)
+    }
+    let docs = match p.cimd_docs {
+        .Some(d) => d.clone_docs(),
+        .None => return .Err(.RegistrationFailed(
+            "oauth.clientRegistration \"cimd\" needs Client ID Metadata Documents that list the redirect URI ${p.redirect_url}",
+        )),
+    }
+    if !docs.lists_redirect_url(p.redirect_url) {
+        return .Err(.RegistrationFailed(
+            "oauth.clientRegistration \"cimd\" needs Client ID Metadata Documents that list the redirect URI ${p.redirect_url}",
+        ))
+    }
+    let sel: Option<pi_mcp.oauth.client_settings.CimdSelection> = match metadata {
+        .Some(asm) => pi_mcp.oauth.client_settings.select_cimd_document(
+            p.server_url,
+            p.redirect_url,
+            asm,
+            docs.base_url,
+        ),
+        .None => .None,
+    }
+    if sel.is_none() && p.client_registration == .Cimd {
+        return .Err(.RegistrationFailed(
+            "The authorization server does not support Client ID Metadata Documents for public clients; remove oauth.clientRegistration \"cimd\"",
+        ))
+    }
+    .Ok(move sel)
+}
+
+priv fn load_own(p: McpOAuthProvider) -> McpOAuthState {
+    std.sync.Shared.with_mutex(p.write_lock) { _seq =>
+        own_state(p.server_url, p.store.load())
+    }
+}
+
+// Stored state for another server URL is ignored so credentials never leak across servers.
+priv fn own_state(server_url: str, move loaded: Option<McpOAuthState>) -> McpOAuthState {
+    match move loaded {
+        .Some(st) if st.server_url == server_url => move st,
+        _ => McpOAuthState { server_url: server_url.clone() },
     }
 }
