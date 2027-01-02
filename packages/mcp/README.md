@@ -8,13 +8,10 @@ Model Context Protocol (MCP) client package in Blood. It implements JSON-RPC 2.0
 
 ## Dependencies and capability grants
 
-`packages/mcp/package.blood` declares six dependencies:
+`packages/mcp/package.blood` declares three dependencies:
 
 - `pi_schema`
 - `pi_ai` (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`)
-- `mcp` (`source: .Blood`)
-- `mcp.stdio` (`source: .Blood`, `caps: [.Stdio]`)
-- `jsonrpc` (`source: .Blood`)
 - `http` (`source: .Blood`, `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`)
 
 Runtime functions under `src/` declare these `needs` capabilities:
@@ -35,12 +32,12 @@ The directory layout matches `upstream-pi/packages/mcp/src`. Existing public nam
 | Blood file | Namespace | Responsibility |
 | --- | --- | --- |
 | `src/lib.blood` | `pi_mcp` | Package entry point and `ready`. |
-| `src/client.blood` | `pi_mcp.client` | Shared `paginate_all` loop, `McpManager`, and `InMemoryMcpClient`. |
+| `src/client.blood` | `pi_mcp.client` | Transport-agnostic `McpClient`, shared `paginate_all` loop, and `McpManager`. |
 | `src/config.blood` | `pi_mcp.client` | `McpServerConfig`, config file loading, and `std.Redacted` transport conversion. |
 | `src/config_schema.blood` | `pi_mcp.config_schema` | `pi_schema` definitions and validators for `mcp.json` server entries. |
 | `src/naming.blood` | `pi_mcp.naming` | Qualified tool names, segment sanitization, bounded hash names, and server summaries. |
 | `src/input_schema.blood` | `pi_mcp.input_schema` | Tool input schema normalization and provider-safe property checks. |
-| `src/result_schema.blood` | `pi_mcp.result_schema` | Output schema `$ref` relocation, structured result validation, and summaries. |
+| `src/result_schema.blood` | `pi_mcp.result_schema` | Output schema `$ref` relocation and wrapper schema generation. |
 | `src/model_content.blood` | `pi_mcp.model_content` | Conversion from `CallToolResult` to bounded `pi_ai.types.ContentBlock` values. |
 | `src/output_limit.blood` | `pi_mcp.output_limit` | UTF-8-safe byte-budget truncation for model-facing tool output. |
 | `src/auth_provider.blood` | `pi_mcp.auth_provider` | `McpAuthProvider` service, default noop layer, and `StaticBearerAuthProvider`. |
@@ -78,8 +75,9 @@ The directory layout matches `upstream-pi/packages/mcp/src`. Existing public nam
 | `src/oauth/flow.blood` | `pi_mcp.oauth.flow` | PKCE S256 authorization URLs with RFC 8707 resource indicators, code exchange, and token refresh. |
 | `src/oauth/callback.blood` | `pi_mcp.oauth.callback` | OAuth callback URL parsing and escaped HTML response rendering. |
 | `src/oauth/loopback.blood` | `pi_mcp.oauth.loopback` | Loopback `127.0.0.1` callback TCP listener with timeout and cancellation support. |
-| `src/oauth/sign_in.blood` | `pi_mcp.oauth.sign_in` | Two-step sign-in start and state-validated completion. |
-| `src/oauth/provider.blood` | `pi_mcp.oauth.provider` | Thread-safe `McpOAuthTokenStore` serializing concurrent token refreshes. |
+| `src/oauth/sign_in.blood` | `pi_mcp.oauth.sign_in` | Store-backed two-step sign-in start and state-validated completion. |
+| `src/oauth/provider.blood` | `pi_mcp.oauth.provider` | `McpOAuthProvider`, `McpOAuthStateStore`, `MemoryOAuthStateStore`, and `McpOAuthServerStore`. |
+| `src/oauth/auth_provider.blood` | `pi_mcp.oauth.auth_provider` | `create_mcp_auth_provider` bridging `McpOAuthProvider` to `McpAuthProvider`. |
 
 ### Testing (`scripts/test/`)
 
@@ -96,6 +94,10 @@ The directory layout matches `upstream-pi/packages/mcp/src`. Existing public nam
 - `scripts/test/schema_naming_tests.blood`: Naming bounds, config, input, and output schemas, output truncation, model content conversion, and auth providers.
 - `scripts/test/stateless_tests.blood`: HTTP header mirroring and stateless `2026-07-28` wire codecs.
 - `scripts/test/oauth_tests.blood`: OAuth discovery, RFC 7591 registration, PKCE sign-in, loopback callback capture, and serialized refresh.
+- `scripts/test/mcp_client_parity_tests.blood`: `McpClient` lifecycle, `server/discover`, `input_required`, `-32020` retry, cancellation, and subscriptions.
+- `scripts/test/config_content_parity_tests.blood`: Open config validation, `20 KiB` output truncation, and binary resource content conversion.
+- `scripts/test/transport_parity_tests.blood`: Stdio process-group cleanup, Streamable HTTP auth retries (`401` and `403 insufficient_scope`), POST SSE `Last-Event-ID` resumption, and JSON-RPC batch response handling.
+- `scripts/test/fuzz_tests.blood`: Fuzz targets for line framing, JSON-RPC, HTTP headers, input schema normalization, and result schema `$ref` relocation.
 
 ## Discovery
 
@@ -107,7 +109,7 @@ To read one page, call `list_tools_page(.None)`, `list_resources_page(.None)`, `
 
 `HttpMcpClient.connect()` offers `2025-11-25` in the JSON-RPC `initialize` body. It accepts `2025-11-25`, `2025-06-18`, `2025-03-26`, or `2024-11-05`. Missing and unsupported values fail initialization. The negotiated value sets the `MCP-Protocol-Version` header on subsequent requests and session deletion.
 
-When the server responds with `Content-Type: text/event-stream`, `HttpMcpClient` parses events through `pi_ai.utils.sse.Parser`, updates `last_event_id` and `reconnect_delay_ms` from `id:` and `retry:` fields, records server notifications, and returns the matching JSON-RPC response. On HTTP `401` or `403`, `HttpMcpClient` transitions to `.NeedsAuth` and stores the `WWW-Authenticate` header in `last_auth_challenge`.
+When the server responds with `Content-Type: text/event-stream`, `HttpMcpClient` parses events through `http.SseParser`, updates `last_event_id` and `reconnect_delay_ms` from `id:` and `retry:` fields, records server notifications, resumes dropped stateful POST SSE streams via `GET` with `Last-Event-ID`, and returns the matching JSON-RPC response. On HTTP `401` or `403`, `HttpMcpClient` transitions to `.NeedsAuth` and stores the `WWW-Authenticate` header in `last_auth_challenge`.
 
 ## Check and test
 
