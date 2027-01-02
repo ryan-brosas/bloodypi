@@ -8,11 +8,13 @@ Multi-turn agent execution loop, stateful `Agent` facade, pluggable `StreamProvi
 
 ## Dependencies and capability grants
 
-`packages/agent/package.blood` declares three dependencies:
+`packages/agent/package.blood` declares five dependencies:
 
+- `pi_schema`
 - `pi_ai` (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]`)
 - `pi_mcp` (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`)
 - `http` (`source: .Blood`, `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`)
+- `tls` (`source: .Blood`, `caps: [.Fs]`)
 
 Functions in `src/*.blood` declare the following `needs` capabilities:
 
@@ -65,6 +67,8 @@ The `tests` batch in `package.blood` keeps tests and helpers under `scripts/test
 | `turn_lifecycle_tests.blood` | Stream interruption, provider errors and retry cancellation |
 | `tool_batch_abort_tests.blood` | Cancellation before dispatch and during a sequential batch |
 | `tool_result_roundtrip_tests.blood` | Execution-only timing, zero vs absent duration and nested JSON details |
+| `upstream_parity_tests.blood` | `prepare_arguments`, `before_tool_call` arg mutation, `get_api_key`, `missing_tool_error`, `run_tool_call`, `run_agent_loop_continue_with_hooks`, `replace_messages`, `Agent` active-run guards and `peek_queued_messages` |
+| `fuzz_tests.blood` | Fuzz invariants for `ProxyDecoder`, `validate_tool_args_json`, `LiveQueues`, and `event_to_json` |
 | `utils/loopback.blood` | Shared local HTTP fixtures and request capture |
 
 [Transcript tests](../coding-agent/scripts/test/suite/regressions/agent_transcript_tests.blood) exercise the real tool registry, `get_messages`, saved sessions and terminal cards from the coding-agent layer.

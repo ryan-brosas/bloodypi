@@ -105,6 +105,82 @@ pub fn run_agent_loop_live(
     }
 }
 
+/// Continues an agent loop from existing history without emitting new prompt events.
+/// Rejects empty/system-only history or history ending in an assistant message.
+pub fn run_agent_loop_continue_with_hooks(
+    config: Config,
+    history: [pi_ai.types.Message],
+    mut mcp: pi_mcp.client.McpManager,
+    live: LiveQueues,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> LoopResult needs { ToolHost, AgentHooks, StreamProvider, http.Client, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let has_non_system = for m in history {
+        if m.role != .System { break true }
+    } else {
+        false
+    }
+    if history.is_empty() || !has_non_system {
+        return LoopResult { error_message: .Some("No messages to continue from") }
+    }
+    if history[history.len() - 1u64].role == .Assistant {
+        return LoopResult { error_message: .Some("Cannot continue from message role: assistant") }
+    }
+    run_agent_loop_live_with_hooks(config, history, [], mut mcp, live, cancel, on_event)
+}
+
+/// Default-wired continue entry point (matching upstream `agentLoopContinue`).
+pub fn run_agent_loop_continue(
+    config: Config,
+    history: [pi_ai.types.Message],
+    mut mcp: pi_mcp.client.McpManager,
+    live: LiveQueues,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> LoopResult needs { ToolHost, http.Client, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Process, std.tasks.Tasks } {
+    let env_snap = capture_env_snapshot()
+    provide { SnapshotEnv(env_snap), NoopAgentHooks, LiveStreamProvider } {
+        run_agent_loop_continue_with_hooks(config, history, mut mcp, live, cancel, on_event)
+    }
+}
+
+/// Executes a single tool call through prepare -> validate -> before_tool_call -> execute -> after_tool_call
+/// (matching upstream `runToolCall`). Returns `(result, duration_ms, terminate)`.
+pub fn run_tool_call(
+    config: Config,
+    call_id: str,
+    tool_name: str,
+    args_json: str,
+    assistant: pi_ai.types.Message,
+    context: [pi_ai.types.Message],
+    mut mcp: pi_mcp.client.McpManager,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_agent.events.AgentEvent| -> (),
+) -> (pi_ai.types.ToolResult, Option<u64>, bool) needs { ToolHost, AgentHooks, http.Client, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let turn_tools = collect_turn_tools(mcp)
+    let call = ToolCallItem {
+        id: call_id.clone(),
+        name: tool_name.clone(),
+        arguments_json: args_json.clone(),
+    }
+    let step = prepare_tool_call(config, turn_tools.view_of(), assistant, call, context, false, cancel)
+    let outcome = match move step {
+        .Immediate { outcome } => move outcome,
+        .Ready { call: ready_call, effective_args_json } => {
+            execute_and_finalize_tool_call(
+                ready_call,
+                effective_args_json,
+                assistant,
+                context,
+                mut mcp,
+                cancel,
+                on_event,
+            )
+        },
+    }
+    (move outcome.result, outcome.duration_ms, outcome.terminate)
+}
+
 /// Runs the live agent loop with custom `AgentHooks` and `StreamProvider` services.
 pub fn run_agent_loop_live_with_hooks(
     config: Config,
@@ -170,7 +246,7 @@ pub fn run_agent_loop_live_with_hooks(
                     last_tool_results.view_of(),
                     working.view_of(),
                 ) is .Some(upd) {
-                    apply_turn_update(mut active_config, upd, mut prepared_messages)
+                    apply_turn_update(mut active_config, upd, mut working, mut prepared_messages)
                 }
             }
             // Preparation can take time (e.g. compaction); pick up steering queued while it ran.
@@ -195,7 +271,7 @@ pub fn run_agent_loop_live_with_hooks(
             working.view_of(),
         ) is .Some(req_upd) {
             let req_extra: Vec<pi_ai.types.Message> = []
-            apply_turn_update(mut active_config, req_upd, mut req_extra)
+            apply_turn_update(mut active_config, req_upd, mut working, mut req_extra)
             for em in req_extra {
                 on_event(.MessageStart { message: em.clone() })
                 on_event(.MessageEnd { message: em.clone() })
@@ -312,6 +388,7 @@ pub fn validate_tool_args_json(tool_name: str, schema_json: str, args_json: str)
 priv fn apply_turn_update(
     mut cfg: Config,
     upd: TurnUpdate,
+    mut working: Vec<pi_ai.types.Message>,
     mut extra_out: Vec<pi_ai.types.Message>,
 ) {
     if upd.system_prompt is .Some(sp) {
@@ -323,20 +400,31 @@ priv fn apply_turn_update(
     if upd.thinking is .Some(th) {
         cfg.thinking = th
     }
+    if upd.replace_messages is .Some(msgs) {
+        working.clear()
+        for m in msgs {
+            working.push(m.clone())
+        }
+    }
     for msg in upd.extra_messages {
         extra_out.push(msg.clone())
     }
 }
 
 fn collect_turn_tools(mcp: pi_mcp.client.McpManager) -> Vec<pi_ai.types.ToolSpec> needs { ToolHost } {
-    let ctx_tools: Vec<pi_ai.types.ToolSpec> = []
+    let host_specs = ToolHost.specs()
+    let mcp_specs = mcp.specs()
+    if mcp_specs.is_empty() {
+        return host_specs
+    }
+    let ctx_tools: Vec<pi_ai.types.ToolSpec> = Vec.with_capacity(host_specs.len() + mcp_specs.len())
     let seen: Set<str> = Set.new()
-    for ts in ToolHost.specs() {
+    for ts in host_specs {
         if seen.insert(ts.name.clone()) {
             ctx_tools.push(ts.clone())
         }
     }
-    for ms in mcp.specs() {
+    for ms in mcp_specs {
         if seen.insert(ms.name.clone()) {
             ctx_tools.push(ms.clone())
         }
@@ -565,7 +653,7 @@ priv fn prepare_tool_call(
     context: [pi_ai.types.Message],
     steered: bool,
     cancel: std.tasks.CancelToken,
-) -> PreparedToolStep needs { AgentHooks, std.tasks.Tasks } {
+) -> PreparedToolStep needs { ToolHost, AgentHooks, std.tasks.Tasks } {
     if cancel.is_cancelled() {
         return .Immediate {
             outcome: FinalizedToolOutcome {
@@ -589,10 +677,25 @@ priv fn prepare_tool_call(
         }
     }
 
-    let effective_args = call.arguments_json.clone()
+    if !has_tool_spec(turn_tools, call.name) {
+        if AgentHooks.missing_tool_error(call.name, call.id) is .Some(err_msg) {
+            return .Immediate {
+                outcome: FinalizedToolOutcome {
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    result: pi_ai.types.ToolResult.rejected(move err_msg),
+                    duration_ms: .None,
+                    terminate: false,
+                },
+            }
+        }
+    }
+
+    let prepared_args = ToolHost.prepare_arguments(call.name, call.arguments_json)
+    let effective_args = prepared_args.clone()
     if config.validate_tool_args {
         let schema_json = find_tool_schema_json(turn_tools, call.name)
-        match validate_tool_args_json(call.name, schema_json, call.arguments_json) {
+        match validate_tool_args_json(call.name, schema_json, prepared_args) {
             .Ok(coerced) => effective_args = move coerced,
             .Err(err_msg) => {
                 return .Immediate {
@@ -631,6 +734,9 @@ priv fn prepare_tool_call(
                 terminate: before.terminate,
             },
         }
+    }
+    if before.args_json is .Some(mutated_args) {
+        effective_args = mutated_args.clone()
     }
 
     .Ready {
@@ -755,6 +861,15 @@ priv fn build_tool_result_message(outcome: FinalizedToolOutcome) -> pi_ai.types.
         is_error: outcome.result.is_error,
         usage: outcome.result.usage,
     }
+}
+
+priv fn has_tool_spec(tools: [pi_ai.types.ToolSpec], name: str) -> bool {
+    for ts in tools {
+        if ts.name == name {
+            return true
+        }
+    }
+    false
 }
 
 priv fn find_tool_schema_json(tools: [pi_ai.types.ToolSpec], name: str) -> str {
