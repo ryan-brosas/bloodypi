@@ -1,21 +1,47 @@
-// Owns HTTP MCP JSON-RPC transport with std.Redacted headers, SSE parsing, Last-Event-ID, and 401 challenge surfacing.
+// Owns HTTP MCP JSON-RPC transport with std.Redacted headers, SSE parsing, Last-Event-ID, stateless 2026-07-28 mode, and auth retry.
 namespace pi_mcp.http_client
+
+const MAX_ERROR_BODY_BYTES: u64 = 8u64 * 1024u64
+const ERROR_MESSAGE_BODY_CHARS: u64 = 500u64
+const DELETE_SHUTDOWN_TIMEOUT_MS: u64 = 1_000u64
+const MAX_POST_SSE_RESUMES: u64 = 2u64
+
+@derive(Eq, Show)
+pub struct McpHttpError {
+    pub status: u16,
+    pub message: str,
+    pub body: str = "",
+}
+
+@derive(Eq, Show)
+pub struct McpSessionExpiredError {
+    pub status: u16 = 404u16,
+    pub body: str = "",
+}
 
 pub struct HttpConnectSpec {
     pub server_name: str,
     pub url: str,
     pub headers: Vec<pi_mcp.types.McpSecretPair> = [],
+    pub max_message_bytes: u64 = pi_mcp.transports.transport.DEFAULT_MAX_MESSAGE_BYTES,
 }
 
 pub struct HttpMcpClient {
     pub server_name: str,
     pub url: str,
     pub headers: Vec<pi_mcp.types.McpSecretPair>,
+    pub max_message_bytes: u64 = pi_mcp.transports.transport.DEFAULT_MAX_MESSAGE_BYTES,
     pub session_id: Option<str> = .None,
     pub protocol_version: Option<str> = .None,
+    pub stateless: bool = false,
     pub last_auth_challenge: Option<str> = .None,
     pub last_event_id: Option<str> = .None,
     pub reconnect_delay_ms: Option<u64> = .None,
+    pub last_session_expired: bool = false,
+    pub last_http_status: Option<u16> = .None,
+    pub last_http_body: str = "",
+    priv last_token: Option<std.Redacted<str>> = .None,
+    priv last_unauthorized: Option<pi_mcp.auth_provider.UnauthorizedContext> = .None,
     priv next_req_id: u64 = 1u64,
     priv state: pi_mcp.types.McpServerState = .Disconnected,
     priv last_error: Option<str> = .None,
@@ -23,11 +49,101 @@ pub struct HttpMcpClient {
     priv notifications: Vec<pi_mcp.types.McpServerNotification> = [],
 }
 
+enum PostOutcome {
+    Done(str),
+    RetryAuth { status: u16, www_authenticate: Option<str> },
+    Failed(str),
+}
+
+pub fn json_rpc_error_in(body: str) -> Option<pi_mcp.protocol.JsonRpcErrorObject> {
+    let parsed = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !parsed.is_object() {
+        return .None
+    }
+    if !(parsed.get_view("jsonrpc") is .Some(jv) && jv.as_str() == .Some("2.0")) {
+        return .None
+    }
+    let .Some(err_view) = parsed.get_view("error") else {
+        return .None
+    }
+    let err_obj = err_view.to_owned()
+    if !err_obj.is_object() {
+        return .None
+    }
+    let code = match err_obj.get_view("code") {
+        .Some(cv) => match cv.as_i64() {
+            .Some(n) => n,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let message = match err_obj.get_view("message") {
+        .Some(mv) => match mv.as_str() {
+            .Some(s) => move s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let data_json: Option<str> = match err_obj.get_view("data") {
+        .Some(dv) => .Some(std.json.encode(dv)),
+        .None => .None,
+    }
+    .Some(pi_mcp.protocol.JsonRpcErrorObject {
+        code: code,
+        message: move message,
+        data_json: move data_json,
+    })
+}
+
+pub fn is_needs_authorization(status: u16, www_authenticate: Option<str>) -> bool {
+    if status == 401u16 {
+        return true
+    }
+    status == 403u16 && pi_mcp.auth_provider.is_insufficient_scope_challenge(www_authenticate)
+}
+
 pub fn HttpMcpClient.new(move spec: HttpConnectSpec) -> HttpMcpClient {
+    let max_bytes = if spec.max_message_bytes == 0u64 {
+        pi_mcp.transports.transport.DEFAULT_MAX_MESSAGE_BYTES
+    } else {
+        spec.max_message_bytes
+    }
     HttpMcpClient {
         server_name: move spec.server_name,
         url: move spec.url,
         headers: move spec.headers,
+        max_message_bytes: max_bytes,
+    }
+}
+
+pub fn HttpMcpClient.set_protocol_version(mut c: HttpMcpClient, version: str) {
+    c.protocol_version = .Some(version.clone())
+    c.stateless = version == pi_mcp.protocol.stateless.STATELESS_PROTOCOL_VERSION
+    if c.stateless {
+        c.session_id = .None
+    }
+}
+
+pub fn HttpMcpClient.set_bearer_token(mut c: HttpMcpClient, move token: Option<std.Redacted<str>>) {
+    c.last_token = move token
+}
+
+pub fn HttpMcpClient.has_last_token(c: HttpMcpClient) -> bool {
+    c.last_token.is_some()
+}
+
+pub fn HttpMcpClient.last_unauthorized_context(
+    c: HttpMcpClient,
+) -> Option<pi_mcp.auth_provider.UnauthorizedContext> {
+    match c.last_unauthorized {
+        .Some(ctx) => .Some(pi_mcp.auth_provider.UnauthorizedContext {
+            status: ctx.status,
+            rejected_token: clone_opt_redacted(ctx.rejected_token),
+            www_authenticate: ctx.www_authenticate.clone(),
+        }),
+        .None => .None,
     }
 }
 
@@ -316,13 +432,25 @@ priv fn poll_sse_stream_inner(
     }
     if status == 401u16 || status == 403u16 {
         http.Client.close_body_quiet(move body)
-        c.last_auth_challenge = resp_headers.get("www-authenticate")
+        let www_auth = resp_headers.get("www-authenticate")
+        c.last_auth_challenge = www_auth.clone()
+        c.last_unauthorized = .Some(pi_mcp.auth_provider.UnauthorizedContext {
+            status: status,
+            rejected_token: clone_opt_redacted(c.last_token),
+            www_authenticate: move www_auth,
+        })
         c.state = .NeedsAuth
         return .Err("MCP HTTP authentication required (${status})")
     }
+    if status == 404u16 && c.session_id.is_some() {
+        let (text, _) = read_response_body_capped(move body, MAX_ERROR_BODY_BYTES)?
+        c.last_session_expired = true
+        let _ = text
+        return .Err("MCP session expired")
+    }
     if status < 200u16 || status >= 300u16 {
-        let text = read_response_body_text(move body)?
-        return .Err("MCP HTTP ${status}: ${text}")
+        let (text, _) = read_response_body_capped(move body, MAX_ERROR_BODY_BYTES)?
+        return .Err(describe_http_failure(status, text))
     }
     c.last_auth_challenge = .None
 
@@ -424,9 +552,69 @@ pub fn HttpMcpClient.read_resource(
     }
 }
 
+pub fn HttpMcpClient.post_raw_with_auth(
+    mut c: HttpMcpClient,
+    body_json: str,
+    expected_id: Option<u64>,
+    extra_headers: [(str, str)],
+) -> Result<str, str> needs { http.Client, pi_mcp.auth_provider.McpAuthProvider } {
+    if c.stateless && expected_id.is_none() && is_cancelled_notification_json(body_json) {
+        return .Ok("")
+    }
+    let prev_state = c.state
+    let retried_401 = false
+    let retried_403 = false
+    for _attempt in 0u64..3u64 {
+        let tok_opt = pi_mcp.auth_provider.McpAuthProvider.get_access_token(c.url)
+        c.last_token = clone_opt_redacted(tok_opt)
+        match execute_post_once(mut c, body_json, expected_id, extra_headers) {
+            .Done(body) => {
+                if c.state == .NeedsAuth {
+                    c.state = prev_state
+                }
+                return .Ok(move body)
+            },
+            .RetryAuth { status, www_authenticate } => {
+                let can_retry = if status == 401u16 {
+                    if retried_401 {
+                        false
+                    } else {
+                        retried_401 = true
+                        true
+                    }
+                } else if status == 403u16
+                    && pi_mcp.auth_provider.is_insufficient_scope_challenge(www_authenticate) {
+                    if retried_403 {
+                        false
+                    } else {
+                        retried_403 = true
+                        true
+                    }
+                } else {
+                    false
+                }
+                if can_retry
+                    && pi_mcp.auth_provider.McpAuthProvider.handle_unauthorized(c.url, www_authenticate) {
+                    continue
+                }
+                return .Err("MCP HTTP authentication required (${status})")
+            },
+            .Failed(msg) => return .Err(move msg),
+        }
+    }
+    .Err("MCP HTTP authentication required (401)")
+}
+
 pub fn HttpMcpClient.shutdown(mut c: HttpMcpClient) needs { http.Client } {
     if c.session_id is .Some(_) {
+        let delete_timeout = http.ClientTimeout {
+            connect_ms: DELETE_SHUTDOWN_TIMEOUT_MS,
+            headers_ms: DELETE_SHUTDOWN_TIMEOUT_MS,
+            total_ms: DELETE_SHUTDOWN_TIMEOUT_MS,
+            idle_ms: DELETE_SHUTDOWN_TIMEOUT_MS,
+        }
         let req = http.ClientRequest.delete(c.url)
+            .with_timeout(delete_timeout)
         let built = try {
             let r = with_mcp_headers(c, move req)?
             Option<http.ClientRequest>.Some(move r)
@@ -452,8 +640,10 @@ pub fn HttpMcpClient.shutdown(mut c: HttpMcpClient) needs { http.Client } {
     }
     c.session_id = .None
     c.protocol_version = .None
+    c.stateless = false
     c.last_event_id = .None
     c.reconnect_delay_ms = .None
+    c.last_session_expired = false
     c.notifications.clear()
     c.state = .Closed
 }
@@ -477,6 +667,27 @@ fn allocate_req_id(mut c: HttpMcpClient) -> u64 {
     id
 }
 
+priv fn clone_opt_redacted(opt: Option<std.Redacted<str>>) -> Option<std.Redacted<str>> {
+    match opt {
+        .Some(secret) => .Some(pi_mcp.types.clone_redacted(secret)),
+        .None => .None,
+    }
+}
+
+priv fn describe_http_failure(status: u16, body: str) -> str {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return "MCP HTTP request failed with status ${status}"
+    }
+    let snippet = if trimmed.len() > ERROR_MESSAGE_BODY_CHARS {
+        let end = std.text.floor_char_boundary(trimmed, ERROR_MESSAGE_BODY_CHARS - 3u64)
+        "${trimmed[0u64..end]}..."
+    } else {
+        move trimmed
+    }
+    "MCP HTTP request failed with status ${status}: ${snippet}"
+}
+
 priv fn with_mcp_headers(c: HttpMcpClient, move req: http.ClientRequest) -> http.ClientRequest fails { http.InvalidHeader } {
     for h in c.headers {
         // Only the negotiated value can identify the protocol used for this connection.
@@ -489,11 +700,19 @@ priv fn with_mcp_headers(c: HttpMcpClient, move req: http.ClientRequest) -> http
     if c.protocol_version is .Some(version) {
         req = req.with_header("MCP-Protocol-Version", version)?
     }
+    if c.last_token is .Some(tok) {
+        let bearer = pi_mcp.auth_provider.format_bearer_header_value(tok)
+        req = req.with_header("Authorization", bearer.expose())?
+    }
     move req
 }
 
-priv fn read_response_body_text(move body: http.BodyHandle) -> Result<str, str> needs { http.Client } {
+priv fn read_response_body_capped(
+    move body: http.BodyHandle,
+    max_bytes: u64,
+) -> Result<(str, bool), str> needs { http.Client } {
     let buf = std.bytes.Bytes.new()
+    let truncated = false
     loop {
         let chunk = try { http.Client.read_body(mut body, 65536u64)? } catch {
             err => {
@@ -502,6 +721,15 @@ priv fn read_response_body_text(move body: http.BodyHandle) -> Result<str, str> 
             },
         }
         if !chunk.data.is_empty() {
+            let remaining = if buf.len() >= max_bytes { 0u64 } else { max_bytes - buf.len() }
+            if chunk.data.len() > remaining {
+                if remaining > 0u64 {
+                    let slice = chunk.data.view_of()
+                    buf.push_bytes(slice[0u64..remaining])
+                }
+                truncated = true
+                break
+            }
             buf.push_bytes(chunk.data.view_of())
         }
         if chunk.done {
@@ -509,11 +737,12 @@ priv fn read_response_body_text(move body: http.BodyHandle) -> Result<str, str> 
         }
     }
     http.Client.close_body_quiet(move body)
-    try {
-        .Ok(buf.to_str()?)
+    let text = try {
+        buf.to_str()?
     } catch {
-        std.Malformed { .. } => .Err("Invalid UTF-8 in MCP HTTP response"),
+        std.Malformed { .. } => pi_ai.utils.json.bytes_to_str_lossy(move buf),
     }
+    .Ok((move text, truncated))
 }
 
 priv fn is_sse_content_type(resp_headers: http.ClientHeaders) -> bool {
@@ -588,19 +817,27 @@ priv fn feed_sse_response_chunk(
     mut matched: Option<str>,
     mut fallback_resp: Option<str>,
     mut last_payload: Option<str>,
+    mut stream_last_event_id: Option<str>,
 ) -> Result<(), str> {
     let at = 0u64
     loop {
         let ev_opt = try { parser.step(bytes, mut at)? } catch {
             http.BadReply { at: bad_at } => {
                 sync_sse_cursor(mut c, parser)
+                if !parser.last_id.is_empty() {
+                    stream_last_event_id = .Some(parser.last_id.clone())
+                }
                 return .Err("Malformed MCP SSE stream at byte ${bad_at}")
             },
         }
         sync_sse_cursor(mut c, parser)
+        if !parser.last_id.is_empty() {
+            stream_last_event_id = .Some(parser.last_id.clone())
+        }
         let .Some(ev) = ev_opt else { break }
         if !ev.id.is_empty() {
             c.last_event_id = .Some(ev.id.clone())
+            stream_last_event_id = .Some(ev.id.clone())
         }
         if ev.retry is .Some(ms) {
             c.reconnect_delay_ms = .Some(ms)
@@ -616,6 +853,12 @@ priv fn feed_sse_response_chunk(
             c.notifications.push(move notif)
             continue
         }
+        if expected_id is .Some(id) && payload.starts_with("[") {
+            if pi_mcp.protocol.extract_batch_response_for_id(payload, id) is .Some(extracted) {
+                matched = .Some(move extracted)
+                continue
+            }
+        }
         if expected_id is .Some(id) && pi_mcp.protocol.response_matches_id(payload, id) {
             matched = .Some(move payload)
             continue
@@ -629,17 +872,17 @@ priv fn feed_sse_response_chunk(
     .Ok(())
 }
 
-priv fn stream_sse_response_body(
+priv fn read_sse_body_into(
     mut c: HttpMcpClient,
     move body: http.BodyHandle,
     expected_id: Option<u64>,
-) -> Result<str, str> needs { http.Client } {
+    mut matched: Option<str>,
+    mut fallback_resp: Option<str>,
+    mut last_payload: Option<str>,
+    mut stream_last_event_id: Option<str>,
+) -> Option<str> needs { http.Client } {
     let parser = http.SseParser.new()
-    let matched: Option<str> = .None
-    let fallback_resp: Option<str> = .None
-    let last_payload: Option<str> = .None
     let read_err: Option<str> = .None
-
     loop {
         let chunk = try { http.Client.read_body(mut body, 16384u64)? } catch {
             err => {
@@ -656,6 +899,7 @@ priv fn stream_sse_response_body(
                 mut matched,
                 mut fallback_resp,
                 mut last_payload,
+                mut stream_last_event_id,
             ) is .Err(msg) {
                 read_err = .Some(move msg)
                 break
@@ -672,6 +916,7 @@ priv fn stream_sse_response_body(
                     mut matched,
                     mut fallback_resp,
                     mut last_payload,
+                    mut stream_last_event_id,
                 )
             }
             break
@@ -681,6 +926,119 @@ priv fn stream_sse_response_body(
         }
     }
     http.Client.close_body_quiet(move body)
+    move read_err
+}
+
+priv fn stream_sse_response_body(
+    mut c: HttpMcpClient,
+    move body: http.BodyHandle,
+    expected_id: Option<u64>,
+) -> Result<str, str> needs { http.Client } {
+    let matched: Option<str> = .None
+    let fallback_resp: Option<str> = .None
+    let last_payload: Option<str> = .None
+    let stream_last_event_id: Option<str> = .None
+    let read_err = read_sse_body_into(
+        mut c,
+        move body,
+        expected_id,
+        mut matched,
+        mut fallback_resp,
+        mut last_payload,
+        mut stream_last_event_id,
+    )
+
+    // Resume dropped stateful POST SSE streams via GET + Last-Event-ID without adding Clock to needs.
+    if !c.stateless
+        && expected_id.is_some()
+        && matched.is_none()
+        && fallback_resp.is_none()
+        && last_payload.is_none() {
+        for _attempt in 0u64..MAX_POST_SSE_RESUMES {
+            let .Some(evt_id) = stream_last_event_id.clone() else { break }
+            let req = http.ClientRequest.get(c.url)
+                .with_timeout(http.ClientTimeout.streaming())
+            let built = try {
+                let r = req.with_header("Accept", "text/event-stream")?
+                let r = r.with_header("Last-Event-ID", evt_id)?
+                Option<http.ClientRequest>.Some(with_mcp_headers(c, move r)?)
+            } catch {
+                http.InvalidHeader.EmptyName
+                | http.InvalidHeader.BadNameByte { .. }
+                | http.InvalidHeader.BadValueByte { .. }
+                | http.InvalidHeader.EmptyBearerToken => Option<http.ClientRequest>.None,
+            }
+            let .Some(resume_req) = move built else {
+                read_err = .Some("Invalid MCP HTTP header")
+                break
+            }
+            let opened_opt = try {
+                Option<http.OpenedResponse>.Some(http.Client.open(resume_req)?)
+            } catch {
+                err => {
+                    read_err = .Some(err.describe())
+                    Option<http.OpenedResponse>.None
+                },
+            }
+            let .Some(opened) = move opened_opt else { break }
+            let (status, resp_headers, rbody) = http.OpenedResponse.into_parts(move opened)
+            if resp_headers.get("mcp-session-id") is .Some(new_sid) {
+                c.session_id = .Some(move new_sid)
+            }
+            if status == 405u16 {
+                http.Client.close_body_quiet(move rbody)
+                break
+            }
+            if status == 401u16 || status == 403u16 {
+                http.Client.close_body_quiet(move rbody)
+                let www_auth = resp_headers.get("www-authenticate")
+                c.last_auth_challenge = www_auth.clone()
+                c.last_unauthorized = .Some(pi_mcp.auth_provider.UnauthorizedContext {
+                    status: status,
+                    rejected_token: clone_opt_redacted(c.last_token),
+                    www_authenticate: move www_auth,
+                })
+                c.state = .NeedsAuth
+                read_err = .Some("MCP HTTP authentication required (${status})")
+                break
+            }
+            if status == 404u16 && c.session_id.is_some() {
+                let _ = read_response_body_capped(move rbody, MAX_ERROR_BODY_BYTES)
+                c.last_session_expired = true
+                read_err = .Some("MCP session expired")
+                break
+            }
+            if status < 200u16 || status >= 300u16 {
+                let err_text = match read_response_body_capped(move rbody, MAX_ERROR_BODY_BYTES) {
+                    .Ok((t, _)) => move t,
+                    .Err(e) => move e,
+                }
+                read_err = .Some(describe_http_failure(status, err_text))
+                break
+            }
+            if !is_sse_content_type(resp_headers) {
+                http.Client.close_body_quiet(move rbody)
+                read_err = .Some("Unsupported MCP GET response content type")
+                break
+            }
+            let resume_err = read_sse_body_into(
+                mut c,
+                move rbody,
+                expected_id,
+                mut matched,
+                mut fallback_resp,
+                mut last_payload,
+                mut stream_last_event_id,
+            )
+            if resume_err is .Some(err) {
+                read_err = .Some(move err)
+            }
+            if matched.is_some() || fallback_resp.is_some() || last_payload.is_some() {
+                break
+            }
+        }
+    }
+
     if matched is .Some(m) {
         return .Ok(move m)
     }
@@ -711,102 +1069,47 @@ priv fn is_sse_response(resp_headers: http.ClientHeaders, text: str) -> bool {
         || trimmed.starts_with(":")
 }
 
-priv fn capture_priming_sse_control_fields(mut c: HttpMcpClient, text: str) {
-    // Priming events without `data:` still update Last-Event-ID and retry reconnect delay.
-    for raw_line in text.lines() {
-        let line = if raw_line.ends_with("\r") {
-            raw_line[0u64..(raw_line.len() - 1u64)]
-        } else {
-            raw_line
-        }
-        if line.is_empty() || line.starts_with(":") {
-            continue
-        }
-        if line.starts_with("id:") {
-            let val = line[3u64..line.len()]
-            let clean = if val.starts_with(" ") { val[1u64..val.len()] } else { val }
-            if !clean.contains("\0") {
-                c.last_event_id = .Some(clean.clone())
-            }
-        } else if line.starts_with("retry:") {
-            let val = line[6u64..line.len()]
-            let clean = if val.starts_with(" ") { val[1u64..val.len()] } else { val }
-            if !clean.is_empty() && all_ascii_digits(clean) {
-                let parsed = try {
-                    Option<u64>.Some(std.num.parse_u64(clean)?)
-                } catch {
-                    std.Malformed { .. } | std.Overflow {} => Option<u64>.None,
-                }
-                if parsed is .Some(ms) {
-                    c.reconnect_delay_ms = .Some(ms)
-                }
-            }
-        }
+priv fn is_cancelled_notification_json(body_json: str) -> bool {
+    let parsed = std.json.Value.parse(body_json) catch {
+        std.json.Bad { .. } => return false,
     }
+    parsed.get_view("id").is_none()
+        && pi_ai.utils.json.json_str(parsed, "method") == .Some("notifications/cancelled")
 }
 
-priv fn all_ascii_digits(s: str) -> bool {
-    let bytes: [u8] = s
-    if bytes.is_empty() {
-        return false
-    }
-    for i in 0u64..bytes.len() {
-        if bytes[i] < 48u8 || bytes[i] > 57u8 {
-            return false
-        }
-    }
-    true
-}
-
-priv fn parse_sse_stream_body(
+priv fn parse_sse_text_with_parser(
     mut c: HttpMcpClient,
     text: str,
     expected_id: Option<u64>,
 ) -> str {
-    capture_priming_sse_control_fields(mut c, text)
-    let parser = pi_ai.utils.sse.Parser.new()
+    let parser = http.SseParser.new()
     let matched: Option<str> = .None
     let fallback_resp: Option<str> = .None
     let last_payload: Option<str> = .None
-    let feed_text = if text.ends_with("\n\n") || text.ends_with("\r\n\r\n") {
-        text.clone()
-    } else if text.ends_with("\n") || text.ends_with("\r") {
-        "${text}\n"
-    } else {
-        "${text}\n\n"
-    }
-    let _ = try {
-        parser.feed_str(feed_text) { ev =>
-            if !ev.id.is_empty() {
-                c.last_event_id = .Some(ev.id.clone())
-            }
-            if ev.retry is .Some(ms) {
-                c.reconnect_delay_ms = .Some(ms)
-            }
-            if !ev.event.is_empty() && ev.event != "message" {
-                return true
-            }
-            let payload = ev.data.trim()
-            if payload.is_empty() || payload == "[DONE]" {
-                return true
-            }
-            if pi_mcp.protocol.parse_rpc_notification(payload) is .Some(notif) {
-                c.notifications.push(move notif)
-                return true
-            }
-            if expected_id is .Some(id) && pi_mcp.protocol.response_matches_id(payload, id) {
-                matched = .Some(move payload)
-                return true
-            }
-            if pi_mcp.protocol.is_rpc_response(payload) {
-                fallback_resp = .Some(move payload)
-                return true
-            }
-            last_payload = .Some(move payload)
-            true
-        }?
-    } catch {
-        http.BadReply { .. } => false,
+    let stream_last_event_id: Option<str> = .None
+    let raw: [u8] = text
+    let _ = feed_sse_response_chunk(
+        mut c,
+        mut parser,
+        raw,
+        expected_id,
+        mut matched,
+        mut fallback_resp,
+        mut last_payload,
+        mut stream_last_event_id,
+    )
+    if parser.has_data || parser.line.len() > 0u64 {
+        let flush: [u8] = "\n\n"
+        let _ = feed_sse_response_chunk(
+            mut c,
+            mut parser,
+            flush,
+            expected_id,
+            mut matched,
+            mut fallback_resp,
+            mut last_payload,
+            mut stream_last_event_id,
+        )
     }
     if matched is .Some(m) {
         return move m
@@ -817,7 +1120,7 @@ priv fn parse_sse_stream_body(
     if last_payload is .Some(p) {
         return move p
     }
-    pi_mcp.protocol.extract_json_from_sse_or_body(text)
+    text.trim()
 }
 
 fn post_jsonrpc(mut c: HttpMcpClient, body_json: str) -> Result<str, str> needs { http.Client } {
@@ -829,44 +1132,156 @@ fn post_jsonrpc_for_id(
     body_json: str,
     expected_id: Option<u64>,
 ) -> Result<str, str> needs { http.Client } {
+    post_jsonrpc_for_id_with_headers(mut c, body_json, expected_id, [])
+}
+
+pub fn HttpMcpClient.post_jsonrpc_with_headers(
+    mut c: HttpMcpClient,
+    body_json: str,
+    expected_id: Option<u64>,
+    extra_headers: [(str, str)],
+) -> Result<str, str> needs { http.Client } {
+    post_jsonrpc_for_id_with_headers(mut c, body_json, expected_id, extra_headers)
+}
+
+priv fn post_jsonrpc_for_id_with_headers(
+    mut c: HttpMcpClient,
+    body_json: str,
+    expected_id: Option<u64>,
+    extra_headers: [(str, str)],
+) -> Result<str, str> needs { http.Client } {
+    if c.stateless && expected_id.is_none() && is_cancelled_notification_json(body_json) {
+        return .Ok("")
+    }
+    match execute_post_once(mut c, body_json, expected_id, extra_headers) {
+        .Done(body) => .Ok(move body),
+        .RetryAuth { status, .. } => .Err("MCP HTTP authentication required (${status})"),
+        .Failed(msg) => .Err(move msg),
+    }
+}
+
+priv fn execute_post_once(
+    mut c: HttpMcpClient,
+    body_json: str,
+    expected_id: Option<u64>,
+    extra_headers: [(str, str)],
+) -> PostOutcome needs { http.Client } {
+    c.last_http_status = .None
+    c.last_http_body = ""
+    let stateless_request = c.stateless && expected_id.is_some()
     let req = http.ClientRequest.post(c.url)
         .with_json_body(body_json)
         .with_timeout(http.ClientTimeout.streaming())
     let req = try {
         let r = req.with_header("Accept", "application/json, text/event-stream")?
+        if stateless_request {
+            for i in 0u64..extra_headers.len() {
+                r = r.with_header(extra_headers[i].0, extra_headers[i].1)?
+            }
+            if (try {
+                Option<std.json.Value>.Some(std.json.Value.parse(body_json)?)
+            } catch {
+                std.json.Bad { .. } => Option<std.json.Value>.None,
+            }) is .Some(doc) {
+                if pi_ai.utils.json.json_str(doc, "method") is .Some(method) {
+                    let params_opt = match doc.get_view("params") {
+                        .Some(pv) => Option<std.json.Value>.Some(pv.to_owned()),
+                        .None => Option<std.json.Value>.None,
+                    }
+                    let std_hdrs = pi_mcp.protocol.http_headers.standard_request_headers(method, params_opt)
+                    for i in 0u64..std_hdrs.len() {
+                        r = r.with_header(std_hdrs[i].0, std_hdrs[i].1)?
+                    }
+                }
+            }
+        }
         with_mcp_headers(c, move r)?
     } catch {
         http.InvalidHeader.EmptyName
         | http.InvalidHeader.BadNameByte { .. }
         | http.InvalidHeader.BadValueByte { .. }
-        | http.InvalidHeader.EmptyBearerToken => return .Err("Invalid MCP HTTP header"),
+        | http.InvalidHeader.EmptyBearerToken => return .Failed("Invalid MCP HTTP header"),
     }
 
     let opened = try { http.Client.open(req)? } catch {
-        err => return .Err(err.describe()),
+        err => return .Failed(err.describe()),
     }
     let (status, resp_headers, body) = http.OpenedResponse.into_parts(move opened)
-    if resp_headers.get("mcp-session-id") is .Some(new_sid) {
-        c.session_id = .Some(move new_sid)
+    c.last_http_status = .Some(status)
+    if !c.stateless {
+        if resp_headers.get("mcp-session-id") is .Some(new_sid) {
+            c.session_id = .Some(move new_sid)
+        }
+    }
+
+    let www_auth_hdr = resp_headers.get("www-authenticate")
+    if stateless_request
+        && status >= 400u16
+        && status < 500u16
+        && !is_needs_authorization(status, www_auth_hdr) {
+        let (text, _) = match read_response_body_capped(move body, MAX_ERROR_BODY_BYTES) {
+            .Ok(pair) => move pair,
+            .Err(err) => return .Failed(move err),
+        }
+        c.last_http_body = text.clone()
+        if json_rpc_error_in(text).is_some() {
+            return .Done(move text)
+        }
+        return .Failed(describe_http_failure(status, text))
     }
 
     if status == 401u16 || status == 403u16 {
         http.Client.close_body_quiet(move body)
-        c.last_auth_challenge = resp_headers.get("www-authenticate")
+        c.last_auth_challenge = www_auth_hdr.clone()
+        c.last_unauthorized = .Some(pi_mcp.auth_provider.UnauthorizedContext {
+            status: status,
+            rejected_token: clone_opt_redacted(c.last_token),
+            www_authenticate: www_auth_hdr.clone(),
+        })
         c.state = .NeedsAuth
-        return .Err("MCP HTTP authentication required (${status})")
+        return .RetryAuth { status: status, www_authenticate: move www_auth_hdr }
+    }
+    if status == 404u16 && c.session_id.is_some() {
+        let (text, _) = match read_response_body_capped(move body, MAX_ERROR_BODY_BYTES) {
+            .Ok(pair) => move pair,
+            .Err(err) => return .Failed(move err),
+        }
+        c.last_http_body = move text
+        c.last_session_expired = true
+        return .Failed("MCP session expired")
     }
     if status < 200u16 || status >= 300u16 {
-        let text = read_response_body_text(move body)?
-        return .Err("MCP HTTP ${status}: ${text}")
+        let (text, _) = match read_response_body_capped(move body, MAX_ERROR_BODY_BYTES) {
+            .Ok(pair) => move pair,
+            .Err(err) => return .Failed(move err),
+        }
+        c.last_http_body = text.clone()
+        return .Failed(describe_http_failure(status, text))
     }
     c.last_auth_challenge = .None
+    c.last_unauthorized = .None
+    c.last_session_expired = false
     if is_sse_content_type(resp_headers) {
-        return stream_sse_response_body(mut c, move body, expected_id)
+        return match stream_sse_response_body(mut c, move body, expected_id) {
+            .Ok(res) => .Done(move res),
+            .Err(msg) => .Failed(move msg),
+        }
     }
-    let text = read_response_body_text(move body)?
+    let (text, truncated) = match read_response_body_capped(move body, c.max_message_bytes) {
+        .Ok(pair) => move pair,
+        .Err(err) => return .Failed(move err),
+    }
+    if truncated {
+        return .Failed("MCP JSON response exceeds ${c.max_message_bytes} bytes")
+    }
     if is_sse_response(resp_headers, text) {
-        return .Ok(parse_sse_stream_body(mut c, text, expected_id))
+        return .Done(parse_sse_text_with_parser(mut c, text, expected_id))
     }
-    .Ok(pi_mcp.protocol.extract_json_from_sse_or_body(text))
+    let trimmed = text.trim()
+    if expected_id is .Some(req_id) && trimmed.starts_with("[") {
+        if pi_mcp.protocol.extract_batch_response_for_id(trimmed, req_id) is .Some(matched) {
+            return .Done(move matched)
+        }
+    }
+    .Done(move trimmed)
 }
