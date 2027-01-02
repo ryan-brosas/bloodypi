@@ -1,0 +1,692 @@
+// SQLite telemetry store queries (get_trace, find_traces, find_metrics) and JSON codecs matching upstream chord/telemetry-sqlite/store.ts.
+namespace pi_chord.telemetry_sqlite.store
+
+priv const SPAN_ORDER: str = "started_us, length(id), id"
+priv const DEFAULT_TRACE_LIMIT: u64 = 20u64
+
+pub fn get_trace(
+    mut db: pi_chord.sqlite.database.SqliteDatabase,
+    trace_id: str,
+) -> Option<pi_telemetry.StoredTrace> needs { std.sys.Fs } fails { pi_chord.sqlite.database.SqliteError } {
+    let rows = db.all(
+        "SELECT id, trace_id, parent_id, name, started_us, ended_us, attributes, events, links, status FROM telemetry_spans WHERE trace_id = ? ORDER BY ${SPAN_ORDER}",
+        [.Text(trace_id.clone())],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let spans: Vec<pi_telemetry.StoredSpan> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        spans.push(decode_span_row(rows[i])?)
+    }
+    .Some(pi_telemetry.StoredTrace {
+        trace_id: trace_id.clone(),
+        spans: move spans,
+    })
+}
+
+pub fn find_traces(
+    mut db: pi_chord.sqlite.database.SqliteDatabase,
+    query: pi_telemetry.TraceQuery,
+) -> pi_telemetry.TracePage needs { std.sys.Fs } fails { pi_chord.sqlite.database.SqliteError } {
+    let raw_limit = match query.limit {
+        .Some(n) => n,
+        .None => DEFAULT_TRACE_LIMIT,
+    }
+    let max_safe_limit: u64 = 9223372036854775806u64
+    let limit = if raw_limit > max_safe_limit { max_safe_limit } else { raw_limit }
+    let conditions: Vec<str> = []
+    let params: Vec<pi_chord.sqlite.database.SqliteValue> = []
+
+    if query.name is .Some(name) {
+        conditions.push("(SELECT name FROM telemetry_spans WHERE trace_id = heads.trace_id ORDER BY ${SPAN_ORDER} LIMIT 1) = ?")
+        params.push(.Text(name.clone()))
+    }
+    if query.start_min is .Some(start_min) {
+        conditions.push("started_us >= ?")
+        params.push(.Int(ms_to_us(start_min)))
+    }
+    if query.start_max is .Some(start_max) {
+        conditions.push("started_us <= ?")
+        params.push(.Int(ms_to_us(start_max)))
+    }
+    if query.errors {
+        conditions.push("EXISTS (SELECT 1 FROM telemetry_spans WHERE trace_id = heads.trace_id AND json_extract(status, '$.status') = 'error')")
+    }
+    if query.cursor is .Some(cursor_str) {
+        let (c_us, c_tid) = decode_cursor(cursor_str)?
+        conditions.push("(started_us < ? OR (started_us = ? AND trace_id > ?))")
+        params.push(.Int(c_us))
+        params.push(.Int(c_us))
+        params.push(.Text(move c_tid))
+    }
+
+    let where_clause = if conditions.is_empty() {
+        "1"
+    } else {
+        std.text.join(conditions, " AND ")
+    }
+
+    let has_attr_filter = query.attributes.len() > 0u64
+
+    db.transaction { mut tx =>
+        let head_rows = if has_attr_filter {
+            // bsqlite does not implement json_each(), so attribute-filtered queries filter candidate traces in Blood
+            // after applying all SQL predicates for exact boolean/number/string type fidelity.
+            let sql = "WITH heads AS (SELECT trace_id, min(started_us) started_us FROM telemetry_spans GROUP BY trace_id) SELECT trace_id, started_us FROM heads WHERE ${where_clause} ORDER BY started_us DESC, trace_id"
+            tx.all(sql, params.view_of())?
+        } else {
+            let fetch_params = clone_sqlite_values(params.view_of())
+            fetch_params.push(.Int((limit + 1u64).to_i64()))
+            let sql = "WITH heads AS (SELECT trace_id, min(started_us) started_us FROM telemetry_spans GROUP BY trace_id) SELECT trace_id, started_us FROM heads WHERE ${where_clause} ORDER BY started_us DESC, trace_id ${pi_chord.sqlite.database.BOUND_LIMIT}"
+            tx.all(sql, fetch_params.view_of())?
+        }
+
+        if head_rows.is_empty() {
+            return pi_telemetry.TracePage { traces: [], cursor: .None }
+        }
+
+        let matched_ids: Vec<str> = []
+        let matched_us: Vec<i64> = []
+        let grouped: Map<str, Vec<pi_telemetry.StoredSpan>> = Map.new()
+        let more = false
+
+        if !has_attr_filter {
+            let take_n = if head_rows.len() > limit {
+                more = true
+                limit
+            } else {
+                head_rows.len()
+            }
+            for i in 0u64..take_n {
+                let tid = head_rows[i].get_str(0u64) ?? ""
+                let sus = head_rows[i].get_i64(1u64) ?? 0i64
+                matched_ids.push(move tid)
+                matched_us.push(sus)
+            }
+            if !matched_ids.is_empty() {
+                load_spans_for_traces(mut tx, matched_ids.view_of(), mut grouped)?
+            }
+        } else {
+            for i in 0u64..head_rows.len() {
+                let tid = head_rows[i].get_str(0u64) ?? ""
+                let sus = head_rows[i].get_i64(1u64) ?? 0i64
+                let span_rows = tx.all(
+                    "SELECT id, trace_id, parent_id, name, started_us, ended_us, attributes, events, links, status FROM telemetry_spans WHERE trace_id = ? ORDER BY ${SPAN_ORDER}",
+                    [.Text(tid.clone())],
+                )?
+                let spans: Vec<pi_telemetry.StoredSpan> = Vec.with_capacity(span_rows.len())
+                let any_match = false
+                for j in 0u64..span_rows.len() {
+                    let sp = decode_span_row(span_rows[j])?
+                    if !any_match && attrs_match_all(sp.attributes, query.attributes) {
+                        any_match = true
+                    }
+                    spans.push(move sp)
+                }
+                if any_match {
+                    if matched_ids.len() == limit {
+                        more = true
+                        break
+                    }
+                    matched_ids.push(tid.clone())
+                    matched_us.push(sus)
+                    grouped.insert(move tid, move spans)
+                }
+            }
+        }
+
+        let traces: Vec<pi_telemetry.StoredTrace> = Vec.with_capacity(matched_ids.len())
+        for i in 0u64..matched_ids.len() {
+            let tid = matched_ids[i]
+            let spans = grouped.remove(tid) ?? []
+            traces.push(pi_telemetry.StoredTrace {
+                trace_id: tid.clone(),
+                spans: move spans,
+            })
+        }
+        let next_cursor: Option<str> = if more && !matched_ids.is_empty() {
+            let last_idx = matched_ids.len() - 1u64
+            .Some(encode_cursor(matched_us[last_idx], matched_ids[last_idx]))
+        } else {
+            .None
+        }
+        pi_telemetry.TracePage {
+            traces: move traces,
+            cursor: move next_cursor,
+        }
+    }?
+}
+
+pub fn find_metrics(
+    mut db: pi_chord.sqlite.database.SqliteDatabase,
+    query: pi_telemetry.MetricQuery,
+) -> Vec<pi_telemetry.StoredMetric> needs { std.sys.Fs } fails { pi_chord.sqlite.database.SqliteError } {
+    let conditions: Vec<str> = ["name = ?"]
+    let params: Vec<pi_chord.sqlite.database.SqliteValue> = [.Text(query.name.clone())]
+
+    if query.start_min is .Some(start_min) {
+        conditions.push("interval_ms >= ?")
+        params.push(.Real(start_min))
+    }
+    if query.start_max is .Some(start_max) {
+        conditions.push("interval_ms <= ?")
+        params.push(.Real(start_max))
+    }
+    let where_clause = std.text.join(conditions, " AND ")
+    let rows = db.all(
+        "SELECT interval_ms, name, kind, unit, attributes, count, sum, min, max FROM telemetry_metrics WHERE ${where_clause} ORDER BY interval_ms, series_key",
+        params.view_of(),
+    )?
+    let out: Vec<pi_telemetry.StoredMetric> = Vec.with_capacity(rows.len())
+    let has_attr_filter = query.attributes.len() > 0u64
+    for i in 0u64..rows.len() {
+        let m = decode_metric_row(rows[i])?
+        if !has_attr_filter || attrs_match_all(m.attributes, query.attributes) {
+            out.push(move m)
+        }
+    }
+    out
+}
+
+pub fn ms_to_us(ms: f64) -> i64 {
+    let scaled = ms * 1000.0
+    if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+}
+
+pub fn encode_attributes_json(attrs: Map<str, pi_telemetry.AttributeValue>) -> str {
+    let keys: Vec<str> = Vec.with_capacity(attrs.len())
+    for k in attrs.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0u64..keys.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let k = keys[i]
+        out.push_str(std.json.encode(k))
+        out.push_byte(':')
+        if attrs.get_view(k) is .Some(v) {
+            write_attr_value_json(v.to_owned(), mut out)
+        } else {
+            out.push_str("null")
+        }
+    }
+    out.push_byte('}')
+    out.to_str() catch {
+        std.Malformed { .. } => "{}",
+    }
+}
+
+pub fn encode_events_json(events: [pi_telemetry.StoredEvent]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0u64..events.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"name\":")
+        out.push_str(std.json.encode(events[i].name))
+        out.push_str(",\"time_ms\":")
+        out.push_str(std.json.encode(events[i].time_ms))
+        out.push_str(",\"attributes\":")
+        out.push_str(encode_attributes_json(events[i].attributes))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() catch {
+        std.Malformed { .. } => "[]",
+    }
+}
+
+pub fn encode_links_json(links: [pi_telemetry.StoredLink]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0u64..links.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"trace_id\":")
+        out.push_str(std.json.encode(links[i].trace_id))
+        out.push_str(",\"span_id\":")
+        out.push_str(std.json.encode(links[i].span_id))
+        if links[i].attributes.len() > 0u64 {
+            out.push_str(",\"attributes\":")
+            out.push_str(encode_attributes_json(links[i].attributes))
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() catch {
+        std.Malformed { .. } => "[]",
+    }
+}
+
+pub fn encode_status_json(status: pi_telemetry.SpanStatus) -> str {
+    match status {
+        .Ok => "{\"status\":\"ok\"}",
+        .Error { error } => match error {
+            .None => "{\"status\":\"error\"}",
+            .Some(err) => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"status\":\"error\",\"error\":{\"name\":")
+                out.push_str(std.json.encode(err.name))
+                out.push_str(",\"message\":")
+                out.push_str(std.json.encode(err.message))
+                out.push_str("}}")
+                out.to_str() catch {
+                    std.Malformed { .. } => "{\"status\":\"error\"}",
+                }
+            }
+        },
+    }
+}
+
+pub fn metric_kind_str(kind: pi_telemetry.metrics.TelemetryMetricKind) -> str {
+    match kind {
+        .Counter => "counter",
+        .UpDownCounter => "up_down_counter",
+        .Histogram => "histogram",
+    }
+}
+
+pub fn series_key(m: pi_telemetry.StoredMetric) -> str {
+    let unit_text = match m.unit {
+        .Some(u) => u.clone(),
+        .None => "",
+    }
+    let attrs_json = encode_attributes_json(m.attributes)
+    "${m.name}\u{0}${metric_kind_str(m.kind)}\u{0}${unit_text}\u{0}${attrs_json}"
+}
+
+priv fn load_spans_for_traces(
+    mut tx: pi_chord.sqlite.database.SqliteDatabase,
+    trace_ids: [str],
+    mut grouped: Map<str, Vec<pi_telemetry.StoredSpan>>,
+) needs { std.sys.Fs } fails { pi_chord.sqlite.database.SqliteError } {
+    let placeholders: Vec<str> = Vec.with_capacity(trace_ids.len())
+    let params: Vec<pi_chord.sqlite.database.SqliteValue> = Vec.with_capacity(trace_ids.len())
+    for i in 0u64..trace_ids.len() {
+        placeholders.push("?")
+        params.push(.Text(trace_ids[i].clone()))
+    }
+    let in_clause = std.text.join(placeholders, ", ")
+    let rows = tx.all(
+        "SELECT id, trace_id, parent_id, name, started_us, ended_us, attributes, events, links, status FROM telemetry_spans WHERE trace_id IN (${in_clause}) ORDER BY ${SPAN_ORDER}",
+        params.view_of(),
+    )?
+    for i in 0u64..rows.len() {
+        let sp = decode_span_row(rows[i])?
+        let tid = sp.trace_id.clone()
+        let existing = grouped.remove(tid) ?? []
+        existing.push(move sp)
+        grouped.insert(move tid, move existing)
+    }
+}
+
+priv fn decode_span_row(row: pi_chord.sqlite.database.SqliteRow) -> pi_telemetry.StoredSpan fails { pi_chord.sqlite.database.SqliteError } {
+    let id = row.get_str(0u64) ?? ""
+    let trace_id = row.get_str(1u64) ?? ""
+    let parent_id = row.get_str(2u64)
+    let name = row.get_str(3u64) ?? ""
+    let started_us = row.get_i64(4u64) ?? 0i64
+    let ended_us = row.get_i64(5u64) ?? 0i64
+    let attrs_raw = row.get_str(6u64) ?? "{}"
+    let events_raw = row.get_str(7u64) ?? "[]"
+    let links_raw = row.get_str(8u64) ?? "[]"
+    let status_raw = row.get_str(9u64) ?? "{\"status\":\"ok\"}"
+
+    pi_telemetry.StoredSpan {
+        id: move id,
+        trace_id: move trace_id,
+        parent_id: move parent_id,
+        name: move name,
+        started_ms: started_us.to_f64() / 1000.0,
+        ended_ms: ended_us.to_f64() / 1000.0,
+        attributes: decode_attributes_json(attrs_raw)?,
+        events: decode_events_json(events_raw)?,
+        links: decode_links_json(links_raw)?,
+        status: decode_status_json(status_raw)?,
+    }
+}
+
+priv fn decode_metric_row(row: pi_chord.sqlite.database.SqliteRow) -> pi_telemetry.StoredMetric fails { pi_chord.sqlite.database.SqliteError } {
+    let interval_ms = (row.get_i64(0u64) ?? 0i64).to_f64()
+    let name = row.get_str(1u64) ?? ""
+    let kind_s = row.get_str(2u64) ?? "counter"
+    let kind: pi_telemetry.metrics.TelemetryMetricKind = match kind_s {
+        "up_down_counter" => .UpDownCounter,
+        "histogram" => .Histogram,
+        _ => .Counter,
+    }
+    let unit = row.get_str(3u64)
+    let attrs_raw = row.get_str(4u64) ?? "{}"
+    let count_i = row.get_i64(5u64) ?? 0i64
+    let count = if count_i >= 0i64 { count_i.to_u64() } else { 0u64 }
+    let sum = row.get_f64(6u64) ?? 0.0
+    let min = row.get_f64(7u64) ?? 0.0
+    let max = row.get_f64(8u64) ?? 0.0
+
+    pi_telemetry.StoredMetric {
+        interval_ms: interval_ms,
+        name: move name,
+        kind: kind,
+        unit: move unit,
+        attributes: decode_attributes_json(attrs_raw)?,
+        count: count,
+        sum: sum,
+        min: min,
+        max: max,
+    }
+}
+
+priv fn decode_attributes_json(raw: str) -> Map<str, pi_telemetry.AttributeValue> fails { pi_chord.sqlite.database.SqliteError } {
+    let parsed = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail pi_chord.sqlite.database.SqliteError { message: "corrupt attributes JSON" },
+    }
+    decode_attributes_value(parsed)
+}
+
+priv fn decode_attributes_value(v: std.json.Value) -> Map<str, pi_telemetry.AttributeValue> {
+    let out: Map<str, pi_telemetry.AttributeValue> = Map.new()
+    let .Object { keys, values } = v else {
+        return out
+    }
+    let ks = std.buf.view_of(keys)
+    let vs = std.buf.view_of(values)
+    for i in 0u64..ks.len() {
+        if decode_attr_value(vs[i]) is .Some(av) {
+            out.insert(ks[i].clone(), move av)
+        }
+    }
+    out
+}
+
+priv fn decode_attr_value(v: std.json.Value) -> Option<pi_telemetry.AttributeValue> {
+    match v {
+        .Str { value } => .Some(.Str(value.clone())),
+        .Bool { value } => .Some(.Bool(value)),
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text) catch {
+                std.Malformed { .. } => return .None,
+            }
+            .Some(.Num(f))
+        }
+        .List { items } => {
+            let slice = std.buf.view_of(items)
+            if slice.len() == 0u64 {
+                return .Some(.StrList([]))
+            }
+            match slice[0u64] {
+                .Str { .. } => {
+                    let list: Vec<str> = Vec.with_capacity(slice.len())
+                    for i in 0u64..slice.len() {
+                        if slice[i] is .Str { value } {
+                            list.push(value.clone())
+                        }
+                    }
+                    .Some(.StrList(move list))
+                }
+                .Bool { .. } => {
+                    let list: Vec<bool> = Vec.with_capacity(slice.len())
+                    for i in 0u64..slice.len() {
+                        if slice[i] is .Bool { value } {
+                            list.push(value)
+                        }
+                    }
+                    .Some(.BoolList(move list))
+                }
+                .Number { .. } => {
+                    let list: Vec<f64> = Vec.with_capacity(slice.len())
+                    for i in 0u64..slice.len() {
+                        if slice[i] is .Number { value } {
+                            if (try std.num.parse_f64(value.text)) is .Ok(f) {
+                                list.push(f)
+                            }
+                        }
+                    }
+                    .Some(.NumList(move list))
+                }
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn write_attr_value_json(v: pi_telemetry.AttributeValue, mut out: std.bytes.Bytes) {
+    match v {
+        .Str(s) => out.push_str(std.json.encode(s)),
+        .Num(n) => out.push_str(std.json.encode(n)),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .StrList(items) => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str(std.json.encode(items[i]))
+            }
+            out.push_byte(']')
+        }
+        .NumList(items) => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str(std.json.encode(items[i]))
+            }
+            out.push_byte(']')
+        }
+        .BoolList(items) => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str(if items[i] { "true" } else { "false" })
+            }
+            out.push_byte(']')
+        }
+    }
+}
+
+priv fn decode_events_json(raw: str) -> Vec<pi_telemetry.StoredEvent> fails { pi_chord.sqlite.database.SqliteError } {
+    let parsed = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail pi_chord.sqlite.database.SqliteError { message: "corrupt events JSON" },
+    }
+    let .List { items } = parsed else {
+        return []
+    }
+    let slice = std.buf.view_of(items)
+    let out: Vec<pi_telemetry.StoredEvent> = Vec.with_capacity(slice.len())
+    for i in 0u64..slice.len() {
+        let .Object { keys, values } = slice[i] else {
+            continue
+        }
+        let ks = std.buf.view_of(keys)
+        let vs = std.buf.view_of(values)
+        let name = ""
+        let time_ms: f64 = 0.0
+        let attrs: Map<str, pi_telemetry.AttributeValue> = Map.new()
+        for j in 0u64..ks.len() {
+            match ks[j] {
+                "name" => {
+                    if vs[j] is .Str { value } { name = value.clone() }
+                }
+                "time_ms" => {
+                    if vs[j] is .Number { value } {
+                        time_ms = std.num.parse_f64(value.text) catch {
+                            std.Malformed { .. } => 0.0,
+                        }
+                    }
+                }
+                "attributes" => {
+                    attrs = decode_attributes_value(vs[j])
+                }
+                _ => {}
+            }
+        }
+        out.push(pi_telemetry.StoredEvent {
+            name: move name,
+            time_ms: time_ms,
+            attributes: move attrs,
+        })
+    }
+    out
+}
+
+priv fn decode_links_json(raw: str) -> Vec<pi_telemetry.StoredLink> fails { pi_chord.sqlite.database.SqliteError } {
+    let parsed = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail pi_chord.sqlite.database.SqliteError { message: "corrupt links JSON" },
+    }
+    let .List { items } = parsed else {
+        return []
+    }
+    let slice = std.buf.view_of(items)
+    let out: Vec<pi_telemetry.StoredLink> = Vec.with_capacity(slice.len())
+    for i in 0u64..slice.len() {
+        let .Object { keys, values } = slice[i] else {
+            continue
+        }
+        let ks = std.buf.view_of(keys)
+        let vs = std.buf.view_of(values)
+        let trace_id = ""
+        let span_id = ""
+        let attrs: Map<str, pi_telemetry.AttributeValue> = Map.new()
+        for j in 0u64..ks.len() {
+            match ks[j] {
+                "trace_id" => {
+                    if vs[j] is .Str { value } { trace_id = value.clone() }
+                }
+                "span_id" => {
+                    if vs[j] is .Str { value } { span_id = value.clone() }
+                }
+                "attributes" => {
+                    attrs = decode_attributes_value(vs[j])
+                }
+                _ => {}
+            }
+        }
+        out.push(pi_telemetry.StoredLink {
+            trace_id: move trace_id,
+            span_id: move span_id,
+            attributes: move attrs,
+        })
+    }
+    out
+}
+
+priv fn decode_status_json(raw: str) -> pi_telemetry.SpanStatus fails { pi_chord.sqlite.database.SqliteError } {
+    let parsed = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail pi_chord.sqlite.database.SqliteError { message: "corrupt status JSON" },
+    }
+    let .Object { keys, values } = parsed else {
+        return .Ok
+    }
+    let ks = std.buf.view_of(keys)
+    let vs = std.buf.view_of(values)
+    let is_error = false
+    let err_obj: Option<pi_telemetry.SpanError> = .None
+    for i in 0u64..ks.len() {
+        match ks[i] {
+            "status" => {
+                if vs[i] is .Str { value } && value == "error" {
+                    is_error = true
+                }
+            }
+            "error" => {
+                if vs[i] is .Object { keys: eks, values: evs } {
+                    let ek = std.buf.view_of(eks)
+                    let ev = std.buf.view_of(evs)
+                    let ename = ""
+                    let emsg = ""
+                    for j in 0u64..ek.len() {
+                        match ek[j] {
+                            "name" => { if ev[j] is .Str { value } { ename = value.clone() } }
+                            "message" => { if ev[j] is .Str { value } { emsg = value.clone() } }
+                            _ => {}
+                        }
+                    }
+                    err_obj = .Some(pi_telemetry.SpanError { name: move ename, message: move emsg })
+                }
+            }
+            _ => {}
+        }
+    }
+    if is_error {
+        .Error { error: move err_obj }
+    } else {
+        .Ok
+    }
+}
+
+priv fn attrs_match_all(
+    actual: Map<str, pi_telemetry.AttributeValue>,
+    expected: Map<str, pi_telemetry.AttributeValue>,
+) -> bool {
+    for k in expected.keys_view() {
+        let .Some(exp_v) = expected.get_view(k) else {
+            continue
+        }
+        let .Some(act_v) = actual.get_view(k) else {
+            return false
+        }
+        if !pi_telemetry.attr_scalar_eq(act_v.to_owned(), exp_v.to_owned()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn encode_cursor(started_us: i64, trace_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    out.push_i64(started_us)
+    out.push_byte(',')
+    out.push_str(std.json.encode(trace_id))
+    out.push_byte(']')
+    out.to_str() catch {
+        std.Malformed { .. } => "[0,\"\"]",
+    }
+}
+
+priv fn decode_cursor(cursor: str) -> (i64, str) fails { pi_chord.sqlite.database.SqliteError } {
+    let parsed = std.json.Value.parse(cursor) catch {
+        std.json.Bad { .. } => fail pi_chord.sqlite.database.SqliteError { message: "invalid telemetry trace cursor" },
+    }
+    let .List { items } = parsed else {
+        fail pi_chord.sqlite.database.SqliteError { message: "invalid telemetry trace cursor" }
+    }
+    let slice = std.buf.view_of(items)
+    if slice.len() != 2u64 {
+        fail pi_chord.sqlite.database.SqliteError { message: "invalid telemetry trace cursor" }
+    }
+    let .Number { value: us_num } = slice[0u64] else {
+        fail pi_chord.sqlite.database.SqliteError { message: "invalid telemetry trace cursor" }
+    }
+    let us = std.num.parse_i64(us_num.text) catch {
+        std.Malformed { .. } => fail pi_chord.sqlite.database.SqliteError { message: "invalid telemetry trace cursor" },
+        std.Overflow { .. } => fail pi_chord.sqlite.database.SqliteError { message: "invalid telemetry trace cursor" },
+    }
+    let .Str { value: tid } = slice[1u64] else {
+        fail pi_chord.sqlite.database.SqliteError { message: "invalid telemetry trace cursor" }
+    }
+    (us, tid.clone())
+}
+
+priv fn clone_sqlite_values(vals: [pi_chord.sqlite.database.SqliteValue]) -> Vec<pi_chord.sqlite.database.SqliteValue> {
+    let out: Vec<pi_chord.sqlite.database.SqliteValue> = Vec.with_capacity(vals.len() + 1u64)
+    for i in 0u64..vals.len() {
+        match vals[i] {
+            .Null => out.push(.Null),
+            .Int(n) => out.push(.Int(n)),
+            .Real(f) => out.push(.Real(f)),
+            .Text(s) => out.push(.Text(s.clone())),
+            .Blob(b) => out.push(.Blob(b.view_of().to_vec())),
+        }
+    }
+    out
+}
