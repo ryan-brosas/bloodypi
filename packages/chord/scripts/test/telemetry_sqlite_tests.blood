@@ -1,0 +1,242 @@
+// Real-SQLite tests for pi_chord.telemetry_sqlite (migrations, ingest, flush, queries, pagination, metrics, retention).
+namespace pi_chord.tests.telemetry_sqlite
+
+fn make_span(
+    id: str,
+    trace_id: str,
+    parent_id: Option<str>,
+    name: str,
+    started_ms: f64,
+    ended_ms: f64,
+    move attrs: Map<str, pi_telemetry.AttributeValue>,
+    move status: pi_telemetry.SpanStatus,
+) -> pi_telemetry.StoredSpan {
+    pi_telemetry.StoredSpan {
+        id: id.clone(),
+        trace_id: trace_id.clone(),
+        parent_id: match parent_id {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        },
+        name: name.clone(),
+        started_ms: started_ms,
+        ended_ms: ended_ms,
+        attributes: move attrs,
+        events: [],
+        links: [],
+        status: move status,
+    }
+}
+
+test "telemetry_sqlite v1 to v2 migration converts ms to us and preserves spans" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("chord_tel_v1_")?
+        defer { let _ = try tmp.close() }
+        let db_path = std.path.join(tmp.path(), "telemetry.db")
+        {
+            let db = pi_chord.sqlite.open_file(db_path)?
+            defer db.close()
+            let all_migrations = pi_chord.telemetry_sqlite.schema.telemetry_migrations()
+            let v1_only = [
+                pi_chord.sqlite.migrations.SqliteMigration {
+                    version: all_migrations[0u64].version,
+                    statements: all_migrations[0u64].statements.view_of().to_vec(),
+                },
+            ]
+            pi_chord.sqlite.apply_migrations(mut db, v1_only, pi_chord.telemetry_sqlite.schema.VERSION_TABLE)?
+
+            let v1_rejected = try {
+                pi_chord.telemetry_sqlite.schema.assert_telemetry_store(mut db)?
+                false
+            } catch {
+                pi_chord.sqlite.database.SqliteError { message } => message.contains("version 1"),
+            }
+            assert v1_rejected
+
+            db.run(
+                "INSERT INTO telemetry_spans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    .Text("s1"),
+                    .Text("t1"),
+                    .Null,
+                    .Text("chord.call"),
+                    .Real(100.25),
+                    .Real(105.75),
+                    .Text("{\"ok\":true,\"n\":1}"),
+                    .Text("[]"),
+                    .Text("[]"),
+                    .Text("{\"status\":\"ok\"}"),
+                ],
+            )?
+        }
+
+        {
+            let db = pi_chord.sqlite.open_file(db_path)?
+            let store = pi_chord.telemetry_sqlite.create_sqlite_telemetry(move db)?
+            defer store.close_and_drop()
+            let trace_opt = store.get_trace("t1")?
+            assert trace_opt is .Some(_)
+            if trace_opt is .Some(tr) {
+                assert tr.spans.len() == 1u64
+                assert tr.spans[0u64].started_ms == 100.25
+                assert tr.spans[0u64].ended_ms == 105.75
+            }
+        }
+
+        {
+            let db2 = pi_chord.sqlite.open_file(db_path)?
+            defer db2.close()
+            pi_chord.telemetry_sqlite.schema.assert_telemetry_store(mut db2)?
+        }
+    }
+}
+
+test "telemetry_sqlite ingest, flush, INSERT OR IGNORE, filters, strict attribute types, and pagination" {
+    provide { std.sys.Host } {
+        let db = pi_chord.sqlite.open_memory()?
+        let store = pi_chord.telemetry_sqlite.create_sqlite_telemetry(
+            move db,
+            pi_chord.telemetry_sqlite.SqliteTelemetryOptions {
+                retention_ms: 60000i64,
+                max_queued_spans: 100u64,
+            },
+        )?
+        defer store.close_and_drop()
+
+        let a1: Map<str, pi_telemetry.AttributeValue> = Map.new()
+        a1.insert("flag", .Bool(true))
+        a1.insert("code", .Num(1.0))
+        a1.insert("env", .Str("prod"))
+
+        let a2: Map<str, pi_telemetry.AttributeValue> = Map.new()
+        a2.insert("flag", .Num(1.0))
+        a2.insert("env", .Str("staging"))
+
+        let batch = pi_chord.telemetry_sqlite.TelemetryBatch {
+            spans: [
+                make_span("s:2", "t1", .None, "req.a", 1000.0, 1010.0, move a1, .Ok),
+                make_span("s:10", "t1", .Some("s:2"), "req.child", 1000.0, 1008.0, Map.new(), .Ok),
+                make_span("s:3", "t2", .None, "req.b", 2000.0, 2020.0, move a2, .Error { error: .Some(pi_telemetry.SpanError { name: "boom", message: "failed" }) }),
+                make_span("s:4", "t3", .None, "req.a", 3000.0, 3005.0, Map.new(), .Ok),
+            ],
+            metrics: [],
+        }
+        let queued = store.ingest(move batch)
+        assert queued == 4u64
+        store.flush(5000i64)?
+
+        // Re-ingesting an existing span id does not overwrite it.
+        let dup = pi_chord.telemetry_sqlite.TelemetryBatch {
+            spans: [make_span("s:2", "t1", .None, "OVERWRITTEN", 1000.0, 1010.0, Map.new(), .Ok)],
+            metrics: [],
+        }
+        let _ = store.ingest(move dup)
+        store.flush(5000i64)?
+
+        let t1 = store.get_trace("t1")?
+        assert t1 is .Some(_)
+        if t1 is .Some(tr) {
+            assert tr.spans.len() == 2u64
+            assert tr.spans[0u64].id == "s:2" && tr.spans[0u64].name == "req.a"
+            assert tr.spans[1u64].id == "s:10"
+        }
+
+        // Pagination newest first (t3 -> t2 -> t1) with limit=2.
+        let page1 = store.find_traces(pi_telemetry.TraceQuery { limit: .Some(2u64) })?
+        assert page1.traces.len() == 2u64
+        assert page1.traces[0u64].trace_id == "t3" && page1.traces[1u64].trace_id == "t2"
+        assert page1.cursor is .Some(_)
+
+        let page2 = store.find_traces(pi_telemetry.TraceQuery { limit: .Some(2u64), cursor: page1.cursor })?
+        assert page2.traces.len() == 1u64 && page2.traces[0u64].trace_id == "t1"
+        assert page2.cursor is .None
+
+        // Error filter.
+        let errs = store.find_traces(pi_telemetry.TraceQuery { errors: true })?
+        assert errs.traces.len() == 1u64 && errs.traces[0u64].trace_id == "t2"
+
+        // Strict attribute type check: flag=true matches t1 (Bool(true)), NOT t2 (Num(1.0)).
+        let bool_q: Map<str, pi_telemetry.AttributeValue> = Map.new()
+        bool_q.insert("flag", .Bool(true))
+        let bool_hits = store.find_traces(pi_telemetry.TraceQuery { attributes: move bool_q })?
+        assert bool_hits.traces.len() == 1u64 && bool_hits.traces[0u64].trace_id == "t1"
+
+        // Retention cleanup: flushing at now_ms=70000 with retention=60000 deletes traces ended < 10000ms.
+        store.flush(70000i64)?
+        let after_ret = store.find_traces(pi_telemetry.TraceQuery {})?
+        assert after_ret.traces.is_empty()
+    }
+}
+
+test "telemetry_sqlite metrics upsert aggregation, queue bounds, and close" {
+    provide { std.sys.Host } {
+        let db = pi_chord.sqlite.open_memory()?
+        let store = pi_chord.telemetry_sqlite.create_sqlite_telemetry(
+            move db,
+            pi_chord.telemetry_sqlite.SqliteTelemetryOptions {
+                retention_ms: 60000i64,
+                max_queued_spans: 2u64,
+            },
+        )?
+        defer store.close_and_drop()
+
+        let ma1: Map<str, pi_telemetry.AttributeValue> = Map.new()
+        ma1.insert("route", .Str("/a"))
+        let ma2: Map<str, pi_telemetry.AttributeValue> = Map.new()
+        ma2.insert("route", .Str("/a"))
+
+        let b1 = pi_chord.telemetry_sqlite.TelemetryBatch {
+            spans: [
+                make_span("x1", "tx", .None, "op", 1000.0, 1001.0, Map.new(), .Ok),
+                make_span("x2", "tx", .None, "op", 1000.0, 1001.0, Map.new(), .Ok),
+                make_span("x3", "tx", .None, "op", 1000.0, 1001.0, Map.new(), .Ok),
+            ],
+            metrics: [
+                pi_telemetry.StoredMetric {
+                    interval_ms: 10000.0,
+                    name: "chord.commit.duration",
+                    kind: .Histogram,
+                    unit: .Some("ms"),
+                    attributes: move ma1,
+                    count: 2u64,
+                    sum: 15.0,
+                    min: 5.0,
+                    max: 10.0,
+                },
+            ],
+        }
+        let queued = store.ingest(move b1)
+        assert queued == 2u64 && store.dropped_spans() == 1u64
+        store.flush(20000i64)?
+
+        let b2 = pi_chord.telemetry_sqlite.TelemetryBatch {
+            spans: [],
+            metrics: [
+                pi_telemetry.StoredMetric {
+                    interval_ms: 10000.0,
+                    name: "chord.commit.duration",
+                    kind: .Histogram,
+                    unit: .Some("ms"),
+                    attributes: move ma2,
+                    count: 3u64,
+                    sum: 30.0,
+                    min: 2.0,
+                    max: 20.0,
+                },
+            ],
+        }
+        let _ = store.ingest(move b2)
+        store.close(20000i64)?
+
+        let rows = store.find_metrics(pi_telemetry.MetricQuery { name: "chord.commit.duration" })?
+        assert rows.len() == 1u64
+        assert rows[0u64].count == 5u64 && rows[0u64].sum == 45.0
+        assert rows[0u64].min == 2.0 && rows[0u64].max == 20.0
+
+        let dropped_after = store.ingest(pi_chord.telemetry_sqlite.TelemetryBatch {
+            spans: [make_span("x4", "tx", .None, "op", 1000.0, 1001.0, Map.new(), .Ok)],
+            metrics: [],
+        })
+        assert dropped_after == 0u64 && store.dropped_spans() == 2u64
+    }
+}
