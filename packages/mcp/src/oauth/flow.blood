@@ -1,4 +1,4 @@
-// Owns PKCE authorization URL construction, RFC 8707 resource indicators, token exchange, and refresh.
+// Owns PKCE authorization URLs, token exchange/refresh, `authorize_mcp` orchestrator, and `adapt_oauth_provider`.
 namespace pi_mcp.oauth.flow
 
 @derive(Copy, Eq, Show)
@@ -6,6 +6,26 @@ pub enum ClientAuthMethod {
     ClientSecretBasic,
     ClientSecretPost,
     NoneAuth,
+}
+
+@derive(Copy, Eq, Show)
+pub enum OAuthFlowResult {
+    Authorized,
+    Redirect,
+}
+
+pub struct OAuthFlowOptions {
+    pub server_url: str,
+    pub authorization_code: Option<str> = .None,
+    pub iss: Option<str> = .None,
+    pub scope: Option<str> = .None,
+    pub resource_metadata_url: Option<str> = .None,
+    pub authorization_server_metadata_url: Option<str> = .None,
+    pub skip_issuer_validation: bool = false,
+    pub skip_refresh: bool = false,
+    pub refresh_only: bool = false,
+    pub authorization_redirect_url: Option<str> = .None,
+    pub timeout_ms: u64 = 0u64,
 }
 
 pub struct AuthorizationUrlParams {
@@ -29,6 +49,7 @@ pub struct TokenExchangeRequest {
     pub requested_scope: Option<str> = .None,
     pub auth_methods_supported: Vec<str> = [],
     pub preferred_auth_method: Option<str> = .None,
+    pub timeout_ms: u64 = 0u64,
 }
 
 pub struct RefreshTokenRequest {
@@ -40,6 +61,505 @@ pub struct RefreshTokenRequest {
     pub existing_scope: Option<str> = .None,
     pub auth_methods_supported: Vec<str> = [],
     pub preferred_auth_method: Option<str> = .None,
+    pub timeout_ms: u64 = 0u64,
+}
+
+/// Auth adapter for `StreamableHttpTransport` serializing concurrent 401 refreshes.
+pub struct OAuthAdapter {
+    priv provider: pi_mcp.oauth.provider.McpOAuthProvider,
+    priv in_flight: std.sync.Shared<std.sync.Mutex<u64>>,
+}
+
+pub fn adapt_oauth_provider(move provider: pi_mcp.oauth.provider.McpOAuthProvider) -> OAuthAdapter {
+    OAuthAdapter {
+        provider: move provider,
+        in_flight: std.sync.Shared.new_mutex(0u64),
+    }
+}
+
+pub fn OAuthAdapter.share(a: OAuthAdapter) -> OAuthAdapter {
+    OAuthAdapter {
+        provider: a.provider.share(),
+        in_flight: a.in_flight.share(),
+    }
+}
+
+pub fn OAuthAdapter.close(move a: OAuthAdapter) {
+    a.provider.close()
+    std.sync.Shared.release_mutex(move a.in_flight)
+}
+
+pub fn OAuthAdapter.token(a: OAuthAdapter) -> Option<std.Redacted<str>> {
+    match a.provider.tokens() {
+        .Some(tok) => .Some(pi_mcp.oauth.types.clone_redacted(tok.access_token)),
+        .None => .None,
+    }
+}
+
+/// Handles a 401/403 challenge, coalescing concurrent refreshes and rejecting `insufficient_scope`.
+pub fn OAuthAdapter.on_unauthorized(
+    a: OAuthAdapter,
+    server_url: str,
+    rejected_token: Option<std.Redacted<str>>,
+    www_authenticate: Option<str>,
+    timeout_ms: u64 = 0u64,
+) -> Result<std.Redacted<str>, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let challenge: Option<pi_mcp.oauth.types.OAuthChallenge> = match www_authenticate {
+        .Some(hdr) => pi_mcp.oauth.discovery.parse_www_authenticate(hdr),
+        .None => .None,
+    }
+    let insufficient_scope = match challenge {
+        .Some(ch) => ch.error == .Some("insufficient_scope"),
+        .None => false,
+    }
+    let resource_meta_url: Option<str> = match challenge {
+        .Some(ch) => ch.resource_metadata_url.clone(),
+        .None => .None,
+    }
+    let challenged_scope: Option<str> = match challenge {
+        .Some(ch) => ch.scope.clone(),
+        .None => .None,
+    }
+    if !insufficient_scope {
+        if rejected_token is .Some(stale) {
+            if a.provider.tokens() is .Some(cur) && !cur.access_token.eq_str(stale.expose()) {
+                return .Ok(pi_mcp.oauth.types.clone_redacted(cur.access_token))
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(a.in_flight) { mut seq =>
+        if !insufficient_scope {
+            if rejected_token is .Some(stale) {
+                if a.provider.tokens() is .Some(cur) && !cur.access_token.eq_str(stale.expose()) {
+                    return .Ok(pi_mcp.oauth.types.clone_redacted(cur.access_token))
+                }
+            }
+        }
+        let scope: Option<str> = if insufficient_scope {
+            let granted: Option<str> = match a.provider.tokens() {
+                .Some(t) => t.scope.clone(),
+                .None => .None,
+            }
+            step_up_scope(granted, challenged_scope)
+        } else {
+            challenged_scope
+        }
+        let flow_res = authorize_mcp(
+            a.provider,
+            OAuthFlowOptions {
+                server_url: server_url.clone(),
+                resource_metadata_url: resource_meta_url,
+                scope: scope,
+                skip_refresh: insufficient_scope,
+                timeout_ms: timeout_ms,
+            },
+        )?
+        seq = seq + 1u64
+        if flow_res == .Redirect {
+            return .Err(.McpOAuthAuthorizationRequiredError)
+        }
+        match a.provider.tokens() {
+            .Some(tok) => .Ok(pi_mcp.oauth.types.clone_redacted(tok.access_token)),
+            .None => .Err(.McpOAuthAuthorizationRequiredError),
+        }
+    }
+}
+
+/// Orchestrates discovery, client resolution, code exchange, refresh, and one-shot credential recovery.
+pub fn authorize_mcp(
+    provider: pi_mcp.oauth.provider.McpOAuthProvider,
+    options: OAuthFlowOptions,
+) -> Result<OAuthFlowResult, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let dummy_cancel = std.tasks.CancelSource.new()
+    defer dummy_cancel.close()
+    authorize_mcp_inner(provider, options, dummy_cancel, false)
+}
+
+pub fn authorize_mcp_cancellable(
+    provider: pi_mcp.oauth.provider.McpOAuthProvider,
+    options: OAuthFlowOptions,
+    cancel: std.tasks.CancelSource,
+) -> Result<OAuthFlowResult, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    authorize_mcp_inner(provider, options, cancel, true)
+}
+
+priv fn authorize_mcp_inner(
+    provider: pi_mcp.oauth.provider.McpOAuthProvider,
+    options: OAuthFlowOptions,
+    cancel: std.tasks.CancelSource,
+    watch_cancel: bool,
+) -> Result<OAuthFlowResult, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let (res, used_client_id) = run_flow(provider, options, cancel, watch_cancel)
+    match res {
+        .Ok(outcome) => .Ok(outcome),
+        .Err(err) => {
+            if options.authorization_code.is_some() {
+                return .Err(move err)
+            }
+            if pi_mcp.oauth.errors.McpOAuthError.is_oauth_code(err, "invalid_client")
+                || pi_mcp.oauth.errors.McpOAuthError.is_oauth_code(err, "unauthorized_client") {
+                if options.refresh_only {
+                    // Preserve pending sign-in state/verifier and spare a client replaced by a concurrent sign-in.
+                    let current_id: Option<str> = match provider.client_information() {
+                        .Some(c) => .Some(c.client_id.clone()),
+                        .None => .None,
+                    }
+                    if current_id == used_client_id {
+                        provider.invalidate_credentials(.Client)
+                        provider.invalidate_credentials(.Tokens)
+                        provider.invalidate_credentials(.Discovery)
+                    }
+                } else {
+                    provider.invalidate_credentials(.All)
+                }
+                let (retry_res, _) = run_flow(provider, options, cancel, watch_cancel)
+                return retry_res
+            }
+            if pi_mcp.oauth.errors.McpOAuthError.is_oauth_code(err, "invalid_grant") {
+                provider.invalidate_credentials(.Tokens)
+                let (retry_res, _) = run_flow(provider, options, cancel, watch_cancel)
+                return retry_res
+            }
+            .Err(move err)
+        },
+    }
+}
+
+priv fn is_flow_cancelled(cancel: std.tasks.CancelSource, watch_cancel: bool) -> bool {
+    watch_cancel && cancel.is_cancelled()
+}
+
+priv fn run_flow(
+    provider: pi_mcp.oauth.provider.McpOAuthProvider,
+    options: OAuthFlowOptions,
+    cancel: std.tasks.CancelSource,
+    watch_cancel: bool,
+) -> (Result<OAuthFlowResult, pi_mcp.oauth.errors.McpOAuthError>, Option<str>) needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let used_client_id: Option<str> = .None
+    if is_flow_cancelled(cancel, watch_cancel) {
+        return (.Err(.Cancelled), .None)
+    }
+    if options.authorization_server_metadata_url is .Some(mu) {
+        if !pi_mcp.oauth.types.is_secure_oauth_url(mu) {
+            return (.Err(.OAuthInsecureEndpointError { endpoint: mu.clone() }), .None)
+        }
+    }
+    let has_meta_url = options.authorization_server_metadata_url.is_some()
+    let discovered_res: Result<pi_mcp.oauth.types.DiscoveredOAuthMetadata, pi_mcp.oauth.errors.McpOAuthError> = if has_meta_url {
+        pi_mcp.oauth.discovery.discover_oauth_server_info(
+            options.server_url,
+            pi_mcp.oauth.discovery.DiscoveryOptions {
+                resource_metadata_url: options.resource_metadata_url.clone(),
+                authorization_server_metadata_url: options.authorization_server_metadata_url.clone(),
+                skip_issuer_validation: options.skip_issuer_validation,
+                timeout_ms: options.timeout_ms,
+            },
+        )
+    } else {
+        match provider.discovery_state() {
+            .Some(cached) if !cached.authorization_server_url.is_empty() => {
+                let asm_res: Result<Option<pi_mcp.oauth.types.AuthServerMetadata>, pi_mcp.oauth.errors.McpOAuthError> = match cached.authorization_server_metadata {
+                    .Some(m) => .Ok(.Some(m)),
+                    .None => pi_mcp.oauth.discovery.discover_auth_server_metadata(
+                        cached.authorization_server_url,
+                        options.skip_issuer_validation,
+                        options.timeout_ms,
+                    ),
+                }
+                match asm_res {
+                    .Ok(asm_opt) => {
+                        let sel_res = pi_mcp.oauth.discovery.select_resource(
+                            options.server_url,
+                            pi_mcp.oauth.types.clone_opt_prm(cached.resource_metadata),
+                        )
+                        match sel_res {
+                            .Ok(resource_opt) => .Ok(pi_mcp.oauth.types.DiscoveredOAuthMetadata {
+                                authorization_server_url: cached.authorization_server_url.clone(),
+                                resource_metadata: pi_mcp.oauth.types.clone_opt_prm(cached.resource_metadata),
+                                auth_server_metadata: move asm_opt,
+                                resource: move resource_opt,
+                                resource_metadata_url: cached.resource_metadata_url.clone(),
+                            }),
+                            .Err(e) => .Err(move e),
+                        }
+                    },
+                    .Err(e) => .Err(move e),
+                }
+            },
+            _ => pi_mcp.oauth.discovery.discover_oauth_server_info(
+                options.server_url,
+                pi_mcp.oauth.discovery.DiscoveryOptions {
+                    resource_metadata_url: options.resource_metadata_url.clone(),
+                    authorization_server_metadata_url: .None,
+                    skip_issuer_validation: options.skip_issuer_validation,
+                    timeout_ms: options.timeout_ms,
+                },
+            ),
+        }
+    }
+    let discovered = match move discovered_res {
+        .Ok(d) => move d,
+        .Err(e) => return (.Err(move e), .None),
+    }
+    if is_flow_cancelled(cancel, watch_cancel) {
+        return (.Err(.Cancelled), .None)
+    }
+    if !has_meta_url {
+        provider.save_discovery_state(pi_mcp.oauth.types.OAuthDiscoveryState {
+            authorization_server_url: discovered.authorization_server_url.clone(),
+            authorization_server_metadata: pi_mcp.oauth.types.clone_opt_asm(discovered.auth_server_metadata),
+            resource_metadata: pi_mcp.oauth.types.clone_opt_prm(discovered.resource_metadata),
+            resource_metadata_url: match options.resource_metadata_url {
+                .Some(u) => .Some(u.clone()),
+                .None => discovered.resource_metadata_url.clone(),
+            },
+        })
+    }
+    let resource_opt = match pi_mcp.oauth.discovery.select_resource(
+        options.server_url,
+        pi_mcp.oauth.types.clone_opt_prm(discovered.resource_metadata),
+    ) {
+        .Ok(r) => move r,
+        .Err(e) => return (.Err(move e), .None),
+    }
+    let scope: Option<str> = match options.scope {
+        .Some(sc) if !sc.trim().is_empty() => .Some(sc.trim()),
+        _ => {
+            let prm_scopes: Option<str> = match discovered.resource_metadata {
+                .Some(prm) if !prm.scopes_supported.is_empty() => .Some(std.text.join(prm.scopes_supported, " ")),
+                _ => .None,
+            }
+            match prm_scopes {
+                .Some(ps) => .Some(move ps),
+                .None => provider.client_metadata.scope.clone(),
+            }
+        },
+    }
+    let stored = provider.client_information()
+    used_client_id = match stored {
+        .Some(c) => .Some(c.client_id.clone()),
+        .None => .None,
+    }
+    let doc_opt: Option<pi_mcp.oauth.client_settings.CimdSelection> = match stored {
+        .Some(_) => .None,
+        .None => match provider.client_metadata_document(pi_mcp.oauth.types.clone_opt_asm(discovered.auth_server_metadata)) {
+            .Ok(sel) => move sel,
+            .Err(e) => return (.Err(move e), used_client_id),
+        },
+    }
+    if doc_opt is .Some(doc) {
+        if !pi_mcp.oauth.client_settings.is_cimd_client_id(doc.client_id_url) {
+            return (.Err(.RegistrationFailed("Invalid OAuth client metadata URL")), used_client_id)
+        }
+    }
+    let redirect_url = match doc_opt {
+        .Some(doc) => doc.redirect_uri.clone(),
+        .None => provider.redirect_url.clone(),
+    }
+    // Check redirect URI match before missing-client check so changed options report the root mismatch.
+    if options.authorization_code.is_some() {
+        if options.authorization_redirect_url is .Some(expected_redirect) {
+            if redirect_url != expected_redirect {
+                return (.Err(.TokenExchangeFailed(
+                    "The code exchange would use the redirect URI ${redirect_url}, but the authorization request used ${expected_redirect}",
+                )), used_client_id)
+            }
+        }
+    }
+    let client: Option<pi_mcp.oauth.types.OAuthClientInfo> = match stored {
+        .Some(c) => .Some(move c),
+        .None => match doc_opt {
+            .Some(doc) => .Some(pi_mcp.oauth.types.OAuthClientInfo { client_id: doc.client_id_url.clone() }),
+            .None => .None,
+        },
+    }
+    let resolved_client = match move client {
+        .Some(c) => move c,
+        .None => {
+            if options.refresh_only {
+                return (.Ok(.Redirect), used_client_id)
+            }
+            if options.authorization_code.is_some() {
+                return (.Err(.TokenExchangeFailed(
+                    "OAuth client information is missing during code exchange: the authorization request's client was removed, or the client settings changed",
+                )), used_client_id)
+            }
+            let reg_ep = match discovered.auth_server_metadata {
+                .Some(asm) => match asm.registration_endpoint {
+                    .Some(ep) if !ep.is_empty() => ep.clone(),
+                    _ => return (.Err(.RegistrationFailed("Authorization server does not support dynamic client registration")), used_client_id),
+                },
+                .None => default_endpoint(discovered.authorization_server_url, "/register"),
+            }
+            let cm = provider.client_metadata
+            let client_name = match cm.client_name {
+                .Some(n) if !n.is_empty() => n.clone(),
+                _ => "bloodypi",
+            }
+            let reg_res = pi_mcp.oauth.client_settings.register_dynamic_client(
+                reg_ep,
+                pi_mcp.oauth.client_settings.DynamicClientRegistrationRequest {
+                    client_name: move client_name,
+                    redirect_uris: pi_mcp.oauth.types.clone_str_vec(cm.redirect_uris.view_of()),
+                    grant_types: pi_mcp.oauth.types.clone_str_vec(cm.grant_types.view_of()),
+                    response_types: pi_mcp.oauth.types.clone_str_vec(cm.response_types.view_of()),
+                    token_endpoint_auth_method: match cm.token_endpoint_auth_method {
+                        .Some(m) => m.clone(),
+                        .None => "none",
+                    },
+                    application_type: cm.application_type.clone(),
+                    scope: scope.clone(),
+                    client_uri: cm.client_uri.clone(),
+                    logo_uri: cm.logo_uri.clone(),
+                    contacts: pi_mcp.oauth.types.clone_str_vec(cm.contacts.view_of()),
+                    tos_uri: cm.tos_uri.clone(),
+                    policy_uri: cm.policy_uri.clone(),
+                    jwks_uri: cm.jwks_uri.clone(),
+                    jwks_json: cm.jwks_json.clone(),
+                    software_id: cm.software_id.clone(),
+                    software_version: cm.software_version.clone(),
+                    software_statement: cm.software_statement.clone(),
+                },
+                options.timeout_ms,
+            )
+            match move reg_res {
+                .Ok(reg) => {
+                    provider.save_client_information(reg)
+                    move reg
+                },
+                .Err(e) => return (.Err(move e), used_client_id),
+            }
+        },
+    }
+    let token_ep = match discovered.auth_server_metadata {
+        .Some(asm) => asm.token_endpoint.clone(),
+        .None => default_endpoint(discovered.authorization_server_url, "/token"),
+    }
+    let auth_methods: Vec<str> = match discovered.auth_server_metadata {
+        .Some(asm) => pi_mcp.oauth.types.clone_str_vec(asm.token_endpoint_auth_methods_supported.view_of()),
+        .None => [],
+    }
+    if options.authorization_code is .Some(code) {
+        let iss_supported = match discovered.auth_server_metadata {
+            .Some(asm) => asm.authorization_response_iss_parameter_supported,
+            .None => false,
+        }
+        let expected_iss: Option<str> = match discovered.auth_server_metadata {
+            .Some(asm) => .Some(asm.issuer.clone()),
+            .None => .None,
+        }
+        // RFC 9207: reject any `iss` mismatch or missing promised `iss` before sending the code.
+        if options.iss.is_some() || iss_supported {
+            if options.iss != expected_iss {
+                return (.Err(.OAuthIssuerMismatchError {
+                    expected: move expected_iss,
+                    received: options.iss.clone(),
+                }), used_client_id)
+            }
+        }
+        let verifier = match provider.code_verifier() {
+            .Ok(v) => move v,
+            .Err(e) => return (.Err(move e), used_client_id),
+        }
+        let tok_res = exchange_code_for_token(TokenExchangeRequest {
+            token_endpoint: token_ep,
+            client_id: resolved_client.client_id.clone(),
+            client_secret: pi_mcp.oauth.types.clone_opt_redacted(resolved_client.client_secret),
+            code: code.clone(),
+            code_verifier: move verifier,
+            redirect_uri: redirect_url,
+            resource: resource_opt,
+            requested_scope: scope.clone(),
+            auth_methods_supported: auth_methods,
+            preferred_auth_method: resolved_client.token_endpoint_auth_method.clone(),
+            timeout_ms: options.timeout_ms,
+        })
+        return match move tok_res {
+            .Ok(tokens) => {
+                provider.save_tokens(tokens)
+                (.Ok(.Authorized), used_client_id)
+            },
+            .Err(e) => (.Err(move e), used_client_id),
+        }
+    }
+    if !options.skip_refresh {
+        if provider.tokens() is .Some(existing) {
+            if existing.refresh_token is .Some(rt) {
+                let ref_res = refresh_access_token(RefreshTokenRequest {
+                    token_endpoint: token_ep.clone(),
+                    client_id: resolved_client.client_id.clone(),
+                    client_secret: pi_mcp.oauth.types.clone_opt_redacted(resolved_client.client_secret),
+                    refresh_token: pi_mcp.oauth.types.clone_redacted(rt),
+                    resource: resource_opt.clone(),
+                    existing_scope: existing.scope.clone(),
+                    auth_methods_supported: pi_mcp.oauth.types.clone_str_vec(auth_methods.view_of()),
+                    preferred_auth_method: resolved_client.token_endpoint_auth_method.clone(),
+                    timeout_ms: options.timeout_ms,
+                })
+                match move ref_res {
+                    .Ok(new_tok) => {
+                        provider.save_tokens(new_tok)
+                        return (.Ok(.Authorized), used_client_id)
+                    },
+                    .Err(err) => {
+                        if is_flow_cancelled(cancel, watch_cancel) {
+                            return (.Err(.Cancelled), used_client_id)
+                        }
+                        if err is .OAuthInsecureEndpointError { .. } {
+                            return (.Err(move err), used_client_id)
+                        }
+                        if err is .OAuthError { code, .. } && code != "server_error" {
+                            return (.Err(move err), used_client_id)
+                        }
+                    },
+                }
+            }
+        }
+    }
+    if options.refresh_only {
+        return (.Ok(.Redirect), used_client_id)
+    }
+    if discovered.auth_server_metadata is .Some(asm) {
+        if !asm.response_types_supported.contains("code") {
+            return (.Err(.DiscoveryFailed("Authorization server does not support authorization codes")), used_client_id)
+        }
+        if !asm.code_challenge_methods_supported.is_empty() && !asm.code_challenge_methods_supported.contains("S256") {
+            return (.Err(.DiscoveryFailed("Authorization server does not support PKCE S256")), used_client_id)
+        }
+    }
+    let auth_ep = match discovered.auth_server_metadata {
+        .Some(asm) => asm.authorization_endpoint.clone(),
+        .None => default_endpoint(discovered.authorization_server_url, "/authorize"),
+    }
+    let state = match provider.state() {
+        .Ok(s) => move s,
+        .Err(e) => return (.Err(move e), used_client_id),
+    }
+    let pkce = try { pi_ai.auth.oauth.dispatch.generate_random_pkce()? } catch {
+        _ => return (.Err(.Io("Failed to generate random PKCE pair")), used_client_id),
+    }
+    let url_res = build_authorization_url(AuthorizationUrlParams {
+        authorization_endpoint: auth_ep,
+        client_id: resolved_client.client_id.clone(),
+        redirect_uri: redirect_url,
+        code_challenge: pkce.challenge,
+        state: state,
+        scope: scope,
+        resource: resource_opt,
+    })
+    match move url_res {
+        .Ok(auth_url) => {
+            provider.save_code_verifier(std.Redacted.new(move pkce.verifier))
+            provider.redirect_to_authorization(auth_url)
+            (.Ok(.Redirect), used_client_id)
+        },
+        .Err(e) => (.Err(move e), used_client_id),
+    }
+}
+
+priv fn default_endpoint(base: str, suffix: str) -> str {
+    let trimmed = pi_mcp.oauth.types.trim_trailing_slash(base)
+    "${trimmed}${suffix}"
 }
 
 pub fn build_authorization_url(
@@ -47,7 +567,7 @@ pub fn build_authorization_url(
 ) -> Result<str, pi_mcp.oauth.errors.McpOAuthError> {
     // Reject non-HTTPS (non-loopback) authorization endpoints before handing the URL to a browser launcher.
     if !pi_mcp.oauth.types.is_secure_oauth_url(params.authorization_endpoint) {
-        return .Err(.DiscoveryFailed("Refusing non-HTTPS authorization endpoint: ${params.authorization_endpoint}"))
+        return .Err(.OAuthInsecureEndpointError { endpoint: params.authorization_endpoint.clone() })
     }
     if params.client_id.is_empty() || params.redirect_uri.is_empty()
         || params.code_challenge.is_empty() || params.state.is_empty() {
@@ -149,10 +669,11 @@ pub fn parse_token_response(
     if pi_ai.utils.json.json_str(doc, "error") is .Some(err_code) {
         if !err_code.is_empty() {
             let desc = match pi_ai.utils.json.json_str(doc, "error_description") {
-                .Some(d) if !d.is_empty() => "${err_code}: ${d}",
-                _ => move err_code,
+                .Some(d) if !d.is_empty() => move d,
+                _ => err_code.clone(),
             }
-            return .Err(token_err(is_refresh, desc))
+            let uri = pi_ai.utils.json.json_str(doc, "error_uri")
+            return .Err(.OAuthError { code: move err_code, message: move desc, error_uri: move uri })
         }
     }
     let access = match pi_ai.utils.json.json_str(doc, "access_token") {
@@ -167,6 +688,10 @@ pub fn parse_token_response(
         .Some(r) if !r.is_empty() => .Some(std.Redacted.new(move r)),
         _ => pi_mcp.oauth.types.clone_opt_redacted(fallback_refresh),
     }
+    let id_token: Option<std.Redacted<str>> = match pi_ai.utils.json.json_str(doc, "id_token") {
+        .Some(idt) if !idt.is_empty() => .Some(std.Redacted.new(move idt)),
+        _ => .None,
+    }
     let expires_at_ms = parse_expires_at_ms(doc, now_ms, is_refresh)?
     let scope: Option<str> = match pi_ai.utils.json.json_str(doc, "scope") {
         .Some(sc) if !sc.trim().is_empty() => .Some(sc.trim()),
@@ -178,6 +703,7 @@ pub fn parse_token_response(
         expires_at_ms: expires_at_ms,
         token_type: move token_type,
         scope: move scope,
+        id_token: move id_token,
     })
 }
 
@@ -185,7 +711,7 @@ pub fn exchange_code_for_token(
     req: TokenExchangeRequest,
 ) -> Result<pi_mcp.oauth.types.McpOAuthToken, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock } {
     if !pi_mcp.oauth.types.is_secure_oauth_url(req.token_endpoint) {
-        return .Err(.TokenExchangeFailed("Refusing to send OAuth credentials to non-HTTPS endpoint: ${req.token_endpoint}"))
+        return .Err(.OAuthInsecureEndpointError { endpoint: req.token_endpoint.clone() })
     }
     let form = std.bytes.Bytes.new()
     push_form_pair(mut form, "grant_type", "authorization_code", true)
@@ -204,7 +730,7 @@ pub fn exchange_code_for_token(
         req.auth_methods_supported.view_of(),
     )
     let auth_header = apply_client_auth(auth_method, req.client_id, req.client_secret, mut form)
-    let (status, resp_body) = post_token_form(req.token_endpoint, pi_ai.utils.json.bytes_to_str_lossy(move form), auth_header, false)?
+    let (status, resp_body) = post_token_form(req.token_endpoint, pi_ai.utils.json.bytes_to_str_lossy(move form), auth_header, false, req.timeout_ms)?
     check_token_response_body(status, resp_body, .None, req.requested_scope, now_epoch_ms(), false)
 }
 
@@ -212,7 +738,7 @@ pub fn refresh_access_token(
     req: RefreshTokenRequest,
 ) -> Result<pi_mcp.oauth.types.McpOAuthToken, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock } {
     if !pi_mcp.oauth.types.is_secure_oauth_url(req.token_endpoint) {
-        return .Err(.RefreshFailed("Refusing to send OAuth credentials to non-HTTPS endpoint: ${req.token_endpoint}"))
+        return .Err(.OAuthInsecureEndpointError { endpoint: req.token_endpoint.clone() })
     }
     let form = std.bytes.Bytes.new()
     push_form_pair(mut form, "grant_type", "refresh_token", true)
@@ -229,7 +755,7 @@ pub fn refresh_access_token(
         req.auth_methods_supported.view_of(),
     )
     let auth_header = apply_client_auth(auth_method, req.client_id, req.client_secret, mut form)
-    let (status, resp_body) = post_token_form(req.token_endpoint, pi_ai.utils.json.bytes_to_str_lossy(move form), auth_header, true)?
+    let (status, resp_body) = post_token_form(req.token_endpoint, pi_ai.utils.json.bytes_to_str_lossy(move form), auth_header, true, req.timeout_ms)?
     let fallback_refresh: Option<std.Redacted<str>> = .Some(pi_mcp.oauth.types.clone_redacted(req.refresh_token))
     check_token_response_body(status, resp_body, fallback_refresh, req.existing_scope, now_epoch_ms(), true)
 }
@@ -247,15 +773,16 @@ priv fn check_token_response_body(
         if pi_ai.utils.json.json_str(doc, "error") is .Some(err_code) {
             if !err_code.is_empty() {
                 let desc = match pi_ai.utils.json.json_str(doc, "error_description") {
-                    .Some(d) if !d.is_empty() => "${err_code}: ${d}",
-                    _ => move err_code,
+                    .Some(d) if !d.is_empty() => move d,
+                    _ => err_code.clone(),
                 }
-                return .Err(token_err(is_refresh, desc))
+                let uri = pi_ai.utils.json.json_str(doc, "error_uri")
+                return .Err(.OAuthError { code: move err_code, message: move desc, error_uri: move uri })
             }
         }
     }
     if status < 200u16 || status >= 300u16 {
-        return .Err(token_err(is_refresh, "HTTP ${status}: ${resp_body}"))
+        return .Err(.OAuthError { code: "server_error", message: "HTTP ${status}: ${resp_body}", error_uri: .None })
     }
     parse_token_response(resp_body, fallback_refresh, fallback_scope, now_ms, is_refresh)
 }
@@ -265,6 +792,7 @@ priv fn post_token_form(
     form_body: str,
     auth_header: Option<std.Redacted<str>>,
     is_refresh: bool,
+    timeout_ms: u64,
 ) -> Result<(u16, str), pi_mcp.oauth.errors.McpOAuthError> needs { http.Client } {
     let req = try {
         let r = http.ClientRequest.post(token_endpoint)
@@ -273,6 +801,9 @@ priv fn post_token_form(
             .with_text_body(form_body)
         if auth_header is .Some(hdr) {
             r = r.with_header("Authorization", hdr.expose())?
+        }
+        if timeout_ms > 0u64 {
+            r = r.with_timeout(pi_mcp.oauth.types.timeout_config(timeout_ms))
         }
         r
     } catch {

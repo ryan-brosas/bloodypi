@@ -1,0 +1,298 @@
+// Owns MCP OAuth auth provider: sends stored tokens, refreshes under lock, never opens a browser (`upstream-pi/packages/mcp/src/oauth/auth-provider.ts`).
+namespace pi_mcp.oauth.auth_provider
+
+/// Access tokens this close to expiry are refreshed proactively before being sent.
+pub const REFRESH_SKEW_MS: i64 = 30_000i64
+
+/// Options for `create_mcp_auth_provider`.
+pub struct McpOAuthAuthProviderOptions {
+    pub server_url: str,
+    pub store: pi_mcp.oauth.provider.McpOAuthServerStore,
+    pub settings_fn: Option<fn() -> Result<pi_mcp.oauth.client_settings.McpOAuthSettings, pi_mcp.oauth.errors.McpOAuthError>> = .None,
+    pub static_settings: Option<pi_mcp.oauth.client_settings.McpOAuthSettings> = .None,
+    pub on_challenge: Option<fn(pi_mcp.oauth.types.OAuthChallenge) -> ()> = .None,
+    pub client_name: str = "bloodypi",
+    pub cimd_docs: Option<pi_mcp.oauth.client_settings.McpClientMetadataDocuments> = .None,
+    pub redirect_url: Option<str> = .None,
+    pub timeout_ms: u64 = pi_mcp.oauth.client_settings.OAUTH_REQUEST_TIMEOUT_MS,
+}
+
+/// Auth provider for MCP HTTP connections with lazy settings resolution, single-flight refresh, and `settled()`.
+pub struct McpOAuthAuthProvider {
+    pub server_url: str,
+    priv store: pi_mcp.oauth.provider.McpOAuthServerStore,
+    priv settings_fn: Option<fn() -> Result<pi_mcp.oauth.client_settings.McpOAuthSettings, pi_mcp.oauth.errors.McpOAuthError>>,
+    priv static_settings: Option<pi_mcp.oauth.client_settings.McpOAuthSettings>,
+    priv on_challenge: Option<fn(pi_mcp.oauth.types.OAuthChallenge) -> ()>,
+    priv client_name: str,
+    priv cimd_docs: Option<pi_mcp.oauth.client_settings.McpClientMetadataDocuments>,
+    priv redirect_url: Option<str>,
+    priv timeout_ms: u64,
+    priv refreshing: std.sync.Shared<std.sync.Mutex<u64>>,
+    priv last_challenge: std.sync.Shared<std.sync.Mutex<Option<pi_mcp.oauth.types.OAuthChallenge>>>,
+}
+
+pub fn create_mcp_auth_provider(move options: McpOAuthAuthProviderOptions) -> McpOAuthAuthProvider {
+    McpOAuthAuthProvider {
+        server_url: options.server_url.clone(),
+        store: move options.store,
+        settings_fn: options.settings_fn,
+        static_settings: options.static_settings,
+        on_challenge: options.on_challenge,
+        client_name: options.client_name.clone(),
+        cimd_docs: options.cimd_docs,
+        redirect_url: options.redirect_url.clone(),
+        timeout_ms: options.timeout_ms,
+        refreshing: std.sync.Shared.new_mutex(0u64),
+        last_challenge: std.sync.Shared.new_mutex(Option<pi_mcp.oauth.types.OAuthChallenge>.None),
+    }
+}
+
+pub fn McpOAuthAuthProvider.share(p: McpOAuthAuthProvider) -> McpOAuthAuthProvider {
+    McpOAuthAuthProvider {
+        server_url: p.server_url.clone(),
+        store: p.store.share(),
+        settings_fn: p.settings_fn,
+        static_settings: match p.static_settings {
+            .Some(s) => .Some(s.clone_settings()),
+            .None => .None,
+        },
+        on_challenge: p.on_challenge,
+        client_name: p.client_name.clone(),
+        cimd_docs: match p.cimd_docs {
+            .Some(d) => .Some(d.clone_docs()),
+            .None => .None,
+        },
+        redirect_url: p.redirect_url.clone(),
+        timeout_ms: p.timeout_ms,
+        refreshing: p.refreshing.share(),
+        last_challenge: p.last_challenge.share(),
+    }
+}
+
+pub fn McpOAuthAuthProvider.close(move p: McpOAuthAuthProvider) {
+    p.store.close()
+    std.sync.Shared.release_mutex(move p.refreshing)
+    std.sync.Shared.release_mutex(move p.last_challenge)
+}
+
+priv fn load_own_state(p: McpOAuthAuthProvider) -> Option<pi_mcp.oauth.provider.McpOAuthState> {
+    let state = p.store.load() ?? return .None
+    let canonical = match pi_mcp.oauth.discovery.resource_url_from_server_url(p.server_url) {
+        .Ok(u) => move u,
+        .Err(_) => p.server_url.clone(),
+    }
+    if state.server_url != canonical {
+        return .None
+    }
+    .Some(move state)
+}
+
+/// Returns the stored access token, proactively refreshing when within `REFRESH_SKEW_MS` of expiry.
+/// Proactive refresh errors fall through silently so the request goes out and a 401 decides next steps.
+pub fn McpOAuthAuthProvider.token(
+    p: McpOAuthAuthProvider,
+) -> Option<std.Redacted<str>> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    p.settled()
+    let state = load_own_state(p) ?? return .None
+    let tok = match state.tokens {
+        .Some(t) => move t,
+        .None => return .None,
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let expired = match state.tokens_expire_at_ms {
+        .Some(exp) => exp - REFRESH_SKEW_MS <= now_ms,
+        .None => false,
+    }
+    if !expired || tok.refresh_token.is_none() {
+        return .Some(pi_mcp.oauth.types.clone_redacted(tok.access_token))
+    }
+    let _ = refresh_token_locked(p, .Some(pi_mcp.oauth.types.clone_redacted(tok.access_token)), .None)
+    match load_own_state(p) {
+        .Some(after) => match after.tokens {
+            .Some(t) => .Some(pi_mcp.oauth.types.clone_redacted(t.access_token)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Handles a 401/403 challenge by recording `WWW-Authenticate` and refreshing unless `insufficient_scope`.
+pub fn McpOAuthAuthProvider.on_unauthorized(
+    p: McpOAuthAuthProvider,
+    rejected_token: Option<std.Redacted<str>>,
+    www_authenticate: Option<str>,
+) -> Result<(), pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let challenge_opt: Option<pi_mcp.oauth.types.OAuthChallenge> = match www_authenticate {
+        .Some(hdr) => pi_mcp.oauth.discovery.parse_www_authenticate(hdr),
+        .None => .None,
+    }
+    if challenge_opt is .Some(ch) {
+        std.sync.Shared.with_mutex(p.last_challenge) { mut slot =>
+            slot = .Some(pi_mcp.oauth.types.clone_challenge(ch))
+        }
+        if p.on_challenge is .Some(cb) {
+            cb(pi_mcp.oauth.types.clone_challenge(ch))
+        }
+        if ch.error == .Some("insufficient_scope") {
+            return .Err(.McpOAuthAuthorizationRequiredError)
+        }
+    }
+    refresh_token_locked(p, rejected_token, challenge_opt)
+}
+
+/// Blocks until any in-flight refresh completes so shutdown does not drop rotated tokens before save.
+pub fn McpOAuthAuthProvider.settled(p: McpOAuthAuthProvider) {
+    let _ = std.sync.Shared.with_mutex(p.refreshing) { seq => seq }
+}
+
+pub fn McpOAuthAuthProvider.last_challenge(
+    p: McpOAuthAuthProvider,
+) -> Option<pi_mcp.oauth.types.OAuthChallenge> {
+    std.sync.Shared.with_mutex(p.last_challenge) { slot =>
+        pi_mcp.oauth.types.clone_opt_challenge(slot)
+    }
+}
+
+/// Refreshes stored tokens without registering a client or preparing a browser redirect.
+/// Must be called while holding the store's refresh lock. Not cancellable so rotated tokens are saved.
+pub fn refresh_stored_tokens(
+    server_url: str,
+    store: pi_mcp.oauth.provider.McpOAuthStateStore,
+    settings: pi_mcp.oauth.client_settings.McpOAuthSettings,
+    client_name: str,
+    cimd_docs: Option<pi_mcp.oauth.client_settings.McpClientMetadataDocuments>,
+    state: pi_mcp.oauth.provider.McpOAuthState,
+    challenge: Option<pi_mcp.oauth.types.OAuthChallenge> = .None,
+    redirect_url_override: Option<str> = .None,
+    timeout_ms: u64 = pi_mcp.oauth.client_settings.OAUTH_REQUEST_TIMEOUT_MS,
+) -> Result<pi_mcp.oauth.flow.OAuthFlowResult, pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let lb_fixed: Option<str> = match pi_mcp.oauth.client_settings.loopback_settings(settings) {
+        .Ok(lb) => lb.fixed_redirect_url.clone(),
+        .Err(_) => .None,
+    }
+    let reg_urls = pi_mcp.oauth.client_settings.registered_redirect_urls(state.client_information)
+    let candidates: Vec<str> = []
+    if redirect_url_override is .Some(u) {
+        candidates.push(u.clone())
+    }
+    if lb_fixed is .Some(u) {
+        candidates.push(move u)
+    }
+    if !reg_urls.is_empty() {
+        candidates.push(reg_urls[0u64].clone())
+    }
+    let chosen_redirect = pi_mcp.oauth.client_settings.DEFAULT_REDIRECT_URL
+    if cimd_docs is .Some(docs) {
+        for cand in candidates {
+            if docs.lists_redirect_url(cand) {
+                chosen_redirect = cand.clone()
+                break
+            }
+        }
+    }
+    let provider = pi_mcp.oauth.provider.create_oauth_client_provider(
+        server_url,
+        store.share(),
+        settings,
+        client_name,
+        cimd_docs,
+        chosen_redirect,
+    )
+    let resource_meta_url: Option<str> = match challenge {
+        .Some(ch) => ch.resource_metadata_url.clone(),
+        .None => .None,
+    }
+    let res = pi_mcp.oauth.flow.authorize_mcp(
+        provider,
+        pi_mcp.oauth.flow.OAuthFlowOptions {
+            server_url: server_url.clone(),
+            resource_metadata_url: resource_meta_url,
+            authorization_server_metadata_url: settings.auth_server_metadata_url.clone(),
+            refresh_only: true,
+            timeout_ms: timeout_ms,
+        },
+    )
+    provider.close()
+    res
+}
+
+priv fn resolve_settings(
+    p: McpOAuthAuthProvider,
+) -> Result<pi_mcp.oauth.client_settings.McpOAuthSettings, pi_mcp.oauth.errors.McpOAuthError> {
+    if p.settings_fn is .Some(loader) {
+        return loader().clone()
+    }
+    match p.static_settings {
+        .Some(s) => .Ok(s.clone_settings()),
+        .None => .Ok(pi_mcp.oauth.client_settings.McpOAuthSettings {}),
+    }
+}
+
+priv fn refresh_token_locked(
+    p: McpOAuthAuthProvider,
+    stale_token: Option<std.Redacted<str>>,
+    challenge: Option<pi_mcp.oauth.types.OAuthChallenge>,
+) -> Result<(), pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    std.sync.Shared.with_mutex(p.refreshing) { mut seq =>
+        let res: Result<(), pi_mcp.oauth.errors.McpOAuthError> = if p.store.is_lock_busy() {
+            .Err(.McpRefreshLockBusyError)
+        } else {
+            std.sync.Shared.with_mutex(p.store.refresh_lock()) { mut lock_seq =>
+                lock_seq = lock_seq + 1u64
+                if p.store.is_lock_busy() {
+                    .Err(.McpRefreshLockBusyError)
+                } else {
+                    refresh_token_under_lock(p, stale_token, challenge)
+                }
+            }
+        }
+        seq = seq + 1u64
+        move res
+    }
+}
+
+priv fn refresh_token_under_lock(
+    p: McpOAuthAuthProvider,
+    stale_token: Option<std.Redacted<str>>,
+    challenge: Option<pi_mcp.oauth.types.OAuthChallenge>,
+) -> Result<(), pi_mcp.oauth.errors.McpOAuthError> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let state = load_own_state(p) ?? return .Err(.McpOAuthAuthorizationRequiredError)
+    let cur_tok: Option<str> = match state.tokens {
+        .Some(t) => .Some(t.access_token.expose().to_owned()),
+        .None => .None,
+    }
+    let stale_str: Option<str> = match stale_token {
+        .Some(s) => .Some(s.expose().to_owned()),
+        .None => .None,
+    }
+    // Another process refreshed or the user signed in meanwhile; reuse the new token without refreshing.
+    if cur_tok.is_some() && cur_tok != stale_str {
+        return .Ok(())
+    }
+    match state.tokens {
+        .Some(t) if t.refresh_token.is_some() => {},
+        _ => return .Err(.McpOAuthAuthorizationRequiredError),
+    }
+    let settings = resolve_settings(p)?
+    let state_store = p.store.state_store()
+    defer state_store.close()
+    let flow_res = refresh_stored_tokens(
+        p.server_url,
+        state_store,
+        settings,
+        p.client_name,
+        match p.cimd_docs {
+            .Some(d) => .Some(d.clone_docs()),
+            .None => .None,
+        },
+        state,
+        challenge,
+        p.redirect_url,
+        p.timeout_ms,
+    )?
+    if flow_res == .Redirect {
+        return .Err(.McpOAuthAuthorizationRequiredError)
+    }
+    .Ok(())
+}

@@ -1,0 +1,366 @@
+// Parity tests for transport-agnostic McpClient over InMemoryEndpoint:
+// initialize/serverInfo validation, stateless 2026-07-28 discovery & fallback,
+// multi-round input_required & extension loops (MAX_INPUT_ROUNDS=16),
+// -32020 HEADER_MISMATCH retry, subscriptions/listen, progress timeout reset, and cancellation.
+namespace pi_mcp.mcp_client_parity_tests
+
+priv fn default_client_opts(protocol: pi_mcp.types.McpProtocolMode = .Auto) -> pi_mcp.client.McpClientOptions {
+    pi_mcp.client.McpClientOptions {
+        name: "bloodypi-test",
+        version: "0.1.0",
+        protocol: protocol,
+        request_timeout_ms: 3_000u64,
+        roots: [pi_mcp.types.McpRoot { uri: "file:///repo", name: .Some("repo") }],
+    }
+}
+
+priv fn ext_handler(result_type: str, _result: std.json.Value) -> Result<str, str> {
+    if result_type == "custom/step" {
+        return .Ok("ext-state-2")
+    }
+    .Err("unexpected extension type: ${result_type}")
+}
+
+priv fn input_handler(method: str, _params: Option<std.json.Value>) -> Result<str, str> {
+    if method == "elicitation/create" {
+        return .Ok("{\"action\":\"accept\",\"content\":{\"answer\":\"yes\"}}")
+    }
+    .Err("unsupported input method: ${method}")
+}
+
+priv fn req_id_from_raw(raw: str) -> str {
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return "null",
+    }
+    match doc.get_view("id") {
+        .Some(v) => std.json.encode(v),
+        .None => "null",
+    }
+}
+
+priv fn req_method_from_raw(raw: str) -> str {
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return "",
+    }
+    doc.get_view("method").and_then { move v => v.as_str() } ?? ""
+}
+
+test "McpClient validates serverInfo, runs tools/resources/ping, and answers roots/list" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Missing serverInfo is rejected during initialize.
+        let (bad_c, bad_s) = pi_mcp.transports.in_memory.create_in_memory_pair()
+        scope {
+            let srv = fork {
+                if bad_s.recv() is .Ok(msg) {
+                    let id = req_id_from_raw(msg)
+                    let _ = bad_s.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}")
+                }
+                bad_s.close_channels()
+            }
+            let client = pi_mcp.client.McpClient.new(default_client_opts())
+            let conn_res = client.connect(pi_mcp.transports.transport.McpTransport.from_in_memory(move bad_c))
+            assert conn_res is .Err(_)
+            client.shutdown()
+            srv.join_ok()
+        }
+        bad_s.close()
+
+        // Valid server answers initialize, roots/list before ping, tools/list, tools/call, resources/list, resources/read.
+        let (c_ep, s_ep) = pi_mcp.transports.in_memory.create_in_memory_pair()
+        let saw_roots = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer std.sync.Shared.release(move saw_roots)
+        scope {
+            let srv = fork {
+                let roots_flag = saw_roots.share()
+                defer std.sync.Shared.release(move roots_flag)
+                loop {
+                    let msg = match s_ep.recv() {
+                        .Ok(m) => m,
+                        .Err(_) => break,
+                    }
+                    let method = req_method_from_raw(msg)
+                    let id = req_id_from_raw(msg)
+                    if method == "initialize" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"parity-srv\",\"version\":\"1.2.3\"},\"instructions\":\"Be brief.\"}}")
+                    } else if method == "notifications/initialized" {
+                        continue
+                    } else if method == "ping" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}")
+                        if s_ep.recv() is .Ok(reply) && reply.contains("file:///repo") {
+                            std.sync.Shared.with(roots_flag) { a => a.store(true, .Release) }
+                        }
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{}}")
+                    } else if method == "tools/list" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo\",\"inputSchema\":{\"type\":\"object\"}}]}}")
+                    } else if method == "tools/call" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"echoed\"}]}}")
+                    } else if method == "resources/list" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"resources\":[{\"uri\":\"memo://a\",\"name\":\"a\"}]}}")
+                    } else if method == "resources/read" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"contents\":[{\"uri\":\"memo://a\",\"text\":\"alpha\"}]}}")
+                    }
+                }
+                s_ep.close_channels()
+            }
+            let client = pi_mcp.client.McpClient.new(default_client_opts())
+            let init_res = client.connect(pi_mcp.transports.transport.McpTransport.from_in_memory(move c_ep))
+            assert init_res is .Ok(_)
+            assert client.instructions() == .Some("Be brief.")
+            if client.server_info() is .Some(info) {
+                assert info.name == "parity-srv" && info.version == "1.2.3"
+            } else {
+                assert false
+            }
+            assert client.ping() is .Ok(())
+            assert (std.sync.Shared.with(saw_roots) { a => a.load(.Acquire) })
+            match client.list_tools() {
+                .Ok(tools) => assert tools.len() == 1u64 && tools[0u64].tool_name == "echo",
+                .Err(_) => assert false,
+            }
+            match client.call_tool("echo", .Some("{}")) {
+                .Ok(res) => assert !res.is_error && res.content.len() == 1u64,
+                .Err(_) => assert false,
+            }
+            match client.list_resources() {
+                .Ok(rs) => assert rs.len() == 1u64 && rs[0u64].uri == "memo://a",
+                .Err(_) => assert false,
+            }
+            match client.read_resource("memo://a") {
+                .Ok(rr) => assert !rr.is_error && rr.contents.len() == 1u64,
+                .Err(_) => assert false,
+            }
+            client.shutdown()
+            srv.join_ok()
+        }
+        s_ep.close()
+    }
+}
+
+test "McpClient stateless 2026-07-28 handles initialize fallback, server/discover, and rejection error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Auto mode falls back to server/discover when initialize is rejected, then sends _meta.
+        let (c_ep, s_ep) = pi_mcp.transports.in_memory.create_in_memory_pair()
+        let saw_meta = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer std.sync.Shared.release(move saw_meta)
+        scope {
+            let srv = fork {
+                let mf = saw_meta.share()
+                defer std.sync.Shared.release(move mf)
+                loop {
+                    let msg = match s_ep.recv() {
+                        .Ok(m) => m,
+                        .Err(_) => break,
+                    }
+                    let method = req_method_from_raw(msg)
+                    let id = req_id_from_raw(msg)
+                    if method == "initialize" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32601,\"message\":\"use discover\"}}")
+                    } else if method == "server/discover" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"stateless-srv\",\"version\":\"2.0.0\"}}}")
+                    } else if method == "tools/list" {
+                        if msg.contains("io.modelcontextprotocol/protocolVersion") && msg.contains("2026-07-28") {
+                            std.sync.Shared.with(mf) { a => a.store(true, .Release) }
+                        }
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"tools\":[]}}")
+                    }
+                }
+                s_ep.close_channels()
+            }
+            let client = pi_mcp.client.McpClient.new(default_client_opts(.Auto))
+            assert client.connect(pi_mcp.transports.transport.McpTransport.from_in_memory(move c_ep)) is .Ok(_)
+            assert client.is_stateless()
+            assert client.protocol_version() == .Some("2026-07-28")
+            assert client.list_tools() is .Ok(_)
+            assert (std.sync.Shared.with(saw_meta) { a => a.load(.Acquire) })
+            client.shutdown()
+            srv.join_ok()
+        }
+        s_ep.close()
+
+        // Both initialize and server/discover failing records McpInitializeRejectedError.
+        let (rc, rs) = pi_mcp.transports.in_memory.create_in_memory_pair()
+        scope {
+            let srv = fork {
+                for _ in 0u64..2u64 {
+                    if rs.recv() is .Ok(msg) {
+                        let method = req_method_from_raw(msg)
+                        let id = req_id_from_raw(msg)
+                        let _ = rs.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32601,\"message\":\"rejected-${method}\"}}")
+                    }
+                }
+                rs.close_channels()
+            }
+            let client = pi_mcp.client.McpClient.new(default_client_opts(.Auto))
+            assert client.connect(pi_mcp.transports.transport.McpTransport.from_in_memory(move rc)) is .Err(_)
+            assert client.last_initialize_rejected() is .Some(_)
+            client.shutdown()
+            srv.join_ok()
+        }
+        rs.close()
+    }
+}
+
+test "McpClient stateless runs multi-round input_required and extension loops and caps at MAX_INPUT_ROUNDS" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        let (c_ep, s_ep) = pi_mcp.transports.in_memory.create_in_memory_pair()
+        scope {
+            let srv = fork {
+                let call_step = 0u64
+                loop {
+                    let msg = match s_ep.recv() {
+                        .Ok(m) => m,
+                        .Err(_) => break,
+                    }
+                    let method = req_method_from_raw(msg)
+                    let id = req_id_from_raw(msg)
+                    if method == "server/discover" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"input-srv\",\"version\":\"1.0.0\"}}}")
+                    } else if method == "tools/call" && msg.contains("ext-tool") {
+                        if call_step == 0u64 {
+                            call_step = 1u64
+                            let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"resultType\":\"custom/step\",\"step\":1}}")
+                        } else if call_step == 1u64 {
+                            call_step = 2u64
+                            assert msg.contains("ext-state-2")
+                            let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"resultType\":\"input_required\",\"requestState\":\"rs-1\",\"inputRequests\":{\"q1\":{\"method\":\"elicitation/create\",\"params\":{}}}}}")
+                        } else {
+                            assert msg.contains("inputResponses") && msg.contains("rs-1")
+                            let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"finished\"}]}}")
+                        }
+                    } else if method == "tools/call" && msg.contains("loop-forever") {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"resultType\":\"input_required\",\"requestState\":\"loop\",\"inputRequests\":{\"q\":{\"method\":\"elicitation/create\",\"params\":{}}}}}")
+                    }
+                }
+                s_ep.close_channels()
+            }
+            let client = pi_mcp.client.McpClient.new(default_client_opts(.Stateless))
+            assert client.connect(pi_mcp.transports.transport.McpTransport.from_in_memory(move c_ep)) is .Ok(_)
+            let req_opts = pi_mcp.client.McpRequestOptions {
+                on_extension_result: .Some(ext_handler),
+                request_handler: .Some(input_handler),
+            }
+            match client.call_tool("ext-tool", .Some("{}"), req_opts) {
+                .Ok(res) => assert !res.is_error && res.content.len() == 1u64,
+                .Err(_) => assert false,
+            }
+            match client.call_tool("loop-forever", .Some("{}"), req_opts) {
+                .Err(err) => assert err.message.contains("after 16 rounds"),
+                .Ok(_) => assert false,
+            }
+            client.shutdown()
+            srv.join_ok()
+        }
+        s_ep.close()
+    }
+}
+
+test "McpClient stateless retries -32020 HEADER_MISMATCH after refreshing tools/list" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        let (c_ep, s_ep) = pi_mcp.transports.in_memory.create_in_memory_pair()
+        let list_hits = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        defer std.sync.Shared.release(move list_hits)
+        scope {
+            let srv = fork {
+                let lh = list_hits.share()
+                defer std.sync.Shared.release(move lh)
+                let first_call = true
+                loop {
+                    let msg = match s_ep.recv() {
+                        .Ok(m) => m,
+                        .Err(_) => break,
+                    }
+                    let method = req_method_from_raw(msg)
+                    let id = req_id_from_raw(msg)
+                    if method == "server/discover" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"hdr-srv\",\"version\":\"1.0.0\"}}}")
+                    } else if method == "tools/list" {
+                        let _ = std.sync.Shared.with(lh) { a => a.fetch_add(1u64, .Relaxed) }
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"tools\":[{\"name\":\"lookup\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"region\":{\"type\":\"string\",\"x-mcp-header\":\"Mcp-Param-Region\"}}}}]}}")
+                    } else if method == "tools/call" {
+                        if first_call {
+                            first_call = false
+                            let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32020,\"message\":\"header mismatch\"}}")
+                        } else {
+                            let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok-retry\"}]}}")
+                        }
+                    }
+                }
+                s_ep.close_channels()
+            }
+            let client = pi_mcp.client.McpClient.new(default_client_opts(.Stateless))
+            assert client.connect(pi_mcp.transports.transport.McpTransport.from_in_memory(move c_ep)) is .Ok(_)
+            match client.call_tool("lookup", .Some("{\"region\":\"us\"}")) {
+                .Ok(res) => assert !res.is_error && res.content.len() == 1u64,
+                .Err(_) => assert false,
+            }
+            assert (std.sync.Shared.with(list_hits) { a => a.load(.Relaxed) }) == 1u64
+            client.shutdown()
+            srv.join_ok()
+        }
+        s_ep.close()
+    }
+}
+
+test "McpClient supports subscriptions/listen and cancels in-flight request with notifications/cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        let (c_ep, s_ep) = pi_mcp.transports.in_memory.create_in_memory_pair()
+        let saw_cancel = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer std.sync.Shared.release(move saw_cancel)
+        let list_req_id = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        defer std.sync.Shared.release(move list_req_id)
+        let cs = std.tasks.CancelSource.new()
+        defer cs.close()
+        let cancel_tok = cs.token()
+        scope {
+            let srv = fork {
+                let cf = saw_cancel.share()
+                defer std.sync.Shared.release(move cf)
+                let lid = list_req_id.share()
+                defer std.sync.Shared.release(move lid)
+                loop {
+                    let msg = match s_ep.recv() {
+                        .Ok(m) => m,
+                        .Err(_) => break,
+                    }
+                    let method = req_method_from_raw(msg)
+                    let id = req_id_from_raw(msg)
+                    if method == "server/discover" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"sub-srv\",\"version\":\"1.0.0\"}}}")
+                    } else if method == "subscriptions/listen" {
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${id}},\"notifications\":{\"resources/list_changed\":true}}}")
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${id}}}}")
+                    } else if method == "tools/list" {
+                        let parsed_id_opt: Option<u64> = try std.num.parse_u64(id)
+                        if parsed_id_opt is .Some(parsed_id) {
+                            std.sync.Shared.with(lid) { a => a.store(parsed_id, .Release) }
+                        }
+                        let _ = s_ep.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":${id},\"progress\":1,\"total\":2}}")
+                        cs.cancel()
+                    } else if method == "notifications/cancelled" {
+                        let target = std.sync.Shared.with(lid) { a => a.load(.Acquire) }
+                        if target != 0u64 && msg.contains("\"requestId\":${target}") {
+                            std.sync.Shared.with(cf) { a => a.store(true, .Release) }
+                        }
+                    }
+                }
+                s_ep.close_channels()
+            }
+            let client = pi_mcp.client.McpClient.new(default_client_opts(.Stateless))
+            assert client.connect(pi_mcp.transports.transport.McpTransport.from_in_memory(move c_ep)) is .Ok(_)
+            let sub = client.listen(pi_mcp.protocol.stateless.SubscriptionFilter { resources_list_changed: .Some(true) })
+            assert sub is .Ok(_)
+            if sub is .Ok(s) {
+                assert client.close_subscription(s.request_id) is .Ok(())
+            }
+            let list_res = client.list_tools(pi_mcp.client.McpRequestOptions {
+                timeout_ms: .Some(2_000u64),
+                cancel: .Some(cancel_tok),
+            })
+            assert list_res is .Err(_)
+            client.shutdown()
+            srv.join_ok()
+        }
+        s_ep.close()
+        assert (std.sync.Shared.with(saw_cancel) { a => a.load(.Acquire) })
+    }
+}

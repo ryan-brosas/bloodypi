@@ -1,0 +1,531 @@
+// Transport parity tests covering Stdio stderr tail & process-group cleanup,
+// Streamable HTTP auth retry / 404 session expiry / stateless 2026-07-28 / body caps,
+// and PipeTransport close_stdin / close_with_hooks / with_limits.
+namespace pi_mcp.transport_parity_tests
+
+priv fn drain_http_req(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let req_buf = std.bytes.Bytes.new()
+    let _ = try { std.sys.Net.recv(conn, mut req_buf)? } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    std.text.from_utf8_lossy(req_buf.view_of())
+}
+
+priv fn send_raw(conn: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.from_vec(bytes.to_vec())
+    let pos: u64 = 0u64
+    while pos < bytes.len() {
+        match try std.sys.Net.send_from(conn, tx, pos) {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                pos += n
+            },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv layer RotatingAuthProvider(step: std.sync.Shared<std.sync.Atomic<u64>>): pi_mcp.auth_provider.McpAuthProvider {
+    fn get_access_token(_server_url: str) -> Option<std.Redacted<str>> {
+        let cur = std.sync.Shared.with(step) { a => a.load(.Acquire) }
+        if cur == 0u64 {
+            .Some(std.Redacted.new("tok-old"))
+        } else if cur == 1u64 {
+            .Some(std.Redacted.new("tok-narrow"))
+        } else {
+            .Some(std.Redacted.new("tok-good"))
+        }
+    }
+
+    fn handle_unauthorized(_server_url: str, _www_authenticate: Option<str>) -> bool {
+        let prev = std.sync.Shared.with(step) { a => a.fetch_add(1u64, .AcqRel) }
+        prev < 2u64
+    }
+
+    fn invalidate(_server_url: str) {}
+}
+
+test "PersistentStdioClient captures stderr tail and cleans up grandchild process group on shutdown" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("pi_mcp_stdio_grp", |dir| {
+            let pidfile = std.path.join(dir, "grandchild.pid")
+            let script = "sleep 60 & echo $$! > '${pidfile}'; echo 'boot-stderr-line' >&2; while IFS= read -r line; do id=$$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p'); case \"$$line\" in *\"initialize\"*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"serverInfo\":{\"name\":\"grp-srv\",\"version\":\"1.0.0\"}}}\\n' \"$$id\" ;; *\"ping\"*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$$id\"; echo 'post-ping-stderr' >&2 ;; esac; done"
+            let client = match pi_mcp.stdio_client.PersistentStdioClient.connect(pi_mcp.stdio_client.StdioConnectSpec {
+                server_name: "grp",
+                command: "sh",
+                args: ["-c", script],
+                timeout_ms: 5_000u64,
+                close_timeout_ms: 500u64,
+                max_stderr_bytes: 128u64,
+            }) {
+                .Ok(c) => move c,
+                .Err(_msg) => {
+                    assert false
+                    return
+                },
+            }
+            assert client.ping() is .Ok(())
+            let tail = client.stderr()
+            assert tail.contains("boot-stderr-line")
+            let drained = ""
+            for _ in 0u64..200u64 {
+                client.drain_stderr_with(|chunk| { drained.push(chunk) })
+                if drained.contains("post-ping-stderr") {
+                    break
+                }
+            }
+            assert drained.contains("post-ping-stderr")
+
+            // Confirm grandchild PID exists before shutdown and exits with Nonzero from kill -0 afterward.
+            let raw_pid_opt: Option<str> = try std.sys.Fs.read_text(pidfile)
+            let gpid = match raw_pid_opt {
+                .Some(s) => s.trim(),
+                .None => "",
+            }
+            let pre_out: Option<std.sys.Output> = if !gpid.is_empty() {
+                try std.sys.Process.run(std.sys.argv_command(["kill", "-0", gpid.clone()]))
+            } else {
+                .None
+            }
+
+            client.shutdown()
+
+            assert !gpid.is_empty() && pre_out is .Some(_)
+            let alive = true
+            for _ in 0u64..100u64 {
+                let gone = try {
+                    let _ = std.sys.Process.run(std.sys.argv_command(["kill", "-0", gpid.clone()]))?
+                    false
+                } catch {
+                    std.sys.Nonzero { .. } => true,
+                    std.sys.IoError { .. } => {
+                        assert false
+                        return
+                    },
+                }
+                if gone {
+                    alive = false
+                    break
+                }
+            }
+            assert !alive
+        })?
+    }
+}
+
+test "HttpMcpClient post_raw_with_auth handles 401 and 403 insufficient_scope retry and reuses last_token on DELETE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move seen)
+        let step = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        defer std.sync.Shared.release(move step)
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                let s = seen.share()
+                defer std.sync.Shared.release_mutex(move s)
+                for i in 0u64..5u64 {
+                    let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                    match move conn_opt {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let req = drain_http_req(conn)
+                            std.sync.Shared.with_mutex(s) { mut list => list.push(req) }
+                            if i == 0u64 {
+                                let r = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\"\r\nConnection: close\r\n\r\n"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else if i == 1u64 {
+                                let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-auth\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else if i == 2u64 {
+                                let r = "HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"admin\"\r\nConnection: close\r\n\r\n"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else if i == 3u64 {
+                                let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else {
+                                let r = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+
+            let step_ref = step.share()
+            defer std.sync.Shared.release(move step_ref)
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg), RotatingAuthProvider(step_ref) } {
+                let c = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                    server_name: "auth-http",
+                    url: "http://127.0.0.1:${port}/mcp",
+                })
+                assert c.post_raw_with_auth("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", .Some(1u64), []) is .Ok(_)
+                assert c.post_raw_with_auth("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}", .Some(2u64), []) is .Ok(_)
+                assert c.has_last_token()
+                c.shutdown()
+            }
+            srv.join_ok()
+            std.sync.Shared.with_mutex(seen) { list =>
+                assert list.len() == 5u64
+                assert list[0u64].contains("Bearer tok-old")
+                assert list[1u64].contains("Bearer tok-narrow")
+                assert list[2u64].contains("Bearer tok-narrow")
+                assert list[3u64].contains("Bearer tok-good")
+                assert list[4u64].starts_with("DELETE ") && list[4u64].contains("Bearer tok-good")
+            }
+        }
+    }
+}
+
+test "HttpMcpClient handles 404 session expiry, stateless 2026-07-28 headers, and error/message byte caps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move seen)
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        let huge_err = ""
+        for _ in 0u64..10_000u64 {
+            huge_err.push("E")
+        }
+        scope {
+            let srv = fork {
+                let s = seen.share()
+                defer std.sync.Shared.release_mutex(move s)
+                for i in 0u64..3u64 {
+                    let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                    match move conn_opt {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let req = drain_http_req(conn)
+                            std.sync.Shared.with_mutex(s) { mut list => list.push(req) }
+                            if i == 0u64 {
+                                let r = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nsession gone"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else if i == 1u64 {
+                                let r = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32020,\"message\":\"bad param header\"}}"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else {
+                                let r = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${huge_err}"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                // 404 with active session_id sets last_session_expired.
+                let c_exp = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                    server_name: "exp",
+                    url: "http://127.0.0.1:${port}/mcp",
+                })
+                c_exp.session_id = .Some("active-sid")
+                let exp_res = c_exp.post_jsonrpc_with_headers("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", .Some(1u64), [])
+                assert exp_res is .Err(_)
+                assert c_exp.last_session_expired
+                assert c_exp.last_http_status == .Some(404u16)
+
+                // Stateless 2026-07-28 sends Mcp-Method/Mcp-Name, parses 4xx JSON-RPC error, and suppresses cancelled notification.
+                let c_st = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                    server_name: "st",
+                    url: "http://127.0.0.1:${port}/mcp",
+                    max_message_bytes: 512u64,
+                })
+                c_st.set_protocol_version("2026-07-28")
+                assert c_st.post_jsonrpc_with_headers("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}", .None, []) is .Ok("")
+                let st_res = c_st.post_jsonrpc_with_headers(
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{}}}",
+                    .Some(2u64),
+                    [("Mcp-Param-Region", "us-east")],
+                )
+                assert st_res is .Ok(err_body) && err_body.contains("-32020")
+                assert c_st.last_http_status == .Some(400u16)
+                assert c_st.last_http_body.contains("-32020")
+
+                // 500 error body is capped to 8 KiB.
+                let cap_res = c_st.post_jsonrpc_with_headers("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}", .Some(3u64), [])
+                assert cap_res is .Err(_)
+                assert c_st.last_http_body.len() <= 8u64 * 1024u64
+            }
+            srv.join_ok()
+            std.sync.Shared.with_mutex(seen) { list =>
+                assert list.len() == 3u64
+                assert list[1u64].contains("mcp-method: tools/call") || list[1u64].contains("Mcp-Method: tools/call")
+                assert list[1u64].contains("mcp-name: echo") || list[1u64].contains("Mcp-Name: echo")
+                assert list[1u64].contains("mcp-param-region: us-east") || list[1u64].contains("Mcp-Param-Region: us-east")
+                assert !list[1u64].contains("mcp-session-id:") && !list[1u64].contains("Mcp-Session-Id:")
+            }
+        }
+    }
+}
+
+test "HttpMcpClient stateless 2026-07-28 retries 403 insufficient_scope via post_raw_with_auth" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move seen)
+        let step = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        defer std.sync.Shared.release(move step)
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                let s = seen.share()
+                defer std.sync.Shared.release_mutex(move s)
+                for i in 0u64..2u64 {
+                    let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                    match move conn_opt {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let req = drain_http_req(conn)
+                            std.sync.Shared.with_mutex(s) { mut list => list.push(req) }
+                            if i == 0u64 {
+                                let r = "HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"admin\"\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\ninsufficient scope"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else {
+                                let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+            let step_ref = step.share()
+            defer std.sync.Shared.release(move step_ref)
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg), RotatingAuthProvider(step_ref) } {
+                let c = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                    server_name: "stateless-auth",
+                    url: "http://127.0.0.1:${port}/mcp",
+                })
+                c.set_protocol_version("2026-07-28")
+                let res = c.post_raw_with_auth("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", .Some(1u64), [])
+                assert res is .Ok(body) && body.contains("\"ok\":true")
+                c.shutdown()
+            }
+            srv.join_ok()
+            std.sync.Shared.with_mutex(seen) { list =>
+                assert list.len() == 2u64
+                assert list[0u64].contains("Bearer tok-old")
+                assert list[1u64].contains("Bearer tok-narrow")
+            }
+        }
+    }
+}
+
+test "PipeTransport enforces close_stdin, stderr limits, and close_with_hooks kill escalation" {
+    let p = pi_mcp.transports.pipe.PipeTransport.with_limits(1024u64, 32u64)
+    p.feed_stderr(std.bytes.of_str("0123456789abcdefghijklmnopqrstuvwxyz").view_of())
+    assert p.stderr().len() <= 32u64
+    assert p.write_message("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}") is .Ok(())
+    p.close_stdin()
+    assert p.is_stdin_closed()
+    assert p.write_message("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}") is .Err(.Closed)
+
+    let stdin_closed = false
+    let killed = false
+    let waits = 0u64
+    assert p.close_with_hooks(
+        10u64,
+        || { stdin_closed = true },
+        |_ms| {
+            waits += 1u64
+            false
+        },
+        || { killed = true },
+    ) is .Ok(())
+    assert stdin_closed && killed && waits == 2u64 && p.is_closed()
+}
+
+test "HttpMcpClient post_raw_with_auth handles chained 401 then 403 insufficient_scope in one call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move seen)
+        let step = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        defer std.sync.Shared.release(move step)
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                let s = seen.share()
+                defer std.sync.Shared.release_mutex(move s)
+                for i in 0u64..4u64 {
+                    let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                    match move conn_opt {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let req = drain_http_req(conn)
+                            std.sync.Shared.with_mutex(s) { mut list => list.push(req) }
+                            if i == 0u64 {
+                                let r = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\"\r\nConnection: close\r\n\r\n"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else if i == 1u64 {
+                                let r = "HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"admin\"\r\nConnection: close\r\n\r\n"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else if i == 2u64 {
+                                let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-chained\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else {
+                                let r = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+            let step_ref = step.share()
+            defer std.sync.Shared.release(move step_ref)
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg), RotatingAuthProvider(step_ref) } {
+                let c = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                    server_name: "chained-auth",
+                    url: "http://127.0.0.1:${port}/mcp",
+                })
+                let res = c.post_raw_with_auth("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", .Some(1u64), [])
+                assert res is .Ok(body) && body.contains("\"ok\":true")
+                c.shutdown()
+            }
+            srv.join_ok()
+            std.sync.Shared.with_mutex(seen) { list =>
+                assert list.len() == 4u64
+                assert list[0u64].contains("Bearer tok-old")
+                assert list[1u64].contains("Bearer tok-narrow")
+                assert list[2u64].contains("Bearer tok-good")
+                assert list[3u64].starts_with("DELETE ") && list[3u64].contains("Bearer tok-good")
+            }
+        }
+    }
+}
+
+test "HttpMcpClient resumes dropped POST SSE stream via GET with Last-Event-ID" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move seen)
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                let s = seen.share()
+                defer std.sync.Shared.release_mutex(move s)
+                for i in 0u64..2u64 {
+                    let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                    match move conn_opt {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let req = drain_http_req(conn)
+                            std.sync.Shared.with_mutex(s) { mut list => list.push(req) }
+                            if i == 0u64 {
+                                let r = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nid: evt-1\nretry: 25\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"before-drop\"}}\n\n"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            } else {
+                                let r = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nid: evt-2\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resumed\":true}}\n\n"
+                                let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let c = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                    server_name: "sse-resume",
+                    url: "http://127.0.0.1:${port}/mcp",
+                })
+                let res = c.post_jsonrpc_with_headers("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", .Some(1u64), [])
+                assert res is .Ok(body) && body.contains("\"resumed\":true")
+                assert c.last_event_id() == .Some("evt-2")
+                assert c.reconnect_delay_ms() == .Some(25u64)
+                c.shutdown()
+            }
+            srv.join_ok()
+            std.sync.Shared.with_mutex(seen) { list =>
+                assert list.len() == 2u64
+                assert list[0u64].starts_with("POST ")
+                assert list[1u64].starts_with("GET ")
+                assert list[1u64].contains("last-event-id: evt-1") || list[1u64].contains("Last-Event-ID: evt-1")
+            }
+        }
+    }
+}
+
+test "HttpMcpClient extracts matching response from JSON-RPC batch response array" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+
+        scope {
+            let srv = fork {
+                let conn_opt = try { Option<std.os.Fd>.Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                match move conn_opt {
+                    .Some(conn) => {
+                        defer std.sys.Net.close_quiet(move conn)
+                        let _ = drain_http_req(conn)
+                        let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n[{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"wrong\":true}},{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"batched\":true}}]"
+                        let _ = send_raw(conn, std.bytes.of_str(r).view_of())
+                    },
+                    .None => (),
+                }
+            }
+            provide { tls.Disabled, http.Client.Reactor(reactor_cfg) } {
+                let c = pi_mcp.http_client.HttpMcpClient.new(pi_mcp.http_client.HttpConnectSpec {
+                    server_name: "batch",
+                    url: "http://127.0.0.1:${port}/mcp",
+                })
+                let res = c.post_jsonrpc_with_headers("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]", .Some(1u64), [])
+                assert res is .Ok(body) && body.contains("\"batched\":true") && !body.contains("\"wrong\":true")
+                c.shutdown()
+            }
+            srv.join_ok()
+        }
+    }
+}
