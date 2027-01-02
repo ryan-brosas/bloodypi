@@ -157,7 +157,7 @@ test "parse_proxy_event parses all 12 event variants and validates wire fields" 
     assert pi_agent.proxy.parse_proxy_event("not-json").is_err()
     assert pi_agent.proxy.parse_proxy_event("[]").is_err()
     assert pi_agent.proxy.parse_proxy_event("{}").is_err()
-    assert pi_agent.proxy.parse_proxy_event("{\"type\":\"unknown\"}").is_err()
+    assert pi_agent.proxy.parse_proxy_event("{\"type\":\"unknown\"}") is .Ok(.Unknown { event_type: "unknown" })
     assert pi_agent.proxy.parse_proxy_event("{\"type\":\"text_delta\",\"contentIndex\":0}").is_err()
     assert pi_agent.proxy.parse_proxy_event("{\"type\":\"done\",\"reason\":\"error\"}").is_err()
     assert pi_agent.proxy.parse_proxy_event("{\"type\":\"error\",\"reason\":\"stop\"}").is_err()
@@ -551,7 +551,7 @@ test "stream_proxy_cancellable processes terminal event without trailing newline
             defer cancel.close()
 
             let trace1: Vec<str> = []
-            let msg1 = pi_agent.proxy.stream_proxy_cancellable(
+            let res1 = pi_agent.proxy.stream_proxy_detailed(
                 model,
                 ctx,
                 pi_agent.proxy.ProxyStreamOptions {
@@ -570,7 +570,8 @@ test "stream_proxy_cancellable processes terminal event without trailing newline
                 },
             )
             assert trace1 == ["start", "done"]
-            assert msg1.stop_reason == .Some(.Stop)
+            assert res1.message.stop_reason == .Some(.Stop)
+            assert res1.provider_thinking_level == .Some("high")
 
             let trace2: Vec<str> = []
             let msg2 = pi_agent.proxy.stream_proxy_cancellable(
@@ -929,5 +930,145 @@ test "ProxyDecoder grows partial toolcall arguments monotonically as valid JSON"
         assert pi_ai.utils.json.json_str(final_obj, "content") == .Some("line 1\nline \"quoted\" 2\nline 3")
     } else {
         assert false
+    }
+}
+
+test "build_proxy_request_json serializes all upstream ProxyStreamOptions fields without auth token" {
+    let model = test_model("https://api.openai.com/v1")
+    let ctx = pi_ai.types.ModelContext {}
+    let opts = pi_agent.proxy.ProxyStreamOptions {
+        proxy_url: "https://proxy.example.com",
+        auth_token: std.Redacted.new("super-secret-token"),
+        temperature: .Some(0.4),
+        sampling_params: .Some("{\"topP\":0.9}"),
+        max_tokens: .Some(2048u64),
+        reasoning: .High,
+        cache_retention: .Some("long"),
+        session_id: .Some("sess-42"),
+        disable_continuation: .Some(true),
+        headers: [("X-Custom", "val")],
+        metadata: .Some("{\"env\":\"test\"}"),
+        transport: .Some("sse"),
+        thinking_budgets: .Some("{\"high\":4096}"),
+        max_retry_delay_ms: .Some(5000u64),
+    }
+    let body = pi_agent.proxy.build_proxy_request_json(model, ctx, opts)
+    assert !body.contains("super-secret-token")
+    let parsed = std.json.Value.parse(body)?
+    let .Some(o) = parsed.get_view("options") else { assert false; return }
+    assert pi_ai.utils.json.json_str(o, "reasoning") == .Some("high")
+    assert pi_ai.utils.json.json_str(o, "cacheRetention") == .Some("long")
+    assert pi_ai.utils.json.json_str(o, "sessionId") == .Some("sess-42")
+    assert pi_ai.utils.json.json_str(o, "transport") == .Some("sse")
+    assert pi_ai.utils.json.json_u64(o, "maxTokens") == .Some(2048u64)
+    assert pi_ai.utils.json.json_u64(o, "maxRetryDelayMs") == .Some(5000u64)
+    assert o.get_view("disableContinuation").is_some()
+    assert o.get_view("samplingParams").is_some()
+    assert o.get_view("metadata").is_some()
+    assert o.get_view("thinkingBudgets").is_some()
+}
+
+test "stream_proxy_cancellable handles consecutive data lines without blank lines and ignores unknown events" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(pi_agent.tests.loopback.reactor()) } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let compact_sse = "data: {\"type\":\"start\"}\ndata: {\"type\":\"future_event\",\"foo\":1}\ndata: {\"type\":\"text_start\",\"contentIndex\":0}\ndata: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"ok\"}\ndata: {\"type\":\"text_end\",\"contentIndex\":0}\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"usage\":${usage_json()}}\n"
+
+        scope {
+            let server_task = fork {
+                let resps = [compact_sse.clone()]
+                pi_agent.tests.loopback.serve_and_capture_requests(listener, resps)
+            }
+            let model = test_model("https://api.openai.com/v1")
+            let ctx = pi_ai.types.ModelContext {}
+            let cancel = std.tasks.CancelSource.new()
+            defer cancel.close()
+
+            let msg = pi_agent.proxy.stream_proxy_cancellable(
+                model,
+                ctx,
+                pi_agent.proxy.ProxyStreamOptions {
+                    proxy_url: "http://127.0.0.1:$port",
+                    auth_token: std.Redacted.new("tok-compact"),
+                },
+                cancel.token(),
+                |_d, _u| { true },
+            )
+            let _ = server_task.join()
+            assert msg.stop_reason == .Some(.Stop)
+            assert msg.content.len() == 1u64
+            if msg.content[0u64] is .Text { text, .. } {
+                assert text == "ok"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "stream_proxy_cancellable decodes large 16000-delta tool call in linear time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(pi_agent.tests.loopback.reactor()) } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let sse = std.bytes.Bytes.with_capacity(1400000u64)
+        sse.push_str("data: {\"type\":\"start\"}\n\n")
+        sse.push_str("data: {\"type\":\"toolcall_start\",\"contentIndex\":0,\"id\":\"call_big\",\"toolName\":\"write\"}\n\n")
+        sse.push_str("data: {\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":\"{\\\"content\\\":\\\"\"}\n\n")
+        for _ in 0u64..16000u64 {
+            sse.push_str("data: {\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":\"abcdefghijklmnopqrstuvwxyz012345\"}\n\n")
+        }
+        sse.push_str("data: {\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":\"\\\"}\"}\n\n")
+        sse.push_str("data: {\"type\":\"toolcall_end\",\"contentIndex\":0}\n\n")
+        sse.push_str("data: {\"type\":\"done\",\"reason\":\"toolUse\",\"usage\":${usage_json()}}\n\n")
+        let body_str = pi_ai.utils.json.bytes_to_str_lossy(move sse)
+
+        scope {
+            let server_task = fork {
+                let resps = [body_str.clone()]
+                pi_agent.tests.loopback.serve_and_capture_requests(listener, resps)
+            }
+            let model = test_model("https://api.openai.com/v1")
+            let ctx = pi_ai.types.ModelContext {}
+            let cancel = std.tasks.CancelSource.new()
+            defer cancel.close()
+
+            let t0 = std.perf.now_ns()
+            let delta_count = 0u64
+            let msg = pi_agent.proxy.stream_proxy_cancellable(
+                model,
+                ctx,
+                pi_agent.proxy.ProxyStreamOptions {
+                    proxy_url: "http://127.0.0.1:$port",
+                    auth_token: std.Redacted.new("tok-big"),
+                },
+                cancel.token(),
+                |delta, _u| {
+                    if delta is .ToolCallDelta { .. } { delta_count += 1u64 }
+                    true
+                },
+            )
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            let _ = server_task.join()
+            assert delta_count == 16002u64
+            assert msg.stop_reason == .Some(.ToolUse)
+            assert elapsed_ms < 5000u64
+            if msg.content[0u64] is .ToolCall { arguments_json, .. } {
+                let parsed = std.json.Value.parse(arguments_json)?
+                let content = pi_ai.utils.json.json_str(parsed, "content") ?? ""
+                assert content.len() == 512000u64
+            } else {
+                assert false
+            }
+        }
     }
 }
