@@ -571,6 +571,7 @@ priv fn pump_proxy_sse_body(
     on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
 ) -> ProxyStreamResult needs { http.Client, std.tasks.Tasks } {
     let line_buf = std.bytes.Bytes.new()
+    let event_buf = std.bytes.Bytes.new()
     let parse_doc = std.json.Doc.new()
     let dec = ProxyDecoder.new_streaming(model, now_ms)
     let consumer_stopped = false
@@ -607,6 +608,7 @@ priv fn pump_proxy_sse_body(
             let (step_aborted, step_stopped, step_err) = feed_sse_bytes_to_decoder(
                 chunk.data.view_of(),
                 mut line_buf,
+                mut event_buf,
                 mut parse_doc,
                 mut dec,
                 cancel,
@@ -624,6 +626,7 @@ priv fn pump_proxy_sse_body(
                 let trailing = pi_ai.utils.json.bytes_to_str_lossy(std.mem.replace(mut line_buf, std.bytes.Bytes.new()))
                 let (flush_aborted, flush_stopped, flush_err) = process_sse_line(
                     trailing,
+                    mut event_buf,
                     mut parse_doc,
                     mut dec,
                     cancel,
@@ -632,6 +635,18 @@ priv fn pump_proxy_sse_body(
                 if flush_aborted { aborted = true }
                 if flush_stopped { consumer_stopped = true }
                 if flush_err is .Some(e) { stream_err = .Some(move e) }
+            }
+            if !dec.finished && !aborted && !consumer_stopped && stream_err.is_none() && !event_buf.is_empty() {
+                let (ev_aborted, ev_stopped, ev_err) = flush_buffered_sse_event(
+                    mut event_buf,
+                    mut parse_doc,
+                    mut dec,
+                    cancel,
+                    on_event,
+                )
+                if ev_aborted { aborted = true }
+                if ev_stopped { consumer_stopped = true }
+                if ev_err is .Some(e) { stream_err = .Some(move e) }
             }
             break
         }
@@ -676,6 +691,7 @@ priv fn pump_proxy_sse_body(
 priv fn feed_sse_bytes_to_decoder(
     bytes: [u8],
     mut line_buf: std.bytes.Bytes,
+    mut event_buf: std.bytes.Bytes,
     mut parse_doc: std.json.Doc,
     mut dec: ProxyDecoder,
     cancel: std.tasks.CancelToken,
@@ -690,7 +706,7 @@ priv fn feed_sse_bytes_to_decoder(
                     line_buf.push_bytes(bytes[start..i])
                 }
                 let line = pi_ai.utils.json.bytes_to_str_lossy(std.mem.replace(mut line_buf, std.bytes.Bytes.new()))
-                let r = process_sse_line(line, mut parse_doc, mut dec, cancel, on_event)
+                let r = process_sse_line(line, mut event_buf, mut parse_doc, mut dec, cancel, on_event)
                 if r.0 || r.1 || r.2.is_some() || dec.finished {
                     return r
                 }
@@ -703,7 +719,12 @@ priv fn feed_sse_bytes_to_decoder(
                         pi_ai.utils.json.bytes_to_str_lossy(move tmp)
                     },
                 }
-                let r = process_sse_line(line, mut parse_doc, mut dec, cancel, on_event)
+                let r = process_sse_line(line, mut event_buf, mut parse_doc, mut dec, cancel, on_event)
+                if r.0 || r.1 || r.2.is_some() || dec.finished {
+                    return r
+                }
+            } else if !event_buf.is_empty() {
+                let r = flush_buffered_sse_event(mut event_buf, mut parse_doc, mut dec, cancel, on_event)
                 if r.0 || r.1 || r.2.is_some() || dec.finished {
                     return r
                 }
@@ -719,6 +740,7 @@ priv fn feed_sse_bytes_to_decoder(
 
 priv fn process_sse_line(
     raw_line: str,
+    mut event_buf: std.bytes.Bytes,
     mut parse_doc: std.json.Doc,
     mut dec: ProxyDecoder,
     cancel: std.tasks.CancelToken,
@@ -732,17 +754,68 @@ priv fn process_sse_line(
     } else {
         raw_line
     }
+    if line.is_empty() {
+        if !event_buf.is_empty() {
+            return flush_buffered_sse_event(mut event_buf, mut parse_doc, mut dec, cancel, on_event)
+        }
+        return (false, false, .None)
+    }
     if !line.starts_with("data:") {
         return (false, false, .None)
     }
-    let data = line[5u64..line.len()].trim()
-    if data.is_empty() {
+    let after_colon = line[5u64..line.len()]
+    let payload = if after_colon.starts_with(" ") {
+        after_colon[1u64..after_colon.len()]
+    } else {
+        after_colon
+    }
+    if event_buf.is_empty() {
+        let trimmed = payload.trim()
+        if trimmed.is_empty() {
+            return (false, false, .None)
+        }
+        match parse_proxy_event_into(trimmed, mut parse_doc) {
+            .Ok(pe) => return dispatch_proxy_event(pe, mut dec, cancel, on_event),
+            .Err(e) => {
+                if e == "Invalid JSON in proxy event" {
+                    // May be the first line of a multiline SSE data event; buffer until blank line or EOF.
+                    event_buf.push_str(payload)
+                    return (false, false, .None)
+                }
+                return (false, false, .Some(move e))
+            },
+        }
+    }
+    event_buf.push_byte(10u8)
+    event_buf.push_str(payload)
+    (false, false, .None)
+}
+
+priv fn flush_buffered_sse_event(
+    mut event_buf: std.bytes.Bytes,
+    mut parse_doc: std.json.Doc,
+    mut dec: ProxyDecoder,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> (bool, bool, Option<str>) needs { std.tasks.Tasks } {
+    let joined = pi_ai.utils.json.bytes_to_str_lossy(std.mem.replace(mut event_buf, std.bytes.Bytes.new()))
+    let trimmed = joined.trim()
+    if trimmed.is_empty() {
         return (false, false, .None)
     }
-    let parsed = match parse_proxy_event_into(data, mut parse_doc) {
+    let parsed = match parse_proxy_event_into(trimmed, mut parse_doc) {
         .Ok(pe) => move pe,
         .Err(e) => return (false, false, .Some(move e)),
     }
+    dispatch_proxy_event(parsed, mut dec, cancel, on_event)
+}
+
+priv fn dispatch_proxy_event(
+    parsed: ProxyEvent,
+    mut dec: ProxyDecoder,
+    cancel: std.tasks.CancelToken,
+    on_event: |pi_ai.types.MessageUpdateDelta, pi_ai.types.Usage| -> bool,
+) -> (bool, bool, Option<str>) needs { std.tasks.Tasks } {
     match dec.process_event(parsed) {
         .Ok(.Some(delta)) => {
             if !on_event(delta, dec.usage) {
