@@ -226,10 +226,10 @@ def check_real_repo_bloodypi(bin_path: str, repo_root: str) -> tuple[bool, str, 
         timeout=60.0,
     )
     f_text = _assert_ok_and_budget(f_proc, "repo focus RepomapSession")
-    if "packages/repomap/src/session.blood" not in f_text:
+    if "packages/repomap/src/core/session.blood" not in f_text:
         return (
             False,
-            f"repo focus RepomapSession missed session.blood: {f_text[:200]!r}",
+            f"repo focus RepomapSession missed core/session.blood: {f_text[:200]!r}",
             {"focus": f_text},
         )
 
@@ -237,7 +237,7 @@ def check_real_repo_bloodypi(bin_path: str, repo_root: str) -> tuple[bool, str, 
         bin_path,
         [
             "impact",
-            "packages/repomap/src/session.blood",
+            "packages/repomap/src/core/session.blood",
             "--root",
             repo_root,
             "--budget",
